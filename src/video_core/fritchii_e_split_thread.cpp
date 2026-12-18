@@ -137,7 +137,20 @@ void Pause() noexcept {
 #endif
 }
 
-constexpr u64 Slots = 64;          ///< hand-over ring
+/// The hand-over ring: HEADCHI_ESPLIT_SLOTS (boot, 64 to 1024, rounded down to a power of two;
+/// unset 64, as before), set once in StartE2 before E2 exists.
+constexpr u64 MaxSlots = 1024;
+u64 g_slots = 64;
+u64 g_slot_mask = 63;
+/// HEADCHI_ESPLIT_PACK (boot, read in StartE2; acts in the queued mode only). 0 (unset): as
+/// before. 1: every async job that is not a draw tail or a posted op (raster ops, flushes,
+/// stores and batch ends, cache calls and compute entries, binds) goes into E1's open record as
+/// a call segment instead of a job of its own, so E2 gets one record between two draws. 2: as
+/// 1, and E1 publishes per batch: a record waits for the next publish, a draw tail is published
+/// every HEADCHI_ESPLIT_PUBLISH_DRAWS (1 to 64, default 8) tails, at once when E2 has run all it
+/// was given, at each batch start, and always before E1 waits for anything (E1Wait).
+int g_pack{};
+u64 g_publish_draws = 8;
 constexpr int MaxDepth = 48;       ///< FRITCHII_ESPLIT_DEPTH's cap (draw tails ahead)
 constexpr u64 SampleMask = 63;     ///< 1 hand-over in 64 compared (or hashed)
 constexpr size_t HandCount = static_cast<size_t>(Hand::Count);
@@ -159,7 +172,7 @@ constexpr std::array<const char*, CbJoinCount> CbJoinNames{
 /// A record's room for constant buffer writes (each a CbSegment and its words).
 constexpr size_t CbRoom = 4096;
 /// What a record segment is (its first byte).
-enum SegmentKind : u8 { SegmentCbWrite = 0, SegmentBind = 1 };
+enum SegmentKind : u8 { SegmentCbWrite = 0, SegmentBind = 1, SegmentCall = 2 };
 struct CbSegment {
     u8 kind; ///< SegmentCbWrite
     u8 block;
@@ -188,6 +201,20 @@ struct BindSegment {
     u64 seq; ///< E1's running number of the packed bind (ESplitBindOrder)
 };
 static_assert(sizeof(BindSegment) % 8 == 0 && std::is_trivially_copyable_v<BindSegment>);
+/// HEADCHI_ESPLIT_PACK: an async job's call in a record, its payload by value. The packed kinds'
+/// payloads (QueueRasterOpImpl's Raster 40 bytes, HandBind's Bind 40, QueueFlushCaching 8,
+/// GpuSplit's CallJob / EngineJob 24, Store / BatchEnd 16) all fit CallPayloadBytes.
+constexpr size_t CallPayloadBytes = 48;
+struct CallSegment {
+    u8 kind; ///< SegmentCall
+    u8 hand; ///< the Hand it was a job of
+    std::array<u8, 6> pad;
+    void (*function)(void*);
+    u64 position; ///< ring A position of its entry (as the job carried it)
+    u64 seq;      ///< E1's running number of the packed call (ESplitPackOrder)
+    alignas(8) std::array<u8, CallPayloadBytes> payload;
+};
+static_assert(sizeof(CallSegment) % 8 == 0 && std::is_trivially_copyable_v<CallSegment>);
 /// The bind table's size (Maxwell3D: 5 stages, 18 slots; the slot field holds 32).
 constexpr size_t BindStages = 5;
 constexpr size_t BindSlots = 32;
@@ -286,6 +313,10 @@ struct E1Counts {
     u64 mixed_runs{};       ///< dry: runs of consecutive bind and cb record jobs (what 1 makes)
     u64 bind_records{};     ///< records holding binds (1, 2)
     u64 bind_only_records{}; ///< ... and no constant buffer write
+    // HEADCHI_ESPLIT_PACK
+    u64 pack_segments{};    ///< async jobs packed into records as calls (not in `hands`)
+    u64 publishes{};        ///< stores to `posted`
+    u64 publish_deferred{}; ///< jobs written and left for a later publish (2)
 };
 struct E2Counts {
     std::atomic<u64> job_ticks{};
@@ -323,6 +354,10 @@ struct E2Counts {
     std::atomic<u64> bind_drop_checks{};
     std::atomic<u64> bind_drop_differs{};   ///< ESplitBindDrop
     std::atomic<u64> bind_writes{};         ///< verify: packed binds with cached writes (a count)
+    // HEADCHI_ESPLIT_PACK
+    std::atomic<u64> pack_order{};          ///< ESplitPackOrder (must be 0)
+    std::array<std::atomic<u64>, HandCount> seg_calls{};
+    std::array<std::atomic<u64>, HandCount> seg_ticks{}; ///< with the GPU profile on
 };
 
 void Bump(std::atomic<u64>& counter, u64 amount = 1) noexcept {
@@ -364,8 +399,8 @@ struct Shared {
     alignas(128) std::atomic<bool> e1_parked{};
     /// E2's async fills raised this flag (index + 1) for E1's engine (VertexInput).
     std::atomic<u32> back_raise{};
-    alignas(128) std::array<Job, Slots> jobs{};
-    std::array<SlotBuffers, Slots> buffers;
+    alignas(128) std::array<Job, MaxSlots> jobs{};
+    std::array<SlotBuffers, MaxSlots> buffers;
     Core::System* system{};
     void (*adopt)(void*){};
     void* adopt_argument{};
@@ -407,6 +442,17 @@ u32 g_cb_segments{};
 u64 g_cb_staged{};
 u32 g_rec_words{}; ///< constant buffer writes in the open record
 u32 g_rec_binds{}; ///< binds in the open record (FRITCHII_ESPLIT_BIND_BATCH)
+// HEADCHI_ESPLIT_PACK, E1's
+u32 g_rec_calls{};       ///< call segments in the open record
+u64 g_rec_stamp = 2;     ///< the bind drop's run: new at each record and after each call segment
+u64 g_pack_staged{};     ///< packed calls numbered (ESplitPackOrder)
+bool g_pack_open{};      ///< BeginAsync gave the staging payload below; PostAsync packs it
+Hand g_pack_hand{};
+u64 g_pack_position{};
+alignas(16) std::array<u8, AsyncPayloadBytes> g_pack_payload{};
+u64 g_published{};       ///< the last job number stored to `posted`
+u64 g_unpublished{};     ///< written up to here, not published yet (2)
+u64 g_tails_unpublished{};
 // FRITCHII_ESPLIT_BIND_BATCH, E1's
 u64 g_bind_staged{};    ///< packed binds numbered (ESplitBindOrder)
 u64 g_last_bind_seq{};  ///< the job number of the last bind job (dry runs)
@@ -435,6 +481,8 @@ u64 g_e2_bind_seq{};
 u64 g_e2_bind_timer{}; ///< E2: bind jobs seen (every 64th body timed)
 u64 g_bind_order_logged{};
 u64 g_bind_drop_logged{};
+u64 g_e2_pack_seq{};
+u64 g_pack_order_logged{};
 std::chrono::nanoseconds g_e2_poll{std::chrono::microseconds{20}};
 
 /// E1 polls up to 200 us for a lockstep hand-over (the work is a few us; a sleep and a wake
@@ -589,7 +637,7 @@ void RunJob(Job& job) {
     job.view_ok = false;
     if (job.record_kind != RecordKind::None) {
         if (const Maxwell3D* const engine = OneF::Engine()) {
-            const u8* const record = g.buffers[job.seq % Slots].record.get();
+            const u8* const record = g.buffers[job.seq & g_slot_mask].record.get();
             // Async: the engine is past E2's place, nothing to compare with (the hash instead).
             const bool compare = job.sample && !job.async;
             const u64 differs = ThreadConsume(job.record_kind, record, *engine, compare,
@@ -743,17 +791,59 @@ void RunBindSegment(const u8* at) {
     t_async_cb = true;
 }
 
+/// E2, HEADCHI_ESPLIT_PACK: a packed call, run as RunJob ran its job: an async job moves no
+/// per-call state, runs with t_async_cb clear and its own ring position (BackEntryPosition), and
+/// its cached writes are watched as before (the count, or ESplitAsyncWrite with OWED=0).
+void RunCallSegment(const u8* at) {
+    CallSegment call;
+    std::memcpy(&call, at, sizeof(call));
+    if (call.seq != g_e2_pack_seq + 1) [[unlikely]] {
+        Bump(g_e2.pack_order);
+        if (++g_pack_order_logged <= 16) {
+            LOG_ERROR(HW_GPU,
+                      "E split thread: ESplitPackOrder: packed call {} run after {} ({} since "
+                      "boot)",
+                      call.seq, g_e2_pack_seq, g_pack_order_logged);
+        }
+    }
+    g_e2_pack_seq = call.seq;
+    const u64 record_position = t_e2_position;
+    t_async_cb = false;
+    t_e2_position = call.position;
+    const size_t hand = call.hand < HandCount ? call.hand : 0;
+    const bool watch = !g_owed_shader_rule || Profile::Enabled();
+    const u64 mark = watch ? WriteMark() : 0;
+    const bool time = Profile::Enabled();
+    const u64 start = time ? Profile::Ticks() : 0;
+    call.function(call.payload.data());
+    if (time) {
+        Bump(g_e2.seg_ticks[hand], Profile::Ticks() - start);
+    }
+    Bump(g_e2.seg_calls[hand]);
+    if (watch && WriteMark() != mark) [[unlikely]] {
+        Bump(g_e2.async_writes);
+        g.async_wrote.store(true, std::memory_order_release);
+    }
+    t_e2_position = record_position;
+    t_async_cb = true;
+}
+
 /// E2, S4: a constant buffer record, its writes (and FRITCHII_ESPLIT_BIND_BATCH's binds) in E1's
 /// order.
 void RunCbRecord(void* raw) {
     CbRecord record;
     std::memcpy(&record, raw, sizeof(record));
-    const u8* at = g.buffers[g_current->seq % Slots].cb.get();
+    const u8* at = g.buffers[g_current->seq & g_slot_mask].cb.get();
     t_async_cb = true;
     for (u32 i = 0; i < record.segments; ++i) {
         if (*at == SegmentBind) {
             RunBindSegment(at);
             at += sizeof(BindSegment);
+            continue;
+        }
+        if (*at == SegmentCall) {
+            RunCallSegment(at);
+            at += sizeof(CallSegment);
             continue;
         }
         CbSegment segment;
@@ -828,19 +918,19 @@ void E2Main(std::stop_token) {
                      g_async ? AsyncPollLimit : E2PollLimit));
             continue;
         }
-        Job& job = g.jobs[next % Slots];
+        Job& job = g.jobs[next & g_slot_mask];
         const bool draw_tail = job.info.hand == Hand::DrawTail;
         // E1 wrote the next jobs' slots on its own core: their first lines are fetched while
         // this job runs (two stages: slot next + 2's header lines, then slot next + 1's buffers,
         // read from its header fetched one job earlier). Hints only.
         if (next + 2 <= avail) {
-            const u8* const ahead = reinterpret_cast<const u8*>(&g.jobs[(next + 2) % Slots]);
+            const u8* const ahead = reinterpret_cast<const u8*>(&g.jobs[(next + 2) & g_slot_mask]);
             PrefetchLine(ahead);
             PrefetchLine(ahead + 64);
         }
         if (next + 1 <= avail) {
-            const Job& upcoming = g.jobs[(next + 1) % Slots];
-            const SlotBuffers& buffers = g.buffers[(next + 1) % Slots];
+            const Job& upcoming = g.jobs[(next + 1) & g_slot_mask];
+            const SlotBuffers& buffers = g.buffers[(next + 1) & g_slot_mask];
             PrefetchLine(upcoming.payload.data());
             if (upcoming.info.hand == Hand::DrawTail) {
                 PrefetchLine(reinterpret_cast<const u8*>(&upcoming.tls));
@@ -916,10 +1006,26 @@ void ReleaseE1() noexcept {
 // --- E1 --------------------------------------------------------------------------------------------
 
 void Publish(u64 seq) {
+    g_published = seq;
+    g_tails_unpublished = 0;
+    ++g_e1.publishes;
     g.posted.store(seq, std::memory_order_seq_cst);
     if (g.e2_sleeping.load(std::memory_order_seq_cst)) {
         g.e2_wake.fetch_add(1, std::memory_order_seq_cst);
         g.e2_wake.notify_all();
+    }
+}
+
+/// HEADCHI_ESPLIT_PACK=2: job `seq` is written and left for a later publish (`posted` is a high
+/// mark: one store publishes every job before it).
+void PublishLater(u64 seq) {
+    g_unpublished = seq;
+    ++g_e1.publish_deferred;
+}
+/// E1 before any wait for E2 (and at a batch's start): nothing E2 needs stays unpublished.
+void PublishPending() {
+    if (g_unpublished > g_published) [[unlikely]] {
+        Publish(g_unpublished);
     }
 }
 
@@ -940,6 +1046,12 @@ size_t g_push_kind = 0;
 
 template <typename Ready>
 void E1Wait(Ready&& ready) {
+    if (ready()) {
+        return;
+    }
+    // HEADCHI_ESPLIT_PACK=2: E2 sees everything E1 wrote before E1 waits on it (only when E1
+    // really waits: a wait that is ready at once publishes nothing, so batches stay batches).
+    PublishPending();
     if (ready()) {
         return;
     }
@@ -984,7 +1096,7 @@ Job& TakeSlot(bool draw_tail) {
     const CauseScope cause{draw_tail ? CauseDepth : CauseRoom};
     E1Wait([draw_tail] {
         const u64 done = g.done.load(std::memory_order_acquire);
-        if (g_next_seq - 1 - done >= Slots - 1) {
+        if (g_next_seq - 1 - done >= g_slots - 1) {
             return false;
         }
         return !draw_tail ||
@@ -992,7 +1104,7 @@ Job& TakeSlot(bool draw_tail) {
                    static_cast<u64>(g_depth);
     });
     const u64 seq = g_next_seq++;
-    Job& job = g.jobs[seq % Slots];
+    Job& job = g.jobs[seq & g_slot_mask];
     job.seq = seq;
     job.position = GpuSplit::Get().BackEntryPosition();
     job.record_kind = RecordKind::None;
@@ -1205,6 +1317,29 @@ void Report(u64 now) {
                  "E split thread 10 s: E2 jobs by kind (RunJob's time, without the queue's done "
                  "store and wake): {:.0f} jobs/s, {:.2f} us each; {}",
                  rate(all_jobs), each_us(job_ticks, all_jobs), text.empty() ? "none" : text);
+        // HEADCHI_ESPLIT_PACK / _SLOTS: the calls packed into records, by the kind of job each was
+        // (their time with the GPU profile on), the publishes, the order check.
+        {
+            std::string calls_text;
+            u64 calls_all = 0;
+            for (size_t i = 0; i < HandCount; ++i) {
+                const u64 calls = TakeCount(g_e2.seg_calls[i]);
+                const u64 ticks = TakeCount(g_e2.seg_ticks[i]);
+                calls_all += calls;
+                if (calls != 0) {
+                    calls_text += fmt::format("{}{} {:.0f}/s {:.1f} ms/s",
+                                              calls_text.empty() ? "" : ", ", HandNames[i],
+                                              rate(calls), ms(ticks));
+                }
+            }
+            LOG_INFO(HW_GPU,
+                     "E split thread: HEADCHI_ESPLIT_PACK={} SLOTS={} PUBLISH_DRAWS={}: calls "
+                     "packed {:.0f}/s on E1, run {:.0f}/s on E2 ({}); publishes {:.0f}/s, jobs "
+                     "left for a later publish {:.0f}/s; ESplitPackOrder {} (must be 0)",
+                     g_pack, g_slots, g_publish_draws, rate(c.pack_segments), rate(calls_all),
+                     calls_text.empty() ? "none" : calls_text, rate(c.publishes),
+                     rate(c.publish_deferred), TakeCount(g_e2.pack_order));
+        }
         const size_t bind = static_cast<size_t>(Hand::Bind);
         const u64 body_ticks = TakeCount(g_e2.bind_job_body_ticks);
         const u64 bodies = TakeCount(g_e2.bind_job_bodies);
@@ -1336,7 +1471,29 @@ void StartE2(Core::System& system, void (*adopt)(void*), void* adopt_argument) {
     g.adopt = adopt;
     g.adopt_argument = adopt_argument;
     g.e1_id = std::this_thread::get_id();
-    for (SlotBuffers& buffers : g.buffers) {
+    // HEADCHI_ESPLIT_SLOTS, _PACK, _PUBLISH_DRAWS (boot: nx2_switches.txt is in the environment by
+    // now, as for FRITCHII_ESPLIT_WAKE_EACH). Set before E2 exists and before any job.
+    {
+        const char* const slots = std::getenv("HEADCHI_ESPLIT_SLOTS");
+        const u64 want = slots != nullptr ? std::strtoull(slots, nullptr, 10) : 64;
+        g_slots = std::bit_floor(std::clamp<u64>(want, 64, MaxSlots));
+        g_slot_mask = g_slots - 1;
+        const char* const pack = std::getenv("HEADCHI_ESPLIT_PACK");
+        g_pack = pack != nullptr ? std::clamp(std::atoi(pack), 0, 2) : 0;
+        const char* const draws = std::getenv("HEADCHI_ESPLIT_PUBLISH_DRAWS");
+        g_publish_draws =
+            draws != nullptr ? std::clamp<u64>(std::strtoull(draws, nullptr, 10), 1, 64) : 8;
+        LOG_INFO(HW_GPU,
+                 "E split thread: HEADCHI_ESPLIT_SLOTS={}, HEADCHI_ESPLIT_PACK={} ({}), "
+                 "HEADCHI_ESPLIT_PUBLISH_DRAWS={}",
+                 g_slots, g_pack,
+                 g_pack == 0   ? "off: a job per hand-over"
+                 : g_pack == 1 ? "async jobs packed into one record between two draws"
+                               : "packed, published per batch",
+                 g_publish_draws);
+    }
+    for (u64 slot = 0; slot < g_slots; ++slot) {
+        SlotBuffers& buffers = g.buffers[slot];
         buffers.record = std::make_unique<u8[]>(RecordRoom());
         buffers.packet = std::make_unique<u8[]>(OneF::PackedDrawRoom());
         buffers.cb = std::make_unique<u8[]>(CbRoom);
@@ -1392,6 +1549,7 @@ void ThreadBatch() noexcept {
     if (!g_thread) {
         return;
     }
+    PublishPending(); // HEADCHI_ESPLIT_PACK=2: each batch's start publishes what E1 wrote
     // Default 16: the queued mode; 0 = S1's lockstep (the check mode).
     int depth = VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_esplit_depth,
                                                  "FRITCHII_ESPLIT_DEPTH", 16);
@@ -1463,7 +1621,7 @@ void ThreadBatch() noexcept {
     }
     if ((++g_batches & 63) == 0) [[unlikely]] {
         const u64 now = Profile::Now();
-        if (now - g_since_ns >= 10'000'000'000ULL) {
+        if (now - g_since_ns >= Profile::WindowNs()) { // HEADCHI_PROFILE_WINDOW_MS
             Report(now);
             g_since_ns = now;
             g_since_ticks = Profile::Ticks();
@@ -1487,7 +1645,7 @@ void Run(const HandInfo& info, void (*function)(void*), void* argument) noexcept
     if (info.record) {
         if (const Maxwell3D* const engine = OneF::Engine()) {
             job.record_kind = ThreadBuild(*engine, info.draw, info.list_args,
-                                          g.buffers[job.seq % Slots].record.get(),
+                                          g.buffers[job.seq & g_slot_mask].record.get(),
                                           job.record_bytes);
             job.sample = Sample();
             g_e1.samples += job.sample ? 1 : 0;
@@ -1535,7 +1693,7 @@ bool BeginAsyncDraw(Maxwell3D& engine, bool list_args, AsyncSlot& slot) noexcept
         BeginJoin(Join::Seed);
         u32 bytes = 0;
         const RecordKind kind = ThreadBuild(engine, false, false,
-                                            g.buffers[g_next_seq % Slots].record.get(), bytes);
+                                            g.buffers[g_next_seq & g_slot_mask].record.get(), bytes);
         (void)ThreadConsume(kind, nullptr, engine, false, false, false);
         g_e1.seeds += kind == RecordKind::Seed ? 1 : 0;
         g_e1.lost += kind == RecordKind::Lost ? 1 : 0;
@@ -1550,13 +1708,13 @@ bool BeginAsyncDraw(Maxwell3D& engine, bool list_args, AsyncSlot& slot) noexcept
     job.async = true;
     job.info = HandInfo{.hand = Hand::DrawTail, .record = true, .draw = true, .list_args = list_args};
     job.record_kind = RecordKind::Record;
-    job.record_bytes = ThreadBuildAsync(engine, list_args, g.buffers[job.seq % Slots].record.get());
+    job.record_bytes = ThreadBuildAsync(engine, list_args, g.buffers[job.seq & g_slot_mask].record.get());
     job.sample = Sample();
     if (job.sample) {
         job.hash = HashEngine(engine, list_args);
     }
     slot.payload = job.payload.data();
-    slot.packet = g.buffers[job.seq % Slots].packet.get();
+    slot.packet = g.buffers[job.seq & g_slot_mask].packet.get();
     g_open = &job;
     ++g_draws_posted;
     ++g_e1.async_draws;
@@ -1569,6 +1727,15 @@ void* BeginAsync(Hand hand) noexcept {
     if (!g_async || t_role != 1 || t_join != 0) {
         return nullptr;
     }
+    // HEADCHI_ESPLIT_PACK: the kinds that move no per-call state go into the open record at
+    // PostAsync (a draw tail and a posted op keep their own job: state, packet buffer).
+    if (g_pack != 0 && (hand == Hand::Raster || hand == Hand::Flush || hand == Hand::Store ||
+                        hand == Hand::Async || hand == Hand::Bind)) {
+        g_pack_open = true;
+        g_pack_hand = hand;
+        g_pack_position = GpuSplit::Get().BackEntryPosition();
+        return g_pack_payload.data();
+    }
     Job& job = TakeSlot(false);
     job.async = true;
     job.info = HandInfo{.hand = hand};
@@ -1580,12 +1747,21 @@ void* BeginAsync(Hand hand) noexcept {
 void* BeginAsyncPacket(Hand hand, u8*& packet) noexcept {
     void* const payload = BeginAsync(hand);
     if (payload != nullptr) {
-        packet = g.buffers[g_open->seq % Slots].packet.get();
+        packet = g.buffers[g_open->seq & g_slot_mask].packet.get();
     }
     return payload;
 }
 
+namespace {
+void PackCall(void (*function)(void*)) noexcept;
+} // Anonymous namespace
+
 void PostAsync(void (*function)(void*)) noexcept {
+    if (g_pack_open) {
+        g_pack_open = false;
+        PackCall(function);
+        return;
+    }
     Job& job = *std::exchange(g_open, nullptr);
     job.function = function;
     job.argument = job.payload.data();
@@ -1598,6 +1774,15 @@ void PostAsync(void (*function)(void*)) noexcept {
     // Only a draw tail installs it on E2 (RunJob's moves_state): the others' copy went unused.
     if (job.info.hand == Hand::DrawTail && g_fill_state.capture != nullptr) {
         g_fill_state.capture(job.fill_state.data(), true);
+    }
+    // HEADCHI_ESPLIT_PACK=2: a draw tail is published every PUBLISH_DRAWS tails, or at once when
+    // E2 has run all it was given (it would idle). Any wait of E1's publishes first (E1Wait).
+    if (g_pack == 2 && job.info.hand == Hand::DrawTail) {
+        if (++g_tails_unpublished < g_publish_draws &&
+            g.done.load(std::memory_order_acquire) < g_published) {
+            PublishLater(job.seq);
+            return;
+        }
     }
     Publish(job.seq);
 }
@@ -1933,6 +2118,8 @@ void OpenRecord(Maxwell3D* engine) {
     g_cb_segments = 0;
     g_rec_words = 0;
     g_rec_binds = 0;
+    g_rec_calls = 0;
+    ++g_rec_stamp;
     ++g_e1.hands[static_cast<size_t>(Hand::CbWords)];
     // Dry runs: a record after a bind job continues its run; after anything else it starts one
     // (two records in a row were split for room or an engine change).
@@ -2012,7 +2199,9 @@ bool BindBatch(int mode, VideoCore::RasterizerInterface& rasterizer, std::size_t
     }
     bool same = false;
     if (g_cb_open != nullptr && tracked) {
-        same = SameBind(g_bind_in_run[stage][slot], g_cb_open->seq, &rasterizer, enabled, address,
+        // g_rec_stamp, not the record's number: a packed call (HEADCHI_ESPLIT_PACK) between the
+        // two binds may be a buffer cache call, so it ends the run.
+        same = SameBind(g_bind_in_run[stage][slot], g_rec_stamp, &rasterizer, enabled, address,
                         size);
     }
     if (same) {
@@ -2042,15 +2231,43 @@ bool BindBatch(int mode, VideoCore::RasterizerInterface& rasterizer, std::size_t
         .rasterizer = &rasterizer,
         .seq = ++g_bind_staged,
     };
-    std::memcpy(g.buffers[g_cb_open->seq % Slots].cb.get() + g_cb_used, &segment, need);
+    std::memcpy(g.buffers[g_cb_open->seq & g_slot_mask].cb.get() + g_cb_used, &segment, need);
     g_cb_used += need;
     ++g_cb_segments;
     ++g_rec_binds;
     ++g_e1.bind_segments;
     if (tracked) {
-        g_bind_in_run[stage][slot] = BindNote{address, &rasterizer, g_cb_open->seq, size, enabled};
+        g_bind_in_run[stage][slot] = BindNote{address, &rasterizer, g_rec_stamp, size, enabled};
     }
     return true;
+}
+
+/// E1, HEADCHI_ESPLIT_PACK: the call BeginAsync staged goes into the open record, where its job
+/// would have been posted. Why the order is the job's: a record is posted before any other job
+/// of E1's takes a slot, drain, join, push or wait (TakeSlot, PostCbWrites), so E2 runs the call
+/// after everything E1 posted before it and before everything after it; the call reads only its
+/// payload (by value) and E2's own state, as its job did (RunCallSegment).
+void PackCall(void (*function)(void*)) noexcept {
+    constexpr u32 need = static_cast<u32>(sizeof(CallSegment));
+    if (g_cb_open != nullptr && g_cb_used + need > CbRoom) {
+        PostCbWrites();
+    }
+    if (g_cb_open == nullptr) {
+        OpenRecord(nullptr);
+    }
+    CallSegment segment{};
+    segment.kind = SegmentCall;
+    segment.hand = static_cast<u8>(g_pack_hand);
+    segment.function = function;
+    segment.position = g_pack_position;
+    segment.seq = ++g_pack_staged;
+    std::memcpy(segment.payload.data(), g_pack_payload.data(), CallPayloadBytes);
+    std::memcpy(g.buffers[g_cb_open->seq & g_slot_mask].cb.get() + g_cb_used, &segment, need);
+    g_cb_used += need;
+    ++g_cb_segments;
+    ++g_rec_calls;
+    ++g_rec_stamp; // a bind after this call is never dropped against one before it
+    ++g_e1.pack_segments;
 }
 
 } // Anonymous namespace
@@ -2187,7 +2404,7 @@ void QueueCb(Maxwell3D& engine, const CbTarget& target, const u32* values, u32 b
     } else if (g_cb_engine == nullptr) {
         g_cb_engine = &engine;
     }
-    u8* const at = g.buffers[g_cb_open->seq % Slots].cb.get() + g_cb_used;
+    u8* const at = g.buffers[g_cb_open->seq & g_slot_mask].cb.get() + g_cb_used;
     const CbSegment segment{
         .kind = SegmentCbWrite,
         .block = static_cast<u8>(block ? 1 : 0),
@@ -2238,7 +2455,9 @@ void PostCbWrites() noexcept {
     job.argument = job.payload.data();
     job.tls = OneF::EngineTls{};
     job.tls.query_kind = OneF::QueryKind::Count;
-    if (g_fill_state.capture != nullptr) {
+    // RunJob installs the fill state only for lockstep jobs and draw tails: a record's copy is
+    // never read. HEADCHI_ESPLIT_PACK skips taking it.
+    if (g_fill_state.capture != nullptr && g_pack == 0) {
         g_fill_state.capture(job.fill_state.data(), true);
     }
     if (g_rec_words != 0) {
@@ -2247,6 +2466,12 @@ void PostCbWrites() noexcept {
     if (g_rec_binds != 0) {
         ++g_e1.bind_records;
         g_e1.bind_only_records += g_rec_words == 0 ? 1 : 0;
+    }
+    // HEADCHI_ESPLIT_PACK=2: the record goes out with the next publish (the draw tail after it,
+    // or E1's next wait, which publishes first).
+    if (g_pack == 2) {
+        PublishLater(job.seq);
+        return;
     }
     Publish(job.seq);
 }
