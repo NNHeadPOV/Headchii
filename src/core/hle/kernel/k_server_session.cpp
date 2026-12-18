@@ -6,6 +6,7 @@
 #include <tuple>
 #include <utility>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -19,6 +20,7 @@
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_port.h"
 #include "core/hle/kernel/k_handle_table.h"
+#include "core/hle/kernel/k_ipc_trace.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_server_port.h"
@@ -1118,6 +1120,10 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
     // Get the request and client thread.
     KSessionRequest* request;
     KThread* client_thread;
+    const int ipc_trace = IpcTrace::Mode();
+    bool ipc_async = false;
+    bool ipc_check = false;
+    bool ipc_bad = false;
 
     {
         KScopedSchedulerLock sl{kernel};
@@ -1141,6 +1147,15 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
 
         // Open the client thread.
         client_thread->Open(kernel);
+        if (ipc_trace && out_context) [[unlikely]] {
+            ipc_async = request->GetEvent() != nullptr;
+            if (ipc_trace == 2 && !ipc_async && !client_thread->IsTerminationRequested()) {
+                // Independently compare the request's client against its published wait state.
+                ipc_check = true;
+                ipc_bad = client_thread->GetState() != ThreadState::Waiting ||
+                          client_thread->GetWaitReasonForDebugging() != ThreadWaitReasonForDebugging::IPC;
+            }
+        }
     }
 
     SCOPE_EXIT {
@@ -1169,6 +1184,22 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
             std::make_shared<Service::HLERequestContext>(kernel, memory, this, client_thread);
         (*out_context)->SetSessionRequestManager(manager);
         (*out_context)->PopulateFromIncomingCommandBuffer(cmd_buf);
+        if (ipc_trace) [[unlikely]] {
+            Common::Nx2Timeline::Instant("ipc receive", {"tid", client_thread->GetThreadId()},
+                                         {"server", GetCurrentThread(kernel).GetThreadId()},
+                                         {"async", ipc_async});
+            if (ipc_check) {
+                static std::atomic<u64> checked{}, mismatches{};
+                const bool bad = ipc_bad || (*out_context)->Session() != this ||
+                                 &(*out_context)->GetThread() != client_thread;
+                const bool first_bad = bad && !mismatches.fetch_add(1, std::memory_order_relaxed);
+                const u64 n = checked.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n == 1 || first_bad || (n & 4095) == 0) {
+                    LOG_INFO(Kernel, "HEADCHI_IPC_PATH receivers={} mismatches={} (must be 0)",
+                             n, mismatches.load(std::memory_order_relaxed));
+                }
+            }
+        }
         // We succeeded.
         R_SUCCEED();
     } else {
@@ -1382,7 +1413,15 @@ Result KServerSession::SendReply(KernelCore& kernel, uintptr_t server_message, u
             event->Signal(kernel);
         } else {
             if (is_hle) {
+                if (IpcTrace::Mode()) [[unlikely]] {
+                    Common::Nx2Timeline::Instant("ipc hold", {"tid", client_thread->GetThreadId()},
+                                                 {"server", GetCurrentThread(kernel).GetThreadId()});
+                }
                 HoldHleReply(kernel, client_thread);
+                if (IpcTrace::Mode()) [[unlikely]] {
+                    Common::Nx2Timeline::Instant("ipc reply", {"tid", client_thread->GetThreadId()},
+                                                 {"server", GetCurrentThread(kernel).GetThreadId()});
+                }
             }
 
             // End the client thread's wait.
@@ -1417,6 +1456,10 @@ Result KServerSession::OnRequest(KernelCore& kernel, KSessionRequest* request) {
         // Add the request to the list.
         request->Open(kernel);
         m_request_list.push_back(*request);
+        if (IpcTrace::Mode() && request->GetEvent() == nullptr) [[unlikely]] {
+            Common::Nx2Timeline::Instant("ipc enqueue", {"tid", GetCurrentThread(kernel).GetThreadId()},
+                                         {"empty", was_empty});
+        }
 
         // If we were empty, signal.
         if (was_empty) {
@@ -1431,6 +1474,9 @@ Result KServerSession::OnRequest(KernelCore& kernel, KSessionRequest* request) {
         GetCurrentThread(kernel).BeginWait(kernel, std::addressof(wait_queue));
     }
 
+    if (IpcTrace::Mode()) [[unlikely]] {
+        Common::Nx2Timeline::Instant("ipc resume", {"tid", GetCurrentThread(kernel).GetThreadId()});
+    }
     return GetCurrentThread(kernel).GetWaitResult();
 }
 

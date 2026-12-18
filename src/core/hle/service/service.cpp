@@ -25,6 +25,8 @@
 #include "core/core.h"
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/k_event.h"
+#include "core/hle/kernel/k_ipc_trace.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/service/ipc_helpers.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -307,6 +309,54 @@ void ServiceFrameworkBase::ReportUnimplementedFunction(HLERequestContext& ctx,
     PushStubZeroes(rb);
 }
 
+namespace {
+
+// Timeline events keep the name pointer until export. Intern only registration
+// labels. Do not save message buffers, session addresses or client arguments.
+const char* IpcHandlerLabel(const char* service, const char* function) {
+    static std::mutex mutex;
+    // Fixed storage remains valid through the detached timeline export, even
+    // during shutdown. Once published, a slot is never modified or recycled.
+    static std::array<std::array<char, 192>, 256> labels{};
+    static std::size_t count{};
+    const auto label = fmt::format("ipc handler {}::{}", service ? service : "?",
+                                   function ? function : "?");
+    std::scoped_lock<std::mutex> guard{mutex};
+    for (std::size_t i = 0; i < count; ++i) {
+        if (label == labels[i].data()) {
+            return labels[i].data();
+        }
+    }
+    if (count == labels.size() || label.size() >= labels[0].size()) {
+        return "ipc handler (label limit)";
+    }
+    auto& slot = labels[count++];
+    std::copy(label.begin(), label.end(), slot.begin());
+    return slot.data();
+}
+
+void TraceIpcHandler(Kernel::KernelCore& kernel, HLERequestContext& ctx, const char* service,
+                     const char* function, u32 registered, bool tipc, int mode) {
+    const u32 command = ctx.GetCommand();
+    if (mode == 2) {
+        // Compare against the independent handler registration and dispatch branch.
+        const bool bad = registered != command || tipc != ctx.IsTipc();
+        static std::atomic<u64> checked{}, mismatches{};
+        const bool first_bad = bad && !mismatches.fetch_add(1, std::memory_order_relaxed);
+        const u64 n = checked.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || first_bad || (n & 4095) == 0) {
+            LOG_INFO(Service, "HEADCHI_IPC_PATH checked={} mismatches={} (must be 0)",
+                     n, mismatches.load(std::memory_order_relaxed));
+        }
+    }
+    Common::Nx2Timeline::Instant(IpcHandlerLabel(service, function),
+                                 {"tid", ctx.GetThread().GetThreadId()},
+                                 {"server", Kernel::GetCurrentThread(kernel).GetThreadId()},
+                                 {"command", command});
+}
+
+} // namespace
+
 void ServiceFrameworkBase::InvokeRequest(HLERequestContext& ctx) {
     auto it = handlers.find(ctx.GetCommand());
     FunctionInfoBase const* info = it == handlers.end() ? nullptr : &it->second;
@@ -320,7 +370,16 @@ void ServiceFrameworkBase::InvokeRequest(HLERequestContext& ctx) {
     if (ipc_trace) {
         LOG_INFO(Service, "ipc {}::{} ({})", service_name, ctx.GetCommand(), info->name);
     }
+    const int trace = Kernel::IpcTrace::Mode();
+    if (trace) [[unlikely]] {
+        TraceIpcHandler(system.Kernel(), ctx, service_name, info->name, info->expected_header,
+                        false, trace);
+    }
     handler_invoker(this, info->handler_callback, ctx);
+    if (trace) [[unlikely]] {
+        Common::Nx2Timeline::Instant("ipc handled", {"tid", ctx.GetThread().GetThreadId()},
+                                     {"deferred", ctx.GetIsDeferred()});
+    }
     if (ipc_trace) {
         // Response layout: [0..1] header, then 'SFCO', version, result.
         const auto* cmd_buf = ctx.CommandBuffer();
@@ -350,7 +409,16 @@ void ServiceFrameworkBase::InvokeRequestTipc(HLERequestContext& ctx) {
         LOG_INFO(Service, "tipc {}::{} ({}) [2]={:#x} [3]={:#x} [4]={:#x}", service_name,
                  ctx.GetCommand(), info->name, w[2], w[3], w[4]);
     }
+    const int trace = Kernel::IpcTrace::Mode();
+    if (trace) [[unlikely]] {
+        TraceIpcHandler(system.Kernel(), ctx, service_name, info->name, info->expected_header,
+                        true, trace);
+    }
     handler_invoker(this, info->handler_callback, ctx);
+    if (trace) [[unlikely]] {
+        Common::Nx2Timeline::Instant("ipc handled", {"tid", ctx.GetThread().GetThreadId()},
+                                     {"deferred", ctx.GetIsDeferred()});
+    }
 }
 
 namespace {
@@ -389,9 +457,18 @@ void CountRequest(const std::string& service, u32 command, u32 type, u32 result)
 
 Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
                                                HLERequestContext& ctx) {
+    const int trace = Kernel::IpcTrace::Mode();
+    if (trace) [[unlikely]] {
+        Common::Nx2Timeline::Instant("ipc dispatch", {"tid", ctx.GetThread().GetThreadId()},
+                                     {"server", Kernel::GetCurrentThread(system.Kernel()).GetThreadId()},
+                                     {"type", static_cast<u32>(ctx.GetCommandType())});
+    }
     CallInFlight in_flight{service_name, ctx.GetCommand()};
     const auto guard = LockService();
     in_flight.InHandler();
+    if (trace) [[unlikely]] {
+        Common::Nx2Timeline::Instant("ipc locked", {"tid", ctx.GetThread().GetThreadId()});
+    }
     SCOPE_EXIT {
         const auto* cmd_buf = ctx.CommandBuffer();
         u32 result_word = 0;
