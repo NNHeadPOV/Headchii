@@ -2519,8 +2519,36 @@ void Call(Core::System& system, u32 imm) {
         if (colon == nullptr) return std::pair<u64, u64>{0, ~u64{}};
         return std::pair<u64, u64>{std::strtoull(text, nullptr, 10), std::strtoull(colon + 1, nullptr, 10)};
     }();
-    const u64 presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
-    const bool svc_trace = presents >= trace_range.first && presents <= trace_range.second;
+    // Lichii #3166 (Zortos). The unset range is empty. Use a single sample
+    // even in check mode so a concurrent present cannot create a false mismatch.
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_SVC_TRACE_GUARD");
+        return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                   ? value[0] - '0'
+                   : 0;
+    }();
+    const bool svc_trace = [] {
+        const auto [first, last] = trace_range;
+        const bool skip = mode && first > last;
+        if (mode == 1 && skip) {
+            return false;
+        }
+        const u64 presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+        const bool baseline = presents >= first && presents <= last;
+        if (mode == 2) {
+            const bool candidate = !skip && presents - first <= last - first;
+            static thread_local u64 checked{}, skipped{}, mismatches{};
+            ++checked;
+            skipped += skip;
+            mismatches += candidate != baseline;
+            if (checked == 1 || checked % 65536 == 0 || (candidate != baseline && mismatches == 1)) {
+                LOG_INFO(Kernel_SVC,
+                         "HEADCHI_SVC_TRACE_GUARD checked={} eligible={} mismatches={}",
+                         checked, skipped, mismatches);
+            }
+        }
+        return baseline;
+    }();
     if (svc_trace) {
         LOG_INFO(Kernel_SVC, "svc {:#04x} in  t{} [0]={:#x} [1]={:#x} [2]={:#x} [3]={:#x}", imm,
                  GetCurrentThread(kernel).GetThreadId(),
