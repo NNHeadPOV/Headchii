@@ -54,7 +54,7 @@ QPixmap Rounded(const QPixmap& source, int size, int radius) {
         clip.addRoundedRect(QRectF(0, 0, size, size), radius, radius);
         painter.setClipPath(clip);
         if (source.isNull()) {
-            painter.fillRect(QRect(0, 0, size, size), QColor(0x24, 0x23, 0x2c));
+            painter.fillRect(QRect(0, 0, size, size), QColor(0x23, 0x28, 0x32));
         } else {
             painter.drawPixmap(QRect(0, 0, size, size), source);
         }
@@ -374,14 +374,14 @@ void Home::Refresh() {
         cover->show();
         title->setText(hero->title);
         play->setText(tr("Play"));
-        play->setIcon(Glyph(QStringLiteral("play"), 0x1c1433, 18));
+        play->setIcon(Glyph(QStringLiteral("play"), 0x071833, 18));
     } else {
         hero_path.clear();
         hero_id = 0;
         cover->hide();
         title->setText(tr("Add your games"));
         play->setText(tr("Add Folder"));
-        play->setIcon(Glyph(QStringLiteral("plus"), 0x1c1433, 18));
+        play->setIcon(Glyph(QStringLiteral("plus"), 0x071833, 18));
     }
 
     // The small row: the other games, then "All games" and "Add folder".

@@ -61,8 +61,8 @@ const QColor Text{0xec, 0xec, 0xf1};
 const QColor TextSecondary{0x9a, 0x9a, 0xa8};
 const QColor TextDisabled{0x55, 0x55, 0x5f};
 const QColor IconIdle{0x6b, 0x6b, 0x78};
-const QColor Accent{0xa7, 0x8b, 0xfa};
-const QColor OnAccent{0x1c, 0x14, 0x33};
+const QColor Accent{0x5b, 0x9b, 0xff};
+const QColor OnAccent{0x07, 0x18, 0x33};
 
 QPalette GraphitePalette() {
     QPalette p;
@@ -452,7 +452,7 @@ QProgressBar {
   max-height: 6px;
 }
 QProgressBar::chunk {
-  background-color: #a78bfa;
+  background-color: #5b9bff;
   border-radius: 3px;
 })";
 }

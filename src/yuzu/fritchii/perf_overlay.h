@@ -21,7 +21,7 @@ class ShaderNotify;
 namespace FritchiiUi {
 
 /// Fritchii's performance overlay (View > Performance Overlay): a Graphite panel with the frame
-/// rate in big type, the frame time and the lowest recent frame rate, and a violet line of the
+/// rate in big type, the frame time and the lowest recent frame rate, and a blue line of the
 /// last minute and a half against the target (60, or 30 with OoT at 30 FPS), plus Fritchii's RAM
 /// and VRAM with what is left of each (Windows). Freezes and loading screens break the line instead of pulling
 /// it to zero. With View > Frame Times, four rows say where each frame's time goes (GPU, CPU, the

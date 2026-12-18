@@ -129,7 +129,7 @@ bool AskToTurnOn(QWidget* parent) {
     auto* not_now = new QPushButton(off_text);
     not_now->setAutoDefault(false);
     auto* turn_on = new QPushButton(on_text);
-    turn_on->setDefault(true); // the violet filled button (style.qss, QPushButton:default)
+    turn_on->setDefault(true); // the blue filled button (style.qss, QPushButton:default)
     QObject::connect(not_now, &QPushButton::clicked, &dialog, &QDialog::reject);
     QObject::connect(turn_on, &QPushButton::clicked, &dialog, &QDialog::accept);
     row->addWidget(not_now);

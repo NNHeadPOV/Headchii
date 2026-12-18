@@ -20,7 +20,7 @@ namespace Ui {
 class MainWindow;
 }
 
-// The Fritchii look ("Graphite"): dark, one violet accent, Inter, a home screen for Ocarina of
+// The Fritchii look ("Graphite"): dark, one blue accent, Inter, a home screen for Ocarina of
 // Time and plain menus. Everything here is switched on only for Fritchii builds, so any other build
 // keeps the original UI and merges stay clean. Shared files only call in here.
 namespace FritchiiUi {
@@ -32,11 +32,11 @@ namespace FritchiiUi {
 /// when the Fritchii UI is off.
 bool ApplyTheme();
 
-/// A bundled line icon (fritchii/icons/<name>.svg): grey, and violet when checked.
+/// A bundled line icon (fritchii/icons/<name>.svg): grey, and blue when checked.
 [[nodiscard]] QIcon Icon(const QString& name, int px = 22);
 /// One colour for every state (a filled button whose own colour is not the palette's).
 [[nodiscard]] QIcon IconTinted(const QString& name, const QColor& color, int px = 22);
-/// The same icon in one fixed colour (e.g. the dark play glyph on the violet button).
+/// The same icon in one fixed colour (e.g. the dark play glyph on the blue button).
 [[nodiscard]] QIcon Glyph(const QString& name, unsigned rgb, int px);
 
 struct MenuHooks {
