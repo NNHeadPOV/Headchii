@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -57,7 +58,40 @@ struct Counters {
 };
 inline Counters g_counters;
 
+/// HEADCHI_CB_COUNT_LEAN=1 (read once at the first count, default 0 = as before; Headchii
+/// gpu-method): the counters above feed only the 5 s line below, yet the back bumped one with a
+/// locked add for every constant buffer block (direct_writes, ~1.1 million a second in Ocarina
+/// of Time) and every FlushCaching call (calls, ranges, skipped). A locked add waits for the
+/// store buffer to drain, here right behind the block's own stores: in a profiled run at
+/// Castle Town 1.28% of GPUBack's cycles were sampled on the instruction after these adds.
+/// With the switch a count is a plain load and store (relaxed), as GpuSplit's CbBump does.
+/// Counts can then come out a little off in the 5 s line when two threads bump the same
+/// counter at once, or when the line is printed by another thread than the one counting; the
+/// two must-be-0 verify counters always take the locked add.
+/// -1: not read yet (no function-local static: that is a guard check per call).
+inline std::atomic<int> g_count_lean{-1};
+
+[[nodiscard]] inline bool CountLean() noexcept {
+    int value = g_count_lean.load(std::memory_order_relaxed);
+    if (value < 0) [[unlikely]] {
+        const char* const env = std::getenv("HEADCHI_CB_COUNT_LEAN");
+        value = env != nullptr && env[0] == '1' ? 1 : 0;
+        g_count_lean.store(value, std::memory_order_relaxed);
+        if (value != 0) {
+            LOG_INFO(HW_GPU, "Constant buffer path counters: HEADCHI_CB_COUNT_LEAN=1 (plain "
+                             "counts, the verify mismatch counters stay exact)");
+        }
+    }
+    return value != 0;
+}
+
 inline void Count(std::atomic<u64>& counter, u64 amount = 1) {
+    if (CountLean() && &counter != &g_counters.verify_skip_mismatch &&
+        &counter != &g_counters.verify_direct_mismatch) {
+        counter.store(counter.load(std::memory_order_relaxed) + amount,
+                      std::memory_order_relaxed);
+        return;
+    }
     counter.fetch_add(amount, std::memory_order_relaxed);
 }
 
@@ -68,7 +102,15 @@ inline void MaybeLog(int mode) {
         return;
     }
     Counters& c = g_counters;
-    if ((c.calls.fetch_add(1, std::memory_order_relaxed) & 63) != 0) {
+    // HEADCHI_CB_COUNT_LEAN: the call count only picks every 64th call to look at the clock.
+    u64 calls;
+    if (CountLean()) {
+        calls = c.calls.load(std::memory_order_relaxed);
+        c.calls.store(calls + 1, std::memory_order_relaxed);
+    } else {
+        calls = c.calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if ((calls & 63) != 0) {
         return;
     }
     const s64 now = std::chrono::duration_cast<std::chrono::milliseconds>(
