@@ -237,6 +237,15 @@ public:
     static int IndirectCacheMode();
     /// FRITCHII_JIT_NO_FRAME_POINTER (boot): blocks do not set up rbp (Eden 8e14f07a69's frame).
     static bool OmitFramePointer();
+    /// Headchii (HEADCHI_JIT_HOST_CALL_RETURN, boot, default 0; port of Lichii #1531 aab5393019 /
+    /// #831 by Julius Bairaktaris & Zortos, and #717 32-entry RSB by stephenjayakar):
+    /// 0 = today's code (8-entry software RSB, spills & check_bit on StackLayout).
+    /// 1 = BL/BLR emit host `call` & RET emits checked host `ret` (needs NO_FRAME_POINTER=1 and
+    ///     no cycle counting) + 32-entry RSB; spills & check_bit move into A64JitState.
+    /// 2 = 32-entry software RSB only (no host call/ret).
+    static int HostCallReturnMode();
+    static bool HostCallReturnActive(const A64::UserConfig& conf);
+    static size_t RsbPtrMask();
     /// FRITCHII_JIT_FLAG_BRANCH (boot, 0..2): 1 = a block's If terminal branches on the host flags
     /// when the guest NZCV it tests was made in the block and the flags were not touched since
     /// (no reload of NZCV, no sahf); 2 = 1, and the CheckBit terminal (cbz, cbnz, tbz, tbnz,
@@ -319,6 +328,13 @@ public:
     /// Set while InvalidateCacheRanges removes blocks (it empties the slots once, after).
     bool indirect_bulk_invalidation = false;
     bool omit_frame_pointer = false;
+    bool host_call_return = false;
+    /// HEADCHI_JIT_HOST_CALL_RETURN=1: guest return descriptor of the block's BL/BLR, pushed as
+    /// a host call frame right before EmitTerminal.
+    std::optional<IR::LocationDescriptor> call_return_target;
+    void EmitHostCall(const IR::LocationDescriptor& return_target);
+    /// Where the check bit lives: A64JitState when host_call_return, else StackLayout.
+    Xbyak::Address CheckBitAddress() const;
     int flag_branch_mode = 0;
     bool flags_opt = false;  ///< HEADCHI_JIT_FLAGS=1
     /// FRITCHII_JIT_PIN: host register index per guest register (31 = SP), -1 = in the state block.

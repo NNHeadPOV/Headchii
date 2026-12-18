@@ -12,7 +12,9 @@
 
 #include "common/common_types.h"
 
+#include "dynarmic/backend/x64/abi.h"
 #include "dynarmic/backend/x64/nzcv_util.h"
+#include "dynarmic/backend/x64/stack_layout.h"
 #include "dynarmic/frontend/A64/a64_location_descriptor.h"
 
 namespace Dynarmic::Backend::X64 {
@@ -24,6 +26,13 @@ class BlockOfCode;
 #    pragma warning(disable : 4324)  // Structure was padded due to alignment specifier
 #endif
 
+/// Headchii (HEADCHI_JIT_HOST_CALL_RETURN; port of Lichii #1531 aab5393019 / #831 by Julius
+/// Bairaktaris & Zortos): per guest call, the host return address, the location descriptor of
+/// the guest return address, and the callee's shadow space.
+constexpr size_t HostCallFrameSize = 16 + ABI_SHADOW_SPACE;
+/// Guest call depth kept on the host stack; a deeper call drops all frames.
+constexpr size_t HostCallMaxDepth = 512;
+
 struct A64JitState {
     using ProgramCounterType = u64;
 
@@ -31,8 +40,9 @@ struct A64JitState {
 
     // Exclusive state stuff
     static constexpr u64 RESERVATION_GRANULE_MASK = 0xFFFF'FFFF'FFFF'FFF0ull;
-    // Return stack buffer
-    static constexpr size_t RSB_SIZE = 8;  // MUST be a power of 2.
+    // Return stack buffer (HEADCHI_JIT_HOST_CALL_RETURN != 0 uses all 32 entries; 0 uses 8)
+    static constexpr size_t RSB_DEFAULT_SIZE = 8;
+    static constexpr size_t RSB_SIZE = 32;  // MUST be a power of 2.
     static constexpr size_t RSB_PTR_MASK = RSB_SIZE - 1;
 
     std::array<u64, 31> reg{};
@@ -81,6 +91,14 @@ struct A64JitState {
     /// across Reset. Last in the struct, so no other field moves. Two spare.
     static constexpr size_t core_ref_count = 13;
     std::array<u64, core_ref_count> core_refs{};
+
+    // Headchii (HEADCHI_JIT_HOST_CALL_RETURN=1): the register allocator's spill slots and check
+    // bit live here instead of on the host stack, whose depth then follows guest calls. Kept
+    // after core_refs so no existing offset moves.
+    alignas(16) std::array<std::array<u64, 2>, SpillCount> spill{};
+    u64 host_stack_base = 0;   // rsp with no guest call frames
+    u64 host_stack_limit = 0;  // a call below this drops all frames
+    u8 check_bit = 0;
 
     u32 GetPstate() const {
         return NZCV::FromX64(cpsr_nzcv);

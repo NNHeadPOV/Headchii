@@ -424,14 +424,22 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     SwitchMxcsrOnEntry();
     jmp(ABI_PARAM2);
 
-    // Dispatcher loop
+    // Dispatcher loop. With host_stack_base_offset (HEADCHI_JIT_HOST_CALL_RETURN), guest call
+    // frames may be on the host stack here: every dispatcher entry drops them before StackLayout
+    // is addressed through rsp or control leaves RunCode.
     // Fritchii (FRITCHII_JIT_PIN): from here the pins are live, calls out store and reload them.
     // The stores and reloads make the code to the exit longer than a short jump reaches.
     SetPinCallHook(true);
     const LabelType exit_jump = pins.regs.empty() ? T_AUTO : T_NEAR;
+    const auto reset_host_stack = [this] {
+        if (cb.host_stack_base_offset) {
+            mov(rsp, qword[ABI_JIT_PTR + *cb.host_stack_base_offset]);
+        }
+    };
 
     align();
     return_from_run_code[0] = getCurr<const void*>();
+    reset_host_stack();
 
     if (pins.verify) {
         CheckPinnedRegisters();
@@ -447,6 +455,7 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
 
     align();
     return_from_run_code[MXCSR_ALREADY_EXITED] = getCurr<const void*>();
+    reset_host_stack();
 
     if (pins.verify) {
         CheckPinnedRegisters();
@@ -464,12 +473,14 @@ void BlockOfCode::GenRunCode(std::function<void(BlockOfCode&)> rcp) {
     align();
     return_from_run_code[FORCE_RETURN] = getCurr<const void*>();
     L(return_to_caller);
+    reset_host_stack();
 
     SwitchMxcsrOnExit();
     // fallthrough
 
     return_from_run_code[MXCSR_ALREADY_EXITED | FORCE_RETURN] = getCurr<const void*>();
     L(return_to_caller_mxcsr_already_exited);
+    reset_host_stack();
 
     // Fritchii (FRITCHII_JIT_PIN): the guest registers go back to the state block for the caller.
     if (pins.verify) {

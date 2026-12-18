@@ -51,16 +51,30 @@ static RunCodeCallbacks GenRunCodeCallbacks(A64::UserCallbacks* cb, CodePtr (*Lo
         ArgCallback(Devirtualize<&A64::UserCallbacks::AddTicks>(cb)),
         ArgCallback(Devirtualize<&A64::UserCallbacks::GetTicksRemaining>(cb)),
         conf.enable_cycle_counting,
+        A64EmitX64::HostCallReturnActive(conf) ? std::optional<u32>{u32(offsetof(A64JitState, host_stack_base))} : std::nullopt,
     };
 }
 
 static std::function<void(BlockOfCode&)> GenRCP(const A64::UserConfig& conf) {
-    return [conf](BlockOfCode& code) {
+    const bool host_call_return = A64EmitX64::HostCallReturnActive(conf);
+    return [conf, host_call_return](BlockOfCode& code) {
         if (conf.page_table) {
             code.mov(code.r14, std::bit_cast<u64>(conf.page_table));
         }
         if (conf.fastmem_pointer) {
             code.mov(code.r13, *conf.fastmem_pointer);
+        }
+        if (host_call_return) {
+            // A RET compares its target with [rsp + ABI_SHADOW_SPACE]; with no guest frame that
+            // is the first StackLayout word (spills live in A64JitState), holding a sentinel (-1)
+            // no non-single-step A64::LocationDescriptor can equal (bits 57-58 are always 0).
+            static_assert(((A64::LocationDescriptor::pc_mask |
+                            (u64(A64::LocationDescriptor::fpcr_mask) << A64::LocationDescriptor::fpcr_shift)) &
+                           (u64(1) << 58)) == 0);
+            code.mov(code.qword[code.rsp + ABI_SHADOW_SPACE], -1);
+            code.mov(code.qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_base)], code.rsp);
+            code.lea(code.rax, code.ptr[code.rsp - HostCallFrameSize * HostCallMaxDepth]);
+            code.mov(code.qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_limit)], code.rax);
         }
     };
 }
@@ -345,7 +359,7 @@ namespace {
 struct CodeEngine {
     CodeEngine(const UserConfig& conf, CodePtr (*lookup)(void*), void* jit_impl, Jit* jit, const A64JitState& state, bool shared)
         : shared_code(shared ? std::make_unique<SharedCode>() : nullptr)
-        , code(GenRunCodeCallbacks(conf.callbacks, lookup, jit_impl, conf), JitStateInfo{state}, conf.code_cache_size, GenRCP(conf),
+        , code(GenRunCodeCallbacks(conf.callbacks, lookup, jit_impl, conf), JitStateInfo{state, A64EmitX64::RsbPtrMask()}, conf.code_cache_size, GenRCP(conf),
                A64EmitX64::PinSetup(conf), A64EmitX64::StateRefSetup(conf, jit_impl))
         , emitter(code, conf, jit)
         , polyfill_options(GenPolyfillOptions(code))
@@ -534,7 +548,7 @@ public:
         // TODO: Check code alignment
         const CodePtr current_code_ptr = [this] {
             // RSB optimization
-            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & A64JitState::RSB_PTR_MASK;
+            const u32 new_rsb_ptr = (jit_state.rsb_ptr - 1) & u32(block_of_code.GetJitStateInfo().rsb_ptr_mask);
             if (jit_state.GetUniqueHash() == jit_state.rsb_location_descriptors[new_rsb_ptr]) {
                 jit_state.rsb_ptr = new_rsb_ptr;
                 return CodePtr(jit_state.rsb_codeptrs[new_rsb_ptr]);

@@ -123,6 +123,33 @@ unsigned A64EmitX64::Dispatch4WayBits() {
     return bits;
 }
 
+int A64EmitX64::HostCallReturnMode() {
+    static const int mode = [] {
+        int value = EnvSwitch("HEADCHI_JIT_HOST_CALL_RETURN");
+        if (value < 0 || value > 2) {
+            LOG_WARNING(Core_ARM, "HEADCHI_JIT_HOST_CALL_RETURN={} is outside 0..2, using 0", value);
+            value = 0;
+        }
+        if (value != 0) {
+            const char* desc = value == 2 ? "32-entry software RSB only"
+                             : OmitFramePointer()
+                                   ? "host call/ret for BL/BLR/RET (when !cycle_counting) + 32-entry RSB"
+                                   : "32-entry software RSB only (host call/ret needs FRITCHII_JIT_NO_FRAME_POINTER=1)";
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_HOST_CALL_RETURN={}: {}", value, desc);
+        }
+        return value;
+    }();
+    return mode;
+}
+
+bool A64EmitX64::HostCallReturnActive(const A64::UserConfig& conf) {
+    return HostCallReturnMode() == 1 && OmitFramePointer() && !conf.enable_cycle_counting;
+}
+
+size_t A64EmitX64::RsbPtrMask() {
+    return HostCallReturnMode() != 0 ? (A64JitState::RSB_SIZE - 1) : (A64JitState::RSB_DEFAULT_SIZE - 1);
+}
+
 A64EmitX64::FastDispatchTablePtr A64EmitX64::AllocateFastDispatchTable(size_t count) {
     FastDispatchEntry* const mem = static_cast<FastDispatchEntry*>(
         ::operator new[](count * sizeof(FastDispatchEntry), std::align_val_t{64}));
@@ -625,6 +652,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         shared_fastmem_marks = SharedFastmemMarksFor(reinterpret_cast<const void*>(*conf.fastmem_pointer));
     }
     omit_frame_pointer = OmitFramePointer();
+    host_call_return = HostCallReturnActive(conf);
     // Fritchii: the debug output between instructions calls out and clobbers the flags.
     flag_branch_mode = conf.very_verbose_debugging_output ? 0 : FlagBranchMode();
     // Fritchii (FRITCHII_JIT_PIN_STATS): its counts are incs, which write the flags.
@@ -736,7 +764,8 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained) noe
         for (const PinnedRegister& pin : code.Pins().regs)  // Fritchii (FRITCHII_JIT_PIN)
             gprs.reset(size_t(pin.host.getIdx()));
         return gprs;
-    }(), any_xmm);
+    }(), any_xmm, host_call_return ? std::optional<s32>{s32(offsetof(A64JitState, spill))} : std::nullopt);
+    call_return_target.reset();
 
     A64EmitContext ctx{conf, reg_alloc, block, shared_labels};
     // Fritchii: FRITCHII_JIT_FLAG_BRANCH. The block entry's flags are the dispatcher's or the
@@ -842,7 +871,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained) noe
             UNREACHABLE();
         }
 opcode_branch:
-        (this->*opcode_handlers[size_t(opcode)])(ctx, &inst);
+        // PushRSB has an A64 version (the opcode table holds EmitX64's non-virtual pointer).
+        if (opcode == IR::Opcode::PushRSB) {
+            EmitPushRSB(ctx, &inst);
+        } else {
+            (this->*opcode_handlers[size_t(opcode)])(ctx, &inst);
+        }
         goto finish_this_inst;
 a64_branch:
         (this->*a64_handlers[size_t(opcode) - std::size(opcode_handlers)])(ctx, &inst);
@@ -874,6 +908,26 @@ finish_this_inst:
                                        : EmitContext::CheckBitHostFlag::None;
     current_end_location = block.EndLocation();
     chain_target.reset();
+    const auto should_emit_host_call = [](const IR::Term::Terminal& terminal) {
+        // Emit a host call frame only for actual guest call terminals (BL -> LinkBlockFast,
+        // BLR/BLRA -> FastDispatchHint). Skip SVC blocks (CheckHalt{PopRSBHint{}}), which push
+        // RSB solely for the legacy software RSB and would otherwise discard or leak a frame.
+        const auto* const leaf = std::get_if<IR::Term::LeafTerminal>(&terminal);
+        if (leaf == nullptr) {
+            return false;
+        }
+        return std::holds_alternative<IR::Term::LinkBlockFast>(*leaf) ||
+               std::holds_alternative<IR::Term::LinkBlock>(*leaf) ||
+               std::holds_alternative<IR::Term::FastDispatchHint>(*leaf);
+    };
+    if (call_return_target && !ctx.IsSingleStep() && should_emit_host_call(block.terminal)) {
+        // EmitHostCall runs cmp rsp, [host_stack_limit], which writes host flags.
+        terminal_nzcv_in_host_flags = false;
+        terminal_check_bit_in_host_zf = false;
+        terminal_check_bit_host_flag = EmitContext::CheckBitHostFlag::None;
+        EmitHostCall(*call_return_target);
+    }
+    call_return_target.reset();
     EmitTerminal(block.terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     terminal_nzcv_in_host_flags = false;
     terminal_check_bit_in_host_zf = false;
@@ -968,6 +1022,7 @@ void A64EmitX64::ClearCache() {
     link_stubs.clear();
     halt_stubs.clear();
     chain_target.reset();
+    call_return_target.reset();
 }
 
 std::optional<IR::LocationDescriptor> A64EmitX64::ChainCandidate() const {
@@ -1178,7 +1233,7 @@ void A64EmitX64::GenTerminalHandlers() {
     calculate_location_descriptor();
     code.mov(eax, dword[code.ABI_JIT_PTR + offsetof(A64JitState, rsb_ptr)]);
     code.sub(eax, 1);
-    code.and_(eax, u32(A64JitState::RSB_PTR_MASK));
+    code.and_(eax, u32(code.GetJitStateInfo().rsb_ptr_mask));
     code.mov(dword[code.ABI_JIT_PTR + offsetof(A64JitState, rsb_ptr)], eax);
     code.cmp(rbx, qword[code.ABI_JIT_PTR + offsetof(A64JitState, rsb_location_descriptors) + rax * sizeof(u64)]);
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
@@ -1231,6 +1286,11 @@ void A64EmitX64::GenTerminalHandlers() {
             }
         }
         code.mov(qword[r12 + offsetof(FastDispatchEntry, location_descriptor)], rbx);
+        if (host_call_return) {
+            // Compiling can clear the whole code cache, and guest call frames hold host return
+            // addresses into it: drop them before LookupBlock (as the dispatcher does).
+            code.mov(rsp, qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_base)]);
+        }
         code.LookupBlock();
         code.mov(ptr[r12 + offsetof(FastDispatchEntry, code_ptr)], rax);
         code.jmp(rax);
@@ -1290,7 +1350,7 @@ void A64EmitX64::GenTerminalHandlers() {
             count_same_target(ReturnRuns, ReturnSameTarget);
             code.mov(eax, dword[code.ABI_JIT_PTR + offsetof(A64JitState, rsb_ptr)]);
             code.sub(eax, 1);
-            code.and_(eax, u32(A64JitState::RSB_PTR_MASK));
+            code.and_(eax, u32(code.GetJitStateInfo().rsb_ptr_mask));
             code.mov(dword[code.ABI_JIT_PTR + offsetof(A64JitState, rsb_ptr)], eax);
             code.cmp(rbx, qword[code.ABI_JIT_PTR + offsetof(A64JitState, rsb_location_descriptors) + rax * sizeof(u64)]);
             code.jne(terminal_handler_fast_dispatch_after_calc);
@@ -1344,8 +1404,63 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
     if (!conf.HasOptimization(OptimizationFlag::ReturnStackBuffer)) {
         return;
     }
+    if (host_call_return) {
+        call_return_target = IR::LocationDescriptor{inst->GetArg(0).GetU64()};
+        return;
+    }
 
     EmitX64::EmitPushRSB(ctx, inst);
+}
+
+Xbyak::Address A64EmitX64::CheckBitAddress() const {
+    if (host_call_return) {
+        return code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, check_bit)];
+    }
+    return code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)];
+}
+
+// Guest call frame (HEADCHI_JIT_HOST_CALL_RETURN=1), from the caller's rsp R down:
+//   [R - 8]                   host return address: the landing jump right after `call`
+//   [R - 16]                  location descriptor of the guest return address
+//   [R - 16 - shadow, R - 16) Win64 shadow space for host calls the callee makes
+// so the callee runs with rsp = R - HostCallFrameSize (48 B), 16-byte aligned like R.
+void A64EmitX64::EmitHostCall(const IR::LocationDescriptor& return_target) {
+    static_assert(HostCallFrameSize == 16 + ABI_SHADOW_SPACE);
+    // Too deep (> HostCallMaxDepth) or frames left by mismatched returns: reset cleanly.
+    code.cmp(rsp, qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_limit)]);
+    code.cmovb(rsp, qword[code.ABI_JIT_PTR + offsetof(A64JitState, host_stack_base)]);
+    Xbyak::Label frame;
+    code.mov(rax, return_target.Value());
+    code.call(frame);
+    // Landing: a RET matching return_target popped the frame; rsp is R again.
+    if (!conf.HasOptimization(OptimizationFlag::BlockLinking)) {
+        code.mov(rax, A64::LocationDescriptor{return_target}.PC());
+        code.mov(qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
+        code.ReturnFromRunCode();
+    } else if (compact_links) {
+        static_cast<void>(LinkStub(return_target));
+        if (shared_code) {
+            AlignPatchField(1, 4);
+        }
+        AddPatchLocation(return_target, PatchKind::Jmp);
+        const auto next_bb = GetBasicBlock(return_target);
+        EmitPatchJmp(return_target, next_bb ? next_bb->entrypoint : nullptr);
+    } else if (shared_code) {
+        // Shared code without compact_links: emit unpatched dispatch jump so EmitX64::Patch
+        // never sees a non-atomic 22-byte PatchKind::Jmp site.
+        EmitPatchJmp(return_target);
+    } else {
+        AddPatchLocation(return_target, PatchKind::Jmp);
+        if (const auto next_bb = GetBasicBlock(return_target)) {
+            EmitPatchJmp(return_target, next_bb->entrypoint);
+        } else {
+            EmitPatchJmp(return_target);
+        }
+    }
+    code.L(frame);
+    code.lea(rsp, ptr[rsp - (HostCallFrameSize - 8)]);
+    code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
+    // The terminal (the link or indirect jump to the callee) follows.
 }
 
 void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
@@ -1357,7 +1472,7 @@ void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
         return;
     }
     const Xbyak::Reg8 to_store = ctx.reg_alloc.UseGpr(code, args[0]).cvt8();
-    code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
+    code.mov(CheckBitAddress(), to_store);
     if (flag_branch_mode >= 2 || flags_opt) {
         // Fritchii (FRITCHII_JIT_FLAG_BRANCH=2): ZF = (stored byte == 0), as the CheckBit
         // terminal's cmp byte, 0 would find it.
@@ -1941,6 +2056,31 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::LinkBlockFast terminal, IR::Locat
 }
 
 bool EmitTerminalImpl(A64EmitX64& e, IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
+    if (e.host_call_return && e.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
+        // Host `ret` when the guest returns to the descriptor the innermost frame's call pushed.
+        // Read runtime jit_state.fpcr (host callbacks like CallSVC/MemoryRead in the same block
+        // may call SetFpcr without halting). Computing into rbx matches
+        // terminal_handler_fast_dispatch_after_calc, avoiding recomputation on miss.
+        e.code.cmp(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], 0);
+        e.code.jne(e.code.GetForceReturnFromRunCodeAddress());
+        e.code.mov(rbx, qword[e.code.ABI_JIT_PTR + offsetof(A64JitState, pc)]);
+        static_assert(A64::LocationDescriptor::pc_mask == (u64(1) << 56) - 1);
+        e.code.shl(rbx, 8);
+        e.code.shr(rbx, 8);
+        e.code.mov(ecx, dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, fpcr)]);
+        e.code.and_(ecx, A64::LocationDescriptor::fpcr_mask);
+        e.code.shl(rcx, A64::LocationDescriptor::fpcr_shift);
+        e.code.or_(rbx, rcx);
+        e.code.cmp(rbx, qword[rsp + ABI_SHADOW_SPACE]);
+        if (e.conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+            e.code.jne(e.terminal_handler_fast_dispatch_after_calc);
+        } else {
+            e.code.jne(e.code.GetReturnFromRunCodeAddress());
+        }
+        e.code.lea(rsp, ptr[rsp + (HostCallFrameSize - 8)]);
+        e.code.ret();
+        return true;
+    }
     if (e.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
         if (e.backward_halt_checks) {
             // FRITCHII_JIT_CHAIN=2: a return may go back (the pc is already stored).
@@ -1961,7 +2101,7 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::PopRSBHint, IR::LocationDescripto
             e.EmitCalculateLocationDescriptor();
             e.code.mov(eax, dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, rsb_ptr)]);
             e.code.sub(eax, 1);
-            e.code.and_(eax, u32(A64JitState::RSB_PTR_MASK));
+            e.code.and_(eax, u32(e.code.GetJitStateInfo().rsb_ptr_mask));
             e.code.mov(dword[e.code.ABI_JIT_PTR + offsetof(A64JitState, rsb_ptr)], eax);
             e.code.cmp(rbx, qword[e.code.ABI_JIT_PTR + offsetof(A64JitState, rsb_location_descriptors) + rax * sizeof(u64)]);
             e.code.jne(e.terminal_handler_fast_dispatch_after_calc);
@@ -2060,7 +2200,7 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::CheckBit terminal, IR::LocationDe
     // Fritchii (FRITCHII_JIT_FLAG_BRANCH=2) / Headchii (HEADCHI_JIT_FLAGS): host ZF or CF already
     // holds the check-bit predicate.
     if (flag_kind == EmitContext::CheckBitHostFlag::None) {
-        e.code.cmp(e.code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
+        e.code.cmp(e.CheckBitAddress(), u8(0));
     }
     if (e.chain_successors && !is_single_step && LeafLinksTo(terminal.then_, e.current_end_location) &&
         !LeafLinksTo(terminal.else_, e.current_end_location)) {

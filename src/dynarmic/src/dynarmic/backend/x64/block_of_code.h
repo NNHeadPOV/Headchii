@@ -11,6 +11,7 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -36,6 +37,9 @@ struct RunCodeCallbacks {
     ArgCallback AddTicks;
     ArgCallback GetTicksRemaining;
     bool enable_cycle_counting;
+    /// Headchii (HEADCHI_JIT_HOST_CALL_RETURN): offset of a u64 in the JIT state holding the host
+    /// stack pointer to restore whenever control is back in the dispatcher; none when rsp never moves.
+    std::optional<u32> host_stack_base_offset = std::nullopt;
 };
 
 /// Fritchii (FRITCHII_JIT_PIN): guest registers that live in host registers while generated code
