@@ -257,6 +257,16 @@ void SleepThread(Core::System& system, s64 ns) {
             return;
         }
 
+        // The ordinary SleepThread path has no completion key. Record the
+        // exact request on return so the trace can distinguish it from a
+        // nearby duration, without logging inside the timed interval.
+        static const int sleep_mode = [] {
+            const char* value = std::getenv("HEADCHI_SLEEP_REQUESTS");
+            return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                       ? value[0] - '0'
+                       : 0;
+        }();
+
         // Convert the timeout from nanoseconds to ticks.
         // NOTE: Nintendo does not use this conversion logic in WaitSynchronization...
         s64 timeout;
@@ -273,7 +283,33 @@ void SleepThread(Core::System& system, s64 ns) {
 
         // Sleep.
         // NOTE: Nintendo does not check the result of this sleep.
-        static_cast<void>(GetCurrentThread(kernel).Sleep(kernel, timeout));
+        const Result slept = GetCurrentThread(kernel).Sleep(kernel, timeout);
+        if (sleep_mode && slept.IsSuccess()) {
+            const auto& resumed = GetCurrentThread(kernel);
+            if (resumed.GetWaitResult() == ResultTimedOut) {
+                const s64 now = kernel.HardwareTimer().GetTick();
+                const bool early = now < timeout;
+                const s64 late = early ? 0 : now - timeout;
+                if (Common::Nx2Timeline::Guest()) {
+                    Common::Nx2Timeline::Instant("guest sleep returned",
+                                                 {"tid", resumed.GetThreadId()},
+                                                 {"asked_ns", ns}, {"resume_late_ns", late});
+                }
+                static thread_local u64 calls{}, exact{}, over_3us{}, mismatches{};
+                ++calls;
+                exact += ns == 20'000;
+                over_3us += ns == 20'000 && late > 3'000;
+                // A timeout wake must not precede the caller's absolute deadline.
+                const bool bad = sleep_mode == 2 && early;
+                mismatches += bad;
+                if (calls == 1 || calls % 16384 == 0 || (bad && mismatches == 1)) {
+                    LOG_INFO(Kernel_SVC,
+                             "HEADCHI_SLEEP_REQUESTS calls={} exact_20us={} exact_over_3us={} "
+                             "checked={} mismatches={}",
+                             calls, exact, over_3us, sleep_mode == 2 ? calls : u64{0}, mismatches);
+                }
+            }
+        }
     } else if (yield_type == Svc::YieldType::WithoutCoreMigration) {
         KScheduler::YieldWithoutCoreMigration(kernel);
     } else if (yield_type == Svc::YieldType::WithCoreMigration) {
