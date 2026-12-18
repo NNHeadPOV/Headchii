@@ -295,6 +295,71 @@ std::filesystem::path SeedDir() {
     return std::filesystem::path{value};
 }
 
+/// HEADCHI_JIT_HOT_FIRST (boot, default off): the file named, empty when off.
+std::string HotFirstPath() {
+    const char* const value = std::getenv("HEADCHI_JIT_HOT_FIRST");
+    if (value == nullptr || value[0] == '\0' || (value[0] == '0' && value[1] == '\0')) {
+        return {};
+    }
+    return std::string{value};
+}
+
+/// HEADCHI_JIT_HOT_FIRST: moves the file's blocks to the front of the warm-up list, in the
+/// file's order (blocks the list lacks are added there). Returns a line for the boot log.
+std::string HotFirst(State& state, const std::string& path) {
+    // An A64 location key's FPCR bits (A64::LocationDescriptor: fpcr_mask, fpcr_shift).
+    constexpr u32 FpcrMask = 0x07C80000;
+    constexpr unsigned FpcrShift = 37;
+    std::ifstream file{path};
+    if (!file) {
+        return fmt::format("; hot first (HEADCHI_JIT_HOT_FIRST): cannot read {}", path);
+    }
+    std::vector<u64> hot;
+    std::unordered_map<u64, u8> hot_keys;
+    std::size_t lines = 0, outside = 0, repeats = 0, in_list = 0, added = 0;
+    std::string pc_text, fpcr_text, weight_text;
+    while (file >> pc_text >> fpcr_text >> weight_text) {
+        ++lines;
+        const u64 offset = std::strtoull(pc_text.c_str(), nullptr, 16);
+        const u64 fpcr = std::strtoull(fpcr_text.c_str(), nullptr, 16);
+        if (offset >= state.size) {
+            ++outside; // offsets from the image base only (the base moves every launch)
+            continue;
+        }
+        const u64 entry = offset | (u64{static_cast<u32>(fpcr) & FpcrMask} << FpcrShift);
+        const u64 key = ((state.base + offset) & PcMask) | (entry & ~PcMask);
+        if (!hot_keys.try_emplace(key, u8{1}).second) {
+            ++repeats;
+            continue;
+        }
+        hot.push_back(key);
+        if (state.known.find(entry) != state.known.end()) {
+            ++in_list;
+        } else {
+            ++added;
+            if (state.known.size() < MaxEntries) {
+                state.known.emplace(entry, u8{1}); // listed: a later compile is not recorded
+            }
+        }
+    }
+    if (hot.empty()) {
+        return fmt::format("; hot first (HEADCHI_JIT_HOT_FIRST): no blocks in {} ({} lines, {} "
+                           "outside the image)",
+                           path, lines, outside);
+    }
+    hot.reserve(hot.size() + state.list.size());
+    for (const u64 key : state.list) {
+        if (hot_keys.find(key) == hot_keys.end()) {
+            hot.push_back(key);
+        }
+    }
+    const std::size_t hot_count = hot_keys.size();
+    state.list.swap(hot);
+    return fmt::format("; hot first (HEADCHI_JIT_HOT_FIRST) {}: {} blocks warmed first ({} were "
+                       "in the list, {} added), {} lines skipped as outside the image, {} repeats",
+                       path, hot_count, in_list, added, outside, repeats);
+}
+
 } // Anonymous namespace
 
 int Mode() {
@@ -379,12 +444,20 @@ void Begin(u64 program_id, std::span<const u8> build_id, u64 image_base, u64 ima
             seeded = state.list.size() - before;
         }
     }
+    // HEADCHI_JIT_HOT_FIRST: the hot blocks lead the warm-up, so they are emitted first and
+    // next to each other in the code cache (the cores' idle compiles take the list in order).
+    std::string hot_first;
+    if (mode == 1) {
+        if (const std::string hot_path = HotFirstPath(); !hot_path.empty()) {
+            hot_first = HotFirst(state, hot_path);
+        }
+    }
     if (mode != 1) {
         state.list.clear(); // record only
     }
     LOG_INFO(Core_ARM,
              "JIT block list (FRITCHII_JIT_BLOCK_LIST={}): {} blocks loaded from {}{} ({} bytes "
-             "kept of {}), image {:#x} size {:#x}, {}{}",
+             "kept of {}), image {:#x} size {:#x}, {}{}{}",
              mode, state.loaded, state.path.string(),
              renamed ? " (renamed from the per-title file)" : "", valid_bytes, data.size(),
              image_base, image_size,
@@ -392,7 +465,8 @@ void Begin(u64 program_id, std::span<const u8> build_id, u64 image_base, u64 ima
                             : (mode == 1 ? "warming up from it and recording" : "recording only"),
              seed_path.empty() ? std::string{}
                                : fmt::format("; seed (FRITCHII_JIT_LIST_SEED) {}: {} more blocks",
-                                             seed_path.string(), seeded));
+                                             seed_path.string(), seeded),
+             hot_first);
     if (state.file_ok) {
         state.writer = std::thread{WriterLoop};
     }

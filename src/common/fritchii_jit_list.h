@@ -23,6 +23,14 @@
 // FRITCHII_JIT_LIST_SEED=<dir> (boot, default off; 1 = <exe dir>\jit on Windows): also warms the
 // entries of <dir>\<same file name> (a list shipped with the build, merged from test sessions with
 // work\jit_list_merge.py) that the user's own list lacks. Not written into the user's file.
+//
+// HEADCHI_JIT_HOT_FIRST=<file> (boot, default off, needs FRITCHII_JIT_BLOCK_LIST=1): the file's
+// blocks lead the warm-up, in the file's order, so the code cache gets them first and next to
+// each other (fewer instruction cache lines, pages and TLB entries for the hot code). Lines are
+// "pc fpcr weight" (hex offset from the image base, hex FPCR, decimal), FRITCHII_JIT_HOT_LIST's
+// format; offsets at or past the image size are skipped.
+// make_hot_list.py from sampler runs. The same blocks are compiled as without it; only the order
+// of the warm-up (and so the addresses) changes. Not written into the user's file.
 
 #pragma once
 
