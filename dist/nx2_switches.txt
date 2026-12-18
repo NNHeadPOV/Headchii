@@ -44,10 +44,54 @@ EDEN_NX2_FENCE_BATCH=1
 # Warm-up builds skip our vulkan_pipelines file (only the driver's cache keeps them); =1 adds
 # them to it.
 #EDEN_NX2_WARM_APP_CACHE=1
-# Headchii: turn off Steam's Fossilize (shader pre-caching) Vulkan layer. Its lock made all 16
-# driver compile threads contend on each other. Remove this line to
-# restore it.
+# Headchii: turn off Steam's Fossilize (shader pre-caching) Vulkan layer, whose global lock
+# serializes driver shader compilation threads. Remove this line to restore it.
 DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
 
-# Optional texture-cache ceiling override (the built-in 7680 MiB cap is for <=16 GB GPUs; uncomment only on >16 GB GPUs).
-EDEN_NX2_TC_CEILING_MIB=0
+# Optional texture-cache ceiling override (built-in default is 7680 MiB for 16 GB GPUs).
+# Uncomment (=0 for unlimited) only on GPUs with more than 16 GB VRAM:
+#EDEN_NX2_TC_CEILING_MIB=0
+
+# --- Headchii verified performance defaults (21 switches) ---
+# Keeps working values in CPU registers to avoid temporary memory writes.
+HEADCHI_JIT_REGALLOC_NOSPILL=1
+# Fills the upper bits with zeros when widening an integer.
+HEADCHI_JIT_ZEXT=1
+# Reduces work tracking CPU condition flags in translated code.
+HEADCHI_JIT_FLAGS=1
+# Handles the address offset when loading a pair of values.
+HEADCHI_JIT_LDP_OFFSET=1
+# Uses native CPU instructions for ARM atomic operations.
+HEADCHI_JIT_NATIVE_LSE=1
+# Folds fixed offsets into memory addresses.
+HEADCHI_JIT_FOLD_DISP=1
+# Uses XMM registers for individual floating-point values.
+HEADCHI_JIT_SCALAR_FP_XMM=1
+# Uses AVX2 for groups of floating-point values.
+HEADCHI_JIT_VEC_FP_AVX2=1
+# Speeds up waking an idle emulated CPU core.
+HEADCHI_FAST_CORE_WAKE=1
+# Reduces the work of switching between game threads.
+HEADCHI_FAST_SWITCH=1
+# Fixes a timer bug that could end short sleeps up to 0.58 ms late.
+HEADCHI_TIMER_FIX=1
+# Groups GPU copies into batches.
+HEADCHI_CARD_COPIES=2
+# Groups synchronization barriers for GPU compute dispatches.
+HEADCHI_CARD_DISPATCH=2
+# Reduces command handling work on the render thread.
+HEADCHI_R_LEAN_CMD=1
+# Reduces the work of setting views on the render thread.
+HEADCHI_R_LEAN_VIEWS=1
+# Reduces the number of calls that submit work to the GPU.
+HEADCHI_SUBMIT_LEAN=2
+# Uses four-way dispatch to find the next translated code block.
+HEADCHI_JIT_DISPATCH_4WAY=1
+# Clears an ARM exclusive reservation without taking a lock.
+HEADCHI_JIT_LOCKFREE_CLREX=1
+# Uses the host CPU's call and return instructions for translated code.
+HEADCHI_JIT_HOST_CALL_RETURN=1
+# Reduces work reading and writing vector values.
+HEADCHI_JIT_VEC_GETSET=1
+# Combines floating-point comparisons with related operations.
+HEADCHI_JIT_FCMP_FUSE=1
