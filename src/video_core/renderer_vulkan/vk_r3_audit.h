@@ -353,4 +353,18 @@ inline void Record(Scheduler& scheduler, Command&& cmd) {
     }
 }
 
+// Clear sets viewport state before draw checks begin and consumes the dirty flag.
+// Replay this shared setter on the reference table and still record it once on Vulkan.
+template <class Scheduler, class Command>
+inline void RecordViewport(Scheduler& scheduler, Command&& cmd, bool from_clear) {
+    if (from_clear && VideoCommon::HeadchiR::LeanStateCheck()) [[unlikely]] {
+        scheduler.Record([setter = std::forward<Command>(cmd)](vk::CommandBuffer cmdbuf) {
+            setter(vk::CommandBuffer{VK_NULL_HANDLE, Get().inert});
+            setter(cmdbuf);
+        });
+    } else {
+        Record(scheduler, std::forward<Command>(cmd));
+    }
+}
+
 } // namespace Vulkan::R3Audit

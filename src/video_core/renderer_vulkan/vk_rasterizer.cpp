@@ -6095,7 +6095,7 @@ void RasterizerVulkan::Clear(u32 layer_count) {
     if (maxwell3d->regs.zpass_pixel_count_enable != 0) {
         query_cache_runtime.NoteOtherCountedDraw(); // FRITCHII_OCCL_FLAG: not a flag draw
     }
-    UpdateViewportsState(regs);
+    UpdateViewportsState(regs, /*from_clear=*/true);
 
     const u32 color_attachment = regs.clear_surface.RT;
     if (use_color && framebuffer->HasAspectColorBit(color_attachment)) {
@@ -13107,7 +13107,8 @@ void RasterizerVulkan::HandleTransformFeedback() {
     }
 }
 
-void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& regs) {
+void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& regs,
+                                            bool from_clear) {
     if (!state_tracker.TouchViewports()) {
         return;
     }
@@ -13131,13 +13132,16 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
             .minDepth = 0.0f,
             .maxDepth = 1.0f,
         };
-        R3Audit::Record(scheduler, [this, viewport](vk::CommandBuffer cmdbuf) {
-            const u32 num_viewports = std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
-            std::array<VkViewport, Maxwell::NumViewports> viewport_list{};
-            viewport_list.fill(viewport);
-            const vk::Span<VkViewport> viewports(viewport_list.data(), num_viewports);
-            cmdbuf.SetViewport(0, viewports);
-        });
+        R3Audit::RecordViewport(
+            scheduler,
+            [this, viewport](vk::CommandBuffer cmdbuf) {
+                const u32 num_viewports = std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
+                std::array<VkViewport, Maxwell::NumViewports> viewport_list{};
+                viewport_list.fill(viewport);
+                const vk::Span<VkViewport> viewports(viewport_list.data(), num_viewports);
+                cmdbuf.SetViewport(0, viewports);
+            },
+            from_clear);
         return;
     }
     const bool is_rescaling{texture_cache.IsRescaling()};
@@ -13158,11 +13162,14 @@ void RasterizerVulkan::UpdateViewportsState(Tegra::Engines::Maxwell3D::Regs& reg
             viewport.y += oot_jitter_applied[1];
         }
     }
-    R3Audit::Record(scheduler, [this, viewport_list](vk::CommandBuffer cmdbuf) {
-        const u32 num_viewports = std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
-        const vk::Span<VkViewport> viewports(viewport_list.data(), num_viewports);
-        cmdbuf.SetViewport(0, viewports);
-    });
+    R3Audit::RecordViewport(
+        scheduler,
+        [this, viewport_list](vk::CommandBuffer cmdbuf) {
+            const u32 num_viewports = std::min<u32>(device.GetMaxViewports(), Maxwell::NumViewports);
+            const vk::Span<VkViewport> viewports(viewport_list.data(), num_viewports);
+            cmdbuf.SetViewport(0, viewports);
+        },
+        from_clear);
 }
 
 void RasterizerVulkan::UpdateScissorsState(Tegra::Engines::Maxwell3D::Regs& regs) {
