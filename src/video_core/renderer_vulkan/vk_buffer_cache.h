@@ -282,6 +282,9 @@ public:
                     std::source_location where = std::source_location::current());
 
     void PostCopyBarrier();
+    [[nodiscard]] static bool TracksFenceDownloads() noexcept;
+    void CloseFenceDownload(u64 sequence);
+    void RetireFenceDownload(u64 sequence);
 
     void ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value);
 

@@ -42,6 +42,7 @@
 #include "video_core/fritchii_e_split.h"
 #include "video_core/fritchii_e_split_thread.h"
 #include "video_core/fritchii_price.h"
+#include "video_core/gpu.h"
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/gpu_split.h"
 #include "video_core/memstage_shadow.h"
@@ -478,7 +479,12 @@ void GpuSplit::MaybeStart(Core::System& system_) {
     Runahead::Reset();
     Runahead::SetProgramId(system_.GetApplicationProcessProgramID());
     MemoryStageLink::Get().Start(system_);
-    OneFollower::Start(system_);
+    // In submit merge mode a same-ID bind after restart can be a no-op. The
+    // front owns the live binding here, before either split thread starts.
+    auto* const bound_engine = two_positions && flush_idle_on_stop
+                                   ? system_.GPU().BoundMaxwell3D()
+                                   : nullptr;
+    OneFollower::Start(system_, bound_engine);
     back_thread = std::jthread([this](std::stop_token stop_token) { BackLoop(stop_token); });
     active = true;
     const char* jit = std::getenv("EDEN_NX2_MME_JIT");
@@ -492,7 +498,16 @@ namespace {
 // still be playing in that window. A mid-game accuracy stop clears it, so later
 // presents still run.
 std::atomic<bool> back_stopping{false};
+std::atomic<u64> back_stop_generation{0};
 } // namespace
+
+bool GpuSplit::BackRunningOrStopping() const {
+    return BackRunning() || back_stopping.load(std::memory_order_acquire);
+}
+
+u64 GpuSplit::BackStopGeneration() const {
+    return back_stop_generation.load(std::memory_order_acquire);
+}
 
 void GpuSplit::Stop() {
     if (!back_thread.joinable()) {
@@ -501,6 +516,9 @@ void GpuSplit::Stop() {
     {
         back_stopping.store(true, std::memory_order_release);
         SCOPE_EXIT {
+            if (flush_idle_on_stop) {
+                back_stop_generation.fetch_add(1, std::memory_order_release);
+            }
             back_stopping.store(false, std::memory_order_release);
         };
         back_thread.request_stop();
@@ -509,6 +527,13 @@ void GpuSplit::Stop() {
         back_thread.join();
         // After the back: every lent packet it pushed has been played.
         OneFollower::Stop();
+        if (flush_idle_on_stop) {
+            // The last lend can reselect R's view in AfterLent. Both producers and R
+            // have joined. Restore the channel before a same-channel serial draw or clear.
+            if (auto* const player = OneFollower::GetDrawPlayer()) {
+                player->ViewOff();
+            }
+        }
     }
     MemoryStageLink::Get().Stop();
     active = false;
@@ -5338,6 +5363,12 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         back_running.store(false, std::memory_order_seq_cst);
     }
     RunBackCalls();
+    if (flush_idle_on_stop && idle_hook != nullptr) {
+        // No new back calls can queue. Finish E2 first, then lend behind all of its
+        // and E1's packets while R is still alive. Without R, E flushes locally.
+        ESplit::StopE2();
+        idle_hook(idle_argument);
+    }
     front_wake.fetch_add(1, std::memory_order_seq_cst);
     front_wake.notify_all();
 }

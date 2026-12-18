@@ -27,6 +27,7 @@
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/early_compute.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_submit_merge.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -698,11 +699,13 @@ void BufferCacheRuntime::WaitSubmittedTickImpl(u64 tick) {
     if (master.IsFree(tick)) {
         return;
     }
+    // The front publishes its tail before entering this helper. A wake alone cannot expose it.
+    Scheduler::UrgentWaitScope wait_scope{scheduler, "WaitSubmittedTick", tick};
     // The copy's submission may be deferred (Scheduler::DeferFlush): the split's front asks the
     // back for it rather than waiting for the back's next submission. If the back has stopped,
     // nothing else uses the scheduler and Wait submits it.
-    if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread()) {
+    if (!scheduler.IsSubmitted(tick) && !VideoCommon::GpuSplit::OnBackThread() &&
+        (SubmitMerge::Enabled() || VideoCommon::GpuSplit::Get().Active())) {
         VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::ListSubmitWait};
         if (!scheduler.WaitSubmitted(tick)) {
             clock.WaitTick(tick);
@@ -737,11 +740,12 @@ void BufferCacheRuntime::WaitForHostRead(u64 stamp) {
     const u64 tick = clock.TickOf(stamp);
     namespace AsyncReadback = VideoCore::AsyncReadback;
     const u64 start = AsyncReadback::Now();
+    Scheduler::UrgentWaitScope wait_scope{scheduler, "WaitForHostRead", tick};
     // SubmitForHostRead flushed it, so it is handed to the worker: wait without flushing, which
     // only the recording thread may do. Should a tick not be submitted yet, ask the split's back
     // for it, as WaitSubmittedTickImpl does.
-    if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread()) {
+    if (!scheduler.IsSubmitted(tick) && !VideoCommon::GpuSplit::OnBackThread() &&
+        (SubmitMerge::Enabled() || VideoCommon::GpuSplit::Get().Active())) {
         if (!scheduler.WaitSubmitted(tick)) {
             clock.WaitTick(tick);
             AsyncReadback::Add(AsyncReadback::g_counters.to_submitted_ns,
@@ -944,6 +948,19 @@ void BufferCacheRuntime::PreCopyBarrier() {
 
 void BufferCacheRuntime::PostCopyBarrier() {
     mem_stage.Push(MemStage::Cmd::PostCopyBarrier, MemStage::OutsideRenderPass);
+}
+
+bool BufferCacheRuntime::TracksFenceDownloads() noexcept {
+    return SubmitMerge::Enabled();
+}
+
+void BufferCacheRuntime::CloseFenceDownload(u64 sequence) {
+    scheduler.RegisterFenceDownload(sequence);
+    mem_stage.PushFenceDownloadBarrier(sequence);
+}
+
+void BufferCacheRuntime::RetireFenceDownload(u64 sequence) {
+    scheduler.RetireFenceDownload(sequence);
 }
 
 void BufferCacheRuntime::ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value) {

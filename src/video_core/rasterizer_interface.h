@@ -128,6 +128,10 @@ public:
     /// Release all pending fences.
     virtual void ReleaseFences(bool force = true) = 0;
 
+    /// HEADCHI_SUBMITS=2: any thread waiting on GPU progress (channel acquire, etc.) asks the
+    /// scheduler to submit any deferred work immediately. No-op when merging is off.
+    virtual void PokeDeferredSubmit() {}
+
     /// GPU thread, between commands: whether ReleaseFences() would only invalidate the GPU cache
     /// (FenceManager::FencesQuiet). `epoch` gets FenceWorkEpoch() as of the check.
     virtual bool FencesQuiet([[maybe_unused]] bool strict, [[maybe_unused]] u64& epoch) {

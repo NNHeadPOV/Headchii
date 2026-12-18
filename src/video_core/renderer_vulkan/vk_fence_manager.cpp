@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/vulkan_common/vulkan_device.h"
+#include "video_core/renderer_vulkan/vk_submit_merge.h"
 
 namespace Vulkan {
 
@@ -25,6 +26,15 @@ void InnerFence::Queue() {
     }
     // Get the current tick so we can wait for it
     wait_tick = scheduler.CurrentTick();
+    if (SubmitMerge::Enabled()) [[unlikely]] {
+        const auto meta = SubmitMerge::TakePendingFenceMeta();
+        merge_is_delay_fence = meta.is_delay_fence;
+        SubmitMerge::Get().OnFenceQueued(meta.cls);
+        if (!scheduler.DeferFenceFlush(meta.cls, meta.is_readback, meta.is_delay_fence)) {
+            scheduler.Flush();
+        }
+        return;
+    }
     if (!scheduler.DeferFlush()) {
         scheduler.Flush();
     }
@@ -41,11 +51,25 @@ void InnerFence::Wait() {
     if (is_stubbed) {
         return;
     }
-    // A deferred fence flush (Scheduler::DeferFlush) may not be submitted yet. Only the
-    // split's back may submit; other threads (the fencing thread) ask it to and wait. If the back
-    // has stopped, nothing else uses the scheduler and Wait below submits it.
-    if (!scheduler.IsSubmitted(wait_tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread() && scheduler.WaitSubmitted(wait_tick)) {
+    if (SubmitMerge::Enabled() && !VideoCommon::GpuSplit::OnBackThread()) {
+        if (!scheduler.IsSubmitted(wait_tick)) {
+            const auto* const stop_token = scheduler.FenceStopToken();
+            if (merge_is_delay_fence || stop_token == nullptr || scheduler.HasActiveWaiters() ||
+                !scheduler.WaitTickSubmittedPassive(wait_tick, *stop_token)) {
+                if (!scheduler.WaitSubmitted(wait_tick)) [[unlikely]] {
+                    // The final recording owner flushes before it hands off ownership. Even if
+                    // that invariant fails, this worker must neither record nor release early.
+                    SubmitMerge::Get().OnOrderViolation("unsubmitted fence after split stop",
+                                                        wait_tick, scheduler.CurrentTick());
+                }
+            }
+        }
+        scheduler.GetMasterSemaphore().Wait(wait_tick);
+        return;
+    }
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (!scheduler.IsSubmitted(wait_tick) && !VideoCommon::GpuSplit::OnBackThread() &&
+        split.Active() && scheduler.WaitSubmitted(wait_tick)) {
         scheduler.GetMasterSemaphore().Wait(wait_tick);
         return;
     }
@@ -55,11 +79,20 @@ void InnerFence::Wait() {
 FenceManager::FenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::GPU& gpu_,
                            TextureCache& texture_cache_, BufferCache& buffer_cache_,
                            QueryCache& query_cache_, const Device& device_, Scheduler& scheduler_)
-    : GenericFenceManager{rasterizer_, gpu_, texture_cache_, buffer_cache_, query_cache_},
-      scheduler{scheduler_} {}
+    : GenericFenceManager{rasterizer_, gpu_, texture_cache_, buffer_cache_, query_cache_,
+                          SubmitMerge::Enabled()},
+      scheduler{scheduler_} {
+    if (SubmitMerge::Enabled()) {
+        fence_stop_token = FenceThreadStopToken();
+        scheduler.SetFenceStopToken(&fence_stop_token);
+    }
+}
 
 FenceManager::~FenceManager() {
     StopFenceThread();
+    if (SubmitMerge::Enabled()) {
+        scheduler.SetFenceStopToken(nullptr);
+    }
 }
 
 Fence FenceManager::CreateFence(bool is_stubbed) {
@@ -107,6 +140,57 @@ void FenceManager::SubmitDeferredWork() {
     // Only the split's back defers (Scheduler::DeferFlush) and submits.
     if (VideoCommon::GpuSplit::OnBackThread()) {
         scheduler.FlushDeferred();
+    }
+}
+
+void FenceManager::SetNextFenceMeta(const FenceMeta& meta) {
+    using MC = SubmitMerge::MergeClass;
+    MC cls = MC::Other;
+    if (meta.delay_fence) {
+        cls = MC::DelayedFence;
+    } else if ((meta.committed_flushes & 2U) != 0) { // FenceManager::BufferFlushes
+        cls = meta.is_readback ? MC::BufDlReadBack : MC::BufDlOther;
+    } else if ((meta.committed_flushes & 1U) != 0) { // FenceManager::TextureFlushes
+        cls = MC::TexDl;
+    } else if (meta.has_query_flush) {
+        cls = MC::QueryUnsynced;
+    }
+    SubmitMerge::SetPendingFenceMeta(cls, meta.is_readback, meta.delay_fence);
+}
+
+void FenceManager::VerifyFenceWork(const char* check, u64 expected, u64 actual) {
+    if (expected != actual) [[unlikely]] {
+        SubmitMerge::Get().OnOrderViolation(check, expected, actual);
+    }
+}
+
+void FenceManager::NoteImmediateFenceCallback() {
+    SubmitMerge::Get().OnImmediateCallback();
+}
+
+void FenceManager::NoteCheckedFenceCallback() {
+    SubmitMerge::Get().OnCheckedCallback();
+}
+
+void FenceManager::VerifyFenceRelease(Fence& fence, u64 fence_id, u64 work_id) {
+    SubmitMerge::Get().OnFenceVerified(fence->IsStubbed());
+    VerifyFenceWork("fence release order", ++last_released_seq, fence_id);
+    VerifyFenceWork("cache and query work fence", fence_id, work_id);
+    if (!fence->IsStubbed()) {
+        const u64 wt = fence->MergeWaitTick();
+        if (!scheduler.IsSubmitted(wt)) [[unlikely]] {
+            SubmitMerge::Get().OnOrderViolation("fence released before tick submitted", wt,
+                                                scheduler.CurrentTick());
+        }
+        if (!scheduler.IsFree(wt)) [[unlikely]] {
+            SubmitMerge::Get().OnOrderViolation("fence released before GPU completed tick", wt,
+                                                scheduler.GetMasterSemaphore().KnownGpuTick());
+        }
+        if (wt < last_released_tick) [[unlikely]] {
+            SubmitMerge::Get().OnOrderViolation("fence wait_tick went backwards",
+                                                last_released_tick, wt);
+        }
+        last_released_tick = wt;
     }
 }
 

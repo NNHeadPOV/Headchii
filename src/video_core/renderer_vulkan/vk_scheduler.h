@@ -10,11 +10,13 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
+#include <unordered_map>
 #include <queue>
 #include <source_location>
 #include <span>
@@ -39,6 +41,7 @@
 #include "video_core/renderer_vulkan/vk_sim_gpu_slow.h"
 #include "video_core/renderer_vulkan/vk_submit_times.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#include "video_core/renderer_vulkan/vk_submit_merge.h"
 
 namespace VideoCommon {
 template <typename Trait>
@@ -76,6 +79,43 @@ public:
     /// once); otherwise it goes with the next one. The back submits deferred work before it
     /// sleeps and when another thread asks (WaitSubmitted). True when the flush was deferred.
     bool DeferFlush();
+    /// HEADCHI_SUBMITS=2: merge deferrable fence submits until waiter, read-back boundary,
+    /// card-dry guard, or batch ceiling.
+    bool DeferFenceFlush(SubmitMerge::MergeClass cls, bool is_readback_producer, bool delay_fence);
+    /// HEADCHI_SUBMITS=2: defer heuristic FlushCommands() unless card-dry or read-back pending.
+    bool DeferCommandListFlush();
+    /// HEADCHI_SUBMITS=2: the back's idle hook services the request under normal ownership.
+    void RequestUrgentSubmit();
+    /// HEADCHI_SUBMITS=2: passive wait used by GPUFencingThread when no external waiter is active.
+    bool WaitTickSubmittedPassive(u64 tick, const std::stop_token& stop_token);
+    [[nodiscard]] bool HasActiveWaiters() const noexcept {
+        return active_waiters.load(std::memory_order_acquire) != 0;
+    }
+    void SetFenceStopToken(const std::stop_token* token) noexcept {
+        fence_stop_token_ptr.store(token, std::memory_order_release);
+    }
+    [[nodiscard]] const std::stop_token* FenceStopToken() const noexcept {
+        return fence_stop_token_ptr.load(std::memory_order_acquire);
+    }
+    /// Vetoes concurrent deferrals. An exact nonzero tick also waits for recording hand-off;
+    /// callers with a deadline or a queued download use the registration alone.
+    struct UrgentWaitScope {
+        explicit UrgentWaitScope(Scheduler& scheduler_, const char* site = nullptr, u64 exact_tick = 0);
+        ~UrgentWaitScope();
+        UrgentWaitScope(const UrgentWaitScope&) = delete;
+        UrgentWaitScope& operator=(const UrgentWaitScope&) = delete;
+
+    private:
+        Scheduler& scheduler;
+        bool counted{false};
+    };
+    using DownloadClock = std::chrono::steady_clock;
+    void RegisterFenceDownload(u64 sequence);
+    void AttachFenceDownloadToCurrentTick(u64 sequence);
+    void RetireFenceDownload(u64 sequence);
+    void WaitFenceDownloadProducer(u64 sequence, DownloadClock::time_point start,
+                                   DownloadClock::time_point deadline);
+
     /// Submits deferred work (the split's back, from its idle hook).
     void FlushDeferred();
     /// The split's back (EDEN_NX2_EXP27 & 8, the original's DISPATCH_BATCH): the work so
@@ -354,6 +394,10 @@ public:
         const bool trace = Common::DkbFrameTrace::Enabled() && target_fps > 0.0;
         const auto trace_start = trace ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
+        if (tick > 0 && !may_flush && tick >= master_semaphore->CurrentTick() &&
+            SubmitMerge::Enabled()) [[unlikely]] {
+            RequestUrgentSubmit();
+        }
         if (tick > 0 && (may_flush || WaitForSubmission(tick))) {
             if (tick >= master_semaphore->CurrentTick()) {
                 Flush();
@@ -438,6 +482,30 @@ public:
 private:
     std::chrono::steady_clock::time_point last_flush{};
     bool flush_pending{};
+    /// HEADCHI_SUBMITS=2 merge state.
+    SubmitMerge::MergeClass deferred_merge_class{SubmitMerge::MergeClass::Other};
+    u32 deferred_fences_in_tick{};
+    bool readback_pending{};
+    u64 readback_first_ns{};
+    u64 last_submit_ns{};
+    std::atomic<u32> active_waiters{0};
+    std::atomic<bool> urgent_submit_flag{false};
+    std::atomic<u32> passive_waiters{0};
+    std::atomic<const std::stop_token*> fence_stop_token_ptr{nullptr};
+    std::mutex submit_notify_mutex;
+    std::condition_variable_any submit_notify_cv;
+
+    struct FenceDownloadProducer {
+        u64 tick{};
+        u64 submitted_ns{};
+    };
+    // The cache registers and retires sequences. Ordered replay assigns ticks, and only the
+    // Vulkan worker stamps driver submission. A read can retain an entry across retirement.
+    std::mutex download_mutex;
+    std::condition_variable download_submit_cv;
+    std::unordered_map<u64, std::shared_ptr<FenceDownloadProducer>> fence_downloads;
+    std::deque<std::shared_ptr<FenceDownloadProducer>> downloads_awaiting_submit;
+    void MarkFenceDownloadsSubmitted(u64 last_tick);
     u64 record_serial{};    ///< Commands recorded (RecordWithUploadBuffer)
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
 

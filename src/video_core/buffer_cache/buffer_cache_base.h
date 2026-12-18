@@ -1689,6 +1689,16 @@ private:
     Common::RangeSet<DAddr> cpu_read_ranges;
     /// EXP69: the ranges GetFlushArea marked Preflushable since the last reset.
     Common::RangeSet<DAddr> preflush_marked_ranges;
+    /// HEADCHI_SUBMITS=2: pages where a guest CPU read waited for GPU-written data
+    /// (cleared alongside EXP69/EXP81). Guarded by buffer_cache.mutex.
+    const bool track_hot_readbacks = [] {
+        if constexpr (requires { Runtime::TracksFenceDownloads(); }) {
+            return Runtime::TracksFenceDownloads();
+        }
+        return false;
+    }();
+    Common::RangeSet<DAddr> hot_readback_ranges;
+    bool last_commit_is_readback{};
     u64 preflush_reset_bytes{};
     /// EXP81: frame_tick of each marked device page's last CPU read (folded from
     /// preflush_read_pages by TickFrame), and bytes the aged reset kept marked because they were
@@ -1714,22 +1724,32 @@ private:
     std::atomic<u64> fence_wait_timeouts{};
 
 public:
+    /// HEADCHI_SUBMITS=2: whether the most recent CommitAsyncFlushes touched hot read-back pages.
+    [[nodiscard]] bool LastCommitIsReadback() const noexcept {
+        return last_commit_is_readback;
+    }
+
+    /// HEADCHI_SUBMITS=2: current landed fence-download sequence number.
+    [[nodiscard]] u64 FenceDownloadsLanded() const noexcept {
+        return fence_downloads_landed.load(std::memory_order_acquire);
+    }
     /// EDEN_NX2_EXP72 (fable52_answer_bosswave 3): a guest read whose GPU-written bytes are all in
     /// a submitted fence download waits for that download to land instead of a new copy queued
     /// behind everything since (11-17 fences at the night market). No cache lock held.
-    bool WaitFenceDownload(u64 sequence, std::chrono::milliseconds timeout) {
+    bool WaitFenceDownload(
+        u64 sequence, std::chrono::milliseconds timeout,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) {
         if constexpr (requires { runtime.NoteTelemetryFenceWait(); }) {
             runtime.NoteTelemetryFenceWait();
         }
         const auto start = std::chrono::steady_clock::now();
-        // FRITCHII_READ_RUNS=2: first the writer's submission alone (counter only).
-        const u64 writer_ns =
-            fence_downloads_landed.load(std::memory_order_acquire) < sequence ? WaitReadWriter()
-                                                                               : 0;
+        // The legacy writer breakdown can wait on the GPU. Mode 2 has one deadline for
+        // both phases and uses the sequence's own queue timestamp for its breakdown.
+        const u64 writer_ns = !deadline && FenceDownloadsLanded() < sequence ? WaitReadWriter() : 0;
         std::unique_lock lock{fence_landed_mutex};
-        const bool done = fence_landed_cv.wait_for(lock, timeout, [&] {
-            return fence_downloads_landed.load(std::memory_order_acquire) >= sequence;
-        });
+        const auto landed = [&] { return FenceDownloadsLanded() >= sequence; };
+        const bool done = deadline ? fence_landed_cv.wait_until(lock, *deadline, landed)
+                                   : fence_landed_cv.wait_for(lock, timeout, landed);
         lock.unlock();
         if (ReadRunStats::t_writer_answer.cut) [[unlikely]] {
             const u64 total = static_cast<u64>(

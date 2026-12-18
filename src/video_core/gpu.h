@@ -171,6 +171,9 @@ public:
 
     void BindChannel(s32 channel_id);
 
+    /// Read the current binding on GPU front while the split is stopped.
+    [[nodiscard]] Engines::Maxwell3D* BoundMaxwell3D();
+
     void ReleaseChannel(Control::ChannelState& to_release);
 
     void InitAddressSpace(Tegra::MemoryManager& memory_manager);

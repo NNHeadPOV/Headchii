@@ -121,6 +121,7 @@
 #include "video_core/nx2_profile.h"
 #include "video_core/headchi_compute_parts.h"
 #include "video_core/one_follower.h"
+#include "video_core/renderer_vulkan/vk_submit_merge.h"
 
 // One follower (one_follower.h), step 1: on E (the back) every entry into the renderer runs lent
 // on R, E parked; on R and every other thread it runs where it is, as today. FRITCHII_ONEF=0: one
@@ -810,7 +811,7 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
             }
             rasterizer->RunIdleHook(idle);
         },
-        this);
+        this, SubmitMerge::Enabled());
     SetRingBackend();
     if (split_buffer_allocator) {
         LOG_INFO(Render_Vulkan,
@@ -3725,8 +3726,11 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Draw};
     // One follower from step 3, on R (vk_one_follower_draw.cpp): a draw lent from elsewhere runs
     // here with the verify; RouteDraw returns false for its own and PlayDraw's calls.
-    if (VideoCommon::OneFollower::On() && onef_draw->RouteDraw(is_indexed, instance_count))
-        [[unlikely]] {
+    // The engine path returned above. On() remains true after the split stops, when
+    // a serial draw must not lend to itself through the Build or Unlend route.
+    if (VideoCommon::OneFollower::On() &&
+        (!SubmitMerge::Enabled() || VideoCommon::OneFollower::OnRenderThread()) &&
+        onef_draw->RouteDraw(is_indexed, instance_count)) [[unlikely]] {
         return;
     }
     const VideoCommon::FritchiiDrawKinds::Scope draw_kinds_scope{maxwell3d->regs};
@@ -4821,6 +4825,7 @@ void RasterizerVulkan::OneFollowerPostFence(u8 kind, u32 value,
     const bool commit = buffer_cache.MayHaveUncommittedFlushes();
     const bool syncs = !onef_sync_samples.empty() || !onef_sync_payloads.empty();
     bool committed = false;
+    bool commit_readback = false;
     if (commit || syncs) {
         std::scoped_lock lock{buffer_cache.mutex};
         MemStage::FillPlay seam{mem_stage, MemStage::Site::Query};
@@ -4833,6 +4838,7 @@ void RasterizerVulkan::OneFollowerPostFence(u8 kind, u32 value,
             if (buffer_cache.HasUncommittedFlushes()) {
                 buffer_cache.CommitAsyncFlushes();
                 committed = true;
+                commit_readback = buffer_cache.LastCommitIsReadback();
             }
             buffer_cache.RefreshUncommittedFlushesNote();
         }
@@ -4920,11 +4926,13 @@ void RasterizerVulkan::OneFollowerPostFence(u8 kind, u32 value,
         u32 value;
         u8 kind;
         bool committed;
+        bool commit_readback; ///< HEADCHI_SUBMITS=2: committed downloads touched hot read-back pages
         bool note_on_r; ///< kind 5: R writes the payload (FRITCHII_ONEF_SIGNAL_ON_R)
         bool host_on_r; ///< kind 3: R's fence runs the host increment (FRITCHII_ONEF_SEM_E_LANDED)
         OneFollowerPayloadNote note;
         OneFollowerFenceReport report;
-    } const op{this, targets, value, kind, committed, note_on_r, host_on_r,
+    } const op{this, targets, value, kind, committed,
+               commit_readback, note_on_r, host_on_r,
                note != nullptr ? *note : OneFollowerPayloadNote{},
                report != nullptr ? *report : OneFollowerFenceReport{}};
     static_assert(sizeof(Op) <= OneF::MaxOpPayloadBytes, "a fence op over the payload limit");
@@ -4945,11 +4953,13 @@ void RasterizerVulkan::OneFollowerPostFence(u8 kind, u32 value,
             self.onef_fence_posted = true;
             self.fence_manager.skip_buffer_half = true;
             self.fence_manager.onef_buffer_committed = a.committed;
+            self.fence_manager.onef_buffer_is_readback = a.commit_readback;
             t_onef_sync_targets = a.targets;
             SCOPE_EXIT {
                 self.onef_fence_posted = false;
                 self.fence_manager.skip_buffer_half = false;
                 self.fence_manager.onef_buffer_committed = false;
+                self.fence_manager.onef_buffer_is_readback = false;
                 t_onef_sync_targets = nullptr;
                 self.OneFollowerCloseTargets(a.targets);
             };
@@ -7799,7 +7809,16 @@ void CountGuestAccess(std::atomic<u64>& counter) {
 } // Anonymous namespace
 
 bool RasterizerVulkan::WaitFenceDownload(u64 sequence) {
-    return buffer_cache.WaitFenceDownload(sequence, std::chrono::milliseconds{20});
+    constexpr auto timeout = std::chrono::milliseconds{20};
+    if (SubmitMerge::Enabled()) [[unlikely]] {
+        const auto start = Scheduler::DownloadClock::now();
+        const auto deadline = start + timeout;
+        if (buffer_cache.FenceDownloadsLanded() < sequence) {
+            scheduler.WaitFenceDownloadProducer(sequence, start, deadline);
+        }
+        return buffer_cache.WaitFenceDownload(sequence, timeout, deadline);
+    }
+    return buffer_cache.WaitFenceDownload(sequence, timeout);
 }
 
 VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {
@@ -9022,6 +9041,12 @@ void RasterizerVulkan::ReleaseFences(bool force) {
     fence_manager.WaitPendingFences(force);
 }
 
+void RasterizerVulkan::PokeDeferredSubmit() {
+    if (SubmitMerge::Enabled()) [[unlikely]] {
+        scheduler.RequestUrgentSubmit();
+    }
+}
+
 bool RasterizerVulkan::FencesQuiet(bool strict, u64& epoch) {
     ONEF_LEND_RESULT(Fence, FencesQuiet(strict, epoch))
     return fence_manager.FencesQuiet(strict, epoch);
@@ -9381,7 +9406,7 @@ void RasterizerVulkan::FlushCommands() {
     }
     // Fences with downloads or queries come here right after queueing: ~9,400 a second in
     // Hyrule Warriors: Age of Imprisonment fights. Batched like the fences themselves.
-    if (!scheduler.DeferFlush()) {
+    if (!scheduler.DeferCommandListFlush()) {
         scheduler.Flush();
     }
 }

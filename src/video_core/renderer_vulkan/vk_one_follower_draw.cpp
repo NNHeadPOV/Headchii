@@ -64,6 +64,7 @@
 #include "video_core/renderer_vulkan/vk_one_follower_draw.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
+#include "video_core/renderer_vulkan/vk_submit_merge.h"
 #include "video_core/texture_handle_values.h"
 
 namespace Vulkan {
@@ -330,7 +331,10 @@ OneF::LentReason OneFollowerDraw::UnlentBlocker(Maxwell3D& engine, bool is_index
         return LentReason::Transient;
     };
     // The lent packet seeds or syncs the view.
-    if (!view_ready || seeded_step != OneF::Step()) {
+    // R may have a view from before the restart. Lend until the current E
+    // engine can supply the draw spans from its own seeded tracking.
+    if (!view_ready || seeded_step != OneF::Step() ||
+        (SubmitMerge::Enabled() && (OneF::Engine() != &engine || !OneF::ViewReady()))) {
         return transient(TransientTest::ViewNotSeeded);
     }
     if (synced_engine != &engine) {

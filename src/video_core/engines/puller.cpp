@@ -2051,6 +2051,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
                 }
             }
             stats.lagged_checks += repeat ? 0 : 1;
+            dma_pusher.rasterizer->PokeDeferredSubmit();
             split.Publish();
             const auto wait_begin = std::chrono::steady_clock::now();
             const VideoCommon::OneFollower::DryStallScope dry_stall;
@@ -2548,6 +2549,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
                         WatchedSemaphoreWord(dma_pusher.memory_manager, acquire.address));
                 }
                 pending_acquire = acquire;
+                dma_pusher.rasterizer->PokeDeferredSubmit();
                 // EXP12=5/6, as the other suspension: the first lagged check comes 1 ms from
                 // here, not at the first poll (other modes keep their first poll's drain).
                 if (const int fence_mode = VideoCore::Nx2Debug::Experiment(12);
@@ -2622,6 +2624,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         }
         if (suspend) {
             pending_acquire = acquire;
+            dma_pusher.rasterizer->PokeDeferredSubmit();
             pending_acquire->last_drain = std::chrono::steady_clock::now();
             pending_acquire->readable_release = readable;
             // EXP12=5/6: the first lagged check waits for the acquire's own fence release.

@@ -9,6 +9,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
+#include "video_core/renderer_vulkan/vk_submit_merge.h"
 
 namespace Core {
 class System;
@@ -38,9 +39,14 @@ public:
 
     void Wait();
 
+    [[nodiscard]] u64 MergeWaitTick() const noexcept {
+        return wait_tick;
+    }
+
 private:
     Scheduler& scheduler;
     u64 wait_tick = 0;
+    bool merge_is_delay_fence = false;
 };
 using Fence = std::shared_ptr<InnerFence>;
 
@@ -69,9 +75,17 @@ protected:
     bool IsFenceSignaled(Fence& fence) const override;
     void WaitFence(Fence& fence) override;
     void SubmitDeferredWork() override;
+    void SetNextFenceMeta(const FenceMeta& meta) override;
+    void VerifyFenceRelease(Fence& fence, u64 fence_id, u64 work_id) override;
+    void VerifyFenceWork(const char* check, u64 expected, u64 actual) override;
+    void NoteCheckedFenceCallback() override;
+    void NoteImmediateFenceCallback() override;
 
 private:
     Scheduler& scheduler;
+    std::stop_token fence_stop_token{};
+    u64 last_released_seq{};
+    u64 last_released_tick{};
 };
 
 } // namespace Vulkan

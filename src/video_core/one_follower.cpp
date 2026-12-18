@@ -1836,7 +1836,7 @@ void PutEngineTls(const EngineTls& in) noexcept {
     t_e_last = in.e_last;
 }
 
-void Start(Core::System& system) {
+void Start(Core::System& system, Maxwell3D* bound_engine) {
     if (!g.on || g.thread.joinable()) {
         return;
     }
@@ -1863,8 +1863,9 @@ void Start(Core::System& system) {
     g.read_at = 0;
     g.freed.store(0, std::memory_order_relaxed);
     g.played.store(0, std::memory_order_relaxed);
-    g.engine.store(nullptr, std::memory_order_relaxed);
+    g.engine.store(bound_engine, std::memory_order_relaxed);
     View() = RegisterView{};
+    // A live binding supplies spans, but tracking still needs a parked seed.
     Detail::ViewTrackingStopped();
     g.seen_generation.store(~u32{0}, std::memory_order_relaxed);
     (void)Step();

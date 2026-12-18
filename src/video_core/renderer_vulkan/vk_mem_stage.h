@@ -731,6 +731,7 @@ public:
     void TickFrame();
 
     void Push(Cmd kind, u8 flags = 0);
+    void PushFenceDownloadBarrier(u64 sequence);
     /// `site`: HEADCHI_GPU_PASSES's caller id (GpuPasses::SiteId), 0 while off.
     void PushCopy(Cmd kind, u8 flags, VkBuffer src, VkBuffer dst,
                   std::span<const VkBufferCopy> copies, u32 site = 0);

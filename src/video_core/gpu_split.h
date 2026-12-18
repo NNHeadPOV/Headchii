@@ -278,9 +278,10 @@ public:
         return back_entry_position;
     }
     /// Called on the back before it sleeps waiting for work (the rasterizer submits deferred work).
-    void SetIdleHook(void (*hook)(void*), void* argument) {
+    void SetIdleHook(void (*hook)(void*), void* argument, bool flush_on_stop = false) {
         idle_hook = hook;
         idle_argument = argument;
+        flush_idle_on_stop = flush_on_stop;
     }
     /// Experiment(3): asked on the back whenever it has run everything published, whether a
     /// ReleaseFences there would only invalidate the GPU cache (RasterizerInterface::FencesQuiet).
@@ -314,6 +315,10 @@ public:
     [[nodiscard]] bool BackRunning() const {
         return back_running.load(std::memory_order_acquire);
     }
+    /// Whether E still runs or the split is stopping, while R can still own the scheduler.
+    [[nodiscard]] bool BackRunningOrStopping() const;
+    [[nodiscard]] u64 BackStopGeneration() const;
+
     /// Any thread: has the back call the idle hook soon, between entries or at once if it sleeps.
     void RequestIdleHook() {
         hook_requested.store(true, std::memory_order_seq_cst);
@@ -3170,6 +3175,7 @@ private:
     static inline thread_local bool in_idle_wait{};
     void (*idle_hook)(void*){};
     void* idle_argument{};
+    bool flush_idle_on_stop{};
     FenceQuietCheck fence_quiet_check{};
     void* fence_quiet_argument{};
     /// Back: runs fence_quiet_check at `position` (everything published executed).

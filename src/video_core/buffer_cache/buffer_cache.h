@@ -263,6 +263,9 @@ void BufferCache<P>::TickFrame() {
                 preflush_reset_bytes += end - begin;
             });
             preflush_marked_ranges.Clear();
+            if (track_hot_readbacks) [[unlikely]] {
+                hot_readback_ranges.Clear();
+            }
         } else {
             std::vector<DAddr> stale_pages;
             preflush_marked_ranges.ForEach([&](DAddr begin, DAddr end) {
@@ -280,6 +283,9 @@ void BufferCache<P>::TickFrame() {
                                                         gpu_written_mirror.seq);
                 memory_tracker.UnmarkRegionAsPreflushable(page, Core::DEVICE_PAGESIZE);
                 preflush_marked_ranges.Subtract(page, Core::DEVICE_PAGESIZE);
+                if (track_hot_readbacks) [[unlikely]] {
+                    hot_readback_ranges.Subtract(page, Core::DEVICE_PAGESIZE);
+                }
                 preflush_read_frames.erase(page >> Core::DEVICE_PAGEBITS);
                 preflush_reset_bytes += Core::DEVICE_PAGESIZE;
             }
@@ -748,6 +754,10 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
         area->preemtive = !IsRegionGpuModified(device_addr_start_aligned,
                                                device_addr_end_aligned - device_addr_start_aligned);
         if (!area->preemtive) {
+            if (track_hot_readbacks) [[unlikely]] {
+                hot_readback_ranges.Add(device_addr_start_aligned,
+                                        device_addr_end_aligned - device_addr_start_aligned);
+            }
             // Counter only: would waiting for a fence download already on its way have done?
             const DAddr begin = device_addr_start_aligned;
             const u64 length = device_addr_end_aligned - device_addr_start_aligned;
@@ -810,6 +820,10 @@ std::optional<VideoCore::RasterizerDownloadArea> BufferCache<P>::GetFlushArea(DA
     const bool preflush =
         forced_preflush.value_or(!Tegra::g_nx2_ampere.load(std::memory_order_relaxed));
     if (!area->preemtive) {
+        if (track_hot_readbacks) [[unlikely]] {
+            hot_readback_ranges.Add(device_addr_start_aligned,
+                                    device_addr_end_aligned - device_addr_start_aligned);
+        }
         if (Nx2DownloadTrace::g_enabled) [[unlikely]] {
             Nx2DownloadTrace::Marked(device_addr_start_aligned,
                                      device_addr_end_aligned - device_addr_start_aligned, preflush);
@@ -3355,6 +3369,7 @@ bool BufferCache<P>::ShouldWaitAsyncFlushes() const noexcept {
 
 template <class P>
 void BufferCache<P>::CommitAsyncFlushesHigh() {
+    last_commit_is_readback = false;
     AccumulateFlushes();
 
     if (committed_gpu_modified_ranges.empty()) {
@@ -3463,11 +3478,24 @@ void BufferCache<P>::CommitAsyncFlushesHigh() {
             Nx2DownloadTrace::Copied(orig_device_addr, copy.size);
         }
         download_ranges.Add(orig_device_addr, copy.size);
+        if (track_hot_readbacks && !last_commit_is_readback &&
+            hot_readback_ranges.Intersects(orig_device_addr, copy.size)) [[unlikely]] {
+            last_commit_is_readback = true;
+        }
         buffer.MarkUsage(copy.src_offset, copy.size);
         runtime.CopyBuffer(download_staging.buffer, buffer, copies, false);
         normalized_copies.push_back(second_copy);
     }
-    runtime.PostCopyBarrier();
+    if constexpr (requires { runtime.CloseFenceDownload(u64{}); }) {
+        if (track_hot_readbacks) [[unlikely]] {
+            // This is the same numbering GetFlushArea uses under the cache lock.
+            runtime.CloseFenceDownload(FenceDownloadsLanded() + pending_download_ranges.size() + 1);
+        } else {
+            runtime.PostCopyBarrier();
+        }
+    } else {
+        runtime.PostCopyBarrier();
+    }
     if (LandingCheckMode() != 0) [[unlikely]] {
         LandingCheckCommit(std::span<const BufferCopy>(normalized_copies.data(),
                                                        normalized_copies.size()));
@@ -3853,7 +3881,12 @@ void BufferCache<P>::PopAsyncBuffers() {
     {
         // EXP72: in guest memory now (the copies above wrote it).
         std::scoped_lock lock{fence_landed_mutex};
-        fence_downloads_landed.fetch_add(1, std::memory_order_release);
+        const u64 sequence = fence_downloads_landed.fetch_add(1, std::memory_order_release) + 1;
+        if constexpr (requires { runtime.RetireFenceDownload(sequence); }) {
+            if (track_hot_readbacks) [[unlikely]] {
+                runtime.RetireFenceDownload(sequence);
+            }
+        }
     }
     fence_landed_cv.notify_all();
 }
@@ -4164,7 +4197,12 @@ void BufferCache<P>::PopOneUnlocked(std::unique_lock<Common::SpinRecursiveMutex>
     {
         // EXP72: in guest memory now (the copies above wrote it).
         std::scoped_lock landed_lock{fence_landed_mutex};
-        fence_downloads_landed.fetch_add(1, std::memory_order_release);
+        const u64 sequence = fence_downloads_landed.fetch_add(1, std::memory_order_release) + 1;
+        if constexpr (requires { runtime.RetireFenceDownload(sequence); }) {
+            if (track_hot_readbacks) [[unlikely]] {
+                runtime.RetireFenceDownload(sequence);
+            }
+        }
     }
     fence_landed_cv.notify_all();
 }

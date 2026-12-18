@@ -866,6 +866,10 @@ Engines::Maxwell3D& GPU::Maxwell3D() {
     return impl->current_channel->payload->maxwell_3d;
 }
 
+Engines::Maxwell3D* GPU::BoundMaxwell3D() {
+    return impl->bound_channel == -1 ? nullptr : &Maxwell3D();
+}
+
 const Engines::Maxwell3D& GPU::Maxwell3D() const {
     return impl->current_channel->payload->maxwell_3d;
 }

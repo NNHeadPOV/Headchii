@@ -3926,6 +3926,10 @@ void MemStage::Push(Cmd kind, u8 flags) {
     PushParts(kind, flags, 0, {});
 }
 
+void MemStage::PushFenceDownloadBarrier(u64 sequence) {
+    PushParts(Cmd::PostCopyBarrier, OutsideRenderPass, 1, {PartOf(sequence)});
+}
+
 void MemStage::PushCopy(Cmd kind, u8 flags, VkBuffer src, VkBuffer dst,
                         std::span<const VkBufferCopy> copies, u32 site) {
     if (!Deferring()) {
@@ -5266,6 +5270,10 @@ void MemPlayer::Exec(const MemStage::Entry& entry) {
                                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0,
                                    COPY_WRITE_BARRIER);
         });
+        if (entry.count != 0) {
+            // The marker travels with the copies even when E's packet has yet to reach R.
+            scheduler.AttachFenceDownloadToCurrentTick(*PayloadAt<u64>(entry, HEAD));
+        }
         break;
     case Cmd::Clear: {
         const auto& payload = *PayloadAt<MemStage::ClearPayload>(entry, HEAD);

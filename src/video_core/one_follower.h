@@ -654,7 +654,7 @@ void MarkEngineThread() noexcept;
 }
 
 /// GpuSplit::MaybeStart, before the back thread starts / GpuSplit::Stop, after it joined.
-void Start(Core::System& system);
+void Start(Core::System& system, Maxwell3D* bound_engine);
 void Stop();
 
 /// The hang report (FRITCHII_HANG_REPORT_S, no frame for that long while the game runs): logs

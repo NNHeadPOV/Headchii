@@ -40,6 +40,7 @@
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/one_follower.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -272,6 +273,9 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
 }
 
 Scheduler::~Scheduler() {
+    if (SubmitMerge::Enabled()) {
+        SubmitMerge::Get().ReportSession();
+    }
     // No breadcrumb read after this returns (the hang watch and a device loss read slow_gpu).
     // FRITCHII_SLOW_GPU's stamp pool waits in ~SlowGpu, after worker_thread (declared after it)
     // has joined.
@@ -315,6 +319,269 @@ u64 Scheduler::Flush(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
     return signal_value;
 }
 
+bool Scheduler::DeferFenceFlush(SubmitMerge::MergeClass cls, bool is_readback_producer,
+                                bool delay_fence) {
+    if (!SubmitMerge::Enabled()) {
+        return DeferFlush();
+    }
+    if (delay_fence || !VideoCommon::GpuSplit::OnBackThread()) {
+        return false;
+    }
+    if (active_waiters.load(std::memory_order_acquire) != 0 ||
+        urgent_submit_flag.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const u64 now_ns = SubmitMerge::NowNs();
+    // Card-dry guard: never let the GPU run out of queued submissions.
+    // RecordedSinceSubmit() includes uploads_pending (HEADCHI_CARD_COPIES open copy batch).
+    const u64 cur = master_semaphore->CurrentTick();
+    const u64 submitted = cur > 1 ? cur - 1 : 0;
+    u64 known = master_semaphore->KnownGpuTick();
+    u64 in_flight = submitted > known ? submitted - known : 0;
+    if (in_flight <= 2) {
+        master_semaphore->Refresh();
+        known = master_semaphore->KnownGpuTick();
+        in_flight = submitted > known ? submitted - known : 0;
+    }
+    if (in_flight <= 1 && RecordedSinceSubmit()) {
+        return false;
+    }
+    // Read-back producer age ceiling (150 us) so compute read-backs start early on the GPU.
+    if (readback_pending && readback_first_ns != 0 && now_ns > readback_first_ns &&
+        (now_ns - readback_first_ns) >= 150'000ULL) {
+        return false;
+    }
+    // General batch ceilings: age 400 us, 16 merged fences, or ~128 draws of recorded commands.
+    const u64 elapsed_ns =
+        last_submit_ns != 0 && now_ns > last_submit_ns ? now_ns - last_submit_ns : 0;
+    if (elapsed_ns >= 400'000ULL || deferred_fences_in_tick >= 15 ||
+        (record_serial - submitted_serial) >= 1024) {
+        return false;
+    }
+    const bool prev_flush_pending = flush_pending;
+    flush_pending = true;
+    // A waiter that races this decision either vetoes deferral here or wakes E's idle hook.
+    if (active_waiters.load(std::memory_order_seq_cst) != 0 ||
+        urgent_submit_flag.load(std::memory_order_seq_cst)) [[unlikely]] {
+        flush_pending = prev_flush_pending;
+        return false;
+    }
+    if (deferred_fences_in_tick++ == 0) {
+        deferred_merge_class = cls;
+    } else if (deferred_merge_class != cls) {
+        deferred_merge_class = SubmitMerge::MergeClass::Mixed;
+    }
+    if (is_readback_producer && !readback_pending) {
+        readback_pending = true;
+        readback_first_ns = now_ns;
+    }
+    SubmitMerge::Get().OnDeferred(cls);
+    return true;
+}
+
+bool Scheduler::DeferCommandListFlush() {
+    if (!SubmitMerge::Enabled()) {
+        return DeferFlush();
+    }
+    if (!VideoCommon::GpuSplit::OnBackThread()) {
+        return false;
+    }
+    if (active_waiters.load(std::memory_order_acquire) != 0 ||
+        urgent_submit_flag.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const u64 cur = master_semaphore->CurrentTick();
+    const u64 submitted = cur > 1 ? cur - 1 : 0;
+    u64 known = master_semaphore->KnownGpuTick();
+    u64 in_flight = submitted > known ? submitted - known : 0;
+    if (in_flight <= 2) {
+        master_semaphore->Refresh();
+        known = master_semaphore->KnownGpuTick();
+        in_flight = submitted > known ? submitted - known : 0;
+    }
+    if (in_flight <= 1 && RecordedSinceSubmit()) {
+        return false;
+    }
+    const u64 now_ns = SubmitMerge::NowNs();
+    const u64 elapsed_ns =
+        last_submit_ns != 0 && now_ns > last_submit_ns ? now_ns - last_submit_ns : 0;
+    if (readback_pending || elapsed_ns >= 400'000ULL ||
+        (record_serial - submitted_serial) >= 1024) {
+        return false;
+    }
+    const bool prev_flush_pending = flush_pending;
+    flush_pending = true;
+    // A waiter that races this decision either vetoes deferral here or wakes E's idle hook.
+    if (active_waiters.load(std::memory_order_seq_cst) != 0 ||
+        urgent_submit_flag.load(std::memory_order_seq_cst)) [[unlikely]] {
+        flush_pending = prev_flush_pending;
+        return false;
+    }
+    SubmitMerge::Get().OnDeferred(SubmitMerge::MergeClass::FlushCommands);
+    return true;
+}
+
+void Scheduler::RequestUrgentSubmit() {
+    if (!SubmitMerge::Enabled()) {
+        return;
+    }
+    urgent_submit_flag.store(true, std::memory_order_seq_cst);
+    SubmitMerge::Get().OnUrgentPoke();
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (split.BackRunningOrStopping()) {
+        // E lends this hook behind its published packets and stays parked while R records.
+        // That also covers live transitions where R would otherwise alias E's dirty flags.
+        split.RequestIdleHook();
+    }
+    if (passive_waiters.load(std::memory_order_acquire) != 0) {
+        std::scoped_lock lk{submit_notify_mutex};
+        submit_notify_cv.notify_all();
+    }
+}
+
+bool Scheduler::WaitTickSubmittedPassive(u64 tick, const std::stop_token& stop_token) {
+    if (IsSubmitted(tick)) {
+        return true;
+    }
+    passive_waiters.fetch_add(1, std::memory_order_acq_rel);
+    SCOPE_EXIT {
+        passive_waiters.fetch_sub(1, std::memory_order_release);
+    };
+    auto& split = VideoCommon::GpuSplit::Get();
+    std::unique_lock lk{submit_notify_mutex};
+    while (!IsSubmitted(tick)) {
+        if (stop_token.stop_requested() || !split.BackRunning()) {
+            return IsSubmitted(tick);
+        }
+        if (active_waiters.load(std::memory_order_acquire) != 0) {
+            return false; // Escalate to urgent WaitSubmitted
+        }
+        // Split shutdown may change BackRunning() without a scheduler notification.
+        submit_notify_cv.wait_for(lk, stop_token, std::chrono::milliseconds{10}, [&] {
+            return IsSubmitted(tick) || active_waiters.load(std::memory_order_acquire) != 0 ||
+                   !split.BackRunning();
+        });
+    }
+    return true;
+}
+
+Scheduler::UrgentWaitScope::UrgentWaitScope(Scheduler& scheduler_, const char* site,
+                                            u64 exact_tick)
+    : scheduler{scheduler_} {
+    if (!SubmitMerge::Enabled()) {
+        return;
+    }
+    scheduler.active_waiters.fetch_add(1, std::memory_order_seq_cst);
+    counted = true;
+    if (exact_tick == 0 || scheduler.IsSubmitted(exact_tick)) {
+        return;
+    }
+    if (VideoCommon::GpuSplit::OnBackThread()) {
+        if (!VideoCommon::OneFollower::ShouldLend()) {
+            scheduler.FlushDeferred();
+        }
+        return;
+    }
+    const u64 start_ns = SubmitMerge::NowNs();
+    if (scheduler.WaitSubmitted(exact_tick)) {
+        SubmitMerge::Get().OnUnsubmittedWait(SubmitMerge::NowNs() - start_ns, site, exact_tick);
+    } else {
+        SubmitMerge::Get().OnExactWaitStopped();
+    }
+}
+
+Scheduler::UrgentWaitScope::~UrgentWaitScope() {
+    if (counted) {
+        scheduler.active_waiters.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+void Scheduler::RegisterFenceDownload(u64 sequence) {
+    std::scoped_lock lk{download_mutex};
+    if (!fence_downloads.try_emplace(sequence, std::make_shared<FenceDownloadProducer>()).second)
+        [[unlikely]] {
+        SubmitMerge::Get().OnOrderViolation("duplicate download producer", 0, sequence);
+    }
+}
+
+void Scheduler::AttachFenceDownloadToCurrentTick(u64 sequence) {
+    std::scoped_lock lk{download_mutex};
+    const auto it = fence_downloads.find(sequence);
+    if (it == fence_downloads.end() || it->second->tick != 0) [[unlikely]] {
+        SubmitMerge::Get().OnOrderViolation("unexpected download producer", 0, sequence);
+        return;
+    }
+    it->second->tick = CurrentTick();
+    downloads_awaiting_submit.push_back(it->second);
+}
+
+void Scheduler::RetireFenceDownload(u64 sequence) {
+    std::scoped_lock lk{download_mutex};
+    fence_downloads.erase(sequence);
+}
+
+void Scheduler::MarkFenceDownloadsSubmitted(u64 last_tick) {
+    if (!SubmitMerge::Enabled()) {
+        return;
+    }
+    const u64 now_ns = SubmitMerge::NowNs();
+    {
+        std::scoped_lock lk{download_mutex};
+        if (downloads_awaiting_submit.empty() ||
+            downloads_awaiting_submit.front()->tick > last_tick) {
+            return;
+        }
+        do {
+            downloads_awaiting_submit.front()->submitted_ns = now_ns;
+            downloads_awaiting_submit.pop_front();
+        } while (!downloads_awaiting_submit.empty() &&
+                 downloads_awaiting_submit.front()->tick <= last_tick);
+    }
+    download_submit_cv.notify_all();
+}
+
+void Scheduler::WaitFenceDownloadProducer(u64 sequence, DownloadClock::time_point start,
+                                          DownloadClock::time_point deadline) {
+    using Outcome = SubmitMerge::DownloadOutcome;
+    auto& split = VideoCommon::GpuSplit::Get();
+    const u64 stop_generation = split.BackStopGeneration();
+    const bool back_running = split.BackRunningOrStopping();
+    std::unique_lock lk{download_mutex};
+    const auto it = fence_downloads.find(sequence);
+    if (it == fence_downloads.end()) {
+        lk.unlock();
+        SubmitMerge::Get().OnDownloadWait(Outcome::Unknown, sequence);
+        return;
+    }
+    const auto producer = it->second;
+    if (producer->submitted_ns == 0 && !VideoCommon::GpuSplit::OnBackThread()) {
+        UrgentWaitScope wait_scope{*this};
+        if (producer->tick == 0 || !IsSubmitted(producer->tick)) {
+            lk.unlock();
+            RequestUrgentSubmit();
+            lk.lock();
+        }
+        download_submit_cv.wait_until(lk, deadline, [&] { return producer->submitted_ns != 0; });
+    }
+    const u64 tick = producer->tick;
+    const u64 submitted_ns = producer->submitted_ns;
+    lk.unlock();
+    const u64 start_ns = SubmitMerge::Timestamp(start);
+    if (submitted_ns != 0 && submitted_ns <= start_ns) {
+        SubmitMerge::Get().OnDownloadWait(Outcome::AlreadySubmitted, sequence, tick);
+    } else if (submitted_ns != 0 && submitted_ns <= SubmitMerge::Timestamp(deadline)) {
+        SubmitMerge::Get().OnDownloadWait(Outcome::Submitted, sequence, tick,
+                                          submitted_ns - start_ns);
+    } else if (stop_generation != split.BackStopGeneration() ||
+               (back_running && !split.BackRunningOrStopping())) {
+        SubmitMerge::Get().OnDownloadWait(Outcome::Stopped, sequence, tick);
+    } else if (VideoCommon::GpuSplit::OnBackThread()) {
+        SubmitMerge::Get().OnDownloadWait(Outcome::OwnerUnavailable, sequence, tick);
+    } else {
+        SubmitMerge::Get().OnDownloadWait(Outcome::TimedOut, sequence, tick);
+    }
+}
+
 bool Scheduler::DeferFlush() {
     // Fences come one per compute release: ~11,500 a second in Hyrule Warriors: Age of
     // Imprisonment fights, each a queue submission (~22,000 a second with the others), which
@@ -340,6 +607,9 @@ bool Scheduler::DeferFlush() {
 }
 
 void Scheduler::FlushDeferred() {
+    if (SubmitMerge::Enabled()) [[unlikely]] {
+        urgent_submit_flag.exchange(false, std::memory_order_acq_rel);
+    }
     if (flush_pending) {
         Flush();
     }
@@ -358,13 +628,18 @@ bool Scheduler::WaitSubmitted(u64 tick) {
         return true;
     }
     auto& split = VideoCommon::GpuSplit::Get();
-    split.RequestIdleHook();
+    const bool merging = SubmitMerge::Enabled();
+    if (merging) {
+        RequestUrgentSubmit();
+    } else {
+        split.RequestIdleHook();
+    }
     // No time limit: the back can spend seconds on one entry (a large shader's translation),
     // and a fence reported as submitted before it is would release its downloads too early.
     const auto start = std::chrono::steady_clock::now();
     auto next_log = start + std::chrono::seconds{2};
     for (u32 spins = 0; !IsSubmitted(tick); ++spins) {
-        if (!split.BackRunning()) {
+        if (!(merging ? split.BackRunningOrStopping() : split.BackRunning())) {
             return IsSubmitted(tick);
         }
         if (const auto now = std::chrono::steady_clock::now(); now >= next_log) {
@@ -383,7 +658,11 @@ bool Scheduler::WaitSubmitted(u64 tick) {
                                              : "no tracked wait (an untracked lock or wait, or "
                                                "a long entry)",
                         stage_site != nullptr ? stage_site : "nothing tracked");
-            split.RequestIdleHook();
+            if (merging) {
+                RequestUrgentSubmit();
+            } else {
+                split.RequestIdleHook();
+            }
         }
         if (spins < 64) {
             std::this_thread::yield();
@@ -867,6 +1146,10 @@ void Scheduler::FlushDeferredClear() {
 
 void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, std::source_location location) {
     SeamHook::Watch(SeamHook::Use::RenderPass, location);
+    // HEADCHI_SUBMITS=2: flush a pending read-back compute producer before graphics draws begin.
+    if (SubmitMerge::Enabled() && readback_pending) [[unlikely]] {
+        Flush();
+    }
     if (deferred_clear.framebuffer == framebuffer) {
         RealizeDeferredClear();
         return;
@@ -1310,6 +1593,7 @@ void Scheduler::FlushPendingBatch() {
     const VkResult result = master_semaphore->SubmitQueueBatch(pending_batch);
     switch (result) {
     case VK_SUCCESS:
+        MarkFenceDownloadsSubmitted(pending_batch.back().host_tick);
         for (const auto& entry : pending_batch) {
             slow_gpu.Submitted(entry.host_tick, slow_call_ns);
         }
@@ -1645,6 +1929,9 @@ void Scheduler::TraceGpuSubmission(vk::CommandBuffer start_cmdbuf) {
 }
 
 u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore) {
+    // HEADCHI_CARD_COPIES: an open copy batch (uploads_pending) is always recorded into this
+    // submission's chunk BEFORE EndPendingOperations, SeamHook::TickEnd, and NextTick() below,
+    // so every merged/deferred submission closes its copy batch in the exact right tick.
     if (uploads_pending) {
         // Keep the copies in the tick that protects their staging regions and buffer lifetimes.
         FlushUploads();
@@ -1774,6 +2061,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
                             cmdbuf, effective_upload, signal_semaphore, wait_semaphore,
                             signal_value)) {
                 case VK_SUCCESS:
+                    MarkFenceDownloadsSubmitted(signal_value);
                     slow_gpu.Submitted(signal_value, slow_call_ns);
                     SubmitLean::Get().OnWorkerSubmit(1, has_upload ? 0U : 1U);
                     if (VideoCore::Nx2Debug::g_test_device_loss.load(std::memory_order_relaxed) !=
@@ -1860,6 +2148,7 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         switch (const VkResult result = master_semaphore->SubmitQueue(
                     cmdbuf, upload_cmdbuf, signal_semaphore, wait_semaphore, signal_value)) {
         case VK_SUCCESS:
+            MarkFenceDownloadsSubmitted(signal_value);
             // FRITCHII_SLOW_GPU: the CPU side of the queue wait estimate; one compare when off.
             slow_gpu.Submitted(signal_value, slow_call_ns);
             if (VideoCore::Nx2Debug::g_test_device_loss.load(std::memory_order_relaxed) != 0)
@@ -1905,6 +2194,22 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
     }
     DispatchWork();
+    if (SubmitMerge::Enabled()) [[unlikely]] {
+        const u64 now_ns = SubmitMerge::NowNs();
+        const u32 merged_fences = std::exchange(deferred_fences_in_tick, 0);
+        const SubmitMerge::MergeClass cls =
+            merged_fences != 0 ? deferred_merge_class : SubmitMerge::MergeClass::Other;
+        deferred_merge_class = SubmitMerge::MergeClass::Other;
+        readback_pending = false;
+        readback_first_ns = 0;
+        last_submit_ns = now_ns;
+        urgent_submit_flag.store(false, std::memory_order_release);
+        SubmitMerge::Get().OnSubmit(cls, merged_fences, now_ns);
+        if (passive_waiters.load(std::memory_order_acquire) != 0) {
+            std::scoped_lock lk{submit_notify_mutex};
+            submit_notify_cv.notify_all();
+        }
+    }
     return signal_value;
 }
 

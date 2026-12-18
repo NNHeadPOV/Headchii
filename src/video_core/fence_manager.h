@@ -52,6 +52,11 @@ public:
 
 protected:
     bool is_stubbed;
+
+private:
+    template <typename Traits>
+    friend class FenceManager;
+    u64 queued_id{}; ///< Assigned once, under the queue lock, before publishing this fence.
 };
 
 template <typename Traits>
@@ -112,6 +117,8 @@ public:
     /// downloads at the fence's place (their copies in an op packet before it): this fence
     /// carries them (made, flushed, popped at its release as today).
     bool onef_buffer_committed{};
+    /// HEADCHI_SUBMITS=2: with onef_buffer_committed, whether E's commit touched hot read-back pages.
+    bool onef_buffer_is_readback{};
 
     /// One follower (FRITCHII_ONEF_SEM_E, fable_b 20.3), E at the sync point's place, fences not
     /// delayed: SignalSyncPoint's guest increment (false past the table, as it logs), then the
@@ -134,7 +141,7 @@ public:
 
     void SyncOperation(std::function<void()>&& func) {
         // Not only the GPU thread queues these (query cache work runs elsewhere too), while
-        // SignalFence moves the list into pending_operations: unguarded, the list was corrupted
+        // SignalFence moves the list into pending_work: unguarded, the list was corrupted
         // and the fencing thread crashed walking it. Its own lock, held for no callbacks.
         {
             std::scoped_lock lock{uncommitted_guard};
@@ -192,7 +199,9 @@ public:
         const bool delay_fence = DelayFences() || VideoCore::g_signaling_query_report_fence;
         // EDEN_NX2_EXP28 (the original's FENCE_TRIM, FENCE_FOLD), one value per fence.
         const int fence_trims = VideoCore::Nx2Debug::Experiment(28);
-        const bool trim = (fence_trims & 1) != 0;
+        // In the audit every fence gets a release identity, including stubs. The
+        // legacy skip, inline and tail-fold paths intentionally combine or bypass identities.
+        const bool trim = !track_fence_order && (fence_trims & 1) != 0;
         // EDEN_NX2_BACK_FENCE_STATS (fable52_answer_fences2 4): this fence's parts, timed.
         namespace BackFence = FenceReleaseStats::BackFence;
         BackFence::Timer stats_timer{VideoCore::Nx2Debug::BackFenceStats()};
@@ -200,12 +209,13 @@ public:
             TryReleasePendingFences<false>();
         }
         stats_timer.BeginCommit();
-        auto [should_flush, committed_flushes] = CommitCacheFlushes();
+        auto [should_flush, committed_flushes, commit_is_readback] = CommitCacheFlushes();
         stats_timer.EndCommit();
         if (Nx2Profile::Enabled()) [[unlikely]] {
             NoteFenceDecision(delay_fence, committed_flushes, trim);
         }
-        if (!delay_fence && committed_flushes == 0 && SkipEmptyFence(trim)) {
+        if (!track_fence_order && !delay_fence && committed_flushes == 0 &&
+            SkipEmptyFence(trim)) {
             Nx2Profile::Scope skipped_scope{Nx2Profile::Zone::FenceSkipped};
             stats_timer.Skip();
             func();
@@ -219,12 +229,14 @@ public:
         // FRITCHII_DELAY_BACK_KIND=3 ("F", fable_stage_levelpoints 18.3): every made fence,
         // after the skip test, on the back thread. Off: one relaxed load and a branch.
         VideoCommon::GpuSplit::DelayBackIf(VideoCommon::GpuSplit::BackDelayKind::Fences);
-        should_flush |= query_cache.HasUncommittedFlushes();
+        const bool has_query_flush = query_cache.HasUncommittedFlushes();
+        should_flush |= has_query_flush;
         query_cache.CommitAsyncFlushes();
         if constexpr (can_async_check) {
             // EXP28 & 2: a fence with nothing to wait for on the host GPU carries only queued
             // work (FoldStubbedFence).
-            if ((fence_trims & 2) != 0 && !should_flush && committed_flushes == 0) {
+            if (!track_fence_order && (fence_trims & 2) != 0 && !should_flush &&
+                committed_flushes == 0) {
                 // As the made fence below: its callback runs now, before its queued work.
                 if (!delay_fence) {
                     stats_timer.Skip();
@@ -244,6 +256,14 @@ public:
                 return;
             }
         }
+        if (track_fence_order && should_flush) {
+            SetNextFenceMeta(FenceMeta{
+                .committed_flushes = committed_flushes,
+                .has_query_flush = has_query_flush,
+                .is_readback = commit_is_readback,
+                .delay_fence = delay_fence,
+            });
+        }
         TFence new_fence = CreateFence(!should_flush);
         if constexpr (can_async_check) {
             stats_timer.Skip();
@@ -256,16 +276,33 @@ public:
             if (delay_fence) {
                 uncommitted_operations.emplace_back(std::move(func));
             }
-            pending_operations.emplace_back(TakeUncommittedOperations());
+            pending_work.push_back({TakeUncommittedOperations(), committed_flushes});
         }
-        pending_flushes.push_back(committed_flushes);
         if constexpr (can_async_check) {
-            pending_query_pops.push_back(1);
+            if (track_fence_order) {
+                const u64 id = ++last_queued_fence_seq;
+                new_fence->queued_id = id;
+                auto& work = pending_work.back();
+                work.fence_id = id;
+                for (auto& operation : work.operations) {
+                    operation = [this, id, ordinal = ++last_queued_operation,
+                                 callback = std::move(operation)] {
+                        VerifyFenceWork("callback fence", releasing_fence_id, id);
+                        VerifyFenceWork("callback order", ++last_released_operation, ordinal);
+                        NoteCheckedFenceCallback();
+                        callback();
+                    };
+                }
+                work.last_operation = last_queued_operation;
+            }
         }
         QueueFence(new_fence);
         if (!delay_fence) {
             stats_timer.Skip();
             func();
+            if (track_fence_order) {
+                NoteImmediateFenceCallback();
+            }
             stats_timer.Mark(BackFence::Operation);
         }
         fences.push(std::move(new_fence));
@@ -390,9 +427,10 @@ public:
 protected:
     explicit FenceManager(VideoCore::RasterizerInterface& rasterizer_, Tegra::GPU& gpu_,
                           TTextureCache& texture_cache_, TBufferCache& buffer_cache_,
-                          TQueryCache& query_cache_)
+                          TQueryCache& query_cache_, bool track_fence_order_ = false)
         : rasterizer{rasterizer_}, gpu{gpu_}, syncpoint_manager{gpu.Host1x().GetSyncpointManager()},
-          texture_cache{texture_cache_}, buffer_cache{buffer_cache_}, query_cache{query_cache_} {
+          texture_cache{texture_cache_}, buffer_cache{buffer_cache_}, query_cache{query_cache_},
+          track_fence_order{track_fence_order_} {
         if constexpr (can_async_check) {
             fence_thread =
                 std::jthread([this](std::stop_token token) { ReleaseThreadFunc(token); });
@@ -409,6 +447,11 @@ protected:
             }
         }
         StopFenceThread();
+    }
+
+    /// The derived constructor can copy the token without involving the worker.
+    [[nodiscard]] std::stop_token FenceThreadStopToken() const noexcept {
+        return fence_thread.get_stop_token();
     }
 
     /// Stops and joins the fencing thread; later calls do nothing. A derived class must call it
@@ -446,6 +489,19 @@ protected:
     /// Submits work whose submission the backend deferred (called before blocking on a fence).
     virtual void SubmitDeferredWork() {}
 
+    /// HEADCHI_SUBMITS=2: metadata describing the next fence created by SignalFence.
+    struct FenceMeta {
+        u8 committed_flushes{};
+        bool has_query_flush{};
+        bool is_readback{};
+        bool delay_fence{};
+    };
+    virtual void SetNextFenceMeta(const FenceMeta&) {}
+    virtual void VerifyFenceRelease(TFence&, u64, u64) {}
+    virtual void VerifyFenceWork(const char*, u64, u64) {}
+    virtual void NoteCheckedFenceCallback() {}
+    virtual void NoteImmediateFenceCallback() {}
+
     VideoCore::RasterizerInterface& rasterizer;
     Tegra::GPU& gpu;
     Tegra::Host1x::SyncpointManager& syncpoint_manager;
@@ -456,6 +512,14 @@ protected:
 private:
     /// Vectors, not deques: MSVC's deque of std::function allocated a block per operation.
     using OperationList = std::vector<std::function<void()>>;
+
+    struct FenceWork {
+        OperationList operations;
+        u8 flushes;
+        u32 query_pops{1};
+        u64 fence_id{};
+        u64 last_operation{};
+    };
     static constexpr size_t MaxSpareOperationLists = 32;
 
     template <bool force_wait>
@@ -470,10 +534,9 @@ private:
                 }
             }
             VideoCommon::Nx2FastDrawCount::Break(VideoCommon::Nx2FastDrawCount::Reason::Fence);
-            PopAsyncFlushes(pending_flushes.front());
-            pending_flushes.pop_front();
-            auto operations = std::move(pending_operations.front());
-            pending_operations.pop_front();
+            PopAsyncFlushes(pending_work.front().flushes);
+            auto operations = std::move(pending_work.front().operations);
+            pending_work.pop_front();
             for (auto& operation : operations) {
                 operation();
             }
@@ -510,19 +573,14 @@ private:
         }();
         struct Released {
             TFence fence;
-            OperationList operations;
-            u8 flushes;
-            u32 query_pops; ///< Query cache entries: one per fence, folded ones included
+            FenceWork work;
         };
         std::vector<Released> batch;
         batch.reserve(MaxBatch);
         const auto take_front = [&] {
-            batch.push_back({std::move(fences.front()), std::move(pending_operations.front()),
-                             pending_flushes.front(), pending_query_pops.front()});
+            batch.push_back({std::move(fences.front()), std::move(pending_work.front())});
             fences.pop();
-            pending_operations.pop_front();
-            pending_flushes.pop_front();
-            pending_query_pops.pop_front();
+            pending_work.pop_front();
         };
         int siblings_free_applied = 0; ///< FRITCHII_GPU_SIBLINGS_FREE as this thread applied it
         while (!stop_token.stop_requested()) {
@@ -572,9 +630,14 @@ private:
                 stats ? FenceReleaseStats::Clock::now() : FenceReleaseStats::Clock::time_point{};
             size_t texture_pops = 0;
             size_t buffer_pops = 0;
-            for (const Released& released : batch) {
-                texture_pops += (released.flushes & TextureFlushes) != 0 ? 1 : 0;
-                buffer_pops += (released.flushes & BufferFlushes) != 0 ? 1 : 0;
+            for (Released& released : batch) {
+                if (track_fence_order) {
+                    // Read identity from the fence, independently of the cache and callback work.
+                    VerifyFenceRelease(released.fence, released.fence->queued_id,
+                                       released.work.fence_id);
+                }
+                texture_pops += (released.work.flushes & TextureFlushes) != 0 ? 1 : 0;
+                buffer_pops += (released.work.flushes & BufferFlushes) != 0 ? 1 : 0;
             }
             // EDEN_NX2_EXP74 (live, us, 0 = off; fable52_answer_perdraw 1): a batch of 20-60
             // fences held the cache lock 1-13 ms, and the back waited for it in its draws and
@@ -712,25 +775,32 @@ private:
                 if (stats) [[unlikely]] {
                     stats_mark = FenceReleaseStats::Clock::now();
                 }
-                for (u32 i = 0; i < released.query_pops; ++i) {
+                for (u32 i = 0; i < released.work.query_pops; ++i) {
                     query_cache.PopAsyncFlushes();
                 }
                 if (stats) [[unlikely]] {
                     FenceReleaseStats::Totals& totals = FenceReleaseStats::Get();
                     const auto now = FenceReleaseStats::Clock::now();
-                    totals.query_pops += released.query_pops;
+                    totals.query_pops += released.work.query_pops;
                     totals.query_ns += FenceReleaseStats::NsBetween(stats_mark, now);
-                    totals.operations += released.operations.size();
+                    totals.operations += released.work.operations.size();
                     stats_mark = now;
                 }
-                for (auto& operation : released.operations) {
+                if (track_fence_order) {
+                    releasing_fence_id = released.fence->queued_id;
+                }
+                for (auto& operation : released.work.operations) {
                     operation();
+                }
+                if (track_fence_order) {
+                    VerifyFenceWork("callback count", released.work.last_operation,
+                                    last_released_operation);
                 }
                 if (stats) [[unlikely]] {
                     FenceReleaseStats::Get().operations_ns +=
                         FenceReleaseStats::NsSince(stats_mark);
                 }
-                released.operations.clear();
+                released.work.operations.clear();
             }
             if (VideoCommon::Nx2FastDrawCount::g_on && !batch.empty()) [[unlikely]] {
                 VideoCommon::Nx2FastDrawCount::Break(VideoCommon::Nx2FastDrawCount::Reason::Fence);
@@ -738,7 +808,7 @@ private:
             {
                 std::scoped_lock lock{uncommitted_guard};
                 for (Released& released : batch) {
-                    KeepSpareOperations(released.operations);
+                    KeepSpareOperations(released.work.operations);
                 }
             }
             {
@@ -774,7 +844,7 @@ private:
         if (!fences.empty()) {
             {
                 std::scoped_lock ops_lock{uncommitted_guard};
-                auto& operations = pending_operations.back();
+                auto& operations = pending_work.back().operations;
                 for (auto& operation : uncommitted_operations) {
                     operations.emplace_back(std::move(operation));
                 }
@@ -785,7 +855,7 @@ private:
                 }
             }
             // This fence's query cache entry (no queries: CommitAsyncFlushes found none).
-            ++pending_query_pops.back();
+            ++pending_work.back().query_pops;
             work_epoch.fetch_add(1, std::memory_order_release);
             fold_counts[0].fetch_add(1, std::memory_order_relaxed);
             return;
@@ -827,10 +897,8 @@ private:
             if (delay_fence) {
                 uncommitted_operations.emplace_back(std::move(func));
             }
-            pending_operations.emplace_back(TakeUncommittedOperations());
+            pending_work.push_back({TakeUncommittedOperations(), 0});
         }
-        pending_flushes.push_back(0);
-        pending_query_pops.push_back(1);
         QueueFence(new_fence);
         fences.push(std::move(new_fence));
         fences_in_flight.fetch_add(1, std::memory_order_relaxed);
@@ -895,6 +963,7 @@ private:
     struct CacheFlushes {
         bool should_flush;  ///< Downloads to wait for: the fence must reach the host GPU
         u8 committed;       ///< TextureFlushes, BufferFlushes: the caches that committed downloads
+        bool readback;      ///< Buffer downloads touched hot read-back pages
     };
 
     /// Commits the texture and buffer caches' downloads for a new fence (the query cache's are
@@ -977,12 +1046,16 @@ private:
                 buffer_cache.CommitAsyncFlushes();
                 flushes.should_flush = true;
                 flushes.committed |= BufferFlushes;
+                if constexpr (requires { buffer_cache.LastCommitIsReadback(); }) {
+                    flushes.readback = buffer_cache.LastCommitIsReadback();
+                }
             }
             buffer_cache.RefreshUncommittedFlushesNote();
         }
         if (skip_buffer_half && onef_buffer_committed) [[unlikely]] {
             flushes.should_flush = true;
             flushes.committed |= BufferFlushes;
+            flushes.readback = onef_buffer_is_readback;
         }
         return flushes;
     }
@@ -1108,13 +1181,16 @@ private:
         }
     }
 
+    const bool track_fence_order;
     std::queue<TFence> fences;
     OperationList uncommitted_operations;
-    std::deque<OperationList> pending_operations;
+    std::deque<FenceWork> pending_work;
     /// Lists whose operations ran, kept with their capacity for the next fences.
     std::vector<OperationList> spare_operations; ///< Guarded by uncommitted_guard
-    std::deque<u8> pending_flushes; ///< Per fence: the caches that committed downloads
-    std::deque<u32> pending_query_pops; ///< Async check, per fence: query cache entries to pop
+    u64 last_queued_fence_seq{}; ///< Guarded by guard
+    u64 last_queued_operation{}; ///< Guarded by guard
+    u64 last_released_operation{}; ///< Fence worker only
+    u64 releasing_fence_id{}; ///< Fence worker only, read by each tagged callback
     bool fence_thread_busy{}; ///< Guarded by guard: the fencing thread releases fences it took
     bool inline_running{};    ///< Guarded by guard: FoldStubbedFence runs a fence's work inline
     /// EXP28 & 2 (FoldStubbedFence): fences joined to a queued one, run inline, made anyway.
