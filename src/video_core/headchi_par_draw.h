@@ -103,6 +103,9 @@ void Await(u32 serial_low);
 /// RingHeader::value_flags bit: the values come from a slot (RingHeader::reserved = its serial's
 /// low 32 bits).
 inline constexpr u32 SlotValuesFlag = 4;
+/// OneFollower::Stop, after R and E joined: the workers stop and are joined (safe
+/// condition A). Slots are run by whoever needs them afterwards (R's Await, E's FinishAll).
+void Shutdown();
 
 /// E, RouteDraw at each draw (lent or not): the render target test and the log.
 void NoteDraw(GPUVAddr color0, GPUVAddr zeta);
@@ -119,7 +122,9 @@ inline void NoteGuestWrite(GPUVAddr address, u64 size) {
 
 /// Mode 1 and up, E: time FillAndPush 1 in 16 unlent draws (whole), and the part (inside it).
 struct FillTimer {
+    /// On the thread that fills: off on E1 outside a join under FRITCHII_ESPLIT (E2 fills there).
     FillTimer() noexcept;
+    explicit FillTimer(bool here) noexcept;
     ~FillTimer();
     u64 start;
 };

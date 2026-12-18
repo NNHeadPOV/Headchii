@@ -537,6 +537,26 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
     // HEADCHI_PAR_DRAW=3: the slot whose values a worker writes into the packet (0: none).
     u64 par_serial = 0;
     u32 par_count = 0;
+    // A throw out of the fill must not leave a slot in Filling state. Cancel
+    // does nothing once the slot was published (Captured or later), so this runs on every exit.
+    struct ParCancel {
+        const u64* serial;
+        ~ParCancel() {
+            if (*serial != 0) [[unlikely]] {
+                Headchii::ParDraw::Cancel(*serial);
+            }
+        }
+    } const par_cancel{&par_serial};
+    // FRITCHII_ESPLIT: the fill (E2, or E1 in a join) notes the draw's targets itself (RouteDraw's
+    // note runs on E1 only without the split), from the registers it reads; also times the tail.
+    const Headchii::ParDraw::FillTimer par_tail_timer{VideoCommon::ESplit::g_thread &&
+                                                     !VideoCommon::ESplit::ShouldHand()};
+    if (VideoCommon::ESplit::g_thread && Headchii::ParDraw::Mode() > 0) [[unlikely]] {
+        const auto& par_regs = esplit_view != nullptr ? esplit_view->regs : engine.regs;
+        Headchii::ParDraw::NoteDraw(
+            (GPUVAddr{par_regs.rt[0].address_high} << 32) | par_regs.rt[0].address_low,
+            par_regs.zeta.Address());
+    }
     if (program_keep != 0 &&
         std::ranges::any_of(handle_infos, [](const Shader::Info& info) {
             return !info.handle_programs.empty();
@@ -550,8 +570,13 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
         // packet), outside ESPLIT and the price timers. Off: one load and a branch.
         const Headchii::ParDraw::PartTimer par_part_timer;
         Headchii::ParDraw::Capture par{};
+        // Condition C for mode 2: the captured slot is cancelled on a throw before its publish.
+        const ParCancel par_cancel_check{&par.serial};
         if (const int par_mode = Headchii::ParDraw::Mode(); par_mode != 0) [[unlikely]] {
-            if (pipeline != nullptr && esplit_view == nullptr && !esplit_async &&
+            // engine4: also under FRITCHII_ESPLIT, from the bindings the fill reads (`stages`:
+            // E2's view when the fill reads it). An async fill without the view reads nothing
+            // of the engine: kept (that fill is refused anyway).
+            if (pipeline != nullptr && (esplit_view != nullptr || !esplit_async) &&
                 !price_handles) {
                 std::array<const Tegra::Engines::ConstBufferInfo*, 5> par_cbufs{};
                 for (size_t stage = 0; stage < par_cbufs.size(); ++stage) {

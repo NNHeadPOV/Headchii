@@ -1845,6 +1845,7 @@ void Stop() {
     g.r_wake.fetch_add(1, std::memory_order_seq_cst);
     g.r_wake.notify_one();
     g.thread.join();
+    Headchii::ParDraw::Shutdown(); // After R and E have joined
     TraceFlush(true);
     if (g_trace_file.is_open()) {
         g_trace_file.close();
@@ -1898,12 +1899,14 @@ void Lend(LentOp op, LentReason reason, void (*function)(void*), void* argument)
         function(argument); // R, another thread, or R not running: in place, as today
         return;
     }
-    // HEADCHI_PAR_DRAW: a lent call ends E's open batch (R plays the batch's slots first).
-    Headchii::ParDraw::NoteOp(static_cast<u8>(op), true);
     // FRITCHII_ESPLIT (S2): E1 drains E2 first (one producer, the flags on the engine); a lend
     // of E2's holds E1 at a safe point while R runs it (fritchii_e_split_thread.h).
     const ESplit::PushGuard esplit_push{true, op == LentOp::Fence || op == LentOp::Query,
                                         ESplit::PushKind::Lend};
+    // HEADCHI_PAR_DRAW: a lent call ends the open batch and, for an op that may write game
+    // memory, finishes the slots first. After the guard: with the E split, E2 is drained (an E1
+    // lend) or E1 is held (an E2 lend), so the thread here owns the par-draw state.
+    Headchii::ParDraw::NoteOp(static_cast<u8>(op), true);
     // FRITCHII_ESPLIT_COUNT: the whole lend (pack, park, R's run) is the "lend" class.
     const ESplit::LendScope esplit_lend;
     const StepLevel step = Step();

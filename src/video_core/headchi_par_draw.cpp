@@ -23,6 +23,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -32,6 +33,7 @@
 #include "video_core/engines/const_buffer_info.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/fritchii_e_split_thread.h"
 #include "video_core/one_follower.h"
 #include "video_core/texture_handle_values.h"
 
@@ -176,8 +178,13 @@ struct Shared {
     std::atomic<u64> count_mismatches{};
     std::atomic<u64> other_thread_writes{};
     std::atomic<u32> mismatch_logs{};
+    // Worker threads are always joined by Shutdown (never detached).
+    std::vector<std::jthread> workers;
+    std::atomic<bool> stop{false};
+    int cores{}; ///< HEADCHI_PAR_DRAW_CORES: 0 efficiency cores (v1), 1 performance cores
+    std::atomic<u64> ops_unchecked{}; ///< HeadchiParOpUnchecked (must be 0)
 };
-Shared* g_shared{}; // made once, never freed (the workers run until the process ends)
+Shared* g_shared{}; // made once, never freed (the workers are joined by Shutdown)
 
 /// E's own state (only E reads or writes it).
 struct EState {
@@ -316,12 +323,23 @@ void WorkerMain(u32 index) {
     const std::string name = fmt::format("GPUParDraw{}", index);
     Common::SetCurrentThreadName(name.c_str());
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
-    // Not on the performance cores: no core is taken from the game's threads (the engine split's
-    // lesson, docs\REDESIGN-1-ENGINE.md section 2, cause (a)).
-    Common::SetCurrentThreadToEfficiencyCores();
     Shared& s = *g_shared;
+    // HEADCHI_PAR_DRAW_CORES: 0 (default) not on the performance cores, no core taken from the
+    // game's threads (the engine split's lesson, docs\REDESIGN-1-ENGINE.md section 2, cause
+    // (a)); 1 on the performance cores (to measure against 0; pin-3 showed a sibling of a busy
+    // core costs about 10%).
+    if (s.cores == 1) {
+        Common::SetCurrentThreadToPerformanceCores();
+    } else {
+        Common::SetCurrentThreadToEfficiencyCores();
+    }
     u32 idle = 0;
     for (;;) {
+        // Condition A: Shutdown sets `stop` before it moves `published`, so no slot is claimed
+        // after it.
+        if (s.stop.load(std::memory_order_acquire)) {
+            return;
+        }
         u64 cursor = s.claim_cursor.load(std::memory_order_relaxed);
         const u64 published = s.published.load(std::memory_order_acquire);
         if (cursor < published) {
@@ -346,7 +364,8 @@ void WorkerMain(u32 index) {
             continue;
         }
         s.sleepers.fetch_add(1, std::memory_order_seq_cst);
-        if (s.published.load(std::memory_order_seq_cst) == published) {
+        if (s.published.load(std::memory_order_seq_cst) == published &&
+            !s.stop.load(std::memory_order_seq_cst)) {
             s.published.wait(published, std::memory_order_seq_cst);
         }
         s.sleepers.fetch_sub(1, std::memory_order_seq_cst);
@@ -526,9 +545,11 @@ int InitSlow() noexcept {
             g_shared->mode = mode;
             g_shared->threads = static_cast<u32>(ReadSwitch("HEADCHI_PAR_DRAW_THREADS", 3, 1, 8));
             g_shared->batch = static_cast<u32>(ReadSwitch("HEADCHI_PAR_DRAW_BATCH", 32, 4, 256));
+            g_shared->cores = ReadSwitch("HEADCHI_PAR_DRAW_CORES", 0, 0, 1);
             if (mode >= 2) {
+                g_shared->workers.reserve(g_shared->threads);
                 for (u32 i = 0; i < g_shared->threads; ++i) {
-                    std::thread{WorkerMain, i}.detach();
+                    g_shared->workers.emplace_back(WorkerMain, i);
                 }
             }
             static constexpr std::array<const char*, 4> names{"off", "dry count", "check", "on"};
@@ -745,6 +766,11 @@ void NoteDraw(GPUVAddr color0, GPUVAddr zeta) {
     if (Mode() <= 0) {
         return;
     }
+    // FRITCHII_ESPLIT: E2 fills (and captures), so E's state is E2's; E1 outside a join leaves it
+    // alone. The fill calls NoteDraw itself there, with the registers it reads (FillRing).
+    if (VideoCommon::ESplit::ShouldHand()) {
+        return;
+    }
     EState& e = g_e;
     ++e.draws;
     if (color0 != e.color0 || zeta != e.zeta) {
@@ -759,18 +785,54 @@ void NoteDraw(GPUVAddr color0, GPUVAddr zeta) {
     }
 }
 
+/// LentOp (one_follower.h:129-141) that may write game memory or change its mappings when R
+/// runs it: dispatch (compute writes reach memory through read back), query (reports into game
+/// memory), fence (semaphore and sync point releases), read back (FlushRegion*, the downloads),
+/// invalidation (UnmapMemory changes the mappings a handle word is read through), copy (DMA,
+/// inline uploads), frame end (TickFrame's flushes), other (unknown: assumed to write). Not:
+/// draw and clear (GPU-side images and buffers; game memory only changes through a later read
+/// back), channel (a rebind).
+[[nodiscard]] bool OpMayWrite(u8 op) {
+    return op != 0 /* Draw */ && op != 1 /* Clear */ && op != 9 /* Channel */;
+}
+
 void NoteOp(u8 op, bool lent) {
     if (Mode() <= 0) {
+        return;
+    }
+    Shared& s = *g_shared;
+    // FRITCHII_ESPLIT: E1 outside a join (a posted op it queues for E2, ASYNC_KINDS bit 3): E's
+    // state is E2's, nothing is checked here. HeadchiParOpUnchecked (must be 0 with modes 2 and 3):
+    // run them with FRITCHII_ESPLIT_ASYNC_KINDS=7 (posted ops join: E2 drained, E1 checks here).
+    if (VideoCommon::ESplit::ShouldHand()) {
+        if (s.mode >= 2 && OpMayWrite(op)) {
+            const u64 total = s.ops_unchecked.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (total <= 8) {
+                LOG_ERROR(HW_GPU,
+                          "HEADCHI_PAR_DRAW: HeadchiParOpUnchecked: a posted {} op queued by E1 "
+                          "under FRITCHII_ESPLIT ({} since boot; set FRITCHII_ESPLIT_ASYNC_KINDS=7)",
+                          op_names[(std::min<size_t>)(op, op_names.size() - 1)], total);
+            }
+        }
         return;
     }
     EState& e = g_e;
     if (e.batch_draws == 0) {
         ++e.ops_no_batch;
-        return;
+    } else {
+        const size_t first =
+            static_cast<size_t>(lent ? End::OpFirst : End::PostedFirst);
+        EndBatch(static_cast<End>(first + (std::min<size_t>)(op, op_names.size() - 1)));
     }
-    const size_t first =
-        static_cast<size_t>(lent ? End::OpFirst : End::PostedFirst);
-    EndBatch(static_cast<End>(first + (std::min<size_t>)(op, op_names.size() - 1)));
+    // Before the render thread runs an op that may write game
+    // memory, every published slot is done, so no worker still reads a word the op changes. Mode
+    // 2 (check: R never awaits a slot) finishes at every op. A draw, clear or channel op makes E
+    // wait for nothing. FinishAll leaves a Filling slot (a lend from inside the fill) alone.
+    if (s.mode >= 2 && (s.mode == 2 || OpMayWrite(op))) {
+        const u64 begin = NowNs();
+        FinishAll();
+        e.flush_ns += NowNs() - begin;
+    }
 }
 
 void NoteGuestWriteSlow(GPUVAddr address, u64 size) {
@@ -779,6 +841,12 @@ void NoteGuestWriteSlow(GPUVAddr address, u64 size) {
         // R's writes come in packet order, after the slots of the packets before them (Await);
         // counted only, to see how many there are.
         s.other_thread_writes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    // FRITCHII_ESPLIT: E1 writes game memory only in joins (E1Touch, must be 0); one outside a
+    // join is not checked here (E2 owns E's state): counted as HeadchiParOpUnchecked.
+    if (VideoCommon::ESplit::ShouldHand()) [[unlikely]] {
+        s.ops_unchecked.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     EState& e = g_e;
@@ -810,8 +878,10 @@ void NoteGuestWriteSlow(GPUVAddr address, u64 size) {
     e.flush_ns += NowNs() - begin;
 }
 
-FillTimer::FillTimer() noexcept : start{0} {
-    if (Mode() <= 0) {
+FillTimer::FillTimer() noexcept : FillTimer(!VideoCommon::ESplit::ShouldHand()) {}
+
+FillTimer::FillTimer(bool here) noexcept : start{0} {
+    if (!here || Mode() <= 0) {
         return;
     }
     EState& e = g_e;
@@ -830,6 +900,20 @@ FillTimer::~FillTimer() {
     e.fill_ns += NowNs() - start;
     ++e.sampled;
     e.sampling = false;
+}
+
+void Shutdown() {
+    if (g_shared == nullptr || g_shared->workers.empty()) {
+        return;
+    }
+    Shared& s = *g_shared;
+    s.stop.store(true, std::memory_order_seq_cst);
+    // A sleeping worker waits for `published` to change: moved once, after `stop` (a worker
+    // checks `stop` before it claims anything, so the moved value is never claimed).
+    s.published.fetch_add(1, std::memory_order_seq_cst);
+    s.published.notify_all();
+    s.workers.clear(); // joins each
+    LOG_INFO(HW_GPU, "HEADCHI_PAR_DRAW: workers stopped and joined");
 }
 
 PartTimer::PartTimer() noexcept : start{0} {
