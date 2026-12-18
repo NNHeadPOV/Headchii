@@ -48,3 +48,6 @@ EDEN_NX2_FENCE_BATCH=1
 # driver compile threads contend on each other. Remove this line to
 # restore it.
 DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1
+
+# Optional texture-cache ceiling override (the built-in 7680 MiB cap is for <=16 GB GPUs; uncomment only on >16 GB GPUs).
+EDEN_NX2_TC_CEILING_MIB=0
