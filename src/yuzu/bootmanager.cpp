@@ -166,9 +166,12 @@ GRenderWindow::~GRenderWindow() {
 }
 
 void GRenderWindow::OnFrameDisplayed() {
-    input_subsystem->GetTas()->UpdateThread();
-    const InputCommon::TasInput::TasState new_tas_state =
-        std::get<0>(input_subsystem->GetTas()->GetStatus());
+    auto* tas = input_subsystem->GetTas();
+    if (tas == nullptr) {
+        return;
+    }
+    tas->UpdateThread();
+    const InputCommon::TasInput::TasState new_tas_state = std::get<0>(tas->GetStatus());
 
     if (!first_frame) {
         last_tas_state = new_tas_state;
