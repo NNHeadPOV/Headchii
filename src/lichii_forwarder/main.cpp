@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// lichii.exe: starts fritchii.exe from the same folder with the same arguments and working folder,
-// waits for it, and returns its exit code (launchers such as Steam watch the process they start).
-// Fritchii v5.x updaters require lichii.exe in the package and start it after updating; old
-// shortcuts, file associations and launchers point to it.
+// Compatibility launcher: starts headchii.exe from the same folder with the same arguments and
+// working folder, waits for it, and returns its exit code.
 
 #include <string>
 
@@ -65,9 +63,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (own.empty() || slash == std::wstring::npos) {
         return Fail(L"Headchii Launcher could not find its own folder. Start Headchii directly.");
     }
-    const std::wstring exe = own.substr(0, slash + 1) + L"fritchii.exe";
+    const std::wstring exe = own.substr(0, slash + 1) + L"headchii.exe";
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return Fail(L"The main executable is missing next to lichii.exe.\n\nYour antivirus may have "
+        return Fail(L"headchii.exe is missing next to the launcher.\n\nYour antivirus may have "
                     L"removed it, or the folder is incomplete: unzip the whole package "
                     L"again.");
     }

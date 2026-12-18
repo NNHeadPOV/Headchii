@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The same pear icon as fritchii.exe, so shortcuts to lichii.exe look the same.
+// Same application icon as headchii.exe.
 IDI_ICON1 ICON "../../dist/fritchii.ico"
 
 1 VERSIONINFO

@@ -46,8 +46,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// fritchii.exe since v6 (lichii.exe is the small forwarder that starts it: src/lichii_forwarder).
-constexpr wchar_t ExeName[] = L"fritchii.exe";
+// Headchii Windows executable name.
+constexpr wchar_t ExeName[] = L"headchii.exe";
 // Set for a restarted process to a note it shows once it is up, such as "v5 is installed".
 constexpr char RestartNoteVariable[] = "LICHII_UPDATE_NOTE";
 
@@ -320,8 +320,8 @@ void UpdateDialog::InstallInPlace() {
         // 2026-11-11, v5.8.4: a player got this with a good zip: the exe was in it but gone
         // from disk right after unpacking, as an antivirus quarantining a new unsigned exe does.
         const bool in_archive = std::ranges::any_of(extracted, [](const QString& file) {
-            return file.endsWith(QStringLiteral("/fritchii.exe"), Qt::CaseInsensitive) ||
-                   file.endsWith(QStringLiteral("\\fritchii.exe"), Qt::CaseInsensitive);
+            return file.endsWith(QStringLiteral("/headchii.exe"), Qt::CaseInsensitive) ||
+                   file.endsWith(QStringLiteral("\\headchii.exe"), Qt::CaseInsensitive);
         });
         LOG_ERROR(Frontend, "Update package without {}: {} files unpacked, the exe {} in the list",
                   PathText(ExeName), extracted.size(), in_archive ? "was" : "was not");

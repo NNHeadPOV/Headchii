@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# lichii.exe: starts fritchii.exe next to it. Fritchii v5.x updaters require lichii.exe in the
-# package and start it after updating, and old shortcuts point to it.
+# Compatibility launcher: starts headchii.exe next to it for existing shortcuts and launchers.
 add_executable(lichii_forwarder WIN32 main.cpp forwarder.rc)
 set_target_properties(lichii_forwarder PROPERTIES OUTPUT_NAME "lichii")
 target_compile_definitions(lichii_forwarder PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
