@@ -169,6 +169,13 @@ public:
     void Wake();
     /// Bumped by Wake: ends the timer thread's spin before a precise event (a new earlier event).
     std::atomic<u32> wake_count{};
+    /// HEADCHI_TIMER_FIX: bumped under basic_lock on every queue mutation, and tracks the earliest
+    /// event inserted after Advance() released basic_lock (used to prevent EXP75 from spinning past
+    /// an earlier deadline and to count how often the old code would have missed it).
+    std::atomic<u32> schedule_seq{};
+    std::atomic<s64> earliest_after_advance_ns{(std::numeric_limits<s64>::max)()};
+    u32 advance_schedule_seq{};
+    u32 advance_wake_count{};
     /// The earliest precise event's time after Advance (max: none). Timer thread only.
     s64 next_precise_ns = (std::numeric_limits<s64>::max)();
     u64 event_fifo_id = 0;

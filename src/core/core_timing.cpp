@@ -40,6 +40,22 @@ s64 TimerSpinNs() {
     return s64{VideoCore::Nx2Debug::Experiment(75)} * 1000;
 }
 
+/// HEADCHI_TIMER_FIX=1 (boot switch, default off): closes the EXP75 missed-reschedule race
+/// where wake_count was sampled after Advance() released basic_lock, allowing an earlier deadline
+/// inserted in the gap to be ignored until the stale *next_time expires (up to EXP75 us late).
+bool TimerFixEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HEADCHI_TIMER_FIX");
+        const bool on = value != nullptr && value[0] != '\0' && value[0] != '0';
+        if (on) {
+            LOG_INFO(Core_Timing, "HEADCHI_TIMER_FIX=1: snapshot schedule_seq/wake_count inside "
+                                  "Advance() under basic_lock for EXP75 spins");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
 void SpinPause() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_pause();
@@ -167,6 +183,8 @@ struct TimerStats {
     u64 late_1ms{};       ///< callbacks that ran 1 ms or more after their time
     s64 worst_late{};
     std::string worst_late_name;
+    u64 timer_fix_would_have_missed{}; ///< HEADCHI_TIMER_FIX: earlier events the stock scheduler would miss
+    u64 timer_fix_rechecks{};          ///< HEADCHI_TIMER_FIX: pre-spin queue-change rechecks
 };
 thread_local TimerStats t_timer_stats;
 
@@ -225,6 +243,12 @@ void MaybeLogTimerStats(s64 now) {
              s.worst_late_name.empty() ? "none" : s.worst_late_name.c_str(),
              TimerPriorityMode());
     Common::NoteHostTimingWindow(seconds, s.late_1ms);
+    if (TimerFixEnabled()) {
+        LOG_INFO(Core_Timing,
+                 "HEADCHI_TIMER_FIX in {:.0f} s: {} earlier wakes caught that EXP75 would have "
+                 "missed ({} pre-spin rechecks)",
+                 seconds, s.timer_fix_would_have_missed, s.timer_fix_rechecks);
+    }
     s = TimerStats{};
     s.window_start = now;
 }
@@ -391,6 +415,33 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                             }
                             if (precise_in <= spin_ns) {
                                 PlaceTimerSpin();
+                                if (TimerFixEnabled()) {
+                                    const u32 seen_now = wake_count.load(std::memory_order_acquire);
+                                    const u32 seq_now =
+                                        schedule_seq.load(std::memory_order_acquire);
+                                    if (seq_now != advance_schedule_seq ||
+                                        seen_now != advance_wake_count) {
+                                        if (earliest_after_advance_ns.load(
+                                                std::memory_order_acquire) < *next_time &&
+                                            seen_now != advance_wake_count) {
+                                            ++t_timer_stats.timer_fix_would_have_missed;
+                                        }
+                                        ++t_timer_stats.timer_fix_rechecks;
+                                        continue;
+                                    }
+                                    s64 spun_until = now_ns;
+                                    while ((spun_until = GetGlobalTimeNs().count()) < *next_time &&
+                                           schedule_seq.load(std::memory_order_acquire) ==
+                                               advance_schedule_seq &&
+                                           wake_count.load(std::memory_order_acquire) ==
+                                               advance_wake_count &&
+                                           !paused && !stop_token.stop_requested()) {
+                                        SpinPause();
+                                    }
+                                    NoteSpin(spun_until - now_ns);
+                                    spin_budget_ns -= spun_until - now_ns;
+                                    continue;
+                                }
                                 const u32 seen = wake_count.load(std::memory_order_acquire);
                                 s64 spun_until = now_ns;
                                 while ((spun_until = GetGlobalTimeNs().count()) < *next_time &&
@@ -433,6 +484,9 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
 void CoreTiming::ClearPendingEvents() {
     std::scoped_lock lock{advance_lock, basic_lock};
     event_queue.clear();
+    if (TimerFixEnabled()) {
+        schedule_seq.fetch_add(1, std::memory_order_release);
+    }
     Wake();
 }
 
@@ -482,6 +536,13 @@ void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
 
         auto h{event_queue.emplace(Event{next_time.count(), event_fifo_id++, event_type, 0})};
         (*h).handle = h;
+        if (TimerFixEnabled()) {
+            const s64 t = next_time.count();
+            if (t < earliest_after_advance_ns.load(std::memory_order_relaxed)) {
+                earliest_after_advance_ns.store(t, std::memory_order_relaxed);
+            }
+            schedule_seq.fetch_add(1, std::memory_order_release);
+        }
     }
 
     Wake();
@@ -498,6 +559,13 @@ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
         auto h{event_queue.emplace(
             Event{next_time.count(), event_fifo_id++, event_type, resched_time.count()})};
         (*h).handle = h;
+        if (TimerFixEnabled()) {
+            const s64 t = next_time.count();
+            if (t < earliest_after_advance_ns.load(std::memory_order_relaxed)) {
+                earliest_after_advance_ns.store(t, std::memory_order_relaxed);
+            }
+            schedule_seq.fetch_add(1, std::memory_order_release);
+        }
     }
 
     Wake();
@@ -648,6 +716,13 @@ std::optional<s64> CoreTiming::Advance() {
                 }
             }
         }
+    }
+
+    if (TimerFixEnabled()) {
+        advance_schedule_seq = schedule_seq.load(std::memory_order_relaxed);
+        advance_wake_count = wake_count.load(std::memory_order_acquire);
+        earliest_after_advance_ns.store((std::numeric_limits<s64>::max)(),
+                                        std::memory_order_release);
     }
 
     if (!event_queue.empty()) {
