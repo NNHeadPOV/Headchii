@@ -401,11 +401,35 @@ TEST_CASE("Headchii ignores prereleases, drafts, and malformed tags", "[updater]
 TEST_CASE("Headchii strictly refuses foreign or malformed release html_url values", "[updater]") {
     CHECK(UpdateChecker::IsValidReleaseUrl(
         "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1"));
+    CHECK(UpdateChecker::IsValidReleaseUrl(
+        "https://github.com/NNHeadPOV/Headchii/releases/tag/headchii-v1"));
+    CHECK(UpdateChecker::IsValidReleaseUrl(
+        "https://github.com/NNHEADPOV/headchii/releases/tag/headchii-v1.1"));
+
+    // Live GitHub API returns canonical mixed-case owner/repo in html_url.
+    const nlohmann::json live_case_list = {
+        MakeHeadchiiReleaseJson(
+            "headchii-v1.1",
+            "https://github.com/NNHeadPOV/Headchii/releases/tag/headchii-v1.1"),
+    };
+    const auto live_case_res = UpdateChecker::CheckFromJson(live_case_list.dump(), Version{1, 0});
+    CHECK(live_case_res.failure == UpdateChecker::Failure::None);
+    REQUIRE(live_case_res.update);
+    CHECK(live_case_res.update->tag == "headchii-v1.1");
+    CHECK(live_case_res.update->html_url ==
+          "https://github.com/NNHeadPOV/Headchii/releases/tag/headchii-v1.1");
 
     // 8. Foreign, non-HTTPS, traversal, userinfo, and malformed URLs refused
     const std::string bad_url = GENERATE(
         "https://evil.example/nnheadpov/Headchii/releases/tag/headchii-v1.1",
         "https://github.com.evil.com/nnheadpov/Headchii/releases/tag/headchii-v1.1",
+        "https://GitHub.com.evil.com/NNHeadPOV/Headchii/releases/tag/x",
+        "https://GitHub.com/NNHeadPOV/Headchii/releases/tag/headchii-v1.1",
+        "HTTPS://github.com/NNHeadPOV/Headchii/releases/tag/headchii-v1.1",
+        "https://github.com/NNHeadPOV/Headchii/RELEASES/tag/headchii-v1.1",
+        "https://github.com/NNHeadPOVx/Headchii/releases/tag/x",
+        "https://github.com/NNHeadPOV/Headchii2/releases/tag/x",
+        "https://github.com/NNHeadPOV/Headchii/releases/",
         "https://github.com/other/repo/releases/tag/headchii-v1.1",
         "http://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1",
         "https://github.com/nnheadpov/Headchii/releases/../evil",

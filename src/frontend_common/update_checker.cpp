@@ -45,6 +45,24 @@ std::optional<u32> ParseNumber(std::string_view text) {
     return number;
 }
 
+bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        const unsigned char la =
+            (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+        const unsigned char lb =
+            (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 Failure ClassifyFailure(int status) {
@@ -130,14 +148,24 @@ std::optional<Version> RunningVersion() {
 }
 
 bool IsValidReleaseUrl(std::string_view url, std::string_view repo) {
-    if (repo.empty() || url.empty()) {
+    constexpr std::string_view scheme_host = "https://github.com/";
+    constexpr std::string_view releases_seg = "/releases/";
+    if (repo.empty() || url.empty() || !url.starts_with(scheme_host)) {
         return false;
     }
-    const std::string prefix = fmt::format("https://github.com/{}/releases/", repo);
-    if (!url.starts_with(prefix) || url.size() == prefix.size()) {
+    if (repo.size() > url.size() ||
+        url.size() - repo.size() <= scheme_host.size() + releases_seg.size()) {
         return false;
     }
-    const std::string_view tail = url.substr(prefix.size());
+    const std::size_t repo_offset = scheme_host.size();
+    if (!AsciiEqualsIgnoreCase(url.substr(repo_offset, repo.size()), repo)) {
+        return false;
+    }
+    const std::size_t releases_offset = repo_offset + repo.size();
+    if (url.substr(releases_offset, releases_seg.size()) != releases_seg) {
+        return false;
+    }
+    const std::string_view tail = url.substr(releases_offset + releases_seg.size());
     for (const unsigned char c : tail) {
         if (c <= 0x20 || c >= 0x7f || c == '@' || c == '\\' || c == '?' || c == '#' || c == '%') {
             return false;
