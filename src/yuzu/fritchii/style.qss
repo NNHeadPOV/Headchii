@@ -267,6 +267,19 @@ QPushButton#FritchiiCoffee {
 }
 QPushButton#FritchiiCoffee:hover { background: #ffe633; }
 QPushButton#FritchiiCoffee:pressed { background: #e6c700; }
+QPushButton#FritchiiSupportHeadchii {
+    background: #5b9bff;
+    color: #071833;
+    border: none;
+    border-radius: 8px;
+    min-height: 38px;
+    max-height: 38px;
+    padding: 0 18px;
+    font-size: 15px;
+    font-weight: 500;
+}
+QPushButton#FritchiiSupportHeadchii:hover { background: #7eb4ff; }
+QPushButton#FritchiiSupportHeadchii:pressed { background: #3d86f5; }
 QPushButton#FritchiiPlay:hover { background: #7eb4ff; }
 QPushButton#FritchiiPlay:pressed { background: #3d86f5; }
 QToolButton#FritchiiTile {

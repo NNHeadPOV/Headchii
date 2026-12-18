@@ -16,7 +16,6 @@
 #include "common/logging.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
-#include "common/thread.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 #include "yuzu/fritchii/cache_cleanup.h"
@@ -37,20 +36,12 @@ bool NvidiaCard(const std::vector<VkDeviceInfo::Record>& records) {
     return index < records.size() && records[index].nvidia;
 }
 
-/// Only what current builds show (owner 2026-11-18: no outdated items).
+/// Only what current builds show.
 std::vector<Item> Items(const std::vector<VkDeviceInfo::Record>& records) {
     std::vector<Item> items;
-    // v6.1 tied the GPU threads to the P-cores, which halved fps on some 12th to 14th gen Intel
-    // CPUs; 6.2 lets Windows place them and turns off a leftover EDEN_HYBRID_CORES=0 (main.cpp).
-    if (Common::IntelHybridCpu()) {
-        items.push_back({QObject::tr("Fixed in 6.2: Intel 12th to 14th gen"),
-                         QObject::tr("The fps drop on Intel CPUs with P-cores and E-cores is fixed. "
-                                     "You don't need EDEN_HYBRID_CORES=0 any more: if you had "
-                                     "added it, Headchii turned it off for you.")});
-    }
     items.insert(items.end(), {
         {QObject::tr("Killing enemies"),
-         QObject::tr("Short hitches can still happen (fewer than before).")},
+         QObject::tr("Short hitches can still happen.")},
         {QObject::tr("Unlimited fps with VSync off"),
          QObject::tr("The game can crash right after a loading screen. Keep an fps cap, or "
                      "VSync on.")},
@@ -62,8 +53,7 @@ std::vector<Item> Items(const std::vector<VkDeviceInfo::Record>& records) {
     });
     if (NvidiaCard(records)) {
         items.push_back({QObject::tr("DLSS presets L and M"),
-                         QObject::tr("They look great but cost a lot of fps. Automatic (K) is the "
-                                     "tested default.")});
+                         QObject::tr("They cost more fps than the default Automatic (K) preset.")});
     }
     items.push_back({QObject::tr("Mods"),
                      QObject::tr("A mod that changes the same game code as Headchii can turn off "
@@ -114,7 +104,9 @@ QLabel* Label(const QString& text, const char* object_name) {
 void ShowImpl(QWidget* parent, const std::vector<VkDeviceInfo::Record>& records, bool first) {
     const auto items = Items(records);
     const QString title = QObject::tr("Good to know: very important, please read");
-    const QString footer = QObject::tr("Anything else: Help > Export Log, then send it to us.");
+    const QString footer = QObject::tr(
+        "Anything else: Help > Export Log, then open an issue at "
+        "https://github.com/nnheadpov/Headchii/issues");
 
     if (!FritchiiUi::Enabled()) {
         QStringList lines;

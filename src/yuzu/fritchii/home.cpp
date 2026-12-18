@@ -279,14 +279,6 @@ QWidget* Home::MakePage() {
         ShowSavesWindow(window, hooks.emulation_running);
     });
     links->addWidget(saves);
-    auto* support_headchii =
-        new QPushButton(Icon(QStringLiteral("heart"), 18), tr("Support Headchii"), page);
-    support_headchii->setObjectName(QStringLiteral("FritchiiLink"));
-    support_headchii->setIconSize(QSize(18, 18));
-    support_headchii->setCursor(Qt::PointingHandCursor);
-    support_headchii->setFocusPolicy(Qt::NoFocus);
-    connect(support_headchii, &QPushButton::clicked, this, [] { OpenHeadchiiDonate(); });
-    links->addWidget(support_headchii);
     // Buy Me a Coffee (owner, 2026-11-12): the support link in its own yellow, so it is seen.
     auto* coffee = new QPushButton(IconTinted(QStringLiteral("coffee"), QColor(0x1b, 0x1b, 0x1f), 18),
                                    tr("Support Frizti (Fritchii)"), page);
@@ -296,6 +288,15 @@ QWidget* Home::MakePage() {
     coffee->setFocusPolicy(Qt::NoFocus);
     connect(coffee, &QPushButton::clicked, this, [] { OpenDonate(); });
     links->addWidget(coffee);
+    auto* support_headchii =
+        new QPushButton(IconTinted(QStringLiteral("heart"), QColor(0x07, 0x18, 0x33), 18),
+                        tr("Support Headchii"), page);
+    support_headchii->setObjectName(QStringLiteral("FritchiiSupportHeadchii"));
+    support_headchii->setIconSize(QSize(18, 18));
+    support_headchii->setCursor(Qt::PointingHandCursor);
+    support_headchii->setFocusPolicy(Qt::NoFocus);
+    connect(support_headchii, &QPushButton::clicked, this, [] { OpenHeadchiiDonate(); });
+    links->addWidget(support_headchii);
     layout->addLayout(links);
     layout->addSpacing(28);
 
