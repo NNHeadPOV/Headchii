@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>headchii</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Headchii</name>
+  <summary>Experimental Nintendo Switch and Switch 2 emulator</summary>
+  <description>
+    <p>Headchii is a modified open-source emulator build based on Fritchii v6.5 by Frizti, with upstream work inherited from Lichii, Eglantine, Eden, yuzu, and Sudachi. Compatibility and performance vary by game and hardware.</p>
+  </description>
+  <launchable type="desktop-id">headchii.desktop</launchable>
+  <provides><binary>headchii</binary></provides>
+  <categories><category>Game</category><category>Emulator</category></categories>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer_name>Headchii</developer_name>
+  <content_rating type="oars-1.0"/>
+</component>

@@ -1,13 +1,13 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Lichii
+Name=Headchii
 GenericName=Switch Emulator
 Comment=Experimental Nintendo Switch and Switch 2 emulator
 Icon=headchii
-TryExec=lichii
-Exec=lichii %f
+TryExec=headchii
+Exec=headchii %f
 Categories=Game;Emulator;Qt;
 MimeType=application/x-nx-nro;application/x-nx-nso;application/x-nx-nsp;application/x-nx-xci;
-Keywords=Nintendo;Switch;Lichii;
-StartupWMClass=lichii
+Keywords=Nintendo;Switch;Headchii;
+StartupWMClass=headchii

@@ -311,8 +311,8 @@ inline void PublishPools(const void* owner, const DeviceSpans& tic, const Device
     const bool fits = tic.Spans().size() + tsc.Spans().size() <= PoolSpans::Max;
     u32 count = 0;
     const auto add = [&count](DAddr begin, DAddr end) {
-        pools.begin[count].store(begin, std::memory_order_relaxed);
-        pools.end[count].store(end, std::memory_order_relaxed);
+        g_pools.begin[count].store(begin, std::memory_order_relaxed);
+        g_pools.end[count].store(end, std::memory_order_relaxed);
         ++count;
     };
     for (const DeviceSpans* pool : {&tic, &tsc}) {

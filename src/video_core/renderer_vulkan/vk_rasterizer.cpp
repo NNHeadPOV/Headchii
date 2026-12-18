@@ -8463,7 +8463,7 @@ void RasterizerVulkan::OnCacheInvalidations(std::span<const std::pair<DAddr, u64
         auto& counters = CbPath::g_counters;
         const bool verify = (cb_path & CbPath::VerifyBit) != 0;
         const auto note_mismatch = [](DAddr addr, u64 size, const char* what) {
-            CbPath::Count(counters.verify_skip_mismatch);
+            CbPath::Count(CbPath::g_counters.verify_skip_mismatch);
             static std::atomic<u32> logged{};
             if (logged.fetch_add(1, std::memory_order_relaxed) < 16) {
                 LOG_ERROR(Render_Vulkan, "EXP88 verify: guest write {:#x}+{:#x}: {}", addr, size,

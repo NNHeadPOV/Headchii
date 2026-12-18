@@ -382,7 +382,7 @@ inline void MaybeLog() {
              [&take] {
                  std::string reasons;
                  for (size_t i = 0; i < 16; ++i) {
-                     const double v = take(g.cpp_reason[i]);
+                     const double v = take(g_stats.cpp_reason[i]);
                      if (v > 0) {
                          reasons += fmt::format("{}{} {:.0f}", reasons.empty() ? "" : ", ",
                                                 ColourPrepassReasonNames[i], v);
@@ -393,7 +393,7 @@ inline void MaybeLog() {
              [&take] {
                  std::string classes;
                  for (size_t i = 0; i < 32; ++i) {
-                     const double v = take(g.off_other_class[i]);
+                     const double v = take(g_stats.off_other_class[i]);
                      if (v > 0) {
                          classes += fmt::format("{}{}{} {:.0f}", classes.empty() ? "" : ", ",
                                                 i >= 16 ? "mesh pixel " : "", i % 16, v);
