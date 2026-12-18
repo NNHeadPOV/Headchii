@@ -501,8 +501,73 @@ static void ReplaceUsesWith(IR::Inst& inst, bool is_32_bit, u64 value) {
     }
 }
 
+// Headchii (HEADCHI_JIT_VEC_GETSET, boot, default 0): cross-width S/D/Q vector forwarding in
+// A64GetSetElimination, LSE atomic non-clobbering of cached register values (while still preventing
+// dead-store elimination across LSE atomics), and EmitA64SetS/SetD redundant upper-zero elision.
+static bool VecGetSetEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_VEC_GETSET");
+        const bool value = text != nullptr && std::atoi(text) != 0;
+        if (value) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_VEC_GETSET=1: cross-width S/D/Q GetSetElimination + LSE non-clobber + SetS/SetD upper-zero skip");
+        }
+        return value;
+    }();
+    return enabled;
+}
+
+static bool IsVecUpper96Zero(const IR::Value& value) noexcept {
+    if (value.IsEmpty() || value.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* const producer = value.GetInstRecursive();
+    switch (producer->GetOpcode()) {
+    case IR::Opcode::ZeroVector:
+    case IR::Opcode::A64GetS:
+        return true;
+    case IR::Opcode::ZeroExtendLongToQuad: {
+        const IR::Value arg0 = producer->GetArg(0);
+        if (arg0.IsEmpty()) {
+            return false;
+        }
+        if (arg0.IsImmediate()) {
+            return arg0.GetU64() <= 0xFFFF'FFFFull;
+        }
+        switch (arg0.GetInstRecursive()->GetOpcode()) {
+        case IR::Opcode::ZeroExtendByteToLong:
+        case IR::Opcode::ZeroExtendHalfToLong:
+        case IR::Opcode::ZeroExtendWordToLong:
+            return true;
+        default:
+            return false;
+        }
+    }
+    default:
+        return false;
+    }
+}
+
+static bool IsVecUpper64Zero(const IR::Value& value) noexcept {
+    if (IsVecUpper96Zero(value)) {
+        return true;
+    }
+    if (value.IsEmpty() || value.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* const producer = value.GetInstRecursive();
+    switch (producer->GetOpcode()) {
+    case IR::Opcode::VectorZeroUpper:
+    case IR::Opcode::ZeroExtendLongToQuad:
+    case IR::Opcode::A64GetD:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static void A64GetSetElimination(IR::Block& block) {
     using Iterator = IR::Block::iterator;
+    const bool vec_getset_opt = VecGetSetEnabled();
 
     enum class TrackingType {
         W,
@@ -519,6 +584,7 @@ static void A64GetSetElimination(IR::Block& block) {
         TrackingType tracking_type;
         Iterator last_set_instruction;
         bool set_instruction_present = false;
+        bool from_set = false;
     };
     std::array<RegisterInfo, 31> reg_info;
     std::array<RegisterInfo, 32> vec_info;
@@ -533,9 +599,10 @@ static void A64GetSetElimination(IR::Block& block) {
         info.register_value = value;
         info.tracking_type = tracking_type;
         info.set_instruction_present = true;
+        info.from_set = true;
         info.last_set_instruction = set_inst;
     };
-    const auto do_get = [&block](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
+    const auto do_get = [&block, vec_getset_opt](RegisterInfo& info, Iterator get_inst, TrackingType tracking_type) {
         if (!info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
         } else if (!info.register_value.IsEmpty()
@@ -569,6 +636,34 @@ static void A64GetSetElimination(IR::Block& block) {
                 A64::IREmitter ir{block};
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
+            }
+        } else if (vec_getset_opt && !info.register_value.IsEmpty()
+            && (tracking_type == TrackingType::S || tracking_type == TrackingType::D || tracking_type == TrackingType::Q)
+            && (info.tracking_type == TrackingType::S || info.tracking_type == TrackingType::D || info.tracking_type == TrackingType::Q)
+            && (info.from_set
+                || info.tracking_type == TrackingType::Q
+                || (info.tracking_type == TrackingType::D && tracking_type == TrackingType::S))) {
+            // Headchii (HEADCHI_JIT_VEC_GETSET): cross-width S/D/Q vector forwarding.
+            // Narrowing (Q->D, Q->S, D->S) is always valid from both Get and Set.
+            // Widening (S->D, S->Q, D->Q) is ONLY valid when info.from_set is true (SetS zeroes
+            // [127:32] and SetD zeroes [127:64] in state.vec); NEVER widen a bare GetS/GetD.
+            const bool need_upper96_zero = tracking_type == TrackingType::S || info.tracking_type == TrackingType::S;
+            if (need_upper96_zero) {
+                if (IsVecUpper96Zero(info.register_value)) {
+                    get_inst->ReplaceUsesWith(info.register_value);
+                } else {
+                    A64::IREmitter ir{block};
+                    ir.SetInsertionPointBefore(&*get_inst);
+                    get_inst->ReplaceUsesWith(ir.ZeroExtendToQuad(ir.VectorGetElement(32, IR::U128{info.register_value}, 0)));
+                }
+            } else {
+                if (IsVecUpper64Zero(info.register_value)) {
+                    get_inst->ReplaceUsesWith(info.register_value);
+                } else {
+                    A64::IREmitter ir{block};
+                    ir.SetInsertionPointBefore(&*get_inst);
+                    get_inst->ReplaceUsesWith(ir.VectorZeroUpper(IR::U128{info.register_value}));
+                }
             }
         } else {
             info = {};
@@ -657,10 +752,27 @@ static void A64GetSetElimination(IR::Block& block) {
             if (is_lse_atomic || ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
                 nzcv_info = {};
             }
-            if (is_lse_atomic || ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
+            if (ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
                 reg_info = {};
                 vec_info = {};
                 sp_info = {};
+            } else if (is_lse_atomic) {
+                if (vec_getset_opt) {
+                    // Headchii (HEADCHI_JIT_VEC_GETSET): LSE atomics never modify guest GPR/vec/SP
+                    // state directly; clearing only set_instruction_present keeps pre-LSE stores
+                    // intact for non-retiring faults while keeping cached SSA values live.
+                    for (auto& info : reg_info) {
+                        info.set_instruction_present = false;
+                    }
+                    for (auto& info : vec_info) {
+                        info.set_instruction_present = false;
+                    }
+                    sp_info.set_instruction_present = false;
+                } else {
+                    reg_info = {};
+                    vec_info = {};
+                    sp_info = {};
+                }
             }
             break;
         }

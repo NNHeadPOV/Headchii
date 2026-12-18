@@ -1721,10 +1721,81 @@ void A64EmitX64::EmitPinnedReadCheck(A64EmitContext& ctx, size_t index, Xbyak::R
     }
 }
 
+static bool VecGetSetEnabled() noexcept {
+    static const bool enabled = [] {
+        return EnvSwitch("HEADCHI_JIT_VEC_GETSET") != 0;
+    }();
+    return enabled;
+}
+
+static bool IsVecUpper96Zero(const IR::Value& value) noexcept {
+    if (value.IsEmpty() || value.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* const producer = value.GetInstRecursive();
+    switch (producer->GetOpcode()) {
+    case IR::Opcode::ZeroVector:
+    case IR::Opcode::A64GetS:
+        return true;
+    case IR::Opcode::ZeroExtendLongToQuad: {
+        const IR::Value arg0 = producer->GetArg(0);
+        if (arg0.IsEmpty()) {
+            return false;
+        }
+        if (arg0.IsImmediate()) {
+            return arg0.GetU64() <= 0xFFFF'FFFFull;
+        }
+        switch (arg0.GetInstRecursive()->GetOpcode()) {
+        case IR::Opcode::ZeroExtendByteToLong:
+        case IR::Opcode::ZeroExtendHalfToLong:
+        case IR::Opcode::ZeroExtendWordToLong:
+            return true;
+        default:
+            return false;
+        }
+    }
+    default:
+        return false;
+    }
+}
+
+static bool IsVecUpper64Zero(const IR::Value& value) noexcept {
+    if (IsVecUpper96Zero(value)) {
+        return true;
+    }
+    if (value.IsEmpty() || value.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* const producer = value.GetInstRecursive();
+    switch (producer->GetOpcode()) {
+    case IR::Opcode::VectorZeroUpper:
+    case IR::Opcode::ZeroExtendLongToQuad:
+    case IR::Opcode::A64GetD:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void A64EmitX64::EmitA64SetS(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[code.ABI_JIT_PTR + offsetof(A64JitState, vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
+
+    if (VecGetSetEnabled()) {
+        if (IsVecUpper96Zero(inst->GetArg(1))) {
+            const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(code, args[1]);
+            code.movaps(addr, to_store);
+            return;
+        }
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(code, args[1]);
+            const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm(code);
+            code.vinsertps(tmp, to_store, to_store, 0x0E);
+            code.movaps(addr, tmp);
+            return;
+        }
+    }
 
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(code, args[1]);
     const Xbyak::Xmm tmp = ctx.reg_alloc.ScratchXmm(code);
@@ -1738,6 +1809,12 @@ void A64EmitX64::EmitA64SetD(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const A64::Vec vec = inst->GetArg(0).GetA64VecRef();
     const auto addr = xword[code.ABI_JIT_PTR + offsetof(A64JitState, vec) + sizeof(u64) * 2 * static_cast<size_t>(vec)];
+
+    if (VecGetSetEnabled() && IsVecUpper64Zero(inst->GetArg(1))) {
+        const Xbyak::Xmm to_store = ctx.reg_alloc.UseXmm(code, args[1]);
+        code.movaps(addr, to_store);
+        return;
+    }
 
     const Xbyak::Xmm to_store = ctx.reg_alloc.UseScratchXmm(code, args[1]);
     code.movq(to_store, to_store);  // TODO: Remove when able
