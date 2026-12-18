@@ -108,23 +108,37 @@ struct EmitContext {
     bool host_flags_set_here = false;
     /// Headchii (HEADCHI_JIT_ZEXT): eliminate redundant zero-extensions when producer already zero-extended.
     bool zext_opt = false;
+    /// Headchii (HEADCHI_JIT_FLAGS): fuse IsZero/TestBit -> CheckBit, reuse flags in CSEL, extend preservation.
+    bool flags_opt = false;
+    enum class CheckBitHostFlag : u8 {
+        None,
+        ZF_NonZero,  // check_bit != 0 iff ZF == 0 (FRITCHII_JIT_FLAG_BRANCH=2: test al, al)
+        ZF_Zero,     // check_bit != 0 iff ZF == 1 (fused IsZero32/IsZero64: test r, r)
+        CF_Set,      // check_bit != 0 iff CF == 1 (fused TestBit: bt r, imm)
+    };
+    CheckBitHostFlag check_bit_host_flag = CheckBitHostFlag::None;
+    IR::Inst* fused_check_bit_src = nullptr;
+    IR::Inst* fused_check_bit_set = nullptr;
 
     void HostFlagsHoldNZCV(IR::Inst* nzcv) noexcept {
         host_flags_nzcv = nzcv;
         guest_nzcv_in_host_flags = false;
         check_bit_in_host_zf = false;
+        check_bit_host_flag = CheckBitHostFlag::None;
         host_flags_set_here = true;
     }
-    void HostFlagsHoldCheckBit() noexcept {
+    void HostFlagsHoldCheckBit(CheckBitHostFlag kind = CheckBitHostFlag::ZF_NonZero) noexcept {
         host_flags_nzcv = nullptr;
         guest_nzcv_in_host_flags = false;
-        check_bit_in_host_zf = true;
+        check_bit_in_host_zf = (kind == CheckBitHostFlag::ZF_NonZero);
+        check_bit_host_flag = kind;
         host_flags_set_here = true;
     }
     void HostFlagsUnknown() noexcept {
         host_flags_nzcv = nullptr;
         guest_nzcv_in_host_flags = false;
         check_bit_in_host_zf = false;
+        check_bit_host_flag = CheckBitHostFlag::None;
     }
 };
 

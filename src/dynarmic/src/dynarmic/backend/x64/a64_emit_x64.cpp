@@ -504,7 +504,7 @@ namespace {
 // not change the guest NZCV or check bit, so what the flags were recorded to hold stays true
 // across them. Anything else may (an immediate 0 is loaded with xor, host calls, memory accesses,
 // arithmetic), and drops the record.
-bool PreservesHostFlags(const IR::Inst& inst) {
+bool PreservesHostFlags(const IR::Inst& inst, bool flags_opt) {
     // An immediate a store takes as mov m, imm32; an immediate that does not fit is nonzero,
     // loaded with mov r, imm (LoadImmediate's xor is for 0 only). Checked anyway.
     const auto plain_store_arg = [&](size_t i) {
@@ -533,9 +533,49 @@ bool PreservesHostFlags(const IR::Inst& inst) {
         return plain_store_arg(1);
     case IR::Opcode::A64SetSP:
         return plain_store_arg(0);
+    case IR::Opcode::Add32:
+    case IR::Opcode::Add64:
+        // Headchii (HEADCHI_JIT_FLAGS): EmitAdd uses LEA when carry_in == 0 and no flag pseudo-ops.
+        return flags_opt && !inst.HasAssociatedPseudoOperation() &&
+               inst.GetArg(2).IsImmediate() && !inst.GetArg(2).GetU1() &&
+               !inst.GetArg(0).IsImmediate() && plain_store_arg(1);
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::ZeroExtendByteToLong:
+    case IR::Opcode::ZeroExtendHalfToLong:
+    case IR::Opcode::ZeroExtendWordToLong:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
+    case IR::Opcode::SignExtendByteToLong:
+    case IR::Opcode::SignExtendHalfToLong:
+    case IR::Opcode::SignExtendWordToLong:
+    case IR::Opcode::LeastSignificantWord:
+    case IR::Opcode::LeastSignificantHalf:
+    case IR::Opcode::LeastSignificantByte:
+    case IR::Opcode::ByteReverseWord:
+    case IR::Opcode::ByteReverseDual:
+        return flags_opt && !inst.GetArg(0).IsImmediate();
+    case IR::Opcode::A64GetS:
+    case IR::Opcode::A64GetD:
+    case IR::Opcode::A64GetQ:
+    case IR::Opcode::A64SetS:
+    case IR::Opcode::A64SetD:
+    case IR::Opcode::A64SetQ:
+        return flags_opt;
     default:
         return false;
     }
+}
+
+bool FlagsOptEnabled() {
+    static const bool enabled = [] {
+        const bool on = EnvSwitch("HEADCHI_JIT_FLAGS") != 0;
+        if (on) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_FLAGS=1: fused CBZ/TBZ CheckBit, live host flags in CSEL, extended flag preservation");
+        }
+        return on;
+    }();
+    return enabled;
 }
 
 }  // namespace
@@ -560,6 +600,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     if (pin_stats) {
         flag_branch_mode = 0;
     }
+    flags_opt = (conf.very_verbose_debugging_output || pin_stats) ? false : FlagsOptEnabled();
     if (indirect_cache_mode != 0) {
         indirect_slots.reset(new FastDispatchEntry[indirect_slot_capacity]);
     }
@@ -667,8 +708,44 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained) noe
     A64EmitContext ctx{conf, reg_alloc, block, shared_labels};
     // Fritchii: FRITCHII_JIT_FLAG_BRANCH. The block entry's flags are the dispatcher's or the
     // previous block's, never recorded.
-    const bool track_host_flags = flag_branch_mode != 0;
+    const bool track_host_flags = flag_branch_mode != 0 || flags_opt;
     ctx.track_host_flags = track_host_flags;
+    ctx.flags_opt = flags_opt;
+    // Headchii (HEADCHI_JIT_FLAGS): fuse a trailing single-use IsZero32/IsZero64/TestBit ->
+    // A64SetCheckBit -> Term::CheckBit directly onto host ZF/CF without materializing the byte.
+    if (flags_opt && !conf.enable_cycle_counting && std::holds_alternative<IR::Term::CheckBit>(block.terminal)) {
+        for (auto it = block.instructions.rbegin(); it != block.instructions.rend(); ++it) {
+            if (it->GetOpcode() == IR::Opcode::A64SetCheckBit) {
+                const IR::Value arg = it->GetArg(0);
+                if (!arg.IsImmediate()) {
+                    IR::Inst* const src = arg.GetInst();
+                    const auto sop = src->GetOpcode();
+                    if (src->UseCount() == 1 &&
+                        (sop == IR::Opcode::IsZero32 || sop == IR::Opcode::IsZero64 || sop == IR::Opcode::TestBit) &&
+                        !src->GetArg(0).IsImmediate()) {
+                        bool ok = false;
+                        for (auto it2 = std::next(it); it2 != block.instructions.rend(); ++it2) {
+                            if (&*it2 == src) {
+                                ok = true;
+                                break;
+                            }
+                            if (it2->GetOpcode() == IR::Opcode::A64SetCheckBit || !PreservesHostFlags(*it2, true)) {
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            ctx.fused_check_bit_src = src;
+                            ctx.fused_check_bit_set = &*it;
+                        }
+                    }
+                }
+                break;
+            }
+            if (!PreservesHostFlags(*it, true)) {
+                break;
+            }
+        }
+    }
     // Headchii (HEADCHI_JIT_ZEXT, boot, default 0): skip redundant zero-extensions.
     static const bool zext_opt = [] {
         const bool on = EnvSwitch("HEADCHI_JIT_ZEXT") != 0;
@@ -737,7 +814,7 @@ finish_this_inst:
         ctx.reg_alloc.EndOfAllocScope();
         // Fritchii (FRITCHII_JIT_FLAG_BRANCH): an instruction that neither recorded the flags it
         // left nor is known to leave them alone ends what the record says.
-        if (track_host_flags && !ctx.host_flags_set_here && !PreservesHostFlags(inst)) {
+        if (track_host_flags && !ctx.host_flags_set_here && !PreservesHostFlags(inst, flags_opt)) {
             ctx.HostFlagsUnknown();
         }
 #ifndef NDEBUG
@@ -756,11 +833,15 @@ finish_this_inst:
     // rbp mov above runs, unless cycle counting's sub (which writes the flags) does.
     terminal_nzcv_in_host_flags = track_host_flags && !conf.enable_cycle_counting && ctx.guest_nzcv_in_host_flags;
     terminal_check_bit_in_host_zf = flag_branch_mode >= 2 && !conf.enable_cycle_counting && ctx.check_bit_in_host_zf;
+    terminal_check_bit_host_flag = (flag_branch_mode >= 2 || flags_opt) && !conf.enable_cycle_counting
+                                       ? ctx.check_bit_host_flag
+                                       : EmitContext::CheckBitHostFlag::None;
     current_end_location = block.EndLocation();
     chain_target.reset();
     EmitTerminal(block.terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
     terminal_nzcv_in_host_flags = false;
     terminal_check_bit_in_host_zf = false;
+    terminal_check_bit_host_flag = EmitContext::CheckBitHostFlag::None;
     if (chain_target && code.getCurr() != chain_slot_end) {
         chain_target.reset(); // something follows the last slot
     }
@@ -1188,13 +1269,19 @@ void A64EmitX64::EmitPushRSB(EmitContext& ctx, IR::Inst* inst) {
 
 void A64EmitX64::EmitA64SetCheckBit(A64EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.flags_opt && inst == ctx.fused_check_bit_set) {
+        ASSERT(ctx.check_bit_host_flag == EmitContext::CheckBitHostFlag::ZF_Zero ||
+               ctx.check_bit_host_flag == EmitContext::CheckBitHostFlag::CF_Set);
+        ctx.host_flags_set_here = true;
+        return;
+    }
     const Xbyak::Reg8 to_store = ctx.reg_alloc.UseGpr(code, args[0]).cvt8();
     code.mov(code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], to_store);
-    if (flag_branch_mode >= 2) {
+    if (flag_branch_mode >= 2 || flags_opt) {
         // Fritchii (FRITCHII_JIT_FLAG_BRANCH=2): ZF = (stored byte == 0), as the CheckBit
         // terminal's cmp byte, 0 would find it.
         code.test(to_store, to_store);
-        ctx.HostFlagsHoldCheckBit();
+        ctx.HostFlagsHoldCheckBit(EmitContext::CheckBitHostFlag::ZF_NonZero);
     }
 }
 
@@ -1888,21 +1975,35 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::If terminal, IR::LocationDescript
 
 bool EmitTerminalImpl(A64EmitX64& e, IR::Term::CheckBit terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
     Xbyak::Label fail;
-    // Fritchii (FRITCHII_JIT_FLAG_BRANCH=2): ZF already says whether the byte is 0.
-    if (!e.terminal_check_bit_in_host_zf) {
+    const auto flag_kind = e.terminal_check_bit_host_flag;
+    // Fritchii (FRITCHII_JIT_FLAG_BRANCH=2) / Headchii (HEADCHI_JIT_FLAGS): host ZF or CF already
+    // holds the check-bit predicate.
+    if (flag_kind == EmitContext::CheckBitHostFlag::None) {
         e.code.cmp(e.code.byte[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, check_bit)], u8(0));
     }
     if (e.chain_successors && !is_single_step && LeafLinksTo(terminal.then_, e.current_end_location) &&
         !LeafLinksTo(terminal.else_, e.current_end_location)) {
         // FRITCHII_JIT_CHAIN=1: the fall-through leaf last, so it can be chained.
         Xbyak::Label pass;
-        e.code.jnz(pass);
+        if (flag_kind == EmitContext::CheckBitHostFlag::ZF_Zero) {
+            e.code.jz(pass);
+        } else if (flag_kind == EmitContext::CheckBitHostFlag::CF_Set) {
+            e.code.jc(pass);
+        } else {
+            e.code.jnz(pass);
+        }
         e.EmitLeafTerminal(terminal.else_, initial_location, is_single_step);
         e.code.L(pass);
         e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);
         return true;
     }
-    e.code.jz(fail);
+    if (flag_kind == EmitContext::CheckBitHostFlag::ZF_Zero) {
+        e.code.jnz(fail);
+    } else if (flag_kind == EmitContext::CheckBitHostFlag::CF_Set) {
+        e.code.jnc(fail);
+    } else {
+        e.code.jz(fail);
+    }
     e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);
     e.code.L(fail);
     e.EmitLeafTerminal(terminal.else_, initial_location, is_single_step);

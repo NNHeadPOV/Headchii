@@ -181,6 +181,14 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
         });
+        if constexpr (std::is_same_v<AxxEmitContext, A64EmitContext>) {
+            [&](const auto& a64_conf) {
+                if (ctx.flags_opt && !a64_conf.check_halt_on_memory_access && !ordered &&
+                    a64_conf.fastmem_address_space_bits == 64 && !args[1].IsImmediate()) {
+                    ctx.host_flags_set_here = true;
+                }
+            }(conf);
+        }
     } else {
         // Use page table
         ASSERT(conf.page_table);
@@ -261,6 +269,15 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
             EmitCheckMemoryAbort(ctx, inst, end);
             code.jmp(*end, code.T_NEAR);
         });
+        if constexpr (std::is_same_v<AxxEmitContext, A64EmitContext>) {
+            [&](const auto& a64_conf) {
+                if (ctx.flags_opt && !a64_conf.check_halt_on_memory_access && !ordered &&
+                    a64_conf.fastmem_address_space_bits == 64 && !args[1].IsImmediate() &&
+                    (!args[2].IsImmediate() || inst->GetArg(2).GetImmediateAsU64() != 0)) {
+                    ctx.host_flags_set_here = true;
+                }
+            }(conf);
+        }
     } else {
         // Use page table
         ASSERT(conf.page_table);

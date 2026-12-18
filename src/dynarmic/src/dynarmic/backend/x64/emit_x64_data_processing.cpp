@@ -113,6 +113,13 @@ void EmitX64::EmitMostSignificantBit(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitIsZero32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.flags_opt && inst == ctx.fused_check_bit_src) {
+        const Xbyak::Reg64 src = ctx.reg_alloc.UseGpr(code, args[0]);
+        code.test(src.cvt32(), src.cvt32());
+        ctx.reg_alloc.DefineValue(code, inst, src);
+        ctx.HostFlagsHoldCheckBit(EmitContext::CheckBitHostFlag::ZF_Zero);
+        return;
+    }
     const Xbyak::Reg32 result = ctx.reg_alloc.UseScratchGpr(code, args[0]).cvt32();
     // TODO: Flag optimization
     code.test(result, result);
@@ -123,6 +130,13 @@ void EmitX64::EmitIsZero32(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitIsZero64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.flags_opt && inst == ctx.fused_check_bit_src) {
+        const Xbyak::Reg64 src = ctx.reg_alloc.UseGpr(code, args[0]);
+        code.test(src, src);
+        ctx.reg_alloc.DefineValue(code, inst, src);
+        ctx.HostFlagsHoldCheckBit(EmitContext::CheckBitHostFlag::ZF_Zero);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     // TODO: Flag optimization
     code.test(result, result);
@@ -133,8 +147,15 @@ void EmitX64::EmitIsZero64(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     ASSERT(args[1].IsImmediate());
+    if (ctx.flags_opt && inst == ctx.fused_check_bit_src) {
+        const Xbyak::Reg64 src = ctx.reg_alloc.UseGpr(code, args[0]);
+        code.bt(src, args[1].GetImmediateU8());
+        ctx.reg_alloc.DefineValue(code, inst, src);
+        ctx.HostFlagsHoldCheckBit(EmitContext::CheckBitHostFlag::CF_Set);
+        return;
+    }
+    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     // TODO: Flag optimization
     code.bt(result, args[1].GetImmediateU8());
     code.setc(result.cvt8());
@@ -143,64 +164,92 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
 
 static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const IR::Cond cond = args[0].GetImmediateCond();
+    const bool use_live_flags = ctx.flags_opt && ctx.guest_nzcv_in_host_flags;
+
+    const auto emit_cmov = [&](const Xbyak::Reg& else_, const Xbyak::Reg& then_) {
+        switch (cond) {
+        case IR::Cond::EQ:
+            code.cmovz(else_, then_);
+            break;
+        case IR::Cond::NE:
+            code.cmovnz(else_, then_);
+            break;
+        case IR::Cond::CS:
+            code.cmovc(else_, then_);
+            break;
+        case IR::Cond::CC:
+            code.cmovnc(else_, then_);
+            break;
+        case IR::Cond::MI:
+            code.cmovs(else_, then_);
+            break;
+        case IR::Cond::PL:
+            code.cmovns(else_, then_);
+            break;
+        case IR::Cond::VS:
+            code.cmovo(else_, then_);
+            break;
+        case IR::Cond::VC:
+            code.cmovno(else_, then_);
+            break;
+        case IR::Cond::HI:
+            code.cmova(else_, then_);
+            break;
+        case IR::Cond::LS:
+            code.cmovna(else_, then_);
+            break;
+        case IR::Cond::GE:
+            code.cmovge(else_, then_);
+            break;
+        case IR::Cond::LT:
+            code.cmovl(else_, then_);
+            break;
+        case IR::Cond::GT:
+            code.cmovg(else_, then_);
+            break;
+        case IR::Cond::LE:
+            code.cmovle(else_, then_);
+            break;
+        case IR::Cond::AL:
+        case IR::Cond::NV:
+            code.mov(else_, then_);
+            break;
+        default:
+            UNREACHABLE();
+        }
+    };
+
+    if (use_live_flags) {
+        const auto load_preserve_flags = [&](size_t arg_idx, bool scratch) -> Xbyak::Reg {
+            if (args[arg_idx].IsImmediate() && inst->GetArg(arg_idx).GetImmediateAsU64() == 0) {
+                const Xbyak::Reg64 reg = ctx.reg_alloc.ScratchGpr(code);
+                code.mov(reg.cvt32(), 0);  // mov does not clobber EFLAGS (unlike LoadImmediate's xor)
+                return reg.changeBit(bitsize);
+            }
+            return (scratch ? ctx.reg_alloc.UseScratchGpr(code, args[arg_idx]) : ctx.reg_alloc.UseGpr(code, args[arg_idx])).changeBit(bitsize);
+        };
+        const Xbyak::Reg then_ = load_preserve_flags(1, false);
+        const Xbyak::Reg else_ = load_preserve_flags(2, true);
+        if (cond == IR::Cond::HI || cond == IR::Cond::LS) {
+            code.cmc();
+        }
+        emit_cmov(else_, then_);
+        ctx.reg_alloc.DefineValue(code, inst, else_);
+        if (cond != IR::Cond::HI && cond != IR::Cond::LS) {
+            ctx.host_flags_set_here = true;
+        }
+        return;
+    }
+
     const Xbyak::Reg32 nzcv = ctx.reg_alloc.ScratchGpr(code, HostLoc::RAX).cvt32();
     const Xbyak::Reg then_ = ctx.reg_alloc.UseGpr(code, args[1]).changeBit(bitsize);
     const Xbyak::Reg else_ = ctx.reg_alloc.UseScratchGpr(code, args[2]).changeBit(bitsize);
 
     code.mov(nzcv, dword[code.ABI_JIT_PTR + code.GetJitStateInfo().offsetof_cpsr_nzcv]);
 
-    code.LoadRequiredFlagsForCondFromRax(args[0].GetImmediateCond());
-
-    switch (args[0].GetImmediateCond()) {
-    case IR::Cond::EQ:
-        code.cmovz(else_, then_);
-        break;
-    case IR::Cond::NE:
-        code.cmovnz(else_, then_);
-        break;
-    case IR::Cond::CS:
-        code.cmovc(else_, then_);
-        break;
-    case IR::Cond::CC:
-        code.cmovnc(else_, then_);
-        break;
-    case IR::Cond::MI:
-        code.cmovs(else_, then_);
-        break;
-    case IR::Cond::PL:
-        code.cmovns(else_, then_);
-        break;
-    case IR::Cond::VS:
-        code.cmovo(else_, then_);
-        break;
-    case IR::Cond::VC:
-        code.cmovno(else_, then_);
-        break;
-    case IR::Cond::HI:
-        code.cmova(else_, then_);
-        break;
-    case IR::Cond::LS:
-        code.cmovna(else_, then_);
-        break;
-    case IR::Cond::GE:
-        code.cmovge(else_, then_);
-        break;
-    case IR::Cond::LT:
-        code.cmovl(else_, then_);
-        break;
-    case IR::Cond::GT:
-        code.cmovg(else_, then_);
-        break;
-    case IR::Cond::LE:
-        code.cmovle(else_, then_);
-        break;
-    case IR::Cond::AL:
-    case IR::Cond::NV:
-        code.mov(else_, then_);
-        break;
-    default:
-        UNREACHABLE();
-    }
+    code.LoadRequiredFlagsForCondFromRax(cond);
+    emit_cmov(else_, then_);
 
     ctx.reg_alloc.DefineValue(code, inst, else_);
 }

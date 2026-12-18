@@ -300,6 +300,7 @@ public:
     bool indirect_bulk_invalidation = false;
     bool omit_frame_pointer = false;
     int flag_branch_mode = 0;
+    bool flags_opt = false;  ///< HEADCHI_JIT_FLAGS=1
     /// FRITCHII_JIT_PIN: host register index per guest register (31 = SP), -1 = in the state block.
     std::array<int, 32> pin_host_index;
     bool pin_verify = false;  ///< FRITCHII_JIT_VERIFY=1 or 2
@@ -315,6 +316,7 @@ public:
     /// guest NZCV / the CheckBit terminal's ZF are in the host flags at the terminal.
     bool terminal_nzcv_in_host_flags = false;
     bool terminal_check_bit_in_host_zf = false;
+    EmitContext::CheckBitHostFlag terminal_check_bit_host_flag = EmitContext::CheckBitHostFlag::None;
     static constexpr size_t indirect_slot_capacity = size_t{1} << 18; // 4 MiB per JIT
     std::unique_ptr<FastDispatchEntry[]> indirect_slots;
     /// Atomic for FRITCHII_JIT_SHARED, where other cores read it to empty their own slots.
