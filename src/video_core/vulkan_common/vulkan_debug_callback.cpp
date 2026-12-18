@@ -208,9 +208,9 @@ const char* ObjectTypeName(VkObjectType type) noexcept {
 const char* OwnKindName(u32 kind) noexcept {
     switch (static_cast<OwnKind>(kind)) {
     case OwnKind::MultiRangeSparse:
-        return "multi-range sparse buffer (Fritchii's note: reserved addresses)";
+        return "multi-range sparse buffer (Headchii's note: reserved addresses)";
     }
-    return "Fritchii's note";
+    return "Headchii's note";
 }
 
 VkBool32 Callback([[maybe_unused]] VkDebugUtilsMessageSeverityFlagBitsEXT severity,

@@ -56,7 +56,7 @@ ProfileManager::ProfileManager() {
 
     // Create an user if none are present
     if (user_count == 0) {
-        CreateNewUser(UUID::MakeRandom(), "Fritchii");
+        CreateNewUser(UUID::MakeRandom(), "Headchii");
         WriteUserSaveFile();
     }
 
@@ -402,14 +402,14 @@ void ProfileManager::ParseUserSaveFile() {
 
     if (!save.IsOpen()) {
         LOG_WARNING(Service_ACC, "Failed to load profile data from save data... Generating new "
-                                 "user 'Fritchii' with random UUID.");
+                                 "user 'Headchii' with random UUID.");
         return;
     }
 
     ProfileDataRaw data;
     if (!save.ReadObject(data)) {
         LOG_WARNING(Service_ACC, "profiles.dat is smaller than expected... Generating new user "
-                                 "'Fritchii' with random UUID.");
+                                 "'Headchii' with random UUID.");
         return;
     }
 

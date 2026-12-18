@@ -52,15 +52,25 @@ fs::path SaveRoot(const fs::path& nand) {
 
 std::vector<Place> Places() {
     using namespace Common::FS;
-    std::vector<Place> places{
-        {QStringLiteral("Headchii"), SaveRoot(GetEdenPath(EdenPath::NANDDir))}};
-    constexpr std::array<std::pair<EmuPath, const char*>, 2> others{
-        {{LegacyEdenDir, "Eden"}, {LichiiDir, "Lichii"}}};
-    for (const auto& [path, name] : others) {
-        if (fs::is_directory(GetLegacyPath(path) / NAND_DIR)) {
-            places.push_back({QString::fromLatin1(name), SaveRoot(GetLegacyPath(path) / NAND_DIR)});
-        }
+    const auto active = SaveRoot(GetEdenPath(EdenPath::NANDDir));
+    const auto user = active.parent_path().parent_path();
+    if (IsFritchiiDataPath(active) || IsFritchiiDataPath(user / "save-import") ||
+        IsFritchiiDataPath(user / "save-backups")) {
+        return {};
     }
+    std::vector<Place> places{{QStringLiteral("Headchii"), active}};
+    const auto add_place = [&](EmuPath user, EmuPath config, EmuPath cache, const char* name) {
+        if (!IsLegacyProfileAvailable(user, config, cache)) {
+            return;
+        }
+        const auto nand = GetLegacyPath(user) / NAND_DIR;
+        const auto root = SaveRoot(nand);
+        if (!IsFritchiiDataPath(root) && fs::is_directory(nand)) {
+            places.push_back({QString::fromLatin1(name), root});
+        }
+    };
+    add_place(LegacyEdenDir, LegacyEdenConfigDir, LegacyEdenCacheDir, "Eden");
+    add_place(LichiiDir, LichiiConfigDir, LichiiCacheDir, "Lichii");
     return places;
 }
 
@@ -74,7 +84,8 @@ std::vector<fs::path> Profiles(const fs::path& root) {
     std::error_code ec;
     for (const auto& entry : fs::directory_iterator(root, ec)) {
         const auto name = entry.path().filename().string();
-        if (entry.is_directory(ec) && name.size() == 32 &&
+        if (!Common::FS::IsFritchiiDataPath(entry.path()) && entry.is_directory(ec) &&
+            name.size() == 32 &&
             std::ranges::all_of(name, [](char c) { return std::isxdigit(static_cast<unsigned char>(c)); })) {
             result.push_back(entry.path());
         }
@@ -90,8 +101,30 @@ fs::path BackupPath(const fs::path& root) {
     return root.parent_path().parent_path() / "save-backups" / stamp.toStdString();
 }
 
+// Resolve children before any recursive copy, export or replacement. A profile can be
+// local while a single game or a child of that game is a junction to upstream data.
+bool SaveTreeAllowed(const fs::path& root) {
+    if (Common::FS::IsFritchiiDataPath(root)) {
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::exists(root, ec)) {
+        return !ec;
+    }
+    for (auto it = fs::recursive_directory_iterator(root, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (Common::FS::IsFritchiiDataPath(it->path())) {
+            return false;
+        }
+    }
+    return !ec;
+}
+
 /// Copies `root` to `target` (always made, even when there were no saves yet).
 fs::path Backup(const fs::path& root, const fs::path& target) {
+    if (!SaveTreeAllowed(root) || !SaveTreeAllowed(target)) {
+        throw std::runtime_error("Backup path points to another build's data");
+    }
     fs::create_directories(target);
     if (fs::is_directory(root)) {
         fs::copy(root, target, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
@@ -105,9 +138,12 @@ fs::path Backup(const fs::path& root, const fs::path& target) {
 std::vector<std::string> SystemProfiles(const fs::path& save_root) {
     // save_root: <nand>/user/save/0000000000000000
     const fs::path nand = save_root.parent_path().parent_path().parent_path();
-    std::ifstream file(nand / "system" / "save" / "8000000000000010" / "su" / "avators" /
-                           "profiles.dat",
-                       std::ios::binary);
+    const auto profiles = nand / "system" / "save" / "8000000000000010" / "su" / "avators" /
+                          "profiles.dat";
+    if (Common::FS::IsFritchiiDataPath(profiles)) {
+        return {};
+    }
+    std::ifstream file(profiles, std::ios::binary);
     std::vector<char> data((std::istreambuf_iterator<char>(file)), {});
     std::vector<std::string> ids;
     for (std::size_t offset = 0x10; offset + 0xC8 <= data.size(); offset += 0xC8) {
@@ -127,6 +163,9 @@ std::vector<std::string> SystemProfiles(const fs::path& save_root) {
 /// profiles.dat): v5.8.3 kept the source's folder name when the target had no saves yet, and the
 /// game never saw them ("Orphaned Profiles Detected", 2026-11-11). Returns how many games.
 int CopySaves(const fs::path& from, const fs::path& to) {
+    if (!SaveTreeAllowed(from) || !SaveTreeAllowed(to)) {
+        throw std::runtime_error("Cannot safely access the selected save folders");
+    }
     auto sources = Profiles(from);
     const auto users = SystemProfiles(to);
     // With several source profiles, the one the source install's first user owns goes last, so
@@ -153,7 +192,7 @@ int CopySaves(const fs::path& from, const fs::path& to) {
         const fs::path profile = target_profile(source);
         fs::create_directories(profile);
         for (const auto& game : fs::directory_iterator(source)) {
-            if (!game.is_directory()) {
+            if (Common::FS::IsFritchiiDataPath(game.path()) || !game.is_directory()) {
                 continue;
             }
             const auto target = profile / game.path().filename();
@@ -188,6 +227,11 @@ void Done(QWidget* parent, int games, const fs::path& backup) {
 
 void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_running) {
     const auto places = Places();
+    if (places.empty()) {
+        QMessageBox::warning(parent, QObject::tr("Saves"),
+                             QObject::tr("The saves folder points to another build's data."));
+        return;
+    }
     QDialog dialog(parent);
     dialog.setWindowTitle(QObject::tr("Saves"));
     dialog.setWindowFlag(Qt::WindowContextHelpButtonHint, false);
@@ -248,7 +292,12 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
         if (file.isEmpty()) {
             return;
         }
-        if (!JlCompress::compressDir(file, Text(fritchii), true)) {
+        if (Common::FS::IsFritchiiDataPath(fs::path{Common::FS::ToU8String(file.toStdString())})) {
+            QMessageBox::warning(&dialog, QObject::tr("Export Saves"),
+                                 QObject::tr("Choose a destination outside the upstream data folder."));
+            return;
+        }
+        if (!SaveTreeAllowed(fritchii) || !JlCompress::compressDir(file, Text(fritchii), true)) {
             QMessageBox::warning(&dialog, QObject::tr("Saves"),
                                  QObject::tr("Could not write %1").arg(file));
             return;
@@ -271,6 +320,12 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
         if (file.isEmpty()) {
             return;
         }
+        if (Common::FS::IsFritchiiDataPath(fs::path{Common::FS::ToU8String(file.toStdString())})) {
+            QMessageBox::warning(&dialog, QObject::tr("Import Saves"),
+                                 QObject::tr("Choose a save archive outside the upstream data folder."));
+            return;
+        }
+
         const fs::path temp = fritchii.parent_path().parent_path() / "save-import";
         try {
             fs::remove_all(temp);
@@ -293,6 +348,9 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
                          backup_path)) {
                 fs::remove_all(temp);
                 return;
+            }
+            if (!SaveTreeAllowed(root)) {
+                throw std::runtime_error("Cannot safely access the source save folder");
             }
             const auto backup = Backup(fritchii, backup_path);
             const int games = CopySaves(root, fritchii);
@@ -350,6 +408,9 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
             return;
         }
         try {
+            if (!SaveTreeAllowed(source.root)) {
+                throw std::runtime_error("Cannot safely access the source save folder");
+            }
             const auto backup = Backup(target.root, backup_path);
             const int games = CopySaves(source.root, target.root);
             Done(&dialog, games, backup);
@@ -393,6 +454,9 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
             try {
                 const auto backup = Backup(fritchii, backup_path);
                 const auto users = SystemProfiles(fritchii);
+                if (users.empty()) {
+                    throw std::runtime_error("No accessible profile for save repair");
+                }
                 fs::path user = fritchii / users.front();
                 for (const auto& id : users) {
                     if (fs::is_directory(fritchii / id)) {
@@ -404,7 +468,7 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
                 int games = 0;
                 for (const auto& orphan : orphans()) {
                     for (const auto& game : fs::directory_iterator(orphan)) {
-                        if (!game.is_directory()) {
+                        if (Common::FS::IsFritchiiDataPath(game.path()) || !game.is_directory()) {
                             continue;
                         }
                         const auto target = user / game.path().filename();

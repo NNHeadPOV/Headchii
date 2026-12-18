@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "yuzu/fritchii/switches_window.h"
+#include "common/fs/path_util.h"
 
 #include <system_error>
 
@@ -239,6 +240,9 @@ public:
         });
         connect(open_folder, &QPushButton::clicked, this, [] {
             const fs::path folder = Nx2UserSwitchFile().parent_path();
+            if (Common::FS::IsFritchiiDataPath(folder)) {
+                return;
+            }
             std::error_code ec;
             fs::create_directories(folder, ec);
             QDesktopServices::openUrl(QUrl::fromLocalFile(PathText(folder)));
@@ -278,6 +282,9 @@ private:
     /// Open Folder shows where it lives.
     void Load() {
         fs::path path = Nx2UserSwitchFile();
+        if (Common::FS::IsFritchiiDataPath(path)) {
+            return;
+        }
         std::error_code ec;
         if (!fs::exists(path, ec)) {
             if (const fs::path legacy = Nx2LegacyUserSwitchFile(); fs::exists(legacy, ec)) {
@@ -302,6 +309,10 @@ private:
 
     bool Save() {
         const fs::path path = Nx2UserSwitchFile();
+        if (Common::FS::IsFritchiiDataPath(path)) {
+            QMessageBox::warning(this, windowTitle(), QObject::tr("The switches file points to an upstream data folder."));
+            return false;
+        }
         std::error_code ec;
         fs::create_directories(path.parent_path(), ec);
         QString text = editor->toPlainText();

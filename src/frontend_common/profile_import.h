@@ -50,6 +50,7 @@ void MarkShaderCacheCatchUpDone();
 
 std::filesystem::path ProfileImportStateDirectory();
 bool NeedsLegacyProfileImport();
+bool HasLegacyProfileSource();
 /// Fritchii v5.8.1, Help > Copy Data from Eden or Lichii: asks the next launch to copy a profile
 /// over Fritchii's own (the current one kept as backups). `request`: the folder ("eden",
 /// "lichii"...) on the first line, then what to copy (v5.8.2: saves=, settings=, mods=).

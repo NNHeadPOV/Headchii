@@ -581,7 +581,7 @@ public:
 
 private:
     void Run() {
-        Common::SetCurrentThreadName("FritchiiHangWatch");
+        Common::SetCurrentThreadName("HeadchiHangWatch");
         std::unique_lock lock{mutex};
         while (!cv.wait_for(lock, std::chrono::seconds{1}, [this] { return stop; })) {
             lock.unlock();
@@ -897,7 +897,7 @@ public:
 
 private:
     void Run() {
-        Common::SetCurrentThreadName("FritchiiPulse");
+        Common::SetCurrentThreadName("HeadchiPulse");
         PdhCounters pdh;
         std::vector<u32> words(ProbeWords);
         LOG_INFO(Render,

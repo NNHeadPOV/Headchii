@@ -7,10 +7,7 @@
 
 // yuzu data directories
 
-// Fritchii keeps its own profile (v5.8, the owner's call): imported from eden (Eden, Lichii
-// before build 150, earlier Fritchii) or lichii (Lichii 150+) on the first launch.
-// Headchii: its own data folder (%APPDATA%\headchii when not portable), so this build never reads
-// or writes Fritchii's (%APPDATA%\fritchii) and is not presented as Fritchii.
+// Headchii uses its own nonportable profile. The executable-adjacent user folder still wins.
 #define EDEN_DIR "headchii"
 #define EDEN_LEGACY_DIR "eden"
 #define LICHII_DIR "lichii"

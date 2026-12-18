@@ -147,7 +147,7 @@ void PlanTitle(const fs::path& dir, Plan& plan) {
             return Remove("another version's cache, never read");
         }
         if (merged(name)) {
-            return Remove("already merged into Fritchii's cache");
+            return Remove("already merged into Headchii's cache");
         }
         return Keep("shared cache not merged yet");
     };
@@ -205,7 +205,7 @@ void PlanTitle(const fs::path& dir, Plan& plan) {
                 return Remove("pipeline records, the preparation builds them again");
             }
             if (version == Current) {
-                return Keep("Fritchii's pipeline records, the only copy for this game");
+                return Keep("Headchii's pipeline records, the only copy for this game");
             }
             if (Contains(VideoCommon::VulkanOwnPreviousVersions, version) && !own_exists) {
                 return Keep("an older version's records, not copied to this version yet");

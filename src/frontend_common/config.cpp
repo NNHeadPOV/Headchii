@@ -11,6 +11,7 @@
 #include <optional>
 #include <string_view>
 #include "common/fs/fs.h"
+#include <stdexcept>
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
@@ -30,6 +31,12 @@
 
 namespace FS = Common::FS;
 
+static void CheckConfigLocation(const std::string& path) {
+    if (FS::IsFritchiiDataPath(FS::ToU8String(path))) {
+        throw std::runtime_error("Headchii configuration points to another build's data");
+    }
+}
+
 Config::Config(const ConfigType config_type)
     : type(config_type), global{config_type == ConfigType::GlobalConfig} {}
 
@@ -41,18 +48,21 @@ void Config::Initialize(const std::string& config_name) {
     switch (type) {
     case ConfigType::GlobalConfig:
         config_loc = FS::PathToUTF8String(fs_config_loc / config_file);
+        CheckConfigLocation(config_loc);
         void(FS::CreateParentDir(config_loc));
         SetUpIni();
         Reload();
         break;
     case ConfigType::PerGameConfig:
         config_loc = FS::PathToUTF8String(fs_config_loc / "custom" / FS::ToU8String(config_file));
+        CheckConfigLocation(config_loc);
         void(FS::CreateParentDir(config_loc));
         SetUpIni();
         Reload();
         break;
     case ConfigType::InputProfile:
         config_loc = FS::PathToUTF8String(fs_config_loc / "input" / config_file);
+        CheckConfigLocation(config_loc);
         void(FS::CreateParentDir(config_loc));
         SetUpIni();
         break;
@@ -64,12 +74,17 @@ void Config::Initialize(const std::optional<std::string> config_path) {
     const std::filesystem::path default_sdl_config_path =
         FS::GetEdenPath(FS::EdenPath::ConfigDir) / "sdl2-config.ini";
     config_loc = config_path.value_or(FS::PathToUTF8String(default_sdl_config_path));
+    CheckConfigLocation(config_loc);
     void(FS::CreateParentDir(config_loc));
     SetUpIni();
     Reload();
 }
 
 void Config::WriteToIni() const {
+    if (FS::IsFritchiiDataPath(FS::ToU8String(config_loc))) {
+        LOG_ERROR(Config, "Refusing to write configuration in another build's data");
+        return;
+    }
     std::string config_type;
     switch (type) {
     case ConfigType::GlobalConfig:

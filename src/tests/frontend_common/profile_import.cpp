@@ -34,6 +34,27 @@ struct Fixture {
 };
 } // namespace
 
+TEST_CASE("Legacy import rejects upstream and aliases without opening the source", "[migration]") {
+    Fixture fixture;
+    const auto upstream = fixture.root / "FrItChIi";
+    const auto destination = fixture.root / "headchii";
+    const auto state = fixture.root / "headchii.migration";
+    fs::create_directories(upstream / "config");
+    CHECK(Common::FS::IsFritchiiDataPath(upstream / "config"));
+    CHECK_FALSE(Common::FS::IsFritchiiDataPath(destination / "config"));
+    CHECK_THROWS(Migration::RunImport(
+        {{{upstream, destination}}, Migration::Strategy::Copy, state, {}}));
+    CHECK_FALSE(fs::exists(destination));
+    const auto alias = fixture.root / "alias";
+    std::error_code ec;
+    fs::create_directory_symlink(upstream, alias, ec);
+    if (!ec) {
+        CHECK(Common::FS::IsFritchiiDataPath(alias / "config"));
+        CHECK_THROWS(Migration::RunImport(
+            {{{alias, destination}}, Migration::Strategy::Copy, state, {}}));
+    }
+}
+
 TEST_CASE("Imported paths are remapped by path component", "[migration]") {
     const auto old_root = fs::absolute("eden");
     const auto new_root = fs::absolute("lichii");
@@ -122,9 +143,20 @@ TEST_CASE("CLI-first configuration is blocked and portable user stays untouched"
     setenv("XDG_DATA_HOME", (fixture.root / "data").c_str(), 1);
     setenv("XDG_CONFIG_HOME", (fixture.root / "config").c_str(), 1);
     setenv("XDG_CACHE_HOME", (fixture.root / "cache").c_str(), 1);
+    fs::create_directories(fixture.root / "data/Fritchii");
+    fs::create_directories(fixture.root / "config/eden");
     fs::create_directories(fixture.root / "data/eden");
+    std::ofstream{fixture.root / "config/eden/frizti.ini"} << "upstream marker";
     fs::create_directories(fixture.root / "config/lichii");
     Common::FS::SetAppDirectory("");
+    CHECK(Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) == fixture.root / "data/headchii");
+    CHECK(Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) == fixture.root / "config/headchii");
+    CHECK(Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) == fixture.root / "cache/headchii");
+    CHECK_FALSE(NeedsLegacyProfileImport());
+    CHECK_FALSE(Common::FS::IsLegacyProfileAvailable(Common::FS::LegacyEdenDir,
+                                                      Common::FS::LegacyEdenConfigDir,
+                                                      Common::FS::LegacyEdenCacheDir));
+    fs::remove(fixture.root / "config/eden/frizti.ini");
     CHECK(NeedsLegacyProfileImport());
     CHECK_THROWS(CheckLegacyProfileBeforeConfig());
     CHECK(fs::is_empty(fixture.root / "config/lichii"));

@@ -6,10 +6,8 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <charconv>
-#include <cstdlib>
 #include <fmt/format.h>
 #include "common/logging.h"
 #include "common/scm_rev.h"
@@ -33,10 +31,6 @@ std::optional<u64> ParseBuildNumber(std::string_view tag) {
     return number;
 }
 
-constexpr std::string_view ReleaseRepo = "Frizti/Lichii";
-// Download URLs name the repository by its current name; GitHub redirects the old one.
-constexpr std::array RepoNames{std::string_view{"Lichii"}, std::string_view{"Fritchii"}};
-
 std::optional<u32> ParseNumber(std::string_view text) {
     if (text.empty() || (text.size() > 1 && text.front() == '0') ||
         !std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; })) {
@@ -55,33 +49,20 @@ CheckResult CheckFritchii([[maybe_unused]] const FritchiiVersion& current) {
     // Fritchii only publishes Windows packages.
     return {};
 #else
-    auto source = DefaultSource();
-    if (const char* override_url = std::getenv("EDEN_UPDATE_URL");
-        override_url != nullptr && *override_url != '\0') {
-        const auto parsed = ParseSourceOverride(override_url);
-        if (!parsed) {
-            LOG_ERROR(Frontend,
-                      "Ignoring EDEN_UPDATE_URL {}: it must be https, or http on a loopback host",
-                      override_url);
-            return {.failure = Failure::Network};
-        }
-        LOG_WARNING(Frontend, "Checking for updates at {} (EDEN_UPDATE_URL, for testing only)",
-                    override_url);
-        source = *parsed;
+    const auto source = DefaultSource();
+    const auto list = Common::Net::GetReleases();
+    if (!list.ok) {
+        LOG_WARNING(Frontend, "Update check failed with status {}", list.status);
+        return {.failure = ClassifyFailure(list.status), .status = list.status};
     }
-
-    const auto response = Common::Net::Fetch(source.origin, source.api_path);
-    if (!response.body) {
-        LOG_WARNING(Frontend, "Update check failed with status {}", response.status);
-        return {.failure = ClassifyFailure(response.status), .status = response.status};
-    }
-    const auto releases = Common::Net::Release::ListFromJson(
-        std::string_view{*response.body}, source.origin, std::string{ReleaseRepo});
+    const auto& releases = list.releases;
     auto update = SelectFritchiiUpdate(releases, current, source);
     if (!update) {
         return {};
     }
     auto asset = SelectFritchiiAsset(*update, source);
+    // The manual download action must stay in the same repository as the selected package.
+    update->html_url = fmt::format("https://github.com/{}/releases/tag/{}", source.repo, update->tag);
     LOG_INFO(Frontend, "Received update {} ({})", update->title, update->tag);
     return {.update = std::move(update), .asset = std::move(asset)};
 #endif
@@ -117,28 +98,14 @@ std::optional<Common::Net::Release> SelectUpdate(std::span<const Common::Net::Re
 }
 
 CheckResult Check() {
+    // The repository is the sole source. EDEN_UPDATE_URL cannot bypass this setting.
+    if (Common::Net::UpdateRepository.empty()) {
+        return {.failure = Failure::NoSource};
+    }
     if (const auto running = RunningVersion()) {
         return CheckFritchii(*running);
     }
-    if (!ParseBuildNumber(Common::g_build_release_tag) ||
-        std::string_view{Common::g_build_release_platform}.empty()) {
-        return {};
-    }
-
-    const auto list = Common::Net::GetReleases();
-    if (!list.ok) {
-        const auto failure = ClassifyFailure(list.status);
-        LOG_WARNING(Frontend, "Update check failed with status {}", list.status);
-        return {.failure = failure, .status = list.status};
-    }
-
-    auto update =
-        SelectUpdate(list.releases, Common::g_build_release_tag, Common::g_build_release_platform,
-                     Common::Net::CurrentLinuxPackage());
-    if (update) {
-        LOG_INFO(Frontend, "Received update {}", update->title);
-    }
-    return {.update = std::move(update)};
+    return {};
 }
 
 std::optional<Common::Net::Release> GetUpdate() {
@@ -206,21 +173,24 @@ std::optional<FritchiiVersion> RunningVersion() {
 }
 
 std::optional<FritchiiVersion> ParseFritchiiTag(std::string_view tag) {
-    for (const std::string_view prefix : {"fritchii-v", "frizti-v"}) {
-        if (tag.starts_with(prefix)) {
-            return ParseFritchiiVersion(tag.substr(prefix.size()));
-        }
+    constexpr std::string_view prefix = "headchii-v";
+    if (!tag.starts_with(prefix)) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    return ParseFritchiiVersion(tag.substr(prefix.size()));
 }
 
 std::string FritchiiAssetName(const FritchiiVersion& version) {
-    return fmt::format("Fritchii-v{}-Windows-x64.zip", version.ToString());
+    return fmt::format("Headchii-v{}-Windows-x64.zip", version.ToString());
 }
 
 Source DefaultSource() {
     return {.origin = "https://api.github.com",
-            .api_path = fmt::format("/repos/{}/releases?per_page=100", ReleaseRepo)};
+            .api_path = Common::Net::UpdateRepository.empty()
+                            ? std::string{}
+                            : fmt::format("/repos/{}/releases?per_page=100",
+                                          Common::Net::UpdateRepository),
+            .repo = std::string{Common::Net::UpdateRepository}};
 }
 
 std::optional<Source> ParseSourceOverride(std::string_view url) {
@@ -271,18 +241,15 @@ std::optional<Common::Net::Asset> SelectFritchiiAsset(const Common::Net::Release
                 url.find_first_of("?#\\") == std::string::npos) {
                 origin = source.origin;
             }
-        } else {
-            for (const auto repo : RepoNames) {
-                if (url == fmt::format("https://github.com/Frizti/{}/releases/download/{}/{}", repo,
-                                       release.tag, filename)) {
-                    origin = "https://github.com";
-                }
-            }
+        } else if (!source.repo.empty() &&
+                   url == fmt::format("https://github.com/{}/releases/download/{}/{}", source.repo,
+                                      release.tag, filename)) {
+            origin = "https://github.com";
         }
         if (origin.empty()) {
             continue;
         }
-        Common::Net::Asset asset{.name = "Fritchii",
+        Common::Net::Asset asset{.name = "Headchii",
                                  .url = origin,
                                  .path = url.substr(origin.size()),
                                  .filename = filename};

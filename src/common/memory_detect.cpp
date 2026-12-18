@@ -456,7 +456,7 @@ std::optional<u64> SumInstances(PDH_HCOUNTER counter, const std::string& luid,
 }
 
 void AdapterVideoMemoryLoop(u32 luid_low, s32 luid_high) {
-    Common::SetCurrentThreadName("Fritchii:VramOS");
+    Common::SetCurrentThreadName("Headchii:VramOS");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     PDH_HQUERY query{};
     if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS) {

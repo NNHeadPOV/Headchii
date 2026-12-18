@@ -304,7 +304,7 @@ void RestructureMenus(Ui::MainWindow& ui, QMainWindow& window, const MenuHooks& 
     ui.menu_Help->insertAction(first_help, delete_cache);
     ui.menu_Help->insertSeparator(first_help);
     ui.menu_Help->insertAction(first_help, whats_new);
-    auto* discord = new QAction(Icon(QStringLiteral("community"), 16), tr("Fritchii &Discord"), &window);
+    auto* discord = new QAction(Icon(QStringLiteral("community"), 16), tr("Upstream &Discord"), &window);
     QObject::connect(discord, &QAction::triggered, &window, [] { OpenDiscord(); });
     auto* donate = new QAction(Icon(QStringLiteral("heart"), 16), tr("D&onate"), &window);
     QObject::connect(donate, &QAction::triggered, &window, [] { OpenDonate(); });
@@ -585,18 +585,14 @@ void OpenDiscord() {
 }
 
 void CopyDataFromOldFolder(QMainWindow& window) {
-    namespace fs = std::filesystem;
     using namespace Common::FS;
     if (IsPortableMode()) {
         QMessageBox::information(&window, QStringLiteral("Headchii"),
                                  QObject::tr("This Headchii keeps its data in the user folder next to "
-                                    "headchii.exe."));
+                                    "this executable."));
         return;
     }
-    const bool any = std::ranges::any_of(
-        std::array{LegacyEdenDir, LichiiDir, YuzuDir, SuyuDir, SudachiDir, CitronDir},
-        [](EmuPath path) { return fs::is_directory(GetLegacyPath(path)); });
-    if (!any) {
+    if (!FrontendCommon::HasLegacyProfileSource()) {
         QMessageBox::information(&window, QStringLiteral("Headchii"),
                                  QObject::tr("No eden or lichii folder was found in %APPDATA%."));
         return;

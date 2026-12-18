@@ -259,6 +259,7 @@ public:
 private:
     std::unique_ptr<httplib::Client> MakeClient() const {
         auto client = std::make_unique<httplib::Client>(host);
+        client->set_default_headers({{"User-Agent", "Headchii"}});
         client->set_connection_timeout(30);
         client->set_read_timeout(30);
         client->set_write_timeout(30);

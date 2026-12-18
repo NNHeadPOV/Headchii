@@ -516,7 +516,7 @@ std::string WriteHangDump(const std::filesystem::path& directory) {
         return "not written: dbghelp.dll or MiniDumpWriteDump not found";
     }
     const std::filesystem::path path =
-        directory / ("fritchii_hang_" + std::to_string(GetCurrentProcessId()) + "_" +
+        directory / ("headchi_hang_" + std::to_string(GetCurrentProcessId()) + "_" +
                      std::to_string(number) + ".dmp");
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                     FILE_ATTRIBUTE_NORMAL, nullptr);

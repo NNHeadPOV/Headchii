@@ -145,7 +145,7 @@ bool AppendEntries(const std::filesystem::path& path, std::span<const u64> entri
 }
 
 void WriterLoop() {
-    Common::SetCurrentThreadName("FritchiiJitList");
+    Common::SetCurrentThreadName("HeadchiJitList");
     State& state = GetState();
     std::vector<u64> batch;
     bool stop = false;

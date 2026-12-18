@@ -25,7 +25,11 @@ namespace Migration = Common::FS::ProfileMigration;
 
 fs::path ProfileImportStateDirectory() {
     const auto& root = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
-    return root.parent_path() / (root.filename().string() + ".migration");
+    const auto state = root.parent_path() / (root.filename().string() + ".migration");
+    if (Common::FS::IsFritchiiDataPath(state)) {
+        throw std::runtime_error("Headchii migration state resolves to another build's directory");
+    }
+    return state;
 }
 
 bool NeedsLegacyProfileImport() {
@@ -43,14 +47,26 @@ bool NeedsLegacyProfileImport() {
     if (state != Migration::State::Unresolved) {
         return false;
     }
-    constexpr std::array sources{LegacyEdenDir, LichiiDir, CitronDir, SudachiDir, SuyuDir, YuzuDir};
-    for (const auto source : sources) {
-        if (fs::is_directory(GetLegacyPath(source))) {
+    return HasLegacyProfileSource();
+#endif
+}
+
+bool HasLegacyProfileSource() {
+    using namespace Common::FS;
+    constexpr std::array sources{
+        std::array{LegacyEdenDir, LegacyEdenConfigDir, LegacyEdenCacheDir},
+        std::array{LichiiDir, LichiiConfigDir, LichiiCacheDir},
+        std::array{CitronDir, CitronConfigDir, CitronCacheDir},
+        std::array{SudachiDir, SudachiConfigDir, SudachiCacheDir},
+        std::array{SuyuDir, SuyuConfigDir, SuyuCacheDir},
+        std::array{YuzuDir, YuzuConfigDir, YuzuCacheDir},
+    };
+    for (const auto& [user, config, cache] : sources) {
+        if (IsLegacyProfileAvailable(user, config, cache)) {
             return true;
         }
     }
     return false;
-#endif
 }
 
 void RequestProfileImport(const std::string& folder) {
@@ -107,7 +123,7 @@ std::string TakeProfileImportRequest() {
 void CheckLegacyProfileBeforeConfig() {
     if (NeedsLegacyProfileImport()) {
         throw std::runtime_error("Legacy emulator data or an unfinished import was found. "
-                                 "Open the Fritchii window to import it or explicitly start "
+                                 "Open the Headchii window to import it or explicitly start "
                                  "fresh. No configuration was created.");
     }
 }
@@ -154,14 +170,15 @@ ShaderCacheCopy PlanShaderCacheCopy(const std::vector<fs::path>& sources,
     const auto now = fs::file_time_type::clock::now();
     for (const auto& root : sources) {
         std::error_code ec;
-        if (!fs::is_directory(root, ec) || fs::is_symlink(root, ec)) {
+        if (Common::FS::IsFritchiiDataPath(root) || !fs::is_directory(root, ec) ||
+            fs::is_symlink(root, ec)) {
             continue;
         }
         for (auto it = fs::recursive_directory_iterator(
                  root, fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             std::error_code entry_ec;
-            if (it->is_symlink(entry_ec)) {
+            if (it->is_symlink(entry_ec) || Common::FS::IsFritchiiDataPath(it->path())) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -198,6 +215,9 @@ ShaderCacheCopy PlanShaderCacheCopy(const std::vector<fs::path>& sources,
     // True when `target` is missing or older than `from` (and not the same file copied before).
     const auto wanted = [](const Newest& from, const fs::path& target) {
         std::error_code ec;
+        if (Common::FS::IsFritchiiDataPath(target)) {
+            return false;
+        }
         if (!fs::exists(target, ec)) {
             return !ec;
         }
@@ -211,6 +231,9 @@ ShaderCacheCopy PlanShaderCacheCopy(const std::vector<fs::path>& sources,
             continue;
         }
         const auto target = destination / relative;
+        if (Common::FS::IsFritchiiDataPath(target)) {
+            continue;
+        }
         const auto imported = ImportedPipelineName(name);
         std::error_code ec;
         if (!imported.empty() && fs::exists(target, ec)) {
@@ -252,6 +275,14 @@ ShaderCacheCopyResult CopyShaderCache(const ShaderCacheCopy& plan,
         std::error_code ec;
         auto temporary = file.destination;
         temporary += ".fritchii-copy";
+        if (Common::FS::IsFritchiiDataPath(file.source) ||
+            Common::FS::IsFritchiiDataPath(file.destination) ||
+            Common::FS::IsFritchiiDataPath(temporary)) {
+            if (result.failed++ == 0) {
+                result.first_error = "Shader import path points to another build's data";
+            }
+            continue;
+        }
         fs::create_directories(file.destination.parent_path(), ec);
         if (!ec) {
             fs::copy_file(file.source, temporary, fs::copy_options::overwrite_existing, ec);

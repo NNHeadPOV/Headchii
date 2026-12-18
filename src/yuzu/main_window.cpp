@@ -820,7 +820,7 @@ bool AskUseRecommendedSettings() {
     const QString title = MainWindow::tr("Use the recommended settings?");
     const QString lead =
         (!version.isEmpty() && version.front().isDigit()
-             ? MainWindow::tr("Headchii (Fritchii %1 base) comes with settings tuned for OoT.").arg(version)
+             ? MainWindow::tr("Headchii (%1) comes with settings tuned for OoT.").arg(version)
              : MainWindow::tr("Headchii comes with settings tuned for OoT.")) +
         QLatin1Char(' ') + MainWindow::tr("Your own changes would be replaced.");
     if (!FritchiiUi::ApplyTheme()) {
@@ -990,10 +990,10 @@ void MainWindow::MigrateFriztiSettings(FriztiStart start) {
     Config::on_written = RecordFriztiWrite;
 
     if (full) {
-        LOG_INFO(Frontend, "Frizti settings revision {} -> {}: {}", applied, revision,
+        LOG_INFO(Frontend, "Headchii settings revision {} -> {}: {}", applied, revision,
                  changes.empty() ? std::string{"already set"} : Frizti::FormatChanges(changes));
     } else if (!changes.empty()) {
-        LOG_INFO(Frontend, "Frizti settings changed by another build, restored: {}",
+        LOG_INFO(Frontend, "Headchii settings changed by another build, restored: {}",
                  Frizti::FormatChanges(changes));
     }
     if (!moved.empty()) {
@@ -2240,9 +2240,9 @@ void MainWindow::ConnectMenuEvents() {
     connect_menu(ui->action_Eden_Dependencies, &MainWindow::OnEdenDependencies);
     connect_menu(ui->action_Data_Manager, &MainWindow::OnDataDialog);
 
-#ifdef ENABLE_UPDATE_CHECKER
     auto* check_action = new QAction(tr("Check for Updates..."), this);
     ui->menu_Help->insertAction(ui->action_About, check_action);
+#ifdef ENABLE_UPDATE_CHECKER
     connect(check_action, &QAction::triggered, this, &MainWindow::OnCheckForUpdates);
 
     auto* rollback_action = new QAction(tr("Roll Back to the Previous Version..."), this);
@@ -2256,6 +2256,10 @@ void MainWindow::ConnectMenuEvents() {
         if (!emulation_running && !boot_in_progress) {
             Updater::RollBack(this);
         }
+    });
+#else
+    connect(check_action, &QAction::triggered, this, [this] {
+        QMessageBox::information(this, tr("Check for Updates"), tr("No update source is set."));
     });
 #endif
 }
@@ -2565,7 +2569,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     if (close_pending) {
         return;
     }
-    LOG_INFO(Frontend, "Fritchii starting...");
+    LOG_INFO(Frontend, "Headchii starting...");
 
     if (params.program_id == 0 ||
         params.program_id > static_cast<u64>(Service::AM::AppletProgramId::MaxProgramId)) {
@@ -5615,6 +5619,12 @@ void MainWindow::OnCheckForUpdates() {
 void MainWindow::OnEmulatorUpdateAvailable() {
     const auto result = update_future.result();
     const bool manual = std::exchange(update_check_manual, false);
+    if (result.failure == UpdateChecker::Failure::NoSource) {
+        if (manual) {
+            QMessageBox::information(this, tr("Check for Updates"), tr("No update source is set."));
+        }
+        return;
+    }
     if (result.failure != UpdateChecker::Failure::None) {
         QString text;
         switch (result.failure) {
@@ -5641,7 +5651,7 @@ void MainWindow::OnEmulatorUpdateAvailable() {
     if (!result.update) {
         if (manual) {
             QMessageBox::information(this, tr("Check for Updates"),
-                                     tr("You have the latest version (Headchii, Fritchii %1 base).")
+                                     tr("You have the latest version (Headchii %1).")
                                          .arg(QString::fromLatin1(Common::g_build_label)));
         }
         return;

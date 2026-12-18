@@ -25,11 +25,12 @@ enum class Failure {
     Http,
     // No usable answer arrived, for example when offline.
     Network,
+    NoSource,
 };
 
 struct CheckResult {
     std::optional<Common::Net::Release> update;
-    // The package to download for `update` on Fritchii builds.
+    // The package to download for `update` on Headchii builds.
     std::optional<Common::Net::Asset> asset;
     Failure failure{Failure::None};
     int status{};
@@ -63,20 +64,20 @@ std::optional<FritchiiVersion> ParseBuildVersion(std::string_view build_version)
 // The version of the running build, from Common::g_build_version.
 std::optional<FritchiiVersion> RunningVersion();
 
-// "fritchii-v4", "fritchii-v4.1", or the older "frizti-v3".
+// "headchii-v1" or "headchii-v4.1"; upstream tags are excluded.
 std::optional<FritchiiVersion> ParseFritchiiTag(std::string_view tag);
 
-// "Fritchii-v4-Windows-x64.zip". Releases from before the rename named it differently and are
-// never installed.
+// "Headchii-v1-Windows-x64.zip". Other package names are excluded.
 std::string FritchiiAssetName(const FritchiiVersion& version);
 
-// Where Fritchii releases are listed and downloaded from.
+// Where Headchii releases are listed and downloaded from.
 struct Source {
     // Scheme and authority of the release list, such as "https://api.github.com".
     std::string origin;
     std::string api_path;
     // Set by EDEN_UPDATE_URL: packages are then accepted from `origin` instead of GitHub.
     bool test{};
+    std::string repo;
 };
 
 Source DefaultSource();
@@ -85,7 +86,7 @@ Source DefaultSource();
 // Plain HTTP is accepted only for a loopback host.
 std::optional<Source> ParseSourceOverride(std::string_view url);
 
-// The Windows package of a Fritchii release, when its URL belongs to `source`.
+// The Windows package of a Headchii release, when its URL belongs to `source`.
 std::optional<Common::Net::Asset> SelectFritchiiAsset(const Common::Net::Release& release,
                                                       const Source& source);
 

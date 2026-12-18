@@ -53,7 +53,7 @@ const wchar_t* ArgumentsAfterProgram(const wchar_t* line) {
 }
 
 int Fail(const wchar_t* text) {
-    MessageBoxW(nullptr, text, L"Fritchii", MB_OK | MB_ICONERROR);
+    MessageBoxW(nullptr, text, L"Headchii", MB_OK | MB_ICONERROR);
     return 1;
 }
 
@@ -63,12 +63,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     const std::wstring own = OwnPath();
     const size_t slash = own.find_last_of(L"\\/");
     if (own.empty() || slash == std::wstring::npos) {
-        return Fail(L"Fritchii could not find its own folder. Start fritchii.exe instead.");
+        return Fail(L"Headchii Launcher could not find its own folder. Start Headchii directly.");
     }
     const std::wstring exe = own.substr(0, slash + 1) + L"fritchii.exe";
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        return Fail(L"fritchii.exe is missing next to lichii.exe.\n\nYour antivirus may have "
-                    L"removed it, or the folder is incomplete: unzip the whole Fritchii folder "
+        return Fail(L"The main executable is missing next to lichii.exe.\n\nYour antivirus may have "
+                    L"removed it, or the folder is incomplete: unzip the whole package "
                     L"again.");
     }
 
@@ -94,7 +94,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // Same environment and working folder as this process (nullptr = inherit).
     if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
                         &startup, &process)) {
-        return Fail(L"Fritchii could not start fritchii.exe. Try starting fritchii.exe directly.");
+        return Fail(L"Headchii Launcher could not start the main executable. Try starting Headchii directly.");
     }
     AllowSetForegroundWindow(process.dwProcessId);
     CloseHandle(process.hThread);

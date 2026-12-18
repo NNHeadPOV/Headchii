@@ -84,7 +84,6 @@ UserDataMigrator::UserDataMigrator(QMainWindow* main_window) {
 }
 
 void UserDataMigrator::ShowMigrationPrompt(QMainWindow* main_window) {
-    namespace fs = std::filesystem;
     using namespace QtCommon::StringLookup;
 
     MigrationDialog migration_prompt;
@@ -120,7 +119,7 @@ void UserDataMigrator::ShowMigrationPrompt(QMainWindow* main_window) {
     std::vector<Emulator> found{};
 
     for (const Emulator& emu : legacy_emus)
-        if (fs::is_directory(Common::FS::GetLegacyPath(emu.e_user_dir)))
+        if (Common::FS::IsLegacyProfileAvailable(emu.e_user_dir, emu.e_config_dir, emu.e_cache_dir))
             found.emplace_back(emu);
 
     if (found.empty()) {
@@ -255,7 +254,6 @@ struct OldProfile {
     QString name;
     fs::path user;   ///< The old data folder (saves, keys, mods).
     fs::path config; ///< Its config folder (inside `user` on Windows, XDG_CONFIG_HOME elsewhere).
-    bool fritchii{}; ///< A previous Fritchii's (it has frizti.ini).
     fs::file_time_type used{fs::file_time_type::min()};
     fs::path cache; ///< Its cache folder (shader caches under "shader").
     bool family{};  ///< Eden or Lichii: their shader caches are ones this build reads.
@@ -273,8 +271,16 @@ fs::file_time_type LastUsed(const fs::path& config) {
 fs::file_time_type LastSaved(const fs::path& user, const fs::path& config) {
     auto newest = fs::file_time_type::min();
     std::error_code ec;
-    for (auto it = fs::recursive_directory_iterator(user / NAND_DIR / "user" / "save", ec);
+    const auto saves = user / NAND_DIR / "user" / "save";
+    if (Common::FS::IsFritchiiDataPath(saves)) {
+        return LastUsed(config);
+    }
+    for (auto it = fs::recursive_directory_iterator(saves, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (Common::FS::IsFritchiiDataPath(it->path())) {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (it->is_regular_file(ec)) {
             newest = std::max(newest, it->last_write_time(ec));
         }
@@ -318,13 +324,13 @@ std::vector<OldProfile> ListOldProfiles() {
     std::vector<std::pair<int, OldProfile>> found;
     for (const auto& candidate : candidates) {
         const auto& user = GetLegacyPath(candidate.user);
-        if (!fs::is_directory(user)) {
+        if (!IsLegacyProfileAvailable(candidate.user, candidate.config, candidate.cache)) {
             continue;
         }
         const auto& config = GetLegacyPath(candidate.config);
         found.emplace_back(candidate.rank,
                            OldProfile{QObject::tr(candidate.name), user, config,
-                                      fs::exists(config / "frizti.ini"), LastSaved(user, config),
+                                      LastSaved(user, config),
                                       GetLegacyPath(candidate.cache), candidate.rank == 0});
     }
     std::ranges::stable_sort(found, [](const auto& a, const auto& b) {
@@ -352,6 +358,10 @@ std::uintmax_t FolderSize(const fs::path& path) {
     std::error_code ec;
     for (auto it = fs::recursive_directory_iterator(path, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (Common::FS::IsFritchiiDataPath(it->path())) {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (it->is_regular_file(ec)) {
             total += it->file_size(ec);
         }
@@ -397,7 +407,7 @@ ImportPlan PlanImport(const OldProfile& old, const ProfileImportChoice& choice) 
     const auto& destination = GetEdenPath(EdenPath::EdenDir);
     const auto add = [&](const fs::path& source, const fs::path& target,
                          std::optional<Migration::Strategy> strategy = {}) {
-        if (!fs::is_directory(source)) {
+        if (IsFritchiiDataPath(source) || !fs::is_directory(source)) {
             return;
         }
         std::error_code ec;
@@ -431,7 +441,7 @@ ImportPlan PlanImport(const OldProfile& old, const ProfileImportChoice& choice) 
     free_bytes = free_bytes > result.copy_bytes ? free_bytes - result.copy_bytes : 0;
     for (const char* name : {NAND_DIR, SDMC_DIR}) {
         const auto source = old.user / name;
-        if (!choice.saves || !fs::is_directory(source)) {
+        if (!choice.saves || IsFritchiiDataPath(source) || !fs::is_directory(source)) {
             continue;
         }
         const auto size = FolderSize(source);
@@ -592,12 +602,18 @@ void UserDataMigrator::CatchUpShaderCache(QWidget* parent) {
         QString folder;
         fs::path shaders;
     };
-    const std::array<Source, 2> sources{
-        Source{QString::fromStdString(PathToUTF8String(GetLegacyPath(LegacyEdenDir).filename())),
-               GetLegacyPath(LegacyEdenCacheDir) / SHADER_DIR},
-        Source{QString::fromStdString(PathToUTF8String(GetLegacyPath(LichiiDir).filename())),
-               GetLegacyPath(LichiiCacheDir) / SHADER_DIR},
+    std::vector<Source> sources;
+    const auto add_source = [&](EmuPath user, EmuPath config, EmuPath cache) {
+        if (IsLegacyProfileAvailable(user, config, cache)) {
+            auto folder = PathToUTF8String(GetLegacyPath(user).filename());
+            auto shaders = GetLegacyPath(cache) / SHADER_DIR;
+            if (!IsFritchiiDataPath(shaders)) {
+                sources.push_back({QString::fromStdString(folder), std::move(shaders)});
+            }
+        }
     };
+    add_source(LegacyEdenDir, LegacyEdenConfigDir, LegacyEdenCacheDir);
+    add_source(LichiiDir, LichiiConfigDir, LichiiCacheDir);
     std::vector<fs::path> roots;
     for (const auto& source : sources) {
         std::error_code ec;

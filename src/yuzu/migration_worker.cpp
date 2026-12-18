@@ -18,6 +18,11 @@ void MigrationWorker::process() {
     using namespace Common::FS;
 
     try {
+        if (!IsLegacyProfileAvailable(selected_emu.e_user_dir, selected_emu.e_config_dir,
+                                      selected_emu.e_cache_dir)) {
+            emit error(tr("The selected profile is no longer available for import."));
+            return;
+        }
         const auto source = GetLegacyPath(selected_emu.e_user_dir);
         const auto destination = GetEdenPath(EdenPath::EdenDir);
         Migration::Plan plan;

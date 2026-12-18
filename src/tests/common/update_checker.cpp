@@ -220,7 +220,7 @@ TEST_CASE("Release requests handle HTTP failures without throwing", "[updater]")
     httplib::Server server;
     server.Get("/releases", [status](const httplib::Request& request, httplib::Response& response) {
         response.status =
-            request.get_header_value("User-Agent") == "Fritchii" &&
+            request.get_header_value("User-Agent") == "Headchii" &&
                     request.get_header_value("Accept") == "application/vnd.github+json"
                 ? status
                 : 400;
@@ -288,17 +288,15 @@ TEST_CASE("Fritchii versions compare numerically, with a patch number", "[update
     CHECK_FALSE(UpdateChecker::ParseFritchiiVersion(invalid));
 }
 
-TEST_CASE("Fritchii tags and build versions accept the old Frizti names", "[updater]") {
-    CHECK(UpdateChecker::ParseFritchiiTag("fritchii-v4") == FritchiiVersion{4, 0});
-    CHECK(UpdateChecker::ParseFritchiiTag("fritchii-v4.1") == FritchiiVersion{4, 1});
-    CHECK(UpdateChecker::ParseFritchiiTag("frizti-v3") == FritchiiVersion{3, 0});
-    CHECK(UpdateChecker::ParseFritchiiTag("frizti-v3.5") == FritchiiVersion{3, 5});
+TEST_CASE("Headchii accepts its release tags and reads the original build version", "[updater]") {
+    CHECK(UpdateChecker::ParseFritchiiTag("headchii-v4") == FritchiiVersion{4, 0});
+    CHECK(UpdateChecker::ParseFritchiiTag("headchii-v4.1") == FritchiiVersion{4, 1});
     CHECK(UpdateChecker::ParseBuildVersion("Fritchii v4") == FritchiiVersion{4, 0});
     CHECK(UpdateChecker::ParseBuildVersion("Frizti v3.5") == FritchiiVersion{3, 5});
 
     const std::string tag =
-        GENERATE("", "fritchii-v", "fritchii-4", "Fritchii-v4", "fritchii-v4-rc", "frizti-v4.0",
-                 "build-71", "v4", "lichii-frizti-v4");
+        GENERATE("", "headchii-v", "headchii-4", "Headchii-v4", "headchii-v4-rc", "frizti-v3.5",
+                 "fritchii-v4", "build-71", "v4", "lichii-frizti-v4");
     CHECK_FALSE(UpdateChecker::ParseFritchiiTag(tag));
     const std::string version = GENERATE("", "build-71", "Lichii", "abc1234567-nx2", "Fritchii v",
                                          "Fritchii v4 ", "fritchii v4", "Fritchii 4");
@@ -316,92 +314,98 @@ TEST_CASE("GitHub digests are parsed only when they are SHA-256", "[updater]") {
     CHECK_FALSE(Common::Net::ParseSha256Digest(digest));
 }
 
-TEST_CASE("Fritchii selects only the Windows package from the Frizti repository", "[updater]") {
+TEST_CASE("An empty update repository reports no source", "[updater]") {
+    REQUIRE(Common::Net::UpdateRepository.empty());
     const auto source = UpdateChecker::DefaultSource();
-    CHECK(source.origin == "https://api.github.com");
-    CHECK(source.api_path == "/repos/Frizti/Lichii/releases?per_page=100");
-    CHECK_FALSE(source.test);
+    CHECK(source.repo.empty());
+    CHECK(source.api_path.empty());
+    const auto result = UpdateChecker::Check();
+    CHECK(result.failure == UpdateChecker::Failure::NoSource);
+    CHECK_FALSE(result.update);
+    CHECK_FALSE(result.asset);
+    CHECK_FALSE(Common::Net::GetReleasesBody());
+    const auto releases = Common::Net::GetReleases();
+    CHECK(releases.ok);
+    CHECK(releases.releases.empty());
+}
 
-    const std::string tag = "fritchii-v5";
-    const std::string repo = GENERATE("Lichii", "Fritchii");
+TEST_CASE("Headchii selects only its Windows package from the configured repository", "[updater]") {
+    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
+    const std::string tag = "headchii-v5";
     const auto release = MakeFritchiiRelease(
-        tag, {GitHubUrl(repo, tag, "Fritchii-v5-debug-symbols-not-needed-to-play.zip"),
-              GitHubUrl(repo, tag, "Fritchii-v5-Windows-x64.zip")});
+        tag, {GitHubUrl("Headchii-Test", tag, "Headchii-v5-debug-symbols-not-needed-to-play.zip"),
+              GitHubUrl("Headchii-Test", tag, "Headchii-v5-Windows-x64.zip")});
     const auto asset = UpdateChecker::SelectFritchiiAsset(release, source);
     REQUIRE(asset);
-    CHECK(asset->filename == "Fritchii-v5-Windows-x64.zip");
+    CHECK(asset->filename == "Headchii-v5-Windows-x64.zip");
     CHECK(asset->url == "https://github.com");
-    CHECK(asset->path == "/Frizti/" + repo + "/releases/download/fritchii-v5/" + asset->filename);
+    CHECK(asset->path == "/Frizti/Headchii-Test/releases/download/headchii-v5/" + asset->filename);
     CHECK(asset->sha256 == "597200a1bffa3d2ecfb2f3f2a464515d57d7f6dc674060f16719830c790bada7");
     CHECK(asset->size == 68126892);
 
-    // Selected, but the dialog refuses to install it without a digest.
     const auto no_digest = MakeFritchiiRelease(
-        tag, {GitHubUrl(repo, tag, "Fritchii-v5-Windows-x64.zip")}, "sha256:short");
+        tag, {GitHubUrl("Headchii-Test", tag, "Headchii-v5-Windows-x64.zip")}, "sha256:short");
     const auto unverified = UpdateChecker::SelectFritchiiAsset(no_digest, source);
     REQUIRE(unverified);
     CHECK(unverified->sha256.empty());
 }
 
-TEST_CASE("Fritchii ignores debug zips, old asset names and lookalike URLs", "[updater]") {
+TEST_CASE("Headchii ignores other packages and lookalike URLs", "[updater]") {
+    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
     const std::string url = GENERATE(
-        GitHubUrl("Lichii", "fritchii-v5", "Fritchii-v5-debug-symbols-not-needed-to-play.zip"),
-        GitHubUrl("Lichii", "fritchii-v5", "Lichii-Frizti-v5-Windows-x64.zip"),
-        GitHubUrl("Lichii", "fritchii-v5", "Fritchii-v4-Windows-x64.zip"),
-        GitHubUrl("Lichii", "fritchii-v4", "Fritchii-v5-Windows-x64.zip"),
-        GitHubUrl("Other", "fritchii-v5", "Fritchii-v5-Windows-x64.zip"),
-        std::string{"https://github.com/zortos293/Lichii/releases/download/fritchii-v5/"
-                    "Fritchii-v5-Windows-x64.zip"},
-        std::string{"http://github.com/Frizti/Lichii/releases/download/fritchii-v5/"
-                    "Fritchii-v5-Windows-x64.zip"},
-        std::string{"https://github.com.evil.com/Frizti/Lichii/releases/download/fritchii-v5/"
-                    "Fritchii-v5-Windows-x64.zip"},
-        std::string{"http://127.0.0.1:8000/Fritchii-v5-Windows-x64.zip"},
-        std::string{"https://github.com/Frizti/Lichii/archive/refs/tags/fritchii-v5.zip"});
-    const auto release = MakeFritchiiRelease("fritchii-v5", {url});
-    CHECK_FALSE(UpdateChecker::SelectFritchiiAsset(release, UpdateChecker::DefaultSource()));
+        GitHubUrl("Headchii-Test", "headchii-v5", "Headchii-v5-debug-symbols-not-needed-to-play.zip"),
+        GitHubUrl("Headchii-Test", "headchii-v5", "Lichii-Frizti-v5-Windows-x64.zip"),
+        GitHubUrl("Headchii-Test", "headchii-v5", "Fritchii-v5-Windows-x64.zip"),
+        GitHubUrl("Headchii-Test", "headchii-v5", "Headchii-v4-Windows-x64.zip"),
+        GitHubUrl("Headchii-Test", "headchii-v4", "Headchii-v5-Windows-x64.zip"),
+        GitHubUrl("Lichii", "headchii-v5", "Headchii-v5-Windows-x64.zip"),
+        std::string{"https://github.com.evil.com/Frizti/Headchii-Test/releases/download/headchii-v5/"
+                    "Headchii-v5-Windows-x64.zip"},
+        std::string{"http://localhost:8000/Headchii-v5-Windows-x64.zip"});
+    const auto release = MakeFritchiiRelease("headchii-v5", {url});
+    CHECK_FALSE(UpdateChecker::SelectFritchiiAsset(release, source));
 }
 
-TEST_CASE("Fritchii picks the newest newer release that has a package", "[updater]") {
+TEST_CASE("Headchii picks the newest newer release that has a package", "[updater]") {
     const auto make = [](const std::string& tag, const std::string& name) {
-        return MakeFritchiiRelease(tag, {GitHubUrl("Lichii", tag, name)});
+        return MakeFritchiiRelease(tag, {GitHubUrl("Headchii-Test", tag, name)});
     };
     const auto releases = std::array{
         make("frizti-v3", "Lichii-Frizti-v3-Windows-x64.zip"),
-        make("fritchii-v4", "Fritchii-v4-Windows-x64.zip"),
-        make("fritchii-v5", "Fritchii-v5-debug-symbols-not-needed-to-play.zip"),
-        make("fritchii-v4.1", "Fritchii-v4.1-Windows-x64.zip"),
+        make("headchii-v4", "Headchii-v4-Windows-x64.zip"),
+        make("headchii-v5", "Headchii-v5-debug-symbols-not-needed-to-play.zip"),
+        make("headchii-v4.1", "Headchii-v4.1-Windows-x64.zip"),
         make("build-99", "lichii-windows-x86_64.zip"),
     };
-    const auto source = UpdateChecker::DefaultSource();
+    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
     const auto select = [&](FritchiiVersion current) {
         const auto update = UpdateChecker::SelectFritchiiUpdate(releases, current, source);
         return update ? update->tag : std::string{};
     };
-    CHECK(select({3, 5}) == "fritchii-v4.1");
-    CHECK(select({4, 0}) == "fritchii-v4.1");
+    CHECK(select({3, 5}) == "headchii-v4.1");
+    CHECK(select({4, 0}) == "headchii-v4.1");
     CHECK(select({4, 1}).empty());
     CHECK(select({6, 0}).empty());
     CHECK_FALSE(UpdateChecker::SelectFritchiiUpdate({}, {4, 0}, source));
 }
 
-TEST_CASE("Fritchii never offers a release whose notes hide it from the updater", "[updater]") {
+TEST_CASE("Headchii never offers a release whose notes hide it from the updater", "[updater]") {
     const auto make = [](const std::string& tag, const std::string& name, std::string body) {
-        auto release = MakeFritchiiRelease(tag, {GitHubUrl("Lichii", tag, name)});
+        auto release = MakeFritchiiRelease(tag, {GitHubUrl("Headchii-Test", tag, name)});
         release.body = std::move(body);
         return release;
     };
     const auto releases = std::array{
-        make("fritchii-v5.6", "Fritchii-v5.6-Windows-x64.zip", "Real notes"),
-        make("fritchii-v9", "Fritchii-v9-Windows-x64.zip",
+        make("headchii-v5.6", "Headchii-v5.6-Windows-x64.zip", "Real notes"),
+        make("headchii-v9", "Headchii-v9-Windows-x64.zip",
              "Big news!\n<!-- fritchii:no-update -->\nMore text"),
     };
-    const auto source = UpdateChecker::DefaultSource();
+    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
     CHECK(UpdateChecker::HiddenFromUpdater(releases[1]));
     CHECK_FALSE(UpdateChecker::HiddenFromUpdater(releases[0]));
     const auto update = UpdateChecker::SelectFritchiiUpdate(releases, {5, 5}, source);
     REQUIRE(update);
-    CHECK(update->tag == "fritchii-v5.6");
+    CHECK(update->tag == "headchii-v5.6");
     CHECK_FALSE(UpdateChecker::SelectFritchiiUpdate(releases, {5, 6}, source));
 }
 
@@ -430,18 +434,18 @@ TEST_CASE("A test source accepts packages only from its own origin", "[updater]"
     const auto source = UpdateChecker::ParseSourceOverride("http://127.0.0.1:8000/releases.json");
     REQUIRE(source);
     const auto local =
-        MakeFritchiiRelease("fritchii-v5", {"http://127.0.0.1:8000/Fritchii-v5-Windows-x64.zip"});
+        MakeFritchiiRelease("headchii-v5", {"http://127.0.0.1:8000/Headchii-v5-Windows-x64.zip"});
     const auto asset = UpdateChecker::SelectFritchiiAsset(local, *source);
     REQUIRE(asset);
     CHECK(asset->url == "http://127.0.0.1:8000");
-    CHECK(asset->path == "/Fritchii-v5-Windows-x64.zip");
+    CHECK(asset->path == "/Headchii-v5-Windows-x64.zip");
 
     const std::string url =
-        GENERATE(std::string{"http://127.0.0.1:9000/Fritchii-v5-Windows-x64.zip"},
-                 std::string{"http://127.0.0.1:80000/Fritchii-v5-Windows-x64.zip"},
-                 std::string{"http://127.0.0.1:8000/../Fritchii-v5-Windows-x64.zip"},
-                 std::string{"http://127.0.0.1:8000/x?/Fritchii-v5-Windows-x64.zip"},
-                 GitHubUrl("Lichii", "fritchii-v5", "Fritchii-v5-Windows-x64.zip"));
+        GENERATE(std::string{"http://127.0.0.1:9000/Headchii-v5-Windows-x64.zip"},
+                 std::string{"http://127.0.0.1:80000/Headchii-v5-Windows-x64.zip"},
+                 std::string{"http://127.0.0.1:8000/../Headchii-v5-Windows-x64.zip"},
+                 std::string{"http://127.0.0.1:8000/x?/Headchii-v5-Windows-x64.zip"},
+                 GitHubUrl("Headchii-Test", "headchii-v5", "Headchii-v5-Windows-x64.zip"));
     CHECK_FALSE(
-        UpdateChecker::SelectFritchiiAsset(MakeFritchiiRelease("fritchii-v5", {url}), *source));
+        UpdateChecker::SelectFritchiiAsset(MakeFritchiiRelease("headchii-v5", {url}), *source));
 }

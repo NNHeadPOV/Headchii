@@ -124,7 +124,7 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
         // Headchii: its own name (Fritchii's terms grant no use of "Fritchii" for another build).
         setWindowTitle(QStringLiteral("Headchii v1"));
     } else {
-        setWindowTitle(QStringLiteral("Fritchii %1 | %2-%3")
+        setWindowTitle(QStringLiteral("Headchii %1 | %2-%3")
                            .arg(QString::fromUtf8(Common::g_build_name),
                                 QString::fromUtf8(Common::g_scm_branch),
                                 QString::fromUtf8(Common::g_scm_desc)));

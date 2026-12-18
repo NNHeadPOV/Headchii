@@ -13,6 +13,9 @@
 
 namespace Common::Net {
 
+// GitHub owner/repository. Leave empty to disable release requests.
+inline constexpr std::string_view UpdateRepository{};
+
 struct Asset {
     std::string name;
     std::string url;

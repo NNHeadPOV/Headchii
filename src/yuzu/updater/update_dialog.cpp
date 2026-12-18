@@ -89,7 +89,7 @@ std::string PathText(const fs::path& path) {
 
 QString FritchiiName(const QString& version) {
     return version.isEmpty() ? QCoreApplication::translate("UpdateDialog", "the previous version")
-                             : QStringLiteral("Fritchii v%1").arg(version);
+                             : QStringLiteral("Headchii v%1").arg(version);
 }
 
 std::string RunningVersionText() {
@@ -146,7 +146,7 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release,
         ui->version->setText(
             FritchiiUi::Enabled()
                 ? tr("%1 is ready").arg(QString::fromStdString(release.title))
-                : tr("%1 is available. You have Headchii (Fritchii v%2 base).")
+                : tr("%1 is available. You have Headchii v%2.")
                       .arg(QString::fromStdString(release.title),
                            QString::fromStdString(RunningVersionText())));
         auto* install = ui->buttonBox->button(QDialogButtonBox::Yes);
@@ -326,12 +326,12 @@ void UpdateDialog::InstallInPlace() {
         LOG_ERROR(Frontend, "Update package without {}: {} files unpacked, the exe {} in the list",
                   PathText(ExeName), extracted.size(), in_archive ? "was" : "was not");
         fail(in_archive
-                 ? tr("Your antivirus probably removed fritchii.exe from the update right after it "
+                 ? tr("Your antivirus probably removed the main executable from the update right after it "
                       "was unpacked.\n\nAllow it in your antivirus and try again, or download %1 "
                       "from the release page and unzip it over your Headchii folder. Your saves "
                       "and settings are kept either way.")
                        .arg(QString::fromStdString(m_asset.filename.empty() ? m_asset.name : m_asset.filename))
-                 : tr("The downloaded update does not contain fritchii.exe."));
+                 : tr("The downloaded update does not contain the main executable."));
         return;
     }
 
@@ -382,7 +382,7 @@ bool UpdateDialog::DownloadTo(const QString& filename) {
     client->set_read_timeout(timeout_seconds);
     client->set_write_timeout(timeout_seconds);
     client->set_follow_location(true);
-    client->set_default_headers({{"User-Agent", "Fritchii"}});
+    client->set_default_headers({{"User-Agent", "Headchii"}});
 
 #ifdef YUZU_BUNDLED_OPENSSL
     client->load_ca_cert_store(kCert, sizeof(kCert));

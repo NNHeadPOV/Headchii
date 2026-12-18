@@ -53,7 +53,7 @@ std::vector<BasicSetting*> TunedSettings(Values& values) {
 }
 
 std::string SerializeRecord(const Record& record) {
-    std::string text = "# Written by the Frizti builds: the tuned settings as they last saved "
+    std::string text = "# Written by Headchii: the tuned settings as they last saved "
                        "them. Other builds share qt-config.ini but not this file.\n";
     text += fmt::format("{}={}\n", RevisionKey, record.revision);
     if (record.oot_folded) {

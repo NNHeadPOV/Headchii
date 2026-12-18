@@ -892,7 +892,7 @@ void Store::Save(u64 key, Kind kind, Entry entry) {
 }
 
 void Store::WriterLoop() {
-    Common::SetCurrentThreadName("FritchiiPipeBin");
+    Common::SetCurrentThreadName("HeadchiPipeBin");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
     for (;;) {
         Job job;

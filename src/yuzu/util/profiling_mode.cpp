@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <stdexcept>
 #include <string_view>
 
 #include <QApplication>
@@ -64,6 +65,10 @@ std::string_view Trim(std::string_view text) {
 bool ReadSavedSetting() {
     const auto path =
         Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "qt-config.ini";
+    // This startup read precedes Config::Initialize and its location check.
+    if (Common::FS::IsFritchiiDataPath(path)) {
+        throw std::runtime_error("Headchii configuration points to another build's data");
+    }
     std::ifstream file(path);
     if (!file) {
         return false;

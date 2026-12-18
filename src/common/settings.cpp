@@ -273,7 +273,7 @@ void LogSettings() {
             }
         }
     }
-    LOG_INFO(Config, "Fritchii Configuration:");
+    LOG_INFO(Config, "Headchii Configuration:");
     for (auto const& e : settings_list)
         LOG_INFO(Config, "{}", e);
 #define LOG_PATH(NAME) \

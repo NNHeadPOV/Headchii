@@ -89,7 +89,7 @@ QString VersionName() {
     if (!version.isEmpty() && !version.startsWith(QLatin1Char('v'))) {
         version.prepend(QLatin1Char('v'));
     }
-    return QStringLiteral("Fritchii %1").arg(version).trimmed();
+    return QStringLiteral("Headchii %1").arg(version).trimmed();
 }
 
 bool ShouldShowWhatsNew(bool used_before) {
@@ -125,7 +125,7 @@ void ShowWhatsNew(QWidget* parent) {
     layout->setContentsMargins(36, 30, 36, 24);
     layout->setSpacing(18);
 
-    auto* heading = new QLabel(QObject::tr("What's new in %1").arg(VersionName()));
+    auto* heading = new QLabel(QObject::tr("%1 release notes").arg(VersionName()));
     heading->setObjectName(QStringLiteral("FritchiiDialogTitle"));
     layout->addWidget(heading);
 

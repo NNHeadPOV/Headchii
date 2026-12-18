@@ -7,12 +7,16 @@
 
 using namespace Common::FS;
 
-TEST_CASE("Lichii keeps its data apart from Eden's", "[fs]") {
+TEST_CASE("Headchii keeps its data apart from upstream profiles", "[fs]") {
     const auto& data = GetEdenPath(EdenPath::EdenDir);
     if (data.filename() == "user") {
         SKIP("portable user directory in use");
     }
-    CHECK(data.filename() == "fritchii");
+    CHECK(data.filename() == "headchii");
+    CHECK(GetEdenPath(EdenPath::ConfigDir).filename() ==
+          (GetEdenPath(EdenPath::ConfigDir).parent_path() == data ? "config" : "headchii"));
+    CHECK(GetEdenPath(EdenPath::CacheDir).filename() ==
+          (GetEdenPath(EdenPath::CacheDir).parent_path() == data ? "cache" : "headchii"));
     CHECK(GetLegacyPath(LegacyEdenDir).filename() == "eden");
     CHECK(GetLegacyPath(LegacyEdenDir).parent_path() == data.parent_path());
 }

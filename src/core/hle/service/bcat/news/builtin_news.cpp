@@ -46,7 +46,7 @@ std::mutex images_mutex;
 
 
 std::filesystem::path GetCachePath() {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "news" / "github_releases.json";
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "news" / "headchii_releases.json";
 }
 
 std::filesystem::path GetDefaultLogoPath(bool large) {
@@ -81,9 +81,13 @@ std::vector<u8> TryLoadFromDisk(const std::filesystem::path& path) {
 
 // TODO: Migrate to use Common::Net
 std::vector<u8> DownloadImage(const std::string& url_path, const std::filesystem::path& cache_path) {
+    if (Common::Net::UpdateRepository.empty()) {
+        return {};
+    }
     LOG_DEBUG(Service_BCAT, "Downloading image: https://eden-emu.dev{}", url_path);
     try {
         httplib::Client cli("https://eden-emu.dev");
+        cli.set_default_headers({{"User-Agent", "Headchii"}});
         cli.set_follow_location(true);
         cli.set_connection_timeout(std::chrono::seconds(2));
         cli.set_read_timeout(std::chrono::seconds(2));
@@ -459,11 +463,15 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
 void EnsureBuiltinNewsLoaded() {
     static std::once_flag once;
     std::call_once(once, [] {
+        if (Common::Net::UpdateRepository.empty()) {
+            return;
+        }
+
         LoadDefaultLogos();
 
         if (const auto cached = ReadCachedJson()) {
             const std::string_view body = cached.value();
-            const auto releases = Common::Net::Release::ListFromJson(body, Common::g_build_auto_update_stable_api, Common::g_build_auto_update_stable_repo);
+            const auto releases = Common::Net::Release::ListFromJson(body, "https://api.github.com", std::string{Common::Net::UpdateRepository});
             ImportReleases(releases);
 
             LOG_INFO(Service_BCAT, "news: {} entries loaded from cache", NewsStorage::Instance().ListAll().size());
@@ -473,7 +481,7 @@ void EnsureBuiltinNewsLoaded() {
             if (const auto fresh = Common::Net::GetReleasesBody()) {
                 const std::string_view body = fresh.value();
                 WriteCachedJson(body);
-                const auto releases = Common::Net::Release::ListFromJson(body, Common::g_build_auto_update_stable_api, Common::g_build_auto_update_stable_repo);
+                const auto releases = Common::Net::Release::ListFromJson(body, "https://api.github.com", std::string{Common::Net::UpdateRepository});
                 ImportReleases(releases);
 
                 LOG_INFO(Service_BCAT, "news: {} entries updated from Forgejo", NewsStorage::Instance().ListAll().size());

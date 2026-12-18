@@ -103,6 +103,7 @@ void DiscordImpl::Update() {
             icon_name);
 
         httplib::SSLClient client(game_url);
+        client.set_default_headers({{"User-Agent", "Headchii"}});
         client.set_connection_timeout(3);
         client.set_read_timeout(3);
         client.set_follow_location(true);

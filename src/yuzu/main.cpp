@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -143,20 +144,15 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
 // set. nx2_switches.txt holds "NAME=VALUE" lines, one per line, '#' comments. A variable already
 // in the real environment always wins, so a launcher script can still override one run; between
 // files the later one wins, so the copy next to the executable (shipped with the build) can be
-// overridden by %APPDATA%\fritchii\nx2_switches.txt without editing the one that gets replaced.
+// overridden by %APPDATA%\headchii\nx2_switches.txt without editing the one that gets replaced.
 // Fritchii 6.2, once per switch file: v6.1 tied the GPU threads to the P-cores of hybrid Intel
 // CPUs, and players worked around the fps it cost with EDEN_HYBRID_CORES=0. 6.2's default lets
 // Windows place them, and the switch would keep it (and the Intel P-cores setting) from applying.
 // The line is turned into a comment saying why, a marker line records the check, and a line the
 // player adds back afterwards stays. Returns what was done, for the switch summary in the log.
-static std::string RetireHybridCoresOff(const std::filesystem::path& path) {
+static std::string RetireHybridCoresOff(std::string& text, const std::filesystem::path& path,
+                                        bool persist) {
     constexpr std::string_view Marker = "# Fritchii 6.2 checked EDEN_HYBRID_CORES";
-    std::ifstream in{path, std::ios::binary};
-    if (!in) {
-        return {};
-    }
-    const std::string text{std::istreambuf_iterator<char>(in), {}};
-    in.close();
     if (text.find(Marker) != std::string::npos) {
         return {};
     }
@@ -177,7 +173,7 @@ static std::string RetireHybridCoresOff(const std::filesystem::path& path) {
                                   [](char c) { return c == ' ' || c == '\t'; }),
                    bare.end());
         if (bare == "EDEN_HYBRID_CORES=0") {
-            out += "# " + line + "   (turned off by Fritchii 6.2: no longer needed. Remove the # "
+            out += "# " + line + "   (turned off by Headchii: no longer needed. Remove the # "
                    "to use it again.)" + newline;
             retired = true;
         } else {
@@ -187,25 +183,27 @@ static std::string RetireHybridCoresOff(const std::filesystem::path& path) {
             }
         }
     }
-    if (!out.empty() && out.substr(out.size() - newline.size()) != newline) {
+    if (!out.empty() && !out.ends_with(newline)) {
         out += newline;
     }
     out += std::string{Marker} + newline;
+    // A legacy file is only an input. Apply the same first-run filter in memory.
+    if (!persist) {
+        text = std::move(out);
+        return retired ? "EDEN_HYBRID_CORES=0 ignored for this launch (read-only switches)" : "";
+    }
     std::ofstream file{path, std::ios::binary | std::ios::trunc};
     if (!file || !file.write(out.data(), static_cast<std::streamsize>(out.size()))) {
         return {};
     }
+    text = std::move(out);
     return retired ? "EDEN_HYBRID_CORES=0 turned off in " + path.filename().string() +
                          " (no longer needed with 6.2)"
                    : std::string{};
 }
 
-static void ParseSwitchFile(const std::filesystem::path& path,
-                            std::map<std::string, std::string>& entries) {
-    std::ifstream file{path};
-    if (!file) {
-        return;
-    }
+static void ParseSwitchEntries(std::istream& file,
+                               std::map<std::string, std::string>& entries) {
     constexpr const char* blank = " \t\r";
     std::string line;
     while (std::getline(file, line)) {
@@ -229,6 +227,19 @@ static void ParseSwitchFile(const std::filesystem::path& path,
             entries.insert_or_assign(std::move(name), std::move(value));
         }
     }
+}
+
+// Only the ordinary, singly linked file under the global Headchii root may be rewritten.
+static bool OwnsSwitchFile(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto root = fs::canonical(path.parent_path().parent_path(), ec);
+    if (ec || !fs::is_regular_file(fs::symlink_status(path, ec)) || ec) {
+        return false;
+    }
+    const auto resolved = fs::canonical(path, ec);
+    return !ec && resolved == root / EDEN_DIR / "nx2_switches.txt" &&
+           fs::hard_link_count(path, ec) == 1 && !ec;
 }
 
 static std::filesystem::path GetSwitchExeDirectory(const char* argv0) {
@@ -395,7 +406,13 @@ std::filesystem::path Nx2UserSwitchFile() {
 // Before the first launch's import has copied it, the player's file is still in the old folder
 // (Fritchii v5.8 moved from eden to fritchii): read, never written.
 std::filesystem::path Nx2LegacyUserSwitchFile() {
-    return Nx2UserSwitchFile().parent_path().parent_path() / EDEN_LEGACY_DIR / "nx2_switches.txt";
+    using namespace Common::FS;
+    const auto file = Nx2UserSwitchFile().parent_path().parent_path() / EDEN_LEGACY_DIR / "nx2_switches.txt";
+    if (!IsLegacyProfileAvailable(LegacyEdenDir, LegacyEdenConfigDir, LegacyEdenCacheDir) ||
+        IsFritchiiDataPath(file)) {
+        return {};
+    }
+    return file;
 }
 
 static void LoadNx2Switches(const char* argv0) {
@@ -428,20 +445,45 @@ static void LoadNx2Switches(const char* argv0) {
         entries.emplace(name, value);
         origin.emplace(name, 3);
     }
+    bool exe_opened = false;
     if (const auto exe_dir = GetSwitchExeDirectory(argv0); !exe_dir.empty()) {
-        std::map<std::string, std::string> file;
-        ParseSwitchFile(exe_dir / "nx2_switches.txt", file);
-        take(std::move(file), 2);
+        const auto path = exe_dir / "nx2_switches.txt";
+        if (!Common::FS::IsFritchiiDataPath(path)) {
+            if (std::ifstream input{path}; input) {
+                exe_opened = true;
+                std::map<std::string, std::string> file;
+                ParseSwitchEntries(input, file);
+                take(std::move(file), 2);
+            }
+        }
     }
     auto user_file = Nx2UserSwitchFile();
-    if (!std::filesystem::exists(user_file)) {
+    bool legacy = false;
+    if (Common::FS::IsFritchiiDataPath(user_file)) {
+        user_file.clear();
+    } else if (!std::filesystem::exists(user_file)) {
         user_file = Nx2LegacyUserSwitchFile();
+        legacy = true;
     }
-    const std::string hybrid_note = RetireHybridCoresOff(user_file);
-    {
-        std::map<std::string, std::string> file;
-        ParseSwitchFile(user_file, file);
-        take(std::move(file), 1);
+    bool user_opened = false;
+    std::string hybrid_note;
+    if (!user_file.empty()) {
+        if (std::ifstream input{user_file, std::ios::binary}; input) {
+            user_opened = true;
+            std::string text{std::istreambuf_iterator<char>(input), {}};
+            input.close();
+            hybrid_note = RetireHybridCoresOff(text, user_file, !legacy && OwnsSwitchFile(user_file));
+#ifdef _WIN32
+            // Preserve the original text-mode EOF when parsing the binary retirement buffer.
+            if (const auto eof = text.find('\x1a'); eof != std::string::npos) {
+                text.resize(eof);
+            }
+#endif
+            std::istringstream filtered{std::move(text)};
+            std::map<std::string, std::string> file;
+            ParseSwitchEntries(filtered, file);
+            take(std::move(file), 1);
+        }
     }
 
     // Profiling mode (Help > Profiling Mode): its switches fill in what the files and the
@@ -488,6 +530,10 @@ static void LoadNx2Switches(const char* argv0) {
         }
     }
 
+    // Include opened inputs even if all their values were overridden. Never log profile paths.
+    g_switch_summary += fmt::format("{}opened nx2_switches.txt: exe={}, headchii={}, eden={}",
+                                    g_switch_summary.empty() ? "" : "; ", exe_opened,
+                                    user_opened && !legacy, user_opened && legacy);
     if (!hybrid_note.empty()) {
         g_switch_summary += fmt::format("{}{}", g_switch_summary.empty() ? "" : "; ", hybrid_note);
     }
@@ -515,10 +561,20 @@ int main(int argc, char* argv[]) {
     // Before the switches are added to the environment, which a restart must not inherit.
     Updater::PrepareLaunch();
 #endif
-    // Profiling mode's saved setting and the clean environment for its restart, before the
-    // switches are added.
-    ProfilingMode::ReadAtLaunch();
-    LoadNx2Switches(argv[0]);
+    // Resolving the profile can reject the root before the normal QApplication exists.
+    try {
+        ProfilingMode::ReadAtLaunch();
+        LoadNx2Switches(argv[0]);
+    } catch (const std::exception& exception) {
+        if (qgetenv(STARTUP_CHECK_ENV_VAR) == ENV_VAR_ENABLED_TEXT) {
+            fmt::print(stderr, "Headchii startup stopped: {}\n", exception.what());
+            return EXIT_FAILURE;
+        }
+        QApplication error_app(argc, argv);
+        QMessageBox::critical(nullptr, QObject::tr("Headchii startup stopped"),
+                              QString::fromUtf8(exception.what()));
+        return EXIT_FAILURE;
+    }
     Common::InstallCommitLimitNewHandler();
     // Test only, off by default: the low-end PC simulation's limits on this process.
     Common::LowEndSim::ApplyProcessLimits();
@@ -641,6 +697,7 @@ int main(int argc, char* argv[]) {
     const ExitStep after_app{"QApplication destroyed: static destructors, then the process exit"};
 
     QApplication app(argc, argv);
+    QGuiApplication::setApplicationDisplayName(QStringLiteral("Headchii"));
 
 #ifdef _WIN32
     OverrideWindowsFont();

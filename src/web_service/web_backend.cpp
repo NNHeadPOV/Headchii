@@ -107,6 +107,7 @@ struct Client::Impl {
         httplib::Request request;
         request.method = method;
         request.path = path;
+        params.emplace("User-Agent", "Headchii");
         request.headers = params;
         request.body = data;
 

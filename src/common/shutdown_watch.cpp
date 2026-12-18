@@ -138,7 +138,7 @@ std::string StepList(const State& state) {
 }
 
 void Run() {
-    Common::SetCurrentThreadName("FritchiiShutdownWatch");
+    Common::SetCurrentThreadName("HeadchiShutdownWatch");
     State& state = GetState();
     u64 seen_epoch = ~u64{0};
     u64 seen_progress = 0;

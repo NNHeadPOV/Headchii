@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "video_core/memory_stage_link.h"
@@ -552,7 +553,7 @@ const VkAllocationCallbacks* HostAllocator() noexcept {
             .pfnInternalFree = HostInternalFree,
         };
         LOG_INFO(Render_Vulkan, "FRITCHII_RAM_VK_HOST_ALLOC=1: the driver's host allocations "
-                                "(instance and device) go through Fritchii's own counted heap");
+                                "(instance and device) go through Headchii's own counted heap");
         if (Common::MemCensus::Mode() != 0) {
             Common::MemCensus::AddReporter(&state, [] { return HostAllocCensus(); });
         }
@@ -636,27 +637,34 @@ void DumpRecentDestroys(u64 window_ms) {
     // Written at once to its own file as well: the process may die before the log flushes.
     static std::atomic<bool> written{};
     if (!written.exchange(true)) {
-        if (const char* appdata = std::getenv("APPDATA")) {
-            const std::string path = std::string{appdata} + "/fritchii/log/destroy_report.txt";
-            if (std::FILE* file = std::fopen(path.c_str(), "w")) {
-                const u64 begin = count > DestroyRing::Size ? count - DestroyRing::Size : 0;
-                for (u64 i = count; i-- > begin;) {
-                    const DestroyRing::Entry& e = DestroyRing::g_ring[i % DestroyRing::Size];
-                    if (e.type == nullptr || now < e.ns || now - e.ns > window_ms * 1000000ULL) {
-                        continue;
-                    }
-                    std::fprintf(file, "%s %llx %.3f ms ago thread %u \"%s\" stack", e.type,
-                                 static_cast<unsigned long long>(e.handle),
-                                 static_cast<double>(now - e.ns) / 1e6, e.thread,
-                                 e.thread_name != nullptr ? e.thread_name : "?");
-                    for (const u32 frame : e.frames) {
-                        std::fprintf(file, " %x", frame);
-                    }
-                    std::fputc('\n', file);
+        using namespace Common::FS;
+        const auto path = GetEdenPath(EdenPath::LogDir) / "destroy_report.txt";
+        std::FILE* file = nullptr;
+        if (!IsFritchiiDataPath(path)) {
+#ifdef _WIN32
+            file = _wfopen(path.c_str(), L"w");
+#else
+            file = std::fopen(path.c_str(), "w");
+#endif
+        }
+        if (file != nullptr) {
+            const u64 begin = count > DestroyRing::Size ? count - DestroyRing::Size : 0;
+            for (u64 i = count; i-- > begin;) {
+                const DestroyRing::Entry& e = DestroyRing::g_ring[i % DestroyRing::Size];
+                if (e.type == nullptr || now < e.ns || now - e.ns > window_ms * 1000000ULL) {
+                    continue;
                 }
-                std::fflush(file);
-                std::fclose(file);
+                std::fprintf(file, "%s %llx %.3f ms ago thread %u \"%s\" stack", e.type,
+                             static_cast<unsigned long long>(e.handle),
+                             static_cast<double>(now - e.ns) / 1e6, e.thread,
+                             e.thread_name != nullptr ? e.thread_name : "?");
+                for (const u32 frame : e.frames) {
+                    std::fprintf(file, " %x", frame);
+                }
+                std::fputc('\n', file);
             }
+            std::fflush(file);
+            std::fclose(file);
         }
     }
     const u64 first = count > DestroyRing::Size ? count - DestroyRing::Size : 0;

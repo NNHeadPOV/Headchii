@@ -61,7 +61,8 @@ json GetYuzuVersionData() {
         {"scm_rev", std::string(Common::g_scm_rev)},
         {"scm_branch", std::string(Common::g_scm_branch)},
         {"scm_desc", std::string(Common::g_scm_desc)},
-        {"build_name", std::string(Common::g_build_name)},
+        {"build_name", std::string_view{Common::g_build_name} == "Fritchii" ? std::string{"Headchii"}
+                                                                         : std::string{Common::g_build_name}},
         {"build_date", std::string(Common::g_build_date)},
         {"build_fullname", std::string(Common::g_build_fullname)},
         {"build_version", std::string(Common::g_build_version)},

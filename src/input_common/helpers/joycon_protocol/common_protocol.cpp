@@ -50,7 +50,7 @@ Common::Input::DriverResult JoyconCommonProtocol::CheckDeviceAccess(
         SDL_hid_open(device_info->vendor_id, device_info->product_id, device_info->serial_number);
 
     if (!hidapi_handle->handle) {
-        LOG_ERROR(Input, "Fritchii can't gain access to this device: ID {:04X}:{:04X}.",
+        LOG_ERROR(Input, "Headchii can't gain access to this device: ID {:04X}:{:04X}.",
                   device_info->vendor_id, device_info->product_id);
         return Common::Input::DriverResult::HandleInUse;
     }

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include "common/container/unordered_map.h"
 
 #include "common/assert.h"
@@ -203,6 +204,9 @@ private:
     ~PathManagerImpl() = default;
 
     void GenerateEdenPath(EdenPath eden_path, const fs::path& new_path) {
+        if (IsFritchiiDataPath(new_path)) {
+            throw std::runtime_error("Headchii data path resolves to another build's directory");
+        }
         // Defer path creation
         SetEdenPathImpl(eden_path, new_path);
     }
@@ -309,6 +313,58 @@ const std::filesystem::path& GetLegacyPath(EmuPath legacy_path) {
     return PathManagerImpl::GetInstance().GetLegacyPathImpl(legacy_path);
 }
 
+bool IsFritchiiDataPath(const fs::path& path) {
+    const auto is_fritchii = [](const fs::path& component) {
+        auto name = PathToUTF8String(component);
+        std::ranges::transform(name, name.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return name == "fritchii";
+    };
+    if (std::ranges::any_of(path, is_fritchii)) {
+        return true;
+    }
+    std::error_code ec;
+    const auto resolved = fs::weakly_canonical(path, ec);
+    if (ec || std::ranges::any_of(resolved, is_fritchii)) {
+        return true;
+    }
+    // Older profiles used Eden. Only examine marker metadata, never profile contents.
+    fs::path prefix;
+    for (const auto& part : resolved) {
+        prefix /= part;
+        auto component = PathToUTF8String(part);
+        std::ranges::transform(component, component.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (component == "eden") {
+            const auto marker = fs::symlink_status(prefix / CONFIG_DIR / "frizti.ini", ec);
+            if (marker.type() != fs::file_type::not_found) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool IsLegacyProfileAvailable(EmuPath user, EmuPath config, EmuPath cache) {
+    const auto& user_path = GetLegacyPath(user);
+    const auto& config_path = GetLegacyPath(config);
+    const auto& cache_path = GetLegacyPath(cache);
+    if (user_path.empty() || config_path.empty() || cache_path.empty() ||
+        IsFritchiiDataPath(user_path) || IsFritchiiDataPath(config_path) ||
+        IsFritchiiDataPath(cache_path)) {
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::is_directory(user_path, ec)) {
+        return false;
+    }
+    // Older upstream versions used the Eden directory. Peek at the marker's metadata only.
+    const auto marker = fs::symlink_status(config_path / "frizti.ini", ec);
+    return marker.type() == fs::file_type::not_found;
+}
+
 std::string GetEdenPathString(EdenPath eden_path) {
     return PathToUTF8String(GetEdenPath(eden_path));
 }
@@ -319,6 +375,10 @@ std::string GetLegacyPathString(EmuPath legacy_path) {
 
 void SetEdenPath(EdenPath eden_path, const fs::path& new_path) {
     auto& instance = PathManagerImpl::GetInstance();
+    if (!new_path.empty() && IsFritchiiDataPath(new_path)) {
+        LOG_ERROR(Common_Filesystem, "Ignoring a data path in another build's directory");
+        return;
+    }
     if (FS::IsDir(new_path)) {
         instance.SetEdenPathImpl(eden_path, new_path);
     } else {

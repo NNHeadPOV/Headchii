@@ -1736,7 +1736,7 @@ void Device::ReportLoss(std::source_location where) const {
 #elif defined(__linux__) && !defined(__ANDROID__)
     Common::Linux::LogFatalError(FatalError);
 #endif
-    LOG_CRITICAL(Render_Vulkan, "Closing Fritchii: {}", FatalError);
+    LOG_CRITICAL(Render_Vulkan, "Closing Headchii: {}", FatalError);
     // Flushes the log and skips DLL detach, which would run the driver's teardown on the lost
     // device. An exception from here would only reach std::terminate on a worker thread.
     Common::ShutdownWatch::EndProcessNow();

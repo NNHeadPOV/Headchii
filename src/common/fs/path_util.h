@@ -249,6 +249,12 @@ void SetAppDirectory(const std::string& app_directory);
  */
 [[nodiscard]] const std::filesystem::path& GetLegacyPath(EmuPath legacy_path);
 
+// Reject the upstream and retired Headchii data roots, including aliases.
+[[nodiscard]] bool IsFritchiiDataPath(const std::filesystem::path& path);
+
+// A legacy import source must be present, separate from Fritchii and lack its profile marker.
+[[nodiscard]] bool IsLegacyProfileAvailable(EmuPath user, EmuPath config, EmuPath cache);
+
 /**
  * Gets the filesystem path associated with the EdenPath enum as a UTF-8 encoded std::string.
  *

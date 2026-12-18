@@ -13,6 +13,7 @@
 #include <string>
 
 #include "common/fs/file_lock.h"
+#include "common/fs/path_util.h"
 #include "common/fs/symlink.h"
 
 namespace Common::FS::ProfileMigration {
@@ -98,7 +99,8 @@ void CheckStateLocation(const Plan& plan) {
     const auto state = fs::weakly_canonical(Absolute(plan.state_dir));
     for (const auto& root : plan.roots) {
         for (const auto& path : {root.source, root.destination}) {
-            if (path.empty() || Overlaps(fs::weakly_canonical(Absolute(path)), state)) {
+            if (path.empty() || IsFritchiiDataPath(path) ||
+                Overlaps(fs::weakly_canonical(Absolute(path)), state)) {
                 throw std::runtime_error("Migration state must be outside every profile root");
             }
         }
@@ -242,6 +244,9 @@ std::vector<Entry> ReadJournal(const fs::path& state) {
             !stage_name.starts_with(prefix) || !stage_name.ends_with(fs::path{".stage"}.native()) ||
             entry.stage.parent_path() != entry.root.destination.parent_path() ||
             entry.backup != expected_backup ||
+            IsFritchiiDataPath(entry.root.source) || IsFritchiiDataPath(entry.root.destination) ||
+            IsFritchiiDataPath(entry.stage) || IsFritchiiDataPath(entry.backup) ||
+            IsFritchiiDataPath(entry.source_backup) ||
             Overlaps(entry.root.source, entry.root.destination) ||
             Overlaps(entry.root.source, Absolute(state)) ||
             Overlaps(entry.root.destination, Absolute(state))) {

@@ -1,8 +1,8 @@
-## ⬇️ Download this file: **`Fritchii-v6.5-Windows-x64.zip`**
+## Upstream release history
 
-Linux: **`Fritchii-v6.5-Linux-x86_64.AppImage`** (or the `.tar.gz` of the same build).
+Headchii is a modified build based on Fritchii v6.5 by Frizti. Package names, installation instructions and benchmark results below describe the upstream releases.
 
-On Fritchii v4 to v6.2 you don't need to download anything: it offers this update when you open it. Otherwise unzip it anywhere and run `Fritchii-v6.5\fritchii.exe` (a small `lichii.exe` stays next to it, so old shortcuts keep working). Don't download "Source code (zip)" or "Source code (tar.gz)": they contain no emulator.
+Shader precompile system by Frizti (Fritchii)
 
 ---
 

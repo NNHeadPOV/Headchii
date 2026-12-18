@@ -61,6 +61,7 @@ u64 DownloadSize() {
 std::optional<std::string> Fetch(std::string_view entry, u64 max_size, std::string& error,
                                  const std::function<bool(u64)>& progress = {}) {
     httplib::Client client{std::string{FfxRuntime::DOWNLOAD_HOST}};
+    client.set_default_headers({{"User-Agent", "Headchii"}});
     client.set_connection_timeout(30);
     client.set_read_timeout(30);
 #ifdef YUZU_BUNDLED_OPENSSL

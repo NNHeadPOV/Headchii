@@ -227,7 +227,7 @@ RequestResult Fetch(const std::string& url, const std::string& path) {
         httplib::Request request{
             .method = "GET",
             .path = path,
-            .headers = {{"Accept", "application/vnd.github+json"}, {"User-Agent", "Fritchii"}},
+            .headers = {{"Accept", "application/vnd.github+json"}, {"User-Agent", "Headchii"}},
         };
 
         client->set_follow_location(true);
@@ -261,25 +261,27 @@ std::optional<std::string> MakeRequest(const std::string& url, const std::string
 }
 
 ReleaseList GetReleases() {
-    const auto url = fmt::format("https://{}", Common::g_build_auto_update_stable_api);
-    const auto response = Fetch(url, Common::g_build_auto_update_api_path);
-
+    if (UpdateRepository.empty()) {
+        return {.ok = true};
+    }
+    const auto path = fmt::format("/repos/{}/releases?per_page=100", UpdateRepository);
+    const auto response = Fetch("https://api.github.com", path);
     if (!response.body) {
-        LOG_WARNING(Common, "Failed to get Fritchii releases");
+        LOG_WARNING(Common, "Failed to get Headchii releases");
         return {.status = response.status};
     }
-
-    return {.releases = Release::ListFromJson(std::string_view{*response.body}, url,
-                                              Common::g_build_auto_update_stable_repo),
+    return {.releases = Release::ListFromJson(std::string_view{*response.body}, "https://api.github.com",
+                                              std::string{UpdateRepository}),
             .ok = true,
             .status = response.status};
 }
 
 std::optional<std::string> GetReleasesBody() {
-    const auto releases_path = Common::g_build_auto_update_api_path;
-    const auto url = fmt::format("https://{}", Common::g_build_auto_update_stable_api);
-
-    return MakeRequest(url, releases_path);
+    if (UpdateRepository.empty()) {
+        return std::nullopt;
+    }
+    return MakeRequest("https://api.github.com",
+                       fmt::format("/repos/{}/releases?per_page=100", UpdateRepository));
 }
 
 } // namespace Common::Net
