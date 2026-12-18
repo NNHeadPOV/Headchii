@@ -122,7 +122,7 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
     : QWidget(parent), input_subsystem{std::move(input_subsystem_)} {
     if (std::string_view{Common::g_build_name} == "Fritchii") {
         // Headchii: its own name (Fritchii's terms grant no use of "Fritchii" for another build).
-        setWindowTitle(QStringLiteral("Headchii"));
+        setWindowTitle(QStringLiteral("Headchii v1"));
     } else {
         setWindowTitle(QStringLiteral("Fritchii %1 | %2-%3")
                            .arg(QString::fromUtf8(Common::g_build_name),

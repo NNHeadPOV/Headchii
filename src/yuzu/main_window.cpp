@@ -5743,15 +5743,22 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
 
 void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view title_version,
                                    std::string_view gpu_vendor) {
-    // Headchii: the window title says only "Headchii", idle and in a game. The build
-    // identifier (TITLEBARFORMATIDLE) is shown in Help > About.
-    (void)title_name;
-    (void)title_version;
-    (void)gpu_vendor;
+    // Headchii: "Headchii <iteration>", and in a game its name, version and the graphics card
+    // after it, as before (keep the useful diagnostic information).
     // Profiling mode: the title says so too (taskbar, window list).
     const auto window_title =
         fmt::format("{}Headchii v1", ProfilingMode::Active() ? "[PROFILING] " : "");
-    setWindowTitle(QString::fromStdString(window_title));
+    std::string title = window_title;
+    if (!title_name.empty()) {
+        title += fmt::format(" | {}", title_name);
+        if (!title_version.empty()) {
+            title += fmt::format(" | {}", title_version);
+        }
+        if (!gpu_vendor.empty()) {
+            title += fmt::format(" | {}", gpu_vendor);
+        }
+    }
+    setWindowTitle(QString::fromStdString(title));
 }
 
 std::string MainWindow::CreateTASFramesString(
