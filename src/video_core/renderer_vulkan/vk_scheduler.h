@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <queue>
@@ -240,11 +241,11 @@ public:
             FlushUploads();
         }
         ++record_serial;
-        if (chunk->Record(command)) {
+        if (AppendCommand(command)) {
             return;
         }
         DispatchWork();
-        (void)chunk->Record(command);
+        (void)AppendCommand(command);
     }
 
     /// Whether a command was recorded since the last Flush or Finish (EXP61: a flush with nothing
@@ -519,6 +520,17 @@ private:
 
     void EndRenderPass();
 
+    // Append under chunk_mutex. DispatchWork on GPUBack moves chunk out while GPURender
+    // is in here; the mutex is held across the replacement so chunk is never observed null.
+    template <typename T>
+    bool AppendCommand(T& command) {
+        std::scoped_lock lock{chunk_mutex};
+        if (!chunk) {
+            AcquireNewChunk();
+        }
+        return chunk->Record(command);
+    }
+
     void AcquireNewChunk();
 
     const Device& device;
@@ -627,6 +639,7 @@ private:
     std::vector<std::unique_ptr<CommandChunk>> chunk_reserve;
     std::mutex execution_mutex;
     std::mutex reserve_mutex;
+    std::mutex chunk_mutex;
     std::mutex queue_mutex;
     std::condition_variable_any event_cv;
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)

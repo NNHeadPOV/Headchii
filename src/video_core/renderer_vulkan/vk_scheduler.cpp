@@ -400,29 +400,39 @@ void Scheduler::DispatchWork() {
         // The worker must receive everything recorded so far.
         FlushUploads();
     }
-    if (chunk && !chunk->Empty()) {
-        // Waking the worker is a system call (~2% of the GPU thread at one dispatch per 8
-        // draws): skip it while the worker is still busy, it pops the queue before waiting.
-        // FRITCHII_WORKER_SPIN: a spinning worker has worker_waiting false too, so it is not
-        // woken either; it sees dispatch_serial move, or looks at the queue under the lock
-        // before it sleeps (WorkerThread).
-        bool wake;
-        bool spinning;
-        {
-            std::scoped_lock ql{queue_mutex};
-            work_queue.push(std::move(chunk));
-            // Only written under queue_mutex: a plain increment, no locked add.
-            dispatch_serial.store(dispatch_serial.load(std::memory_order_relaxed) + 1,
-                                  std::memory_order_release);
-            wake = worker_waiting;
-            spinning = worker_spinning;
+    std::unique_ptr<CommandChunk> handoff;
+    {
+        // GPUBack's Composite calls DispatchWork on R's scheduler while GPURender is in
+        // Record. Install the next chunk before publishing the old one, under chunk_mutex,
+        // so Record never loads a null chunk (CommandChunk::Record reads command_offset at
+        // +0x10).
+        std::scoped_lock lock{chunk_mutex};
+        if (!chunk || chunk->Empty()) {
+            return;
         }
-        if (wake) {
-            event_cv.notify_all();
-        }
-        NoteDispatchWake(wake, spinning);
+        handoff = std::move(chunk);
         AcquireNewChunk();
     }
+    // Waking the worker is a system call (~2% of the GPU thread at one dispatch per 8
+    // draws): skip it while the worker is still busy, it pops the queue before waiting.
+    // FRITCHII_WORKER_SPIN: a spinning worker has worker_waiting false too, so it is not
+    // woken either; it sees dispatch_serial move, or looks at the queue under the lock
+    // before it sleeps (WorkerThread).
+    bool wake;
+    bool spinning;
+    {
+        std::scoped_lock ql{queue_mutex};
+        work_queue.push(std::move(handoff));
+        // Only written under queue_mutex: a plain increment, no locked add.
+        dispatch_serial.store(dispatch_serial.load(std::memory_order_relaxed) + 1,
+                              std::memory_order_release);
+        wake = worker_waiting;
+        spinning = worker_spinning;
+    }
+    if (wake) {
+        event_cv.notify_all();
+    }
+    NoteDispatchWake(wake, spinning);
 }
 
 bool Scheduler::SpinForWork(u64 seen, int spin_us, const std::stop_token& stop_token) {
@@ -1353,7 +1363,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             trace_frame_end = 0;
         }
     });
-    chunk->MarkSubmit();
+    {
+        std::scoped_lock lock{chunk_mutex};
+        if (chunk) {
+            chunk->MarkSubmit();
+        }
+    }
     DispatchWork();
     return signal_value;
 }
