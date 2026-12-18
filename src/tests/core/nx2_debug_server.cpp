@@ -91,6 +91,66 @@ TEST_CASE("Debug server endpoints are loopback only", "[core][nx2_debug_server]"
     REQUIRE_FALSE(Core::Nx2Debug::ParseEndpoint("12ab", error));
 }
 
+// Headchii: frame_history debug endpoint test.
+TEST_CASE("Debug frame history reads a finished stretch back from the ring",
+          "[core][nx2_debug_server]") {
+    auto& ring = Core::g_nx2_present_times_ns;
+    SCOPE_EXIT {
+        for (auto& timestamp : ring) {
+            timestamp.store(0);
+        }
+    };
+    const u64 size = ring.size();
+    const u64 kept = size - Core::Nx2Debug::FRAME_HISTORY_GUARD;
+    const u64 now = 10'000;
+    for (u64 frame = now - size + 1; frame <= now; ++frame) {
+        ring[frame % size] = frame * 1'000'000;
+    }
+    const u64 end_ns = now * 1'000'000;
+    const auto history = [&](u64 first, u64 last) {
+        return Core::Nx2Debug::ReadFrameHistory(first, last, now, end_ns, 60.0);
+    };
+    // A 4000-frame input_sequence stretch, asked for as bench.py does: one interval per present.
+    const json stretch = history(5'999, 9'999);
+    REQUIRE(stretch["frames"] == 4000);
+    REQUIRE(stretch["intervals_ms"].size() == 4000);
+    REQUIRE(stretch["mean_ms"] == 1.0);
+    REQUIRE(stretch["truncated"] == false);
+    REQUIRE(stretch["first_present"] == 5'999);
+    REQUIRE(stretch["last_present"] == 9'999);
+    REQUIRE(stretch["presents"] == now);
+    // The default range: the ring minus the guard.
+    const json kept_range = history(now - kept + 1, now);
+    REQUIRE(kept_range["frames"] == kept - 1);
+    REQUIRE(kept_range["truncated"] == false);
+    // Older presents than that are cut off and reported.
+    const json from_zero = history(0, now);
+    REQUIRE(from_zero["first_present"] == now - kept + 1);
+    REQUIRE(from_zero["frames"] == kept - 1);
+    REQUIRE(from_zero["truncated"] == true);
+    const json overwritten = history(100, 200);
+    REQUIRE(overwritten["frames"] == 0);
+    REQUIRE(overwritten["intervals_ms"].empty());
+    REQUIRE(overwritten["truncated"] == true);
+    // Presents that have not happened yet.
+    const json ahead = history(9'990, 10'010);
+    REQUIRE(ahead["last_present"] == now);
+    REQUIRE(ahead["frames"] == 10);
+    REQUIRE(ahead["truncated"] == true);
+    // A slot overwritten during the read (stored after end_ns) breaks the stretch there.
+    ring[6'000 % size] = end_ns + 1;
+    const json torn = history(5'999, 9'999);
+    REQUIRE(torn["frames"] == 3'998);
+    REQUIRE(torn["truncated"] == true);
+    // Early in a session nothing is cut.
+    for (u64 frame = 1; frame <= 5; ++frame) {
+        ring[frame] = frame * 1'000'000;
+    }
+    const json early = Core::Nx2Debug::ReadFrameHistory(1, 5, 5, 5'000'000, 60.0);
+    REQUIRE(early["frames"] == 4);
+    REQUIRE(early["truncated"] == false);
+}
+
 TEST_CASE("Debug server requests map to handlers", "[core][nx2_debug_server]") {
     const Handlers handlers = EchoHandlers();
     REQUIRE(json::parse(Core::Nx2Debug::HandleRequest(

@@ -277,4 +277,13 @@ else()
     )
 endif()
 
+# Headchii: MSVC 14.51+'s STL sends std::ranges::find on the 12-byte StorageBufferAddr to its
+# vectorized search, which fails a static assertion under clang-cl. The source is a shader stamp
+# input (CMakeModules/Nx2ShaderStamp.cmake) and must stay byte-identical, so this one file uses the
+# STL's plain loops instead. Same results; Lichii later fixed it in the source (ContainsAddr).
+if (MSVC)
+    set_source_files_properties(ir_opt/global_memory_to_storage_buffer_pass.cpp
+        PROPERTIES COMPILE_DEFINITIONS _USE_STD_VECTOR_ALGORITHMS=0)
+endif()
+
 create_target_directory_groups(shader_recompiler)

@@ -121,8 +121,9 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
                              std::shared_ptr<InputCommon::InputSubsystem> input_subsystem_)
     : QWidget(parent), input_subsystem{std::move(input_subsystem_)} {
     if (std::string_view{Common::g_build_name} == "Fritchii") {
-        setWindowTitle(
-            QStringLiteral("Fritchii %1").arg(QString::fromStdString(Common::BuildLabelWithTag())));
+        // Headchii: its own name (Fritchii's terms grant no use of "Fritchii" for another build).
+        setWindowTitle(QStringLiteral("Headchii F65 %1 (Fritchii v6.5 base)")
+                           .arg(QString::fromStdString(Common::BuildLabelWithTag())));
     } else {
         setWindowTitle(QStringLiteral("Fritchii %1 | %2-%3")
                            .arg(QString::fromUtf8(Common::g_build_name),

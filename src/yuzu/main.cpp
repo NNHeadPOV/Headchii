@@ -369,8 +369,12 @@ std::vector<std::pair<std::string, std::string>> Nx2SwitchGroups() {
 }
 
 static bool IsTestSwitch(std::string_view name) {
+    // Headchii: HEADCHI_* switches too, and Vulkan loader layer switches (DISABLE_VK_LAYER_*), so a
+    // Steam launch can turn off Steam's Fossilize layer, whose global lock serialises the driver's
+    // pipeline builds.
     return name.starts_with("FRITCHII_") || name.starts_with("EDEN_NX2_") ||
-           name.starts_with("LICHII_");
+           name.starts_with("LICHII_") || name.starts_with("HEADCHI_") ||
+           name.starts_with("DISABLE_VK_LAYER_");
 }
 
 bool Nx2IsTestSwitch(std::string_view name) {

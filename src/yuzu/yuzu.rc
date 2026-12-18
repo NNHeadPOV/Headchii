@@ -18,4 +18,4 @@ IDI_ICON1               ICON                    "../../dist/fritchii.ico"
 // RT_MANIFEST
 //
 
-0                       RT_MANIFEST             "../../dist/yuzu.manifest"
+1                       RT_MANIFEST             "../../dist/yuzu.manifest"

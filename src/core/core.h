@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <deque>
@@ -118,6 +119,10 @@ namespace Core {
 
 /// Frames the guest has presented (Switch 2 vi2 present calls); input replay is locked to it.
 extern std::atomic<u64> g_nx2_present_count;
+/// Headchii: steady-clock time of each present, slot present % 4096 (debug server frame_history).
+extern std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns;
+/// Headchii: counts a present and stores its time in g_nx2_present_times_ns.
+void RecordGuestPresent();
 
 class CpuManager;
 class Debugger;

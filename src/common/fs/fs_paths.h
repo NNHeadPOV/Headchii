@@ -9,7 +9,9 @@
 
 // Fritchii keeps its own profile (v5.8, the owner's call): imported from eden (Eden, Lichii
 // before build 150, earlier Fritchii) or lichii (Lichii 150+) on the first launch.
-#define EDEN_DIR "fritchii"
+// Headchii: its own data folder (%APPDATA%\headchii when not portable), so this build never reads
+// or writes Fritchii's (%APPDATA%\fritchii) and is not presented as Fritchii.
+#define EDEN_DIR "headchii"
 #define EDEN_LEGACY_DIR "eden"
 #define LICHII_DIR "lichii"
 #define PORTABLE_DIR "user"

@@ -322,6 +322,14 @@ file(GLOB_RECURSE THEMES ${PROJECT_SOURCE_DIR}/dist/qt_themes/*)
 if (ENABLE_UPDATE_CHECKER)
     target_compile_definitions(yuzu PUBLIC ENABLE_UPDATE_CHECKER)
 endif()
+# Headchii: rebuild yuzu.rc when the manifest changes (it is pulled in with RT_MANIFEST, which
+# ninja does not track), so manifest settings such as the segment heap reach the exe.
+set_source_files_properties(yuzu.rc PROPERTIES OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/dist/yuzu.manifest")
+# Headchii: yuzu.rc embeds dist/yuzu.manifest as resource ID 1, the process manifest Windows
+# reads. Stop the linker from generating its own ID 1 (UAC only), which would replace it.
+if (MSVC)
+    target_link_options(yuzu PRIVATE /MANIFEST:NO)
+endif()
 # fritchii/ includes ui_main.h, which AutoUic already generates for main_window.cpp.
 set_source_files_properties(fritchii/fritchii_ui.cpp fritchii/main_window_fritchii.cpp
     PROPERTIES SKIP_AUTOUIC ON)

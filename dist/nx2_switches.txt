@@ -44,3 +44,7 @@ EDEN_NX2_FENCE_BATCH=1
 # Warm-up builds skip our vulkan_pipelines file (only the driver's cache keeps them); =1 adds
 # them to it.
 #EDEN_NX2_WARM_APP_CACHE=1
+# Headchii: turn off Steam's Fossilize (shader pre-caching) Vulkan layer. Its lock made all 16
+# driver compile threads contend on each other. Remove this line to
+# restore it.
+DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1

@@ -14,6 +14,7 @@
 #include <future>
 #include <iterator>
 #include <mutex>
+#include <numeric>
 #include <thread>
 
 #include "common/fs/path_util.h"
@@ -972,6 +973,49 @@ json InputReplay(ToolState& state, const json& params, const ClientGone& client_
     return result;
 }
 
+/// Headchii: a present number parameter: a JSON integer >= 0.
+u64 PresentParam(const json& params, const char* name, u64 fallback) {
+    if (!params.contains(name)) {
+        return fallback;
+    }
+    const json& value = params.at(name);
+    if (!value.is_number_unsigned()) {
+        throw std::runtime_error{fmt::format("{} must be an integer >= 0", name)};
+    }
+    return value.get<u64>();
+}
+
+/// Headchii: presents already in the ring, without waiting. input_sequence holds the server thread
+/// until its last frame is presented, so a client reads that stretch back afterwards
+/// (ReadFrameHistory).
+json FrameHistory(ToolState&, const json& params) {
+    const u64 capacity = g_nx2_present_times_ns.size();
+    const u64 now = g_nx2_present_count.load(std::memory_order_relaxed);
+    const u64 end_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+    const u64 last = PresentParam(params, "last_present", now);
+    const u64 first = PresentParam(
+        params, "first_present",
+        now > capacity - FRAME_HISTORY_GUARD ? now - (capacity - FRAME_HISTORY_GUARD) + 1 : 1);
+    // Defaults never fail: before the first present they give an empty range.
+    if (params.contains("first_present") && params.contains("last_present") && first > last) {
+        throw std::runtime_error{fmt::format("first_present {} is after last_present {}", first, last)};
+    }
+    const double refresh_hz = params.value("refresh_hz", 60.0);
+    if (!std::isfinite(refresh_hz) || refresh_hz <= 0.0) {
+        throw std::runtime_error{"refresh_hz must be > 0"};
+    }
+    json result = ReadFrameHistory(first, last, now, end_ns, refresh_hz);
+    // Presents during the read overwrite the oldest slots, and a new session restarts the count
+    // at 1 (nvdrv). Either way some slots read may hold other presents' times.
+    const u64 after_read = g_nx2_present_count.load(std::memory_order_relaxed);
+    if (after_read < now || after_read >= result["first_present"].get<u64>() + capacity) {
+        result["truncated"] = true;
+    }
+    return result;
+}
+
 Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     const auto handler = [&state](json (*tool)(ToolState&, const json&)) -> Handler {
         return [state, tool](const json& params, const ClientGone&) { return tool(*state, params); };
@@ -983,6 +1027,7 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
     };
     return {
         {"status", handler(Status)},
+        {"frame_history", handler(FrameHistory)}, // Headchii
         {"screenshot", handler(Screenshot)},
         {"log_tail", handler(LogTail)},
         {"log_filter", handler(LogFilter)},
@@ -1006,6 +1051,102 @@ Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
 }
 
 } // Anonymous namespace
+
+// Headchii: ReadFrameTimes and ReadFrameHistory debug helpers.
+json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refresh_hz,
+                    size_t recent_limit) {
+    const u64 capacity = g_nx2_present_times_ns.size();
+    bool truncated = after < before || after - before > capacity;
+    const u64 first = (std::max)(before + 1, after > capacity ? after - capacity + 1 : u64{1});
+    std::vector<double> intervals;
+    u64 previous = 0;
+    for (u64 frame = after; frame >= first; --frame) {
+        const u64 timestamp =
+            g_nx2_present_times_ns[frame % capacity].load(std::memory_order_relaxed);
+        // The counter advances before its store; the slot can also be overwritten during a read.
+        if (timestamp < begin_ns || timestamp > end_ns) {
+            truncated |= timestamp > end_ns;
+            previous = 0;
+            continue;
+        }
+        if (previous != 0 && timestamp > previous) {
+            intervals.clear();
+        } else if (previous != 0) {
+            intervals.push_back(static_cast<double>(previous - timestamp) / 1'000'000.0);
+        }
+        previous = timestamp;
+    }
+
+    std::ranges::reverse(intervals);
+    json recent = json::array();
+    for (size_t i = intervals.size() > recent_limit ? intervals.size() - recent_limit : 0;
+         i < intervals.size(); ++i) {
+        recent.push_back(std::round(intervals[i] * 10.0) / 10.0);
+    }
+    std::ranges::sort(intervals);
+    const size_t frames = intervals.size();
+    const auto percentile = [&](double fraction) {
+        if (frames == 0) {
+            return 0.0;
+        }
+        const double index = fraction * static_cast<double>(frames - 1);
+        const size_t low = static_cast<size_t>(index);
+        const size_t high = (std::min)(low + 1, frames - 1);
+        return intervals[low] +
+               (intervals[high] - intervals[low]) * (index - static_cast<double>(low));
+    };
+    const double mean = frames == 0 ? 0.0 : std::accumulate(intervals.begin(), intervals.end(), 0.0) /
+                                              static_cast<double>(frames);
+    const double median = percentile(0.5);
+    std::array<size_t, 4> buckets{};
+    size_t stutters = 0;
+    for (const double interval : intervals) {
+        const double periods = interval * refresh_hz / 1000.0;
+        ++buckets[periods < 1.5 ? 0 : periods < 2.5 ? 1 : periods < 3.5 ? 2 : 3];
+        stutters += interval > 2.0 * median;
+    }
+    const auto share = [&](size_t bucket) {
+        return frames == 0 ? 0.0 : static_cast<double>(buckets[bucket]) / static_cast<double>(frames);
+    };
+    return {{"frames", frames},
+            {"mean_ms", mean},
+            {"fps", mean > 0.0 ? 1000.0 / mean : 0.0},
+            {"p50_ms", median},
+            {"p90_ms", percentile(0.9)},
+            {"p99_ms", percentile(0.99)},
+            {"max_ms", frames == 0 ? 0.0 : intervals.back()},
+            {"min_ms", frames == 0 ? 0.0 : intervals.front()},
+            {"vsync_buckets", {{"1", share(0)}, {"2", share(1)}, {"3", share(2)}, {"4+", share(3)}}},
+            {"stutters", stutters},
+            {"longest_ms", json(std::vector<double>(intervals.rbegin(),
+                                                    intervals.rbegin() +
+                                                        static_cast<std::ptrdiff_t>(
+                                                            (std::min<size_t>)(frames, 10))))},
+            {"intervals_ms", std::move(recent)},
+            {"truncated", truncated}};
+}
+
+json ReadFrameHistory(u64 first_present, u64 last_present, u64 now, u64 end_ns,
+                      double refresh_hz) {
+    const u64 capacity = g_nx2_present_times_ns.size();
+    const u64 kept = capacity - FRAME_HISTORY_GUARD;
+    // Present numbers start at 1. Older slots than the guard allows may be overwritten while they
+    // are read; later presents have not happened yet.
+    const u64 first = (std::max)({first_present, u64{1}, now > kept ? now - kept + 1 : u64{1}});
+    const u64 last = (std::min)(last_present, now);
+    // With first > last nothing is read: ReadFrameTimes(last, last) gives the empty statistics.
+    // begin_ns 0: every stored time up to end_ns counts. Slots written after end_ns were
+    // overwritten during the read; ReadFrameTimes skips them and sets truncated.
+    json result = ReadFrameTimes(first <= last ? first - 1 : last, last, 0, end_ns, refresh_hz,
+                                 capacity);
+    if (first > (std::max)(first_present, u64{1}) || last < last_present) {
+        result["truncated"] = true;
+    }
+    result["first_present"] = first;
+    result["last_present"] = last;
+    result["presents"] = now;
+    return result;
+}
 
 u64 ParseShaderHash(std::string_view text) {
     const std::string_view digits =

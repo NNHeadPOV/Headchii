@@ -93,6 +93,27 @@ struct InputStep {
 [[nodiscard]] std::optional<HID::InjectedInput> InputAt(std::span<const InputStep> steps, u64 start,
                                                        u64 now);
 
+/// Headchii: the intervals between presents before+1..after in g_nx2_present_times_ns (Headchii
+/// L650's frame_times core): statistics, the newest recent_limit intervals in intervals_ms, and
+/// truncated when slots were missing or overwritten. Only times in begin_ns..end_ns count.
+[[nodiscard]] nlohmann::json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns,
+                                          double refresh_hz, size_t recent_limit = 120);
+
+/// Ring slots frame_history leaves unread at the old end: presents that keep arriving during
+/// the read overwrite the oldest slots first. 32 presents are about half a second at
+/// 60 fps; the read itself takes microseconds.
+constexpr u64 FRAME_HISTORY_GUARD = 32;
+
+/// frame_history: the intervals between presents first_present..last_present (both inclusive,
+/// so last - first intervals), read from the ring without waiting, as ReadFrameTimes reports
+/// them plus every interval (intervals_ms is not cut to 120). now is the present count and end_ns
+/// the steady-clock time taken right after reading it. The range is cut to presents
+/// max(1, now - ring size + FRAME_HISTORY_GUARD + 1)..now; first_present and last_present give
+/// the range actually read, and truncated is set when that is less than was asked for or a slot
+/// was overwritten during the read.
+[[nodiscard]] nlohmann::json ReadFrameHistory(u64 first_present, u64 last_present, u64 now,
+                                            u64 end_ns, double refresh_hz);
+
 /// Where each step ends: start plus the frames of the steps up to and including it.
 [[nodiscard]] std::vector<u64> InputStepEnds(std::span<const InputStep> steps, u64 start);
 
