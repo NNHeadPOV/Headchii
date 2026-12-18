@@ -1566,6 +1566,31 @@ private:
     u64 last_framebuffer_serial = 0;
     DryViewsSnapshot dry_last_views{};
 
+    /// HEADCHI_R_LEAN_VIEWS: 2-way 1,024-slot memoised graphics view-set cache (lazy-allocated
+    /// only when HEADCHI_R_LEAN_VIEWS != 0). Keyed on (channel, tic_pool, tic_limit, native_tiling,
+    /// handles[]) + bindings_epoch + texture_memo_epoch + scale_epoch + HostPointerSerial, with
+    /// live 32 B guest TIC verification via cached host pointers.
+    static constexpr size_t HEADCHI_VIEW_SET_MAX_VIEWS = 20;
+    static constexpr size_t HEADCHI_VIEW_SET_SETS = 512;
+    struct HeadchiViewSetEntry {
+        u64 hash{};
+        u64 bindings_epoch{};
+        u64 memo_epoch{};
+        u64 scale_epoch{};
+        u64 host_ptr_serial{};
+        GPUVAddr tic_pool{};
+        size_t channel_id{UNSET_CHANNEL};
+        u32 tic_limit{};
+        u16 count{};
+        u8 native_tiling{};
+        u8 valid{};
+        std::array<u32, HEADCHI_VIEW_SET_MAX_VIEWS> handles{};
+        std::array<ImageViewId, HEADCHI_VIEW_SET_MAX_VIEWS> ids{};
+        std::array<const u8*, HEADCHI_VIEW_SET_MAX_VIEWS> tic_ptrs{};
+        std::array<TICEntry, HEADCHI_VIEW_SET_MAX_VIEWS> tics{};
+    };
+    std::unique_ptr<HeadchiViewSetEntry[]> headchi_view_sets;
+
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
     ::Common::unordered_map<ImageId, boost::container::small_vector<ImageViewId, 16>> sparse_views;

@@ -268,4 +268,108 @@ inline void MaybeLogLeanState() {
              LeanStateMode(), rt_mis, rt_mis_t, rt_chk_t, dy_mis, dy_mis_t, dy_chk_t);
 }
 
+/// Boot switch HEADCHI_R_LEAN_VIEWS (default 0 = off):
+///   0 = exact stock Fritchii v6.5 path
+///   1 = 1024-slot 2-way memoised graphics view-set cache in TextureCache::FillImageViews
+///       keyed on (channel, tic_pool, tic_limit, native_tiling, handles[]) + epochs + live 32B TIC
+///   2 = check mode: runs full FillImageViews on every memo hit and compares every ImageViewId
+///       (must-be-0 line)
+[[nodiscard]] inline int LeanViewsMode() noexcept {
+    static const int mode = [] {
+        const char* const v = std::getenv("HEADCHI_R_LEAN_VIEWS");
+        if (v == nullptr || v[0] == '\0') {
+            return 0;
+        }
+        const int parsed = std::atoi(v);
+        if (parsed != 0) {
+            LOG_INFO(Render_Vulkan, "HEADCHI_R_LEAN_VIEWS={}: {}", parsed,
+                     parsed == 2 ? "check mode (old vs new compare, must-be-0 line)"
+                                 : "memoised FillImageViews view-set cache on");
+        }
+        return parsed;
+    }();
+    return mode;
+}
+
+[[nodiscard]] inline bool LeanViewsOn() noexcept {
+    return LeanViewsMode() != 0;
+}
+
+[[nodiscard]] inline bool LeanViewsCheck() noexcept {
+    return LeanViewsMode() == 2;
+}
+
+struct LeanViewsStats {
+    std::atomic<u64> view_set_lookups{};
+    std::atomic<u64> view_set_hits{};
+    std::atomic<u64> view_set_misses{};
+    std::atomic<u64> view_set_ineligible{};
+
+    std::atomic<u64> view_set_checked{};
+    std::atomic<u64> view_set_mismatches{};
+
+    u64 prev_view_set_lookups{};
+    u64 prev_view_set_hits{};
+    u64 prev_view_set_ineligible{};
+
+    u64 prev_view_set_checked{};
+    u64 prev_view_set_mismatches{};
+
+    std::chrono::steady_clock::time_point window_start{};
+};
+
+inline LeanViewsStats& ViewsStats() noexcept {
+    static LeanViewsStats stats;
+    return stats;
+}
+
+inline void MaybeLogLeanViews() {
+    if (!LeanViewsOn()) {
+        return;
+    }
+    auto& s = ViewsStats();
+    const auto now = std::chrono::steady_clock::now();
+    if (s.window_start == std::chrono::steady_clock::time_point{}) {
+        s.window_start = now;
+        return;
+    }
+    const double seconds = std::chrono::duration<double>(now - s.window_start).count();
+    if (seconds < 10.0) {
+        return;
+    }
+    s.window_start = now;
+
+    const auto take = [](const std::atomic<u64>& cur, u64& prev) -> std::pair<u64, u64> {
+        const u64 total = cur.load(std::memory_order_relaxed);
+        const u64 delta = total - prev;
+        prev = total;
+        return {delta, total};
+    };
+
+    const auto [vs_look, vs_look_t] = take(s.view_set_lookups, s.prev_view_set_lookups);
+    const auto [vs_hit, vs_hit_t] = take(s.view_set_hits, s.prev_view_set_hits);
+    const auto [vs_inel, vs_inel_t] = take(s.view_set_ineligible, s.prev_view_set_ineligible);
+    (void)vs_look_t;
+    (void)vs_hit_t;
+    (void)vs_inel_t;
+
+    const double hit_pct =
+        vs_look != 0 ? 100.0 * static_cast<double>(vs_hit) / static_cast<double>(vs_look) : 0.0;
+    LOG_INFO(Render_Vulkan,
+             "Headchii lean render views (HEADCHI_R_LEAN_VIEWS={}) {:.1f} s: view_sets {:.0f}/{:.0f}/s "
+             "({:.1f}%, inel {:.0f}/s)",
+             LeanViewsMode(), seconds, static_cast<double>(vs_hit) / seconds,
+             static_cast<double>(vs_look) / seconds, hit_pct,
+             static_cast<double>(vs_inel) / seconds);
+
+    const auto [vs_chk, vs_chk_t] = take(s.view_set_checked, s.prev_view_set_checked);
+    const auto [vs_mis, vs_mis_t] = take(s.view_set_mismatches, s.prev_view_set_mismatches);
+    (void)vs_chk;
+
+    LOG_INFO(Render_Vulkan,
+             "Headchii lean render views checks (HEADCHI_R_LEAN_VIEWS={}, must be 0; window / session): "
+             "view_set {} / {} (checked {})",
+             LeanViewsMode(), vs_mis, vs_mis_t, vs_chk_t);
+}
+
 } // namespace VideoCommon::HeadchiR

@@ -3329,6 +3329,89 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                                               dry_last_views.call_serial + 1};
         }
     };
+
+    // HEADCHI_R_LEAN_VIEWS: memoised graphics view-set fast path.
+    const bool lean_views = VideoCommon::HeadchiR::LeanViewsOn() && !compute;
+    const bool lean_eligible = lean_views && !blacklist && tombstone_born.empty() &&
+                               !views.empty() && views.size() <= HEADCHI_VIEW_SET_MAX_VIEWS;
+    bool lean_hit = false;
+    std::array<ImageViewId, HEADCHI_VIEW_SET_MAX_VIEWS> lean_hit_ids{};
+    u64 lean_hash = 0;
+    size_t lean_set_base = 0;
+    GPUVAddr lean_tic_pool = 0;
+    u32 lean_tic_limit = 0;
+    u8 lean_native = 0;
+    u64 lean_host_serial = 0;
+    if (lean_views) {
+        if (!lean_eligible) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_ineligible);
+        } else {
+            if (!headchi_view_sets) [[unlikely]] {
+                headchi_view_sets =
+                    std::make_unique<HeadchiViewSetEntry[]>(HEADCHI_VIEW_SET_SETS * 2);
+            }
+            const auto& table = channel_state->graphics_image_table;
+            lean_tic_pool = table.current_gpu_addr;
+            lean_tic_limit = table.current_limit;
+            lean_native = gpu_memory->UsesNativeTiling() ? 1 : 0;
+            lean_host_serial = gpu_memory->HostPointerSerial();
+            const size_t n = views.size();
+            u64 h = 0xcbf29ce484222325ULL;
+            h = (h ^ current_channel_id) * 0x100000001b3ULL;
+            h = (h ^ lean_tic_pool) * 0x100000001b3ULL;
+            h = (h ^ ((u64{lean_tic_limit} << 1) | lean_native)) * 0x100000001b3ULL;
+            h = (h ^ n) * 0x100000001b3ULL;
+            for (size_t i = 0; i < n; ++i) {
+                h = (h ^ views[i].index) * 0x100000001b3ULL;
+            }
+            lean_hash = h;
+            lean_set_base = static_cast<size_t>((h ^ (h >> 17)) & (HEADCHI_VIEW_SET_SETS - 1)) * 2;
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_lookups);
+            for (size_t w = 0; w < 2; ++w) {
+                const HeadchiViewSetEntry& e = headchi_view_sets[lean_set_base + w];
+                if (e.valid == 0 || e.hash != h || e.count != n ||
+                    e.bindings_epoch != bindings_epoch || e.memo_epoch != texture_memo_epoch ||
+                    e.scale_epoch != scale_epoch || e.host_ptr_serial != lean_host_serial ||
+                    e.channel_id != current_channel_id || e.tic_pool != lean_tic_pool ||
+                    e.tic_limit != lean_tic_limit || e.native_tiling != lean_native) {
+                    continue;
+                }
+                bool match = true;
+                for (size_t i = 0; i < n; ++i) {
+                    if (e.handles[i] != views[i].index) {
+                        match = false;
+                        break;
+                    }
+                    if (e.tic_ptrs[i] != nullptr &&
+                        std::memcmp(e.tic_ptrs[i], &e.tics[i], sizeof(TICEntry)) != 0) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    lean_hit = true;
+                    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_hits);
+                    if (!VideoCommon::HeadchiR::LeanViewsCheck()) {
+                        for (size_t i = 0; i < n; ++i) {
+                            views[i].id = e.ids[i];
+                        }
+                        return;
+                    }
+                    for (size_t i = 0; i < n; ++i) {
+                        lean_hit_ids[i] = e.ids[i];
+                    }
+                    break;
+                }
+            }
+            if (!lean_hit) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_misses);
+            }
+        }
+    }
+
+    const u64 lean_uploaded_before = lean_hit ? images_uploaded : 0;
+    const u64 lean_mod_before = lean_hit ? modification_tick : 0;
+    const u64 lean_epoch_before = lean_hit ? bindings_epoch : 0;
     bool has_blacklisted = false;
     do {
         has_deleted_images = false;
@@ -3360,6 +3443,105 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
             }
         }
     } while (has_deleted_images || (blacklist && has_blacklisted));
+
+    if (lean_eligible) {
+        const size_t n = views.size();
+        if (lean_hit) {
+            // HEADCHI_R_LEAN_VIEWS=2 check mode: verify every resolved ImageViewId matched AND
+            // that running VisitImageView/PrepareImage had zero hidden side effects (no upload,
+            // no alias/modification tick bump, no bindings_epoch mutation).
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_checked);
+            bool bad = images_uploaded != lean_uploaded_before ||
+                       modification_tick != lean_mod_before ||
+                       bindings_epoch != lean_epoch_before;
+            size_t bad_slot = n;
+            for (size_t i = 0; !bad && i < n; ++i) {
+                if (views[i].id != lean_hit_ids[i]) {
+                    bad = true;
+                    bad_slot = i;
+                }
+            }
+            if (bad) [[unlikely]] {
+                VideoCommon::HeadchiR::Add(
+                    VideoCommon::HeadchiR::ViewsStats().view_set_mismatches);
+                static u32 logged{};
+                if (logged++ < 16) {
+                    LOG_ERROR(Render_Vulkan,
+                              "HEADCHI_R_LEAN_VIEWS=2 view_set mismatch: slot={}/{} "
+                              "uploaded={}/{} mod={}/{} epoch={}/{}",
+                              bad_slot, n, lean_uploaded_before, images_uploaded, lean_mod_before,
+                              modification_tick, lean_epoch_before, bindings_epoch);
+                }
+            }
+        } else {
+            // Populate cache if every view is clean (no CpuModified, no aliases, no lost_contents)
+            // and every in-limit TIC descriptor has a direct host pointer (never cache unmapped
+            // in-limit VAs that could later map without bumping bindings_epoch).
+            bool cacheable = tombstone_born.empty();
+            for (size_t i = 0; cacheable && i < n; ++i) {
+                const ImageViewId vid = views[i].id;
+                if (!TextureMemoViewClean(vid)) {
+                    cacheable = false;
+                    break;
+                }
+                if (vid && vid != NULL_IMAGE_VIEW_ID) {
+                    const ImageViewBase& iv = slot_image_views[vid];
+                    if (!iv.IsBuffer() && slot_images[iv.image_id].lost_contents != 0) {
+                        cacheable = false;
+                        break;
+                    }
+                }
+            }
+            if (cacheable) {
+                const auto& table = channel_state->graphics_image_table;
+                if (table.current_gpu_addr == lean_tic_pool &&
+                    table.current_limit == lean_tic_limit) {
+                    HeadchiViewSetEntry next{};
+                    next.hash = lean_hash;
+                    next.bindings_epoch = bindings_epoch;
+                    next.memo_epoch = texture_memo_epoch;
+                    next.scale_epoch = scale_epoch;
+                    next.host_ptr_serial = gpu_memory->HostPointerSerial();
+                    next.tic_pool = lean_tic_pool;
+                    next.channel_id = current_channel_id;
+                    next.tic_limit = lean_tic_limit;
+                    next.count = static_cast<u16>(n);
+                    next.native_tiling = lean_native;
+                    next.valid = 1;
+                    for (size_t i = 0; i < n; ++i) {
+                        next.handles[i] = views[i].index;
+                        next.ids[i] = views[i].id;
+                        const u32 idx = Tegra::Texture::TextureHeaderIndex(
+                            views[i].index, lean_tic_limit, lean_native != 0);
+                        if (idx <= lean_tic_limit) {
+                            const GPUVAddr tic_addr = lean_tic_pool + u64{idx} * sizeof(TICEntry);
+                            const bool one_page =
+                                (tic_addr & Core::Memory::YUZU_PAGEMASK) + sizeof(TICEntry) <=
+                                Core::Memory::YUZU_PAGESIZE;
+                            const u8* const ptr =
+                                one_page ? gpu_memory->GetPointerForDescriptor(tic_addr) : nullptr;
+                            if (ptr == nullptr) {
+                                cacheable = false;
+                                break;
+                            }
+                            next.tic_ptrs[i] = ptr;
+                            std::memcpy(&next.tics[i], ptr, sizeof(TICEntry));
+                        } else {
+                            next.tic_ptrs[i] = nullptr;
+                        }
+                    }
+                    if (cacheable) {
+                        HeadchiViewSetEntry& w0 = headchi_view_sets[lean_set_base];
+                        HeadchiViewSetEntry& w1 = headchi_view_sets[lean_set_base + 1];
+                        if (w0.valid != 0) {
+                            w1 = w0;
+                        }
+                        w0 = next;
+                    }
+                }
+            }
+        }
+    }
 }
 
 template <class P>
