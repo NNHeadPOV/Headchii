@@ -612,6 +612,29 @@ private:
         bool set{}; ///< false: the framebuffer's own pass (its key's ops)
     };
     PassOps pass_ops_next{};
+
+    /// HEADCHI_CARD_PASS_END=1 (boot, default 0): a render pass's end
+    /// barrier waits for its attachment writes only before the fragment and compute stages of
+    /// later work, not before every graphics stage, so the next pass's vertex work can run while
+    /// this pass's last pixels finish. A later draw whose pipeline reads images before the
+    /// fragment stage (vertex, tessellation, geometry, task or mesh textures or images) first
+    /// gets the full barrier (CardPassEndCheck), as today. A pass with a draw that writes memory
+    /// besides its attachments (stores in any stage, an occlusion flag, transform feedback) keeps
+    /// today's full end barrier. Recording thread only.
+    void CardPassEndCheck(const GraphicsPipeline* pipeline);
+    const Framebuffer* card_framebuffer{}; ///< the active pass's framebuffer (BeginRenderPassImpl)
+    bool card_pass_discards{};             ///< the active pass stores with DONT_CARE somewhere
+    bool card_pass_writes{};               ///< a draw in the active pass writes memory
+    bool card_narrowed_pending{};          ///< a narrowed end since the last catch-up barrier
+    const GraphicsPipeline* card_checked_pipeline{};
+    bool card_checked_reads{};             ///< card_checked_pipeline reads images before raster
+    u32 card_checked_writes{};             ///< its CardPipelineWrites bits (0: attachments only)
+    std::array<const GraphicsPipeline*, 8> card_logged_writers{}; ///< writing pipelines logged
+    size_t card_writing_hashes{};          ///< entries used in card_logged_writers
+    u64 card_full_writes{};                ///< pass ends kept full because a draw wrote memory
+    u64 card_narrowed{};                   ///< narrowed pass ends
+    u64 card_catchups{};                   ///< full barriers a draw needed after them
+    u64 card_unsafe{};                     ///< catch-ups that could not restart the pass (must be 0)
     /// The Flush or Finish that calls SubmitExecution (recording thread), for SlowGpu::Origin.
     std::source_location submit_site{};
     bool submit_is_finish{};

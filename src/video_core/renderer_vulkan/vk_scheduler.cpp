@@ -60,6 +60,60 @@ std::map<std::string, u64> g_profile_ends;
 /// Submits (Flush and Finish) by call site: file name pointer and line, named at report time.
 std::map<std::pair<const char*, u32>, u64> g_profile_submit_sites;
 
+/// HEADCHI_CARD_PASS_END (boot, default 0): see Scheduler::CardPassEndCheck.
+bool CardPassEnd() {
+    static const bool on = [] {
+        const char* const value = std::getenv("HEADCHI_CARD_PASS_END");
+        const bool enabled = value != nullptr && std::atoi(value) == 1;
+        if (enabled) {
+            LOG_INFO(Render_Vulkan,
+                     "HEADCHI_CARD_PASS_END=1: render pass end barriers wait only before the "
+                     "fragment and compute stages; a draw reading images before the fragment stage "
+                     "gets the full barrier first");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+/// The stages a render pass's end barrier holds back with HEADCHI_CARD_PASS_END=1: every stage
+/// that reads or writes an image after the vertex work (attachments, fragment shaders, compute).
+constexpr VkPipelineStageFlags CardPassEndDst =
+    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
+/// Whether a pipeline's stages before the fragment stage read images: sampled textures, storage
+/// images, or texture handles read from memory (handle programs).
+bool ReadsImagesBeforeRaster(const GraphicsPipeline& pipeline) {
+    const auto& infos = pipeline.StageInfos();
+    for (size_t stage = 0; stage + 1 < infos.size(); ++stage) {
+        const Shader::Info& info = infos[stage];
+        if (!info.texture_descriptors.empty() || !info.image_descriptors.empty() ||
+            !info.handle_programs.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// What a pipeline's draws write besides their attachments (HEADCHI_CARD_PASS_END): a pass with
+/// any such draw keeps today's full end barrier. Bit 1: a stage writes memory (global stores or a
+/// written storage buffer, image or image buffer; GraphicsPipeline::writes_storage's test, any
+/// stage). Bit 2: an occlusion flag variant (FRITCHII_OCCL_FLAG; its pixel program stores the
+/// flag, which its kept guest infos do not show). Bit 4: transform feedback.
+u32 CardPipelineWrites(const GraphicsPipeline& pipeline) {
+    const auto any_written = [](const auto& descriptors) {
+        return std::ranges::any_of(descriptors, [](const auto& desc) { return desc.is_written; });
+    };
+    const bool stores = std::ranges::any_of(pipeline.StageInfos(), [&](const Shader::Info& info) {
+        return info.stores_global_memory || any_written(info.storage_buffers_descriptors) ||
+               any_written(info.image_descriptors) || any_written(info.image_buffer_descriptors);
+    });
+    return (stores ? 1U : 0U) | (pipeline.occl_flag_kind != 0 ? 2U : 0U) |
+           (pipeline.Key().state.xfb_enabled != 0 ? 4U : 0U);
+}
+
 void CountSubmitSite(const std::source_location& location) {
     if (!VideoCommon::Nx2Profile::Enabled()) {
         return;
@@ -610,6 +664,9 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
         }
         cmdbuf.BeginRenderPass(renderpass_bi, VK_SUBPASS_CONTENTS_INLINE);
     });
+    // HEADCHI_CARD_PASS_END: the pass a catch-up begins again, and whether it discards.
+    card_framebuffer = framebuffer;
+    card_pass_discards = framebuffer->DiscardsMsaaColor() || framebuffer->DiscardsMsaaDepthStencil();
     num_renderpass_images = framebuffer->NumImages();
     renderpass_images = framebuffer->Images();
     renderpass_image_ranges = framebuffer->ImageRanges();
@@ -727,7 +784,102 @@ void Scheduler::RequestOutsideRenderPassOperationContext(std::source_location lo
     EndRenderPass();
 }
 
+void Scheduler::CardPassEndCheck(const GraphicsPipeline* pipeline) {
+    if (pipeline == nullptr) {
+        return;
+    }
+    if (pipeline != card_checked_pipeline) {
+        card_checked_pipeline = pipeline;
+        card_checked_reads = ReadsImagesBeforeRaster(*pipeline);
+        card_checked_writes = CardPipelineWrites(*pipeline);
+    }
+    // A draw that writes memory besides its attachments: its pass keeps today's full end barrier
+    // (EndRenderPass), also when the catch-up below begins the pass again.
+    const auto note_writes = [this, pipeline] {
+        if (card_checked_writes == 0) {
+            return;
+        }
+        if (!card_pass_writes) {
+            card_pass_writes = true;
+            if (card_writing_hashes < card_logged_writers.size() &&
+                std::ranges::find(card_logged_writers, pipeline) == card_logged_writers.end()) {
+                card_logged_writers[card_writing_hashes++] = pipeline;
+                LOG_INFO(Render_Vulkan,
+                         "HEADCHI_CARD_PASS_END: pipeline {:016x} writes memory (stores {}, "
+                         "occlusion flag {}, transform feedback {}): its pass keeps the full end "
+                         "barrier",
+                         pipeline->Key().Hash(), (card_checked_writes & 1U) != 0,
+                         (card_checked_writes & 2U) != 0, (card_checked_writes & 4U) != 0);
+            }
+        }
+    };
+    if (!card_checked_reads || !card_narrowed_pending) {
+        note_writes();
+        return;
+    }
+    // This draw's vertex-side stages may read what a narrowed pass end left unordered for them:
+    // the full barrier first, outside the pass, then the same pass again (attachments loaded,
+    // as when RequestRenderpass changes framebuffers).
+    ++card_catchups;
+    const Framebuffer* const framebuffer = card_framebuffer;
+    const bool restart = state.renderpass != VK_NULL_HANDLE && framebuffer != nullptr;
+    if (restart && card_pass_discards) {
+        // Ending a pass that stores with DONT_CARE would lose its contents: not restarted, the
+        // draw may read stale texels before rasterization (must be 0).
+        if (++card_unsafe <= 8) {
+            LOG_ERROR(Render_Vulkan,
+                      "HEADCHI_CARD_PASS_END: a draw reads images before the fragment stage "
+                      "inside a discarding pass ({} so far, must be 0)",
+                      card_unsafe);
+        }
+        note_writes();
+        return;
+    }
+    if (restart) {
+        CountRenderPassEnd(__FILE__, __LINE__);
+        EndRenderPass();
+    }
+    Record([](vk::CommandBuffer cmdbuf) {
+        // The end barriers' writes, now also before every graphics stage (today's barrier).
+        static constexpr VkMemoryBarrier CATCH_UP{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, CATCH_UP);
+    });
+    card_narrowed_pending = false;
+    if (restart) {
+        BeginRenderPassImpl(framebuffer, framebuffer->RenderPass(), nullptr, 0);
+        // ConfigureDraw noted this draw's stores before this call; the pass's ending cleared it.
+        if ((card_checked_writes & 1U) != 0) {
+            NoteRenderPassStores();
+        }
+    }
+    note_writes();
+    const u64 n = card_catchups;
+    if (n <= 4 || (n & (n - 1)) == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "HEADCHI_CARD_PASS_END: {} full barriers for draws reading images before the "
+                 "fragment stage, {} narrowed pass ends, {} unsafe (must be 0)",
+                 n, card_narrowed, card_unsafe);
+    }
+}
+
 bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
+    // HEADCHI_CARD_PASS_END (boot, default 0): one static load while off.
+    if (CardPassEnd()) [[unlikely]] {
+        CardPassEndCheck(pipeline);
+    }
     if (state.graphics_pipeline == pipeline) {
         if (pipeline && pipeline->UsesExtendedDynamicState() &&
             state.needs_state_enable_refresh) {
@@ -1442,6 +1594,9 @@ void Scheduler::EndRenderPass()
         }
         ++recording_epoch;
         fragment_barrier.Reset();
+        // HEADCHI_CARD_PASS_END: whether a draw in this pass wrote memory besides attachments.
+        const bool card_pass_wrote = card_pass_writes || render_pass_has_stores;
+        card_pass_writes = false;
         render_pass_has_stores = false;
 
         query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
@@ -1455,7 +1610,32 @@ void Scheduler::EndRenderPass()
         query_cache->CounterEnable(VideoCommon::QueryType::ZPassPixelCount64, false);
         query_cache->NotifySegment(false);
 
-        Record([num_images = num_renderpass_images,
+        // HEADCHI_CARD_PASS_END (boot, default 0): the end barrier holds back only the fragment
+        // and compute stages; CardPassEndCheck adds the rest before a draw that needs it. A pass
+        // with a draw that wrote memory besides its attachments (stores in any stage, an
+        // occlusion flag, transform feedback) keeps today's full barrier. A full end never
+        // clears card_narrowed_pending: it orders only its own pass's images.
+        VkPipelineStageFlags end_dst = vk::PIPELINE_STAGE_GRAPHICS_COMPUTE;
+        if (CardPassEnd()) [[unlikely]] {
+            // Checked again in the next pass: a pipeline freed between passes may leave its
+            // address to a new one.
+            card_checked_pipeline = nullptr;
+            if (!card_pass_wrote) {
+                end_dst = CardPassEndDst;
+                card_narrowed_pending = true;
+                ++card_narrowed;
+            } else {
+                const u64 n = ++card_full_writes;
+                if (n <= 4 || (n & (n - 1)) == 0) {
+                    LOG_INFO(Render_Vulkan,
+                             "HEADCHI_CARD_PASS_END: {} pass ends kept full (a draw wrote memory), "
+                             "{} narrowed",
+                             n, card_narrowed);
+                }
+            }
+        }
+        card_framebuffer = nullptr;
+        Record([num_images = num_renderpass_images, end_dst,
                        images = renderpass_images,
                        ranges = renderpass_image_ranges,
                        has_transform_feedback = device.IsExtTransformFeedbackSupported()](
@@ -1497,7 +1677,7 @@ void Scheduler::EndRenderPass()
             }
             cmdbuf.EndRenderPass();
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
+                                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, end_dst,
                                    0, nullptr, nullptr, vk::Span(barriers.data(), num_images));
             if (has_transform_feedback) {
                 static constexpr VkMemoryBarrier XFB_OUTPUT_BARRIER{
