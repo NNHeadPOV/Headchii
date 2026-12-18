@@ -21,6 +21,7 @@
 #include "core/cpu_manager.h"
 #include "core/hle/kernel/k_interrupt_manager.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_sched_trace.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_scoped_scheduler_lock_and_sleep.h"
 #include "core/hle/kernel/k_thread.h"
@@ -34,6 +35,30 @@
 #endif
 
 namespace Kernel {
+
+thread_local u64 SchedTrace::changes{};
+thread_local bool SchedTrace::collecting{};
+
+void SchedTrace::Released(u64 begin, u64 end, u64 mask) {
+    const u64 released = Common::Nx2Timeline::Now();
+    collecting = false;
+    Common::Nx2Timeline::Instant("sched release", {"mask", mask}, {"select_ns", end - begin},
+                                 {"unlock_ns", released - end});
+    if (Mode() == 2) {
+        static std::atomic<u64> checked{}, changed{}, mismatches{};
+        const bool bad = mask != changes || released < end || end < begin;
+        if (mask) {
+            changed.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool first_bad = bad && !mismatches.fetch_add(1, std::memory_order_relaxed);
+        const u64 count = checked.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (first_bad || count == 1 || (count & 0xffff) == 0) {
+            LOG_INFO(Kernel, "HEADCHI_SCHED_TRACE=2 checked={} changed={} mismatches={} (must be 0)",
+                     count, changed.load(std::memory_order_relaxed),
+                     mismatches.load(std::memory_order_relaxed));
+        }
+    }
+}
 
 namespace {
 
@@ -440,6 +465,12 @@ u64 KScheduler::UpdateHighestPriorityThread(KernelCore& kernel, KThread* highest
 
         m_state.highest_priority_thread = highest_thread;
         m_state.needs_scheduling = true;
+        if (SchedTrace::collecting) [[unlikely]] {
+            SchedTrace::changes |= u64{1} << m_core_id;
+            Common::Nx2Timeline::Instant("sched select", {"core", m_core_id},
+                                         {"tid", highest_thread ? highest_thread->GetThreadId() : 0},
+                                         {"priority", highest_thread ? highest_thread->GetPriority() : -1});
+        }
         return (1ULL << m_core_id);
     } else {
         return 0;
@@ -671,6 +702,7 @@ void KScheduler::MaybeLogFastSwitchStats(KernelCore& kernel) {
 }
 
 void KScheduler::ScheduleImpl(KernelCore& kernel) {
+    u64 guard_begin{};
     // First, clear the needs scheduling bool.
     m_state.needs_scheduling.store(false, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -704,6 +736,7 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
                         SwitchThread(kernel, m_idle_thread);
                     }
                     if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                        SchedTrace::Retry(m_core_id);
                         m_state.needs_scheduling.store(false, std::memory_order_relaxed);
                         std::atomic_thread_fence(std::memory_order_seq_cst);
                         highest_priority_thread = m_state.interrupt_task_runnable
@@ -717,6 +750,7 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
 
                 while (highest_priority_thread->m_fast_context_guard.exchange(
                     true, std::memory_order_acquire)) {
+                    SchedTrace::Contended(guard_begin);
                     ++m_fast_guard_spins;
                     if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
                         goto idle_retry;
@@ -724,6 +758,7 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
                     SwitchSpinPause();
                 }
 
+                SchedTrace::GuardEnd(guard_begin, m_core_id, false);
                 SwitchThread(kernel, highest_priority_thread);
 
                 if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
@@ -735,6 +770,10 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
                 }
 
                 Reload(kernel, highest_priority_thread);
+                if (SchedTrace::Enabled()) [[unlikely]] {
+                    SchedTrace::Edge("sched dispatch", m_core_id, "tid",
+                                     highest_priority_thread == m_idle_thread ? 0 : highest_priority_thread->GetThreadId());
+                }
                 ++m_fast_idle_to_guest;
                 m_idle_in_schedule = true;
                 Common::Fiber::YieldToFast(*m_idle_thread->m_host_context,
@@ -750,6 +789,8 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
                 return;
 
             idle_retry:
+                SchedTrace::GuardEnd(guard_begin, m_core_id, true);
+                SchedTrace::Retry(m_core_id);
                 m_state.needs_scheduling.store(false, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 highest_priority_thread = m_state.interrupt_task_runnable
@@ -766,6 +807,7 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
         if (highest_priority_thread == nullptr && m_idle_in_schedule && !terminating) {
             kernel.PhysicalCore(m_core_id).SaveContext(cur_thread);
             SwitchThread(kernel, m_idle_thread);
+            SchedTrace::Edge("sched dispatch", m_core_id, "tid", 0);
             ++m_fast_guest_to_idle;
             m_pending_unlock = cur_thread;
             Common::Fiber::YieldToFast(*cur_thread->m_host_context, *m_idle_thread->m_host_context,
@@ -799,6 +841,7 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
 }
 
 void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
+    u64 guard_begin{};
     KThread* const cur_thread{m_switch_cur_thread};
     KThread* highest_priority_thread{m_switch_highest_priority_thread};
 
@@ -834,6 +877,7 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
             if (highest_priority_thread != m_idle_thread) {
                 while (highest_priority_thread->m_fast_context_guard.exchange(
                     true, std::memory_order_acquire)) {
+                    SchedTrace::Contended(guard_begin);
                     ++m_fast_guard_spins;
                     if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
                         goto retry;
@@ -842,6 +886,7 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
                 }
             }
 
+            SchedTrace::GuardEnd(guard_begin, m_core_id, false);
             SwitchThread(kernel, highest_priority_thread);
 
             if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
@@ -860,6 +905,7 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
         // We want to try to lock the highest priority thread's context.
         // Try to take it.
         while (!highest_priority_thread->m_context_guard.try_lock()) {
+            SchedTrace::Contended(guard_begin);
             // The highest priority thread's context is already locked.
             // Check if we need scheduling. If we don't, we can retry directly.
             if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
@@ -870,6 +916,7 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
 
         // It's time to switch the thread.
         // Switch to the highest priority thread.
+        SchedTrace::GuardEnd(guard_begin, m_core_id, false);
         SwitchThread(kernel, highest_priority_thread);
 
         // Check if we need scheduling. If we do, then we can't complete the switch and should
@@ -888,6 +935,8 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
         }
 
     retry:
+        SchedTrace::GuardEnd(guard_begin, m_core_id, true);
+        SchedTrace::Retry(m_core_id);
 
         // We failed to successfully do the context switch, and need to retry.
         // Clear needs_scheduling.
@@ -900,6 +949,10 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
 
     // Reload the guest thread context.
     Reload(kernel, highest_priority_thread);
+    if (SchedTrace::Enabled()) [[unlikely]] {
+        SchedTrace::Edge("sched dispatch", m_core_id, "tid",
+                         highest_priority_thread == m_idle_thread ? 0 : highest_priority_thread->GetThreadId());
+    }
 
     // Reload the host thread.
     if (m_fast_switch) {

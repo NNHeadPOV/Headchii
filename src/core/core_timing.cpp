@@ -27,6 +27,7 @@
 #endif
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
+#include "core/hle/kernel/k_sched_trace.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "video_core/nx2_debug_control.h"
 
@@ -562,6 +563,7 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                                                             advance_wake_count, paused, stop_token);
                                     }
 #endif
+                                    Kernel::SchedTrace::TimerEdge("sched spin begin");
                                     s64 spun_until = now_ns;
                                     while ((spun_until = GetGlobalTimeNs().count()) < *next_time &&
                                            schedule_seq.load(std::memory_order_acquire) ==
@@ -571,17 +573,20 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                                            !paused && !stop_token.stop_requested()) {
                                         SpinPause();
                                     }
+                                    Kernel::SchedTrace::TimerEdge("sched spin end");
                                     NoteSpin(spun_until - now_ns);
                                     spin_budget_ns -= spun_until - now_ns;
                                     continue;
                                 }
                                 const u32 seen = wake_count.load(std::memory_order_acquire);
+                                Kernel::SchedTrace::TimerEdge("sched spin begin");
                                 s64 spun_until = now_ns;
                                 while ((spun_until = GetGlobalTimeNs().count()) < *next_time &&
                                        wake_count.load(std::memory_order_acquire) == seen &&
                                        !paused && !stop_token.stop_requested()) {
                                     SpinPause();
                                 }
+                                Kernel::SchedTrace::TimerEdge("sched spin end");
                                 NoteSpin(spun_until - now_ns);
                                 spin_budget_ns -= spun_until - now_ns;
                                 continue;

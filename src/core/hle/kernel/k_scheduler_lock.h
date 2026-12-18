@@ -5,6 +5,7 @@
 #include <atomic>
 #include "common/assert.h"
 #include "core/hle/kernel/k_interrupt_manager.h"
+#include "core/hle/kernel/k_sched_trace.h"
 #include "core/hle/kernel/k_spin_lock.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
@@ -60,12 +61,17 @@ public:
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
             // We're no longer going to hold the lock. Take note of what cores need scheduling.
+            const u64 begin = SchedTrace::Begin();
             const u64 cores_needing_scheduling =
                 SchedulerType::UpdateHighestPriorityThreads(m_kernel);
+            const u64 end = begin ? Common::Nx2Timeline::Now() : 0;
 
             // Note that we no longer hold the lock, and unlock the spinlock.
             m_owner_thread = nullptr;
             m_spin_lock.Unlock();
+            if (begin) [[unlikely]] {
+                SchedTrace::Released(begin, end, cores_needing_scheduling);
+            }
 
             // Enable scheduling, and perform a rescheduling operation.
             SchedulerType::EnableScheduling(m_kernel, cores_needing_scheduling);

@@ -32,6 +32,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
+#include "core/hle/kernel/k_sched_trace.h"
 #include "core/hle/kernel/svc.h"
 #include "video_core/nx2_debug_control.h"
 
@@ -640,7 +641,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
                 if (m_fast_wake_state.compare_exchange_strong(expected, FastWakeSleeping,
                                                               std::memory_order_acq_rel,
                                                               std::memory_order_acquire)) {
+                    SchedTrace::Edge("sched park", m_core_index, "path", 1);
                     m_fast_wake_state.wait(FastWakeSleeping, std::memory_order_acquire);
+                    SchedTrace::Edge("sched unpark", m_core_index, "path", 1);
                     const u32 st = m_fast_wake_state.fetch_and(~FastWakeSleeping,
                                                                std::memory_order_acq_rel);
                     if ((st & FastWakeInterrupted) != 0) {
@@ -708,12 +711,16 @@ void PhysicalCore::Idle(KernelCore& kernel) {
             // EDEN_NX2_CORE_LOCK: the wait compares the flag before sleeping, so a store made
             // after the load still wakes it (Interrupt notifies after every store).
             while (!m_is_interrupted.load(std::memory_order_acquire)) {
+                SchedTrace::Edge("sched park", m_core_index, "path", 2);
                 m_is_interrupted.wait(false, std::memory_order_acquire);
+                SchedTrace::Edge("sched unpark", m_core_index, "path", 2);
             }
             return;
         }
         std::unique_lock lk{m_guard};
+        SchedTrace::Edge("sched park", m_core_index, "path", 3);
         m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
+        SchedTrace::Edge("sched unpark", m_core_index, "path", 3);
         return;
     }
 
@@ -735,7 +742,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         if (m_core_lock) {
             // EDEN_NX2_CORE_LOCK: the address wait, as on the old path.
             while (!m_is_interrupted.load(std::memory_order_acquire)) {
+                SchedTrace::Edge("sched park", m_core_index, "path", 2);
                 m_is_interrupted.wait(false, std::memory_order_acquire);
+                SchedTrace::Edge("sched unpark", m_core_index, "path", 2);
             }
             if (m_idle_stats) {
                 ScopedGuard lk{*this};
@@ -743,7 +752,9 @@ void PhysicalCore::Idle(KernelCore& kernel) {
             }
         } else {
             std::unique_lock lk{m_guard};
+            SchedTrace::Edge("sched park", m_core_index, "path", 3);
             m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
+            SchedTrace::Edge("sched unpark", m_core_index, "path", 3);
             // Under m_guard, as Interrupt writes it: no later interrupt can replace it yet.
             interrupt_time = m_interrupt_time.load(std::memory_order_relaxed);
         }
@@ -842,6 +853,7 @@ void PhysicalCore::Interrupt() {
         // FastRunActive (seq_cst). This also writes the isolated wake line immediately for UMWAIT.
         const u32 prev_wake =
             m_fast_wake_state.fetch_or(FastWakeInterrupted, std::memory_order_seq_cst);
+        SchedTrace::Edge("sched interrupt", m_core_index, "state", prev_wake);
         if ((prev_wake & FastWakeSleeping) != 0) {
             m_fast_os_notifies.fetch_add(1, std::memory_order_relaxed);
             m_fast_wake_state.notify_all();
@@ -873,6 +885,7 @@ void PhysicalCore::Interrupt() {
                                        std::memory_order_relaxed);
             }
             m_is_interrupted.store(true, std::memory_order_seq_cst);
+            SchedTrace::Edge("sched interrupt", m_core_index, "state", -2);
             if (m_arm_interface != nullptr) {
                 m_arm_interface->SignalInterrupt(m_current_thread);
             }
@@ -896,6 +909,7 @@ void PhysicalCore::Interrupt() {
 
     // Add interrupt flag.
     m_is_interrupted = true;
+    SchedTrace::Edge("sched interrupt", m_core_index, "state", -3);
 
     // Interrupt ourselves.
     m_on_interrupt.notify_one();
