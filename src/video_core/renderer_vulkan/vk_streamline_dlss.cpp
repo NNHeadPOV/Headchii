@@ -541,8 +541,11 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 return api_result == sl::Result::eOk;
             },
             [&] {
+                // HEADCHI_GPU_PASSES: Streamline records straight into the command buffer.
+                vk::NoteLabelledWork(*cmdbuf, "dlss", true);
                 api_result = api.evaluate_feature(sl::kFeatureDLSS, *frame, inputs, std::size(inputs),
                                                   reinterpret_cast<sl::CommandBuffer*>(*cmdbuf));
+                vk::NoteLabelledWork(*cmdbuf, "dlss", false);
                 if (api_result == sl::Result::eWarnOutOfVRAM && !vram_warned.exchange(true)) {
                     LOG_WARNING(Render_Vulkan, "NVIDIA DLSS: Streamline reports the VRAM budget is "
                                                "used up; DLSS stays on");

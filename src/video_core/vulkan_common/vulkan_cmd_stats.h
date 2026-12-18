@@ -112,10 +112,76 @@ struct CmdStats {
 /// Set on the Vulkan worker while FRITCHII_SLOW_GPU counts (vk_submit_times.cpp); null elsewhere.
 inline thread_local CmdStats* t_cmd_stats{};
 
+/// HEADCHI_GPU_PASSES (boot, default 0; vk_gpu_passes.h): what the command buffer wrappers tell
+/// the per-pass card timer. Commands the wrappers record pass through here in recording order.
+enum class PassEvent : u8 {
+    BeginRenderPass, ///< before vkCmdBeginRenderPass
+    EndRenderPass,   ///< after vkCmdEndRenderPass (its stores and resolves belong to the pass)
+    Draw,
+    Dispatch,        ///< amount: workgroups (x*y*z; 0 for indirect)
+    Barrier,         ///< amount: memory + buffer + image barriers; extra: src stages << 32 | dst
+    Clear,           ///< clear image (outside a pass) or clear attachments (inside)
+    BufferCopy,      ///< amount: bytes
+    Upload,          ///< buffer to image
+    Download,        ///< image to buffer
+    ImageCopy,       ///< image copy; amount: texels of the regions
+    Blit,            ///< blit or resolve; amount: destination texels of the regions
+    Fill,            ///< amount: bytes (0 for VK_WHOLE_SIZE)
+};
+
+/// A render pass's targets, from the recording thread, just before its BeginRenderPass.
+struct PassTarget {
+    u32 width{};
+    u32 height{};
+    std::array<u8, 8> colors{}; ///< VideoCore::Surface::PixelFormat values (Invalid: none)
+    u8 depth{};                 ///< the same for depth/stencil
+    u8 samples{1};
+    u8 color_clear_mask{};      ///< attachments loaded with CLEAR (others LOAD)
+    u8 color_discard_mask{};    ///< attachments stored with DONT_CARE (others STORE)
+    bool depth_clear{};
+    bool depth_discard{};
+    bool valid{};
+};
+
+/// Implemented by the per-pass card timer (renderer_vulkan/vk_gpu_passes.h). Off: never called.
+class PassHook {
+public:
+    virtual void OnCommand(VkCommandBuffer cmdbuf, PassEvent event, u64 amount,
+                           u64 extra) noexcept = 0;
+    virtual void OnTarget(const PassTarget& target) noexcept = 0;
+    virtual void OnProgram(VkPipelineBindPoint point, u64 hash_a, u64 hash_b,
+                           const char* label) noexcept = 0;
+    /// `cmdbuf` null: the main command buffer being recorded.
+    virtual void OnLabel(VkCommandBuffer cmdbuf, const char* label, bool begin) noexcept = 0;
+
+protected:
+    ~PassHook() = default;
+};
+
+/// Set on the Vulkan worker while HEADCHI_GPU_PASSES=1; null elsewhere and while off (one
+/// thread_local load and a branch a wrapped command).
+inline thread_local PassHook* t_pass_hook{};
+
+inline void NotePassCommand(VkCommandBuffer cmdbuf, PassEvent event, u64 amount = 1,
+                            u64 extra = 0) noexcept {
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnCommand(cmdbuf, event, amount, extra);
+    }
+}
+
+inline void NotePassTarget(const PassTarget& target) noexcept {
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnTarget(target);
+    }
+}
+
 /// From a pipeline's bind (on the recording thread, after cmdbuf.BindPipeline): its programs.
 inline void NoteBoundProgram(VkPipelineBindPoint point, u64 hash_a, u64 hash_b) noexcept {
     if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
         stats->Name(point, hash_a, hash_b, nullptr);
+    }
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnProgram(point, hash_a, hash_b, nullptr);
     }
 }
 
@@ -126,6 +192,9 @@ inline void NoteBoundPass(VkPipelineBindPoint point, const char* label,
         stats->Name(point, 0, 0, label);
         stats->texture_passes += texture_pass ? 1 : 0;
     }
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnProgram(point, 0, 0, label);
+    }
 }
 
 /// Brackets a frame's presentation passes (BlitScreen::DrawToFrame) in recording order.
@@ -133,6 +202,17 @@ inline void NotePresentPass(bool begin) noexcept {
     if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
         stats->presents += begin ? 1 : 0;
         stats->in_present = begin;
+    }
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnLabel(VK_NULL_HANDLE, "present", begin);
+    }
+}
+
+/// HEADCHI_GPU_PASSES: card work in recording order that the wrappers cannot see themselves
+/// (Streamline records DLSS straight into the command buffer): `label` from begin to end.
+inline void NoteLabelledWork(VkCommandBuffer cmdbuf, const char* label, bool begin) noexcept {
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnLabel(cmdbuf, label, begin);
     }
 }
 

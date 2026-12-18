@@ -1301,6 +1301,41 @@ private:
     const InstanceDispatch* dld = nullptr;
 };
 
+/// HEADCHI_GPU_PASSES: texels a copy, blit or resolve writes (its regions' extents), bytes a
+/// buffer copy moves. Called only while the timer is on.
+template <typename Region>
+[[nodiscard]] inline u64 RegionTexels(Span<Region> regions) noexcept {
+    if (t_pass_hook == nullptr) {
+        return 0;
+    }
+    u64 texels = 0;
+    for (const Region& region : regions) {
+        if constexpr (requires { region.dstOffsets; }) {
+            const auto& a = region.dstOffsets[0];
+            const auto& b = region.dstOffsets[1];
+            texels += u64(b.x > a.x ? b.x - a.x : a.x - b.x) * u64(b.y > a.y ? b.y - a.y : a.y - b.y) *
+                      u64(b.z > a.z ? b.z - a.z : a.z - b.z);
+        } else if constexpr (requires { region.imageExtent; }) {
+            texels += u64{region.imageExtent.width} * region.imageExtent.height *
+                      region.imageExtent.depth;
+        } else {
+            texels += u64{region.extent.width} * region.extent.height * region.extent.depth;
+        }
+    }
+    return texels;
+}
+
+[[nodiscard]] inline u64 RegionBytes(Span<VkBufferCopy> regions) noexcept {
+    if (t_pass_hook == nullptr) {
+        return 0;
+    }
+    u64 bytes = 0;
+    for (const VkBufferCopy& region : regions) {
+        bytes += region.size;
+    }
+    return bytes;
+}
+
 class CommandBuffer {
 public:
     CommandBuffer() noexcept = default;
@@ -1329,11 +1364,15 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->render_passes;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::BeginRenderPass);
         dld->vkCmdBeginRenderPass(handle, &renderpass_bi, contents);
     }
 
     void EndRenderPass() const noexcept {
         dld->vkCmdEndRenderPass(handle);
+        // HEADCHI_GPU_PASSES: after the pass's stores and resolves.
+        NotePassCommand(handle, PassEvent::EndRenderPass);
     }
 
     void BeginQuery(VkQueryPool query_pool, u32 query, VkQueryControlFlags flags) const noexcept {
@@ -1403,6 +1442,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(false);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw);
         dld->vkCmdDraw(handle, vertex_count, instance_count, first_vertex, first_instance);
     }
 
@@ -1411,6 +1452,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(false);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw);
         dld->vkCmdDrawIndexed(handle, index_count, instance_count, first_index, vertex_offset,
                               first_instance);
     }
@@ -1425,6 +1468,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw, draw_count);
         dld->vkCmdDrawIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
 
@@ -1439,6 +1484,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw, draw_count);
         dld->vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
 
@@ -1446,6 +1493,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(false);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw);
         dld->vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);
     }
 
@@ -1454,6 +1503,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw, draw_count);
         dld->vkCmdDrawMeshTasksIndirectEXT(handle, src_buffer, src_offset, draw_count, stride);
     }
 
@@ -1468,6 +1519,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw, draw_count);
         dld->vkCmdDrawIndirectCount(handle, src_buffer, src_offset, count_buffer, count_offset,
                                     draw_count, stride);
     }
@@ -1484,6 +1537,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw, draw_count);
         dld->vkCmdDrawIndexedIndirectCount(handle, src_buffer, src_offset, count_buffer,
                                            count_offset, draw_count, stride);
     }
@@ -1494,6 +1549,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Draw(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Draw);
         dld->vkCmdDrawIndirectByteCountEXT(handle, instance_count, first_instance, counter_buffer,
                                            counter_buffer_offset, counter_offset, stride);
     }
@@ -1503,6 +1560,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->clears;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Clear, rects.size());
         dld->vkCmdClearAttachments(handle, attachments.size(), attachments.data(), rects.size(),
                                    rects.data());
     }
@@ -1512,6 +1571,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->clears;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Clear, ranges.size());
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
     }
 
@@ -1521,6 +1582,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->clears;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Clear, ranges.size());
         dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
                                          ranges.data());
     }
@@ -1531,6 +1594,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->image_copies;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Blit, RegionTexels(regions));
         dld->vkCmdBlitImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data(), filter);
     }
@@ -1540,6 +1605,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->image_copies;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Blit, RegionTexels(regions));
         dld->vkCmdResolveImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                                regions.data());
     }
@@ -1548,6 +1615,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Dispatch(false);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Dispatch, u64{x} * y * z);
         dld->vkCmdDispatch(handle, x, y, z);
     }
 
@@ -1561,6 +1630,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             stats->Dispatch(true);
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Dispatch, 0);
         dld->vkCmdDispatchIndirect(handle, indirect_buffer, offset);
     }
 
@@ -1573,6 +1644,10 @@ public:
             stats->barrier_items += static_cast<u32>(
                 memory_barriers.size() + buffer_barriers.size() + image_barriers.size());
         }
+        // HEADCHI_GPU_PASSES: the barrier's items and both stage masks.
+        NotePassCommand(handle, PassEvent::Barrier,
+                        memory_barriers.size() + buffer_barriers.size() + image_barriers.size(),
+                        (u64{src_stage_mask} << 32) | dst_stage_mask);
         static constexpr u32 MaxBarriers = 16;
         if (dld->vkCmdPipelineBarrier2 && memory_barriers.size() <= MaxBarriers &&
             buffer_barriers.size() <= MaxBarriers && image_barriers.size() <= MaxBarriers) {
@@ -1691,6 +1766,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->image_uploads;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Upload, RegionTexels(regions));
         dld->vkCmdCopyBufferToImage(handle, src_buffer, dst_image, dst_image_layout, regions.size(),
                                     regions.data());
     }
@@ -1711,6 +1788,8 @@ public:
                 stats->buffer_copy_bytes += region.size;
             }
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::BufferCopy, RegionBytes(regions));
         dld->vkCmdCopyBuffer(handle, src_buffer, dst_buffer, regions.size(), regions.data());
     }
 
@@ -1719,6 +1798,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->image_copies;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::ImageCopy, RegionTexels(regions));
         dld->vkCmdCopyImage(handle, src_image, src_layout, dst_image, dst_layout, regions.size(),
                             regions.data());
     }
@@ -1734,6 +1815,8 @@ public:
         if (CmdStats* const stats = t_cmd_stats) [[unlikely]] {
             ++stats->image_downloads;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Download, RegionTexels(regions));
         dld->vkCmdCopyImageToBuffer(handle, src_image, src_layout, dst_buffer, regions.size(),
                                     regions.data());
     }
@@ -1766,6 +1849,8 @@ public:
             // VK_WHOLE_SIZE counts as 0 bytes (the buffer's size is not known here).
             stats->fill_bytes += size == VK_WHOLE_SIZE ? 0 : size;
         }
+        // HEADCHI_GPU_PASSES (vulkan_cmd_stats.h): a thread_local load while off.
+        NotePassCommand(handle, PassEvent::Fill, size == VK_WHOLE_SIZE ? 0 : size);
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
     }
 

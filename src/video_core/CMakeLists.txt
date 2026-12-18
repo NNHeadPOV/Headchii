@@ -277,6 +277,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_flash_watch.h
     renderer_vulkan/vk_frame_dump.cpp
     renderer_vulkan/vk_frame_dump.h
+    renderer_vulkan/vk_gpu_passes.cpp
+    renderer_vulkan/vk_gpu_passes.h
     renderer_vulkan/vk_graphics_pipeline.cpp
     renderer_vulkan/vk_graphics_pipeline.h
     renderer_vulkan/vk_pipeline_library.cpp

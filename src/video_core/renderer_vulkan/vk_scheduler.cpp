@@ -557,6 +557,29 @@ void Scheduler::BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass
     for (u32 i = 0; i < clear_value_count && i < values.size(); ++i) {
         values[i] = clear_values[i];
     }
+    // HEADCHI_GPU_PASSES (boot, default 0): the pass's targets for the per-pass card timer, in
+    // a command of its own just before the pass. Off: one static load.
+    if (GpuPasses::Enabled()) [[unlikely]] {
+        const RenderPassKey& key = framebuffer->RenderPassKeyBase();
+        vk::PassTarget target{};
+        target.width = render_area.width;
+        target.height = render_area.height;
+        for (size_t i = 0; i < target.colors.size(); ++i) {
+            target.colors[i] = static_cast<u8>(key.color_formats[i]);
+        }
+        target.depth = static_cast<u8>(key.depth_format);
+        target.samples = static_cast<u8>(key.samples);
+        const bool variant = pass_ops_next.set;
+        target.color_clear_mask = static_cast<u8>(variant ? pass_ops_next.color_clear_mask
+                                                          : key.color_clear_mask);
+        target.color_discard_mask = static_cast<u8>(variant ? pass_ops_next.color_discard_mask
+                                                            : key.color_discard_mask);
+        target.depth_clear = variant ? pass_ops_next.depth_clear : key.depth_stencil_clear;
+        target.depth_discard = variant ? pass_ops_next.depth_discard : key.depth_stencil_discard;
+        target.valid = true;
+        Record([target](vk::CommandBuffer) { vk::NotePassTarget(target); });
+    }
+    pass_ops_next = {};
     const bool after_compute = std::exchange(compute_writes_pending, false);
     Record([renderpass, framebuffer_handle, render_area, values, clear_value_count,
             after_compute](vk::CommandBuffer cmdbuf) {
@@ -619,6 +642,14 @@ void Scheduler::RealizeDeferredClear() {
     const VkRenderPass renderpass = dc.framebuffer->RenderPassVariant(
         dc.color_clear_mask, dc.depth_stencil, color_discard_mask, depth_stencil_discard);
     EndRenderPass();
+    // HEADCHI_GPU_PASSES: the variant's load and store ops, for the timer's pass line.
+    pass_ops_next = PassOps{
+        .color_clear_mask = dc.color_clear_mask,
+        .color_discard_mask = color_discard_mask,
+        .depth_clear = dc.depth_stencil,
+        .depth_discard = depth_stencil_discard,
+        .set = true,
+    };
     BeginRenderPassImpl(dc.framebuffer, renderpass, clear_values.data(), count);
     // Without discards, the variant only clears instead of loading: its store ops, layouts and
     // attachments are the framebuffer's own.
@@ -825,6 +856,9 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // FRITCHII_SLOW_GPU: the command buffer wrappers count this submission's commands
             // (null while off; the submission's SlowGpu::End clears it).
             vk::t_cmd_stats = slow_gpu.Counting();
+            // HEADCHI_GPU_PASSES: the wrappers report to the per-pass card timer (null while
+            // off or while this submission goes untimed; GpuPasses::End clears it).
+            vk::t_pass_hook = gpu_passes.Hook();
             // FRITCHII_SIM_CPU_SLOW: recording and submitting this chunk.
             Common::LowEndSim::CpuWorkBegin(Common::LowEndSim::CpuClass::Worker);
             work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
@@ -891,6 +925,11 @@ void Scheduler::AllocateWorkerCommandBuffer() {
     // FRITCHII_SIM_GPU_SLOW (test): reads finished submissions back, stamps this one's start.
     if (sim_gpu_slow.Wanted()) [[unlikely]] {
         sim_gpu_slow.Begin(device, current_upload_cmdbuf, *master_semaphore);
+    }
+    // HEADCHI_GPU_PASSES (boot, default 0): reads finished submissions back, logs once a
+    // second, stamps this submission's start. Off: one static load.
+    if (GpuPasses::Enabled()) [[unlikely]] {
+        gpu_passes.Begin(device, current_cmdbuf, current_upload_cmdbuf, *master_semaphore);
     }
 }
 
@@ -1246,6 +1285,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         };
         upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+        // HEADCHI_GPU_PASSES: the last segment's and the uploads' end stamps; stops the hook.
+        gpu_passes.End(cmdbuf, upload_cmdbuf, signal_value);
         upload_cmdbuf.End();
         // FRITCHII_SLOW_GPU: the diagnostic stamps below are not the submission's work.
         vk::t_cmd_stats = nullptr;

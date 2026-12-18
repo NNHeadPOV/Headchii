@@ -31,6 +31,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_wait_site.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
+#include "video_core/renderer_vulkan/vk_gpu_passes.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_mem_stage_hook.h"
 #include "video_core/renderer_vulkan/vk_sim_gpu_slow.h"
@@ -598,6 +599,19 @@ private:
     SlowGpu slow_gpu;
     /// FRITCHII_SIM_GPU_SLOW: the low-end PC simulation's added GPU load (worker side).
     SimGpuSlow sim_gpu_slow;
+    /// HEADCHI_GPU_PASSES: the per-pass card timer (worker side). Declared before worker_thread,
+    /// so the worker has joined when its destructor waits for the card.
+    GpuPasses gpu_passes;
+    /// HEADCHI_GPU_PASSES: the load and store ops of the deferred clear's variant that
+    /// RealizeDeferredClear hands to BeginRenderPassImpl (recording thread).
+    struct PassOps {
+        u32 color_clear_mask{};
+        u32 color_discard_mask{};
+        bool depth_clear{};
+        bool depth_discard{};
+        bool set{}; ///< false: the framebuffer's own pass (its key's ops)
+    };
+    PassOps pass_ops_next{};
     /// The Flush or Finish that calls SubmitExecution (recording thread), for SlowGpu::Origin.
     std::source_location submit_site{};
     bool submit_is_finish{};
