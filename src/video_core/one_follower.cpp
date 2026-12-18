@@ -637,6 +637,9 @@ void Commit(const u8* packet, u32 bytes, u64 number, u64 position, bool windowed
     // A packet never wraps: the tail goes to a pad when it does not fit.
     const u64 offset = g.write % RingBytes;
     if (offset + bytes > RingBytes) {
+        // `pad` can be 8..72 bytes (packets are multiples of 8), less than the 80-byte header
+        // written below: the ring has sizeof(PacketHeader) bytes of slack past RingBytes (Start)
+        // so that header, and R's read of it, stay inside the allocation.
         const u64 pad = RingBytes - offset;
         waited += EngineWait(
             [&] { return g.write + pad - g.freed.load(std::memory_order_acquire) <= RingBytes; },
@@ -1772,7 +1775,10 @@ void Start(Core::System& system) {
     }
     g.system = &system;
     if (!g.ring) {
-        g.ring = std::make_unique<u8[]>(RingBytes);
+        // + a header of slack: a pad header at the tail (Commit) may be longer than the tail.
+        // Without it the header ran up to 72 bytes past the ring: a write fault on GPUBack when
+        // the next page was unmapped (segment heap), zeroed bytes of the next block otherwise.
+        g.ring = std::make_unique<u8[]>(RingBytes + sizeof(PacketHeader));
         g.positions = std::make_unique<u64[]>(PositionSlots);
         g.push_ns = std::make_unique<u64[]>(PositionSlots);
     }
