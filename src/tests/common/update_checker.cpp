@@ -10,21 +10,26 @@
 #include <catch2/generators/catch_generators.hpp>
 #include "common/httplib.h"
 #include "common/net/net.h"
+#include "common/scm_rev.h"
 #include "frontend_common/update_checker.h"
 
 namespace {
 
+std::string Repo() {
+    return std::string{Common::g_build_auto_update_repo};
+}
+
 Common::Net::Release MakeRelease(std::string tag, std::string filename) {
+    const std::string repo = Repo();
     const nlohmann::json json{
         {"tag_name", tag},
-        {"name", "Lichii nx2 " + tag},
+        {"name", "Headchii " + tag},
         {"prerelease", true},
         {"assets",
          {{{"browser_download_url",
-            "https://github.com/zortos293/Lichii/releases/download/" + tag + "/" + filename}}}},
+            "https://github.com/" + repo + "/releases/download/" + tag + "/" + filename}}}},
     };
-    return Common::Net::Release::FromJson(json, "https://api.github.com", "zortos293/Lichii")
-        .value();
+    return Common::Net::Release::FromJson(json, "https://api.github.com", repo).value();
 }
 
 } // namespace
@@ -51,7 +56,7 @@ TEST_CASE("Lichii ignores dev builds and malformed release tags", "[updater]") {
     CHECK_FALSE(UpdateChecker::SelectUpdate(releases, tag, "windows-x86_64"));
     auto invalid = releases;
     invalid[0].tag = tag;
-    invalid[0].assets = {"https://github.com/zortos293/Lichii/releases/download/" + tag +
+    invalid[0].assets = {"https://github.com/" + Repo() + "/releases/download/" + tag +
                          "/lichii-windows-x86_64.zip"};
     CHECK_FALSE(UpdateChecker::SelectUpdate(invalid, "build-70", "windows-x86_64"));
 }
@@ -67,7 +72,7 @@ TEST_CASE("Lichii selects only the matching platform and PGO variant", "[updater
           "macos-arm64.zip", "linux-x86_64.AppImage", "linux-x86_64-pgo.AppImage",
           "linux-aarch64.AppImage", "linux-aarch64-pgo.AppImage"}) {
         release.assets.push_back(
-            "https://github.com/zortos293/Lichii/releases/download/build-71/lichii-" +
+            "https://github.com/" + Repo() + "/releases/download/build-71/lichii-" +
             std::string{name});
     }
     const auto selected = release.GetPlatformAssets(platform);
@@ -76,7 +81,7 @@ TEST_CASE("Lichii selects only the matching platform and PGO variant", "[updater
           "lichii-" + platform + (platform.starts_with("linux-") ? ".AppImage" : ".zip"));
     CHECK(selected[0].url == "https://github.com");
     CHECK(selected[0].path ==
-          "/zortos293/Lichii/releases/download/build-71/" + selected[0].filename);
+          "/" + Repo() + "/releases/download/build-71/" + selected[0].filename);
     CHECK_FALSE(release.GetPlatformAssets("android-arm64").size());
     CHECK_FALSE(release.GetPlatformAssets("").size());
 }
@@ -109,7 +114,7 @@ TEST_CASE("PGO builds fall back to the standard asset, standard builds never get
     CHECK(pgo[0].filename == "lichii-windows-x86_64.zip");
 
     release.assets.push_back(
-        "https://github.com/zortos293/Lichii/releases/download/build-71/lichii-windows-x86_64-pgo.zip");
+        "https://github.com/" + Repo() + "/releases/download/build-71/lichii-windows-x86_64-pgo.zip");
     const auto preferred = release.GetPlatformAssets("windows-x86_64-pgo");
     REQUIRE(preferred.size() == 1);
     CHECK(preferred[0].name == "PGO");
@@ -126,7 +131,7 @@ TEST_CASE("PGO builds fall back to the standard asset, standard builds never get
 TEST_CASE("Linux installs only get the package they were installed from", "[updater]") {
     auto release = MakeRelease("build-71", "lichii-linux-x86_64.AppImage");
     release.assets.push_back(
-        "https://github.com/zortos293/Lichii/releases/download/build-71/lichii-linux-x86_64.tar.gz");
+        "https://github.com/" + Repo() + "/releases/download/build-71/lichii-linux-x86_64.tar.gz");
     CHECK(release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::AppImage)[0]
               .filename == "lichii-linux-x86_64.AppImage");
     CHECK(release.GetPlatformAssets("linux-x86_64", Common::Net::LinuxPackage::Archive)[0]
@@ -139,26 +144,27 @@ TEST_CASE("Linux installs only get the package they were installed from", "[upda
 
 TEST_CASE("Asset digest and size come from the release JSON", "[updater]") {
     const std::string sha(64, 'A');
+    const std::string repo = Repo();
     const nlohmann::json json{
         {"tag_name", "build-71"},
         {"assets",
          {{{"browser_download_url",
-            "https://github.com/zortos293/Lichii/releases/download/build-71/"
+            "https://github.com/" + repo + "/releases/download/build-71/"
             "lichii-windows-x86_64.zip"},
            {"size", u64{1234}},
            {"digest", "sha256:" + sha}},
           {{"browser_download_url",
-            "https://github.com/zortos293/Lichii/releases/download/build-71/"
+            "https://github.com/" + repo + "/releases/download/build-71/"
             "lichii-linux-x86_64.AppImage"},
            {"size", u64{5}},
            {"digest", "sha256:zz"}},
           {{"browser_download_url",
-            "https://github.com/zortos293/Lichii/releases/download/build-71/"
+            "https://github.com/" + repo + "/releases/download/build-71/"
             "lichii-linux-x86_64.tar.gz"},
            {"digest", "md5:abc"}}}},
     };
     const auto release =
-        Common::Net::Release::FromJson(json, "https://api.github.com", "zortos293/Lichii").value();
+        Common::Net::Release::FromJson(json, "https://api.github.com", repo).value();
     const auto windows = release.GetPlatformAssets("windows-x86_64");
     REQUIRE(windows.size() == 1);
     CHECK(windows[0].sha256 == std::string(64, 'a'));
@@ -184,13 +190,13 @@ TEST_CASE("Failed release requests are classified by status", "[updater]") {
 }
 
 TEST_CASE("Lichii does not select Eden or lookalike download URLs", "[updater]") {
-    const std::string url = GENERATE(
-        "https://github.com/eden-emu/eden/releases/download/build-71/lichii-windows-x86_64.zip",
-        "https://github.com/zortos293/Lichii/releases/download/build-70/lichii-windows-x86_64.zip",
-        "https://github.com/zortos293/Lichii/releases/download/build-71/"
-        "not-lichii-windows-x86_64.zip",
-        "https://github.com.example.com/zortos293/Lichii/releases/download/build-71/"
-        "lichii-windows-x86_64.zip");
+    const std::string repo = Repo();
+    const std::string url = GENERATE_COPY(
+        std::string{"https://github.com/eden-emu/eden/releases/download/build-71/lichii-windows-x86_64.zip"},
+        "https://github.com/" + repo + "/releases/download/build-70/lichii-windows-x86_64.zip",
+        "https://github.com/" + repo + "/releases/download/build-71/not-lichii-windows-x86_64.zip",
+        "https://github.com.example.com/" + repo +
+            "/releases/download/build-71/lichii-windows-x86_64.zip");
     auto release = MakeRelease("build-71", "lichii-windows-x86_64.zip");
     release.assets = {url};
     CHECK(release.GetPlatformAssets("windows-x86_64").empty());
@@ -201,18 +207,18 @@ TEST_CASE("GitHub failures and invalid JSON produce no releases", "[updater]") {
         GENERATE("", "not JSON", R"({"message":"API rate limit exceeded"})", "null", "[]",
                  R"([{"tag_name":42}])", R"([{"tag_name":"build-71","assets":null}])",
                  R"([{"tag_name":"build-71","draft":true}])");
-    CHECK(Common::Net::Release::ListFromJson(json, "https://api.github.com", "zortos293/Lichii")
-              .empty());
+    CHECK(Common::Net::Release::ListFromJson(json, "https://api.github.com", Repo()).empty());
 }
 
 TEST_CASE("GitHub optional fields can be null or missing", "[updater]") {
+    const std::string repo = Repo();
     const std::string_view json = R"([{"tag_name":"build-71","name":null,"body":null}])";
     const auto releases =
-        Common::Net::Release::ListFromJson(json, "https://api.github.com", "zortos293/Lichii");
+        Common::Net::Release::ListFromJson(json, "https://api.github.com", repo);
     REQUIRE(releases.size() == 1);
     CHECK(releases[0].title == "build-71");
     CHECK(releases[0].assets.empty());
-    CHECK(releases[0].html_url == "https://github.com/zortos293/Lichii/releases/tag/build-71");
+    CHECK(releases[0].html_url == "https://github.com/" + repo + "/releases/tag/build-71");
 }
 
 TEST_CASE("Release requests handle HTTP failures without throwing", "[updater]") {
@@ -240,68 +246,30 @@ TEST_CASE("Release requests handle HTTP failures without throwing", "[updater]")
 
 namespace {
 
-using UpdateChecker::FritchiiVersion;
+using UpdateChecker::Version;
+
+constexpr std::string_view HeadchiiRepo = "nnheadpov/Headchii";
 
 const std::string ValidDigest =
     "sha256:597200A1BFFA3D2ECFB2F3F2A464515D57D7F6DC674060F16719830C790BADA7";
 
-Common::Net::Release MakeFritchiiRelease(const std::string& tag,
-                                         const std::vector<std::string>& urls,
-                                         const std::string& digest = ValidDigest) {
-    nlohmann::json assets = nlohmann::json::array();
-    for (const auto& url : urls) {
-        assets.push_back(
-            {{"browser_download_url", url}, {"size", u64{68126892}}, {"digest", digest}});
-    }
-    const nlohmann::json json{
-        {"tag_name", tag}, {"name", "Fritchii " + tag}, {"prerelease", true}, {"assets", assets}};
-    return Common::Net::Release::FromJson(json, "https://api.github.com", "Frizti/Lichii").value();
-}
-
-std::string GitHubUrl(std::string_view repo, std::string_view tag, std::string_view name) {
-    return fmt::format("https://github.com/Frizti/{}/releases/download/{}/{}", repo, tag, name);
+nlohmann::json MakeHeadchiiReleaseJson(std::string_view tag, std::string_view html_url = {},
+                                       bool draft = false, bool prerelease = false) {
+    const std::string url =
+        html_url.empty()
+            ? fmt::format("https://github.com/{}/releases/tag/{}", HeadchiiRepo, tag)
+            : std::string{html_url};
+    return nlohmann::json{
+        {"tag_name", tag},
+        {"name", fmt::format("Headchii {}", tag)},
+        {"html_url", url},
+        {"draft", draft},
+        {"prerelease", prerelease},
+        {"assets", nlohmann::json::array()},
+    };
 }
 
 } // namespace
-
-TEST_CASE("Fritchii versions compare numerically, with a patch number", "[updater]") {
-    CHECK(UpdateChecker::ParseFritchiiVersion("4") == FritchiiVersion{4, 0});
-    CHECK(UpdateChecker::ParseFritchiiVersion("3.5") == FritchiiVersion{3, 5});
-    CHECK(UpdateChecker::ParseFritchiiVersion("12") == FritchiiVersion{12, 0});
-    CHECK(UpdateChecker::ParseFritchiiVersion("5.10") == FritchiiVersion{5, 10});
-    CHECK(UpdateChecker::ParseFritchiiVersion("5.6.1") == FritchiiVersion{5, 6, 1});
-    CHECK(UpdateChecker::ParseFritchiiVersion("5.0.1") == FritchiiVersion{5, 0, 1});
-    CHECK(FritchiiVersion{5, 9} < FritchiiVersion{5, 10});
-    CHECK(FritchiiVersion{5, 6} < FritchiiVersion{5, 6, 1});
-    CHECK(FritchiiVersion{5, 6, 1} < FritchiiVersion{5, 7});
-    CHECK(FritchiiVersion{5, 6, 1}.ToString() == "5.6.1");
-    CHECK(FritchiiVersion{3, 5} < FritchiiVersion{4, 0});
-    CHECK(FritchiiVersion{4, 0} < FritchiiVersion{4, 1});
-    CHECK(FritchiiVersion{4, 9} < FritchiiVersion{5, 0});
-    CHECK(FritchiiVersion{9, 0} < FritchiiVersion{10, 0});
-    CHECK(FritchiiVersion{4, 1}.ToString() == "4.1");
-    CHECK(FritchiiVersion{4, 0}.ToString() == "4");
-
-    const std::string invalid = GENERATE("", "0", "04", "4.", "4.0", "4.01", "4.a", "v4", " 4",
-                                         "4 ", "-1", "+4", "4.1.", "4.1.0", "4.1.02", "4.1.2.3",
-                                         ".5", "99999999999");
-    CHECK_FALSE(UpdateChecker::ParseFritchiiVersion(invalid));
-}
-
-TEST_CASE("Headchii accepts its release tags and reads the original build version", "[updater]") {
-    CHECK(UpdateChecker::ParseFritchiiTag("headchii-v4") == FritchiiVersion{4, 0});
-    CHECK(UpdateChecker::ParseFritchiiTag("headchii-v4.1") == FritchiiVersion{4, 1});
-    CHECK(UpdateChecker::ParseBuildVersion("Fritchii v4") == FritchiiVersion{4, 0});
-    CHECK(UpdateChecker::ParseBuildVersion("Frizti v3.5") == FritchiiVersion{3, 5});
-
-    const std::string tag =
-        GENERATE("", "headchii-v", "headchii-4", "Headchii-v4", "headchii-v4-rc", "frizti-v3.5",
-                 "fritchii-v4", "build-71", "v4", "lichii-frizti-v4");
-    CHECK_FALSE(UpdateChecker::ParseFritchiiTag(tag));
-    const std::string version = GENERATE("", "build-71", "Lichii", "abc1234567-nx2", "Fritchii v",
-                                         "Fritchii v4 ", "fritchii v4", "Fritchii 4");
-    CHECK_FALSE(UpdateChecker::ParseBuildVersion(version));
-}
 
 TEST_CASE("GitHub digests are parsed only when they are SHA-256", "[updater]") {
     CHECK(Common::Net::ParseSha256Digest(ValidDigest) ==
@@ -314,138 +282,214 @@ TEST_CASE("GitHub digests are parsed only when they are SHA-256", "[updater]") {
     CHECK_FALSE(Common::Net::ParseSha256Digest(digest));
 }
 
-TEST_CASE("An empty update repository reports no source", "[updater]") {
-    REQUIRE(Common::Net::UpdateRepository.empty());
-    const auto source = UpdateChecker::DefaultSource();
-    CHECK(source.repo.empty());
-    CHECK(source.api_path.empty());
-    const auto result = UpdateChecker::Check();
-    CHECK(result.failure == UpdateChecker::Failure::NoSource);
-    CHECK_FALSE(result.update);
-    CHECK_FALSE(result.asset);
-    CHECK_FALSE(Common::Net::GetReleasesBody());
-    const auto releases = Common::Net::GetReleases();
-    CHECK(releases.ok);
-    CHECK(releases.releases.empty());
+TEST_CASE("Headchii update repository and running build version are configured", "[updater]") {
+    CHECK(Common::Net::UpdateRepository == HeadchiiRepo);
+    CHECK(UpdateChecker::RunningVersion() == Version{1, 0});
+    CHECK(UpdateChecker::ParseBuildVersion("v1") == Version{1, 0});
+    CHECK(UpdateChecker::ParseBuildVersion("v1.0") == Version{1, 0});
+    CHECK(UpdateChecker::ParseBuildVersion("Headchii v1.2") == Version{1, 2});
 }
 
-TEST_CASE("Headchii selects only its Windows package from the configured repository", "[updater]") {
-    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
-    const std::string tag = "headchii-v5";
-    const auto release = MakeFritchiiRelease(
-        tag, {GitHubUrl("Headchii-Test", tag, "Headchii-v5-debug-symbols-not-needed-to-play.zip"),
-              GitHubUrl("Headchii-Test", tag, "Headchii-v5-Windows-x64.zip")});
-    const auto asset = UpdateChecker::SelectFritchiiAsset(release, source);
-    REQUIRE(asset);
-    CHECK(asset->filename == "Headchii-v5-Windows-x64.zip");
-    CHECK(asset->url == "https://github.com");
-    CHECK(asset->path == "/Frizti/Headchii-Test/releases/download/headchii-v5/" + asset->filename);
-    CHECK(asset->sha256 == "597200a1bffa3d2ecfb2f3f2a464515d57d7f6dc674060f16719830c790bada7");
-    CHECK(asset->size == 68126892);
+TEST_CASE("Headchii parses and compares numeric major[.minor] tags only", "[updater]") {
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v1") == Version{1, 0});
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v1.0") == Version{1, 0});
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v1.1") == Version{1, 1});
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v1.10") == Version{1, 10});
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v2") == Version{2, 0});
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v2.0") == Version{2, 0});
+    CHECK(UpdateChecker::ParseHeadchiiTag("headchii-v0.9") == Version{0, 9});
 
-    const auto no_digest = MakeFritchiiRelease(
-        tag, {GitHubUrl("Headchii-Test", tag, "Headchii-v5-Windows-x64.zip")}, "sha256:short");
-    const auto unverified = UpdateChecker::SelectFritchiiAsset(no_digest, source);
-    REQUIRE(unverified);
-    CHECK(unverified->sha256.empty());
+    CHECK(Version{0, 9} < Version{1, 0});
+    CHECK(Version{1, 0} < Version{1, 1});
+    CHECK(Version{1, 9} < Version{1, 10});
+    CHECK(Version{1, 10} < Version{2, 0});
+    CHECK(Version{1, 0}.ToString() == "1.0");
+    CHECK(Version{1, 1}.ToString() == "1.1");
+    CHECK(UpdateChecker::FormatReleaseVersion("headchii-v1.1") == "v1.1");
+    CHECK(UpdateChecker::FormatReleaseVersion("headchii-v2") == "v2");
+    CHECK(UpdateChecker::FormatReleaseVersion("headchii-v2.0") == "v2.0");
+
+    const std::string invalid = GENERATE(
+        "", "v1.2", "fritchii-v6.5", "headchii-v1.2-rc1", "headchii-v", "headchii-v1.2.3",
+        "headchii-v0", "headchii-v0.0", "headchii-v01", "headchii-v01.1", "headchii-v1.01",
+        "headchii-v1.00", "headchii-v1.", "headchii-v.5", "headchii-1.1", "Headchii-v1.1",
+        "headchii-v1.1 ", "headchii-v 1.1", "headchii-v-1", "headchii-v+1",
+        "headchii-v99999999999", "build-99");
+    CHECK_FALSE(UpdateChecker::ParseHeadchiiTag(invalid));
+    CHECK_FALSE(UpdateChecker::FormatReleaseVersion(invalid));
 }
 
-TEST_CASE("Headchii ignores other packages and lookalike URLs", "[updater]") {
-    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
-    const std::string url = GENERATE(
-        GitHubUrl("Headchii-Test", "headchii-v5", "Headchii-v5-debug-symbols-not-needed-to-play.zip"),
-        GitHubUrl("Headchii-Test", "headchii-v5", "Lichii-Frizti-v5-Windows-x64.zip"),
-        GitHubUrl("Headchii-Test", "headchii-v5", "Fritchii-v5-Windows-x64.zip"),
-        GitHubUrl("Headchii-Test", "headchii-v5", "Headchii-v4-Windows-x64.zip"),
-        GitHubUrl("Headchii-Test", "headchii-v4", "Headchii-v5-Windows-x64.zip"),
-        GitHubUrl("Lichii", "headchii-v5", "Headchii-v5-Windows-x64.zip"),
-        std::string{"https://github.com.evil.com/Frizti/Headchii-Test/releases/download/headchii-v5/"
-                    "Headchii-v5-Windows-x64.zip"},
-        std::string{"http://localhost:8000/Headchii-v5-Windows-x64.zip"});
-    const auto release = MakeFritchiiRelease("headchii-v5", {url});
-    CHECK_FALSE(UpdateChecker::SelectFritchiiAsset(release, source));
+TEST_CASE("Headchii release list selects newer minor and major releases", "[updater]") {
+    // 1. Newer minor (headchii-v1.1 vs 1.0)
+    const nlohmann::json minor_list = {MakeHeadchiiReleaseJson("headchii-v1.1")};
+    const auto minor_res = UpdateChecker::CheckFromJson(minor_list.dump(), Version{1, 0});
+    CHECK(minor_res.failure == UpdateChecker::Failure::None);
+    REQUIRE(minor_res.update);
+    CHECK(minor_res.update->tag == "headchii-v1.1");
+    CHECK(minor_res.update->html_url ==
+          "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1");
+
+    // 2. Newer major (headchii-v2 and headchii-v2.0 vs 1.0) and highest selection
+    for (const std::string_view tag : {"headchii-v2", "headchii-v2.0"}) {
+        const nlohmann::json list = {
+            MakeHeadchiiReleaseJson("headchii-v1.1"),
+            MakeHeadchiiReleaseJson(tag),
+            MakeHeadchiiReleaseJson("headchii-v1.9"),
+        };
+        const auto res = UpdateChecker::CheckFromJson(list.dump(), Version{1, 0});
+        CHECK(res.failure == UpdateChecker::Failure::None);
+        REQUIRE(res.update);
+        CHECK(res.update->tag == tag);
+    }
 }
 
-TEST_CASE("Headchii picks the newest newer release that has a package", "[updater]") {
-    const auto make = [](const std::string& tag, const std::string& name) {
-        return MakeFritchiiRelease(tag, {GitHubUrl("Headchii-Test", tag, name)});
+TEST_CASE("Headchii never treats equal or older releases as newer", "[updater]") {
+    // 3. Equal (headchii-v1 and headchii-v1.0 vs 1.0)
+    for (const std::string_view tag : {"headchii-v1", "headchii-v1.0"}) {
+        const nlohmann::json list = {MakeHeadchiiReleaseJson(tag)};
+        const auto res = UpdateChecker::CheckFromJson(list.dump(), Version{1, 0});
+        CHECK(res.failure == UpdateChecker::Failure::None);
+        CHECK_FALSE(res.update);
+    }
+
+    // 4. Older (headchii-v0.9 vs 1.0, and headchii-v1.0 vs 1.1)
+    const nlohmann::json older_09 = {MakeHeadchiiReleaseJson("headchii-v0.9")};
+    const auto res_09 = UpdateChecker::CheckFromJson(older_09.dump(), Version{1, 0});
+    CHECK(res_09.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(res_09.update);
+
+    const nlohmann::json older_10 = {MakeHeadchiiReleaseJson("headchii-v1.0")};
+    const auto res_10 = UpdateChecker::CheckFromJson(older_10.dump(), Version{1, 1});
+    CHECK(res_10.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(res_10.update);
+}
+
+TEST_CASE("Headchii ignores prereleases, drafts, and malformed tags", "[updater]") {
+    // 5. Prerelease ignored
+    const nlohmann::json pre_only = {
+        MakeHeadchiiReleaseJson("headchii-v1.2", {}, false, true),
     };
-    const auto releases = std::array{
-        make("frizti-v3", "Lichii-Frizti-v3-Windows-x64.zip"),
-        make("headchii-v4", "Headchii-v4-Windows-x64.zip"),
-        make("headchii-v5", "Headchii-v5-debug-symbols-not-needed-to-play.zip"),
-        make("headchii-v4.1", "Headchii-v4.1-Windows-x64.zip"),
-        make("build-99", "lichii-windows-x86_64.zip"),
+    const auto pre_res = UpdateChecker::CheckFromJson(pre_only.dump(), Version{1, 0});
+    CHECK(pre_res.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(pre_res.update);
+
+    // 6. Draft ignored
+    const nlohmann::json draft_only = {
+        MakeHeadchiiReleaseJson("headchii-v2.0", {}, true, false),
     };
-    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
-    const auto select = [&](FritchiiVersion current) {
-        const auto update = UpdateChecker::SelectFritchiiUpdate(releases, current, source);
-        return update ? update->tag : std::string{};
+    const auto draft_res = UpdateChecker::CheckFromJson(draft_only.dump(), Version{1, 0});
+    CHECK(draft_res.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(draft_res.update);
+
+    // 7. Malformed tags ignored while valid release still wins
+    const nlohmann::json mixed = {
+        MakeHeadchiiReleaseJson("v9.9"),
+        MakeHeadchiiReleaseJson("fritchii-v6.5"),
+        MakeHeadchiiReleaseJson("headchii-v1.2-rc1"),
+        MakeHeadchiiReleaseJson("headchii-v"),
+        MakeHeadchiiReleaseJson("headchii-v1.2.3"),
+        MakeHeadchiiReleaseJson("headchii-v3.0", {}, true, false),
+        MakeHeadchiiReleaseJson("headchii-v2.5", {}, false, true),
+        MakeHeadchiiReleaseJson("headchii-v1.1"),
     };
-    CHECK(select({3, 5}) == "headchii-v4.1");
-    CHECK(select({4, 0}) == "headchii-v4.1");
-    CHECK(select({4, 1}).empty());
-    CHECK(select({6, 0}).empty());
-    CHECK_FALSE(UpdateChecker::SelectFritchiiUpdate({}, {4, 0}, source));
+    const auto mixed_res = UpdateChecker::CheckFromJson(mixed.dump(), Version{1, 0});
+    CHECK(mixed_res.failure == UpdateChecker::Failure::None);
+    REQUIRE(mixed_res.update);
+    CHECK(mixed_res.update->tag == "headchii-v1.1");
 }
 
-TEST_CASE("Headchii never offers a release whose notes hide it from the updater", "[updater]") {
-    const auto make = [](const std::string& tag, const std::string& name, std::string body) {
-        auto release = MakeFritchiiRelease(tag, {GitHubUrl("Headchii-Test", tag, name)});
-        release.body = std::move(body);
-        return release;
-    };
-    const auto releases = std::array{
-        make("headchii-v5.6", "Headchii-v5.6-Windows-x64.zip", "Real notes"),
-        make("headchii-v9", "Headchii-v9-Windows-x64.zip",
-             "Big news!\n<!-- fritchii:no-update -->\nMore text"),
-    };
-    const UpdateChecker::Source source{.repo = "Frizti/Headchii-Test"};
-    CHECK(UpdateChecker::HiddenFromUpdater(releases[1]));
-    CHECK_FALSE(UpdateChecker::HiddenFromUpdater(releases[0]));
-    const auto update = UpdateChecker::SelectFritchiiUpdate(releases, {5, 5}, source);
-    REQUIRE(update);
-    CHECK(update->tag == "headchii-v5.6");
-    CHECK_FALSE(UpdateChecker::SelectFritchiiUpdate(releases, {5, 6}, source));
+TEST_CASE("Headchii strictly refuses foreign or malformed release html_url values", "[updater]") {
+    CHECK(UpdateChecker::IsValidReleaseUrl(
+        "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1"));
+
+    // 8. Foreign, non-HTTPS, traversal, userinfo, and malformed URLs refused
+    const std::string bad_url = GENERATE(
+        "https://evil.example/nnheadpov/Headchii/releases/tag/headchii-v1.1",
+        "https://github.com.evil.com/nnheadpov/Headchii/releases/tag/headchii-v1.1",
+        "https://github.com/other/repo/releases/tag/headchii-v1.1",
+        "http://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1",
+        "https://github.com/nnheadpov/Headchii/releases/../evil",
+        "https://github.com/nnheadpov/Headchii/releases/tag/..",
+        "https://github.com/nnheadpov/Headchii/releases/./tag/headchii-v1.1",
+        "https://github.com/nnheadpov/Headchii/releases//tag/headchii-v1.1",
+        "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1@evil.com",
+        "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1 extra",
+        "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1\n",
+        "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1?x=1",
+        "https://github.com/nnheadpov/Headchii/releases/tag/headchii-v1.1#frag",
+        "https://github.com/nnheadpov/Headchii/releases/%2e%2e/evil",
+        "https://github.com/nnheadpov/Headchii/releases/tag\\evil",
+        "https://github.com/nnheadpov/Headchii/releases/",
+        "");
+    CHECK_FALSE(UpdateChecker::IsValidReleaseUrl(bad_url));
+
+    nlohmann::json bad_entry = MakeHeadchiiReleaseJson("headchii-v2.0");
+    bad_entry["html_url"] = bad_url;
+    const nlohmann::json only_bad = {bad_entry};
+    const auto bad_res = UpdateChecker::CheckFromJson(only_bad.dump(), Version{1, 0});
+    CHECK(bad_res.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(bad_res.update);
+
+    // A spoofed newer release must not suppress a valid newer release.
+    const nlohmann::json bad_and_good = {bad_entry, MakeHeadchiiReleaseJson("headchii-v1.1")};
+    const auto good_res = UpdateChecker::CheckFromJson(bad_and_good.dump(), Version{1, 0});
+    CHECK(good_res.failure == UpdateChecker::Failure::None);
+    REQUIRE(good_res.update);
+    CHECK(good_res.update->tag == "headchii-v1.1");
+
+    // Non-string html_url (null) is refused without throwing.
+    nlohmann::json null_url = MakeHeadchiiReleaseJson("headchii-v1.2");
+    null_url["html_url"] = nullptr;
+    const auto null_res =
+        UpdateChecker::CheckFromJson(nlohmann::json::array({null_url}).dump(), Version{1, 0});
+    CHECK(null_res.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(null_res.update);
 }
 
-TEST_CASE("EDEN_UPDATE_URL takes https anywhere and plain http only on loopback", "[updater]") {
-    const auto local = UpdateChecker::ParseSourceOverride("http://127.0.0.1:8000/releases.json");
-    REQUIRE(local);
-    CHECK(local->origin == "http://127.0.0.1:8000");
-    CHECK(local->api_path == "/releases.json");
-    CHECK(local->test);
-    CHECK(UpdateChecker::ParseSourceOverride("http://localhost:8000")->api_path == "/");
-    CHECK(UpdateChecker::ParseSourceOverride("http://LocalHost/x.json"));
-    CHECK(UpdateChecker::ParseSourceOverride("http://[::1]:8000/x.json")->origin ==
-          "http://[::1]:8000");
-    CHECK(UpdateChecker::ParseSourceOverride("https://example.com/r.json")->origin ==
-          "https://example.com");
+TEST_CASE("Headchii handles empty release lists and HTTP or parse errors", "[updater]") {
+    // 9. Empty list []
+    const auto empty_res = UpdateChecker::CheckFromJson("[]", Version{1, 0});
+    CHECK(empty_res.failure == UpdateChecker::Failure::None);
+    CHECK_FALSE(empty_res.update);
 
-    const std::string url =
-        GENERATE("", "127.0.0.1:8000/r.json", "http://example.com/r.json",
-                 "http://127.0.0.1.evil.com/r.json", "http://10.0.0.1/r.json",
-                 "http://localhost@evil.com/r.json", "ftp://127.0.0.1/r.json", "file:///C:/r.json",
-                 "http://127.0.0.1 /r.json", "http:///r.json", "https://");
-    CHECK_FALSE(UpdateChecker::ParseSourceOverride(url));
-}
+    // 10. Parse errors (invalid JSON, non-array, empty body)
+    const std::string_view bad_body =
+        GENERATE("", "not JSON", "[{", R"({"message":"API rate limit exceeded"})", "null", "42",
+                 R"("hello")");
+    const auto parse_res = UpdateChecker::CheckFromJson(bad_body, Version{1, 0});
+    CHECK(parse_res.failure == UpdateChecker::Failure::Parse);
+    CHECK_FALSE(parse_res.update);
 
-TEST_CASE("A test source accepts packages only from its own origin", "[updater]") {
-    const auto source = UpdateChecker::ParseSourceOverride("http://127.0.0.1:8000/releases.json");
-    REQUIRE(source);
-    const auto local =
-        MakeFritchiiRelease("headchii-v5", {"http://127.0.0.1:8000/Headchii-v5-Windows-x64.zip"});
-    const auto asset = UpdateChecker::SelectFritchiiAsset(local, *source);
-    REQUIRE(asset);
-    CHECK(asset->url == "http://127.0.0.1:8000");
-    CHECK(asset->path == "/Headchii-v5-Windows-x64.zip");
-
-    const std::string url =
-        GENERATE(std::string{"http://127.0.0.1:9000/Headchii-v5-Windows-x64.zip"},
-                 std::string{"http://127.0.0.1:80000/Headchii-v5-Windows-x64.zip"},
-                 std::string{"http://127.0.0.1:8000/../Headchii-v5-Windows-x64.zip"},
-                 std::string{"http://127.0.0.1:8000/x?/Headchii-v5-Windows-x64.zip"},
-                 GitHubUrl("Headchii-Test", "headchii-v5", "Headchii-v5-Windows-x64.zip"));
-    CHECK_FALSE(
-        UpdateChecker::SelectFritchiiAsset(MakeFritchiiRelease("headchii-v5", {url}), *source));
+    // 10b. HTTP status and parse errors via loopback server
+    const int status = GENERATE(200, 403, 404, 429, 500);
+    httplib::Server server;
+    server.Get("/repos/nnheadpov/Headchii/releases",
+               [status](const httplib::Request& request, httplib::Response& response) {
+                   const bool ok_headers =
+                       request.get_header_value("User-Agent") == "Headchii" &&
+                       request.get_header_value("Accept") == "application/vnd.github+json";
+                   response.status = ok_headers ? status : 400;
+                   response.set_content(status == 200 ? "not-json" : R"({"message":"err"})",
+                                        "application/json");
+               });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    REQUIRE(port > 0);
+    const std::jthread listener([&server](std::stop_token stop) {
+        const std::stop_callback stop_server(stop, [&server] { server.stop(); });
+        server.listen_after_bind();
+    });
+    server.wait_until_ready();
+    const auto fetched = Common::Net::Fetch("http://127.0.0.1:" + std::to_string(port),
+                                            "/repos/nnheadpov/Headchii/releases");
+    CHECK(fetched.status == status);
+    if (status == 200) {
+        REQUIRE(fetched.body);
+        const auto res = UpdateChecker::CheckFromJson(*fetched.body, Version{1, 0});
+        CHECK(res.failure == UpdateChecker::Failure::Parse);
+    } else {
+        CHECK_FALSE(fetched.body);
+        const auto failure = UpdateChecker::ClassifyFailure(fetched.status);
+        CHECK((failure == UpdateChecker::Failure::Http ||
+               failure == UpdateChecker::Failure::RateLimited));
+    }
 }

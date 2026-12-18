@@ -6,7 +6,6 @@
 // Refer to the license.txt file included.
 
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <fmt/format.h>
 #include "common/logging.h"
@@ -16,6 +15,8 @@
 namespace UpdateChecker {
 
 namespace {
+
+constexpr std::string_view TagPrefix = "headchii-v";
 
 std::optional<u64> ParseBuildNumber(std::string_view tag) {
     constexpr std::string_view prefix = "build-";
@@ -42,30 +43,6 @@ std::optional<u32> ParseNumber(std::string_view text) {
         return std::nullopt;
     }
     return number;
-}
-
-CheckResult CheckFritchii([[maybe_unused]] const FritchiiVersion& current) {
-#ifndef _WIN32
-    // Fritchii only publishes Windows packages.
-    return {};
-#else
-    const auto source = DefaultSource();
-    const auto list = Common::Net::GetReleases();
-    if (!list.ok) {
-        LOG_WARNING(Frontend, "Update check failed with status {}", list.status);
-        return {.failure = ClassifyFailure(list.status), .status = list.status};
-    }
-    const auto& releases = list.releases;
-    auto update = SelectFritchiiUpdate(releases, current, source);
-    if (!update) {
-        return {};
-    }
-    auto asset = SelectFritchiiAsset(*update, source);
-    // The manual download action must stay in the same repository as the selected package.
-    update->html_url = fmt::format("https://github.com/{}/releases/tag/{}", source.repo, update->tag);
-    LOG_INFO(Frontend, "Received update {} ({})", update->title, update->tag);
-    return {.update = std::move(update), .asset = std::move(asset)};
-#endif
 }
 
 } // namespace
@@ -97,193 +74,149 @@ std::optional<Common::Net::Release> SelectUpdate(std::span<const Common::Net::Re
     return selected ? std::make_optional(*selected) : std::nullopt;
 }
 
-CheckResult Check() {
-    // The repository is the sole source. EDEN_UPDATE_URL cannot bypass this setting.
-    if (Common::Net::UpdateRepository.empty()) {
+std::string Version::ToString() const {
+    return fmt::format("{}.{}", major, minor);
+}
+
+std::optional<Version> ParseHeadchiiVersion(std::string_view text) {
+    const auto dot = text.find('.');
+    const auto major = ParseNumber(text.substr(0, dot));
+    if (!major) {
+        return std::nullopt;
+    }
+    if (dot == std::string_view::npos) {
+        if (*major == 0) {
+            return std::nullopt;
+        }
+        return Version{.major = *major, .minor = 0};
+    }
+    const auto rest = text.substr(dot + 1);
+    if (rest.find('.') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto minor = ParseNumber(rest);
+    if (!minor || (*major == 0 && *minor == 0)) {
+        return std::nullopt;
+    }
+    return Version{.major = *major, .minor = *minor};
+}
+
+std::optional<Version> ParseHeadchiiTag(std::string_view tag) {
+    if (!tag.starts_with(TagPrefix)) {
+        return std::nullopt;
+    }
+    return ParseHeadchiiVersion(tag.substr(TagPrefix.size()));
+}
+
+std::optional<std::string> FormatReleaseVersion(std::string_view tag) {
+    if (!ParseHeadchiiTag(tag)) {
+        return std::nullopt;
+    }
+    constexpr std::string_view name_prefix = "headchii-";
+    return std::string{tag.substr(name_prefix.size())};
+}
+
+std::optional<Version> ParseBuildVersion(std::string_view build_version) {
+    for (const std::string_view prefix : {"Headchii v", "Fritchii v", "v"}) {
+        if (build_version.starts_with(prefix)) {
+            return ParseHeadchiiVersion(build_version.substr(prefix.size()));
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<Version> RunningVersion() {
+    return ParseBuildVersion(Common::g_build_version);
+}
+
+bool IsValidReleaseUrl(std::string_view url, std::string_view repo) {
+    if (repo.empty() || url.empty()) {
+        return false;
+    }
+    const std::string prefix = fmt::format("https://github.com/{}/releases/", repo);
+    if (!url.starts_with(prefix) || url.size() == prefix.size()) {
+        return false;
+    }
+    const std::string_view tail = url.substr(prefix.size());
+    for (const unsigned char c : tail) {
+        if (c <= 0x20 || c >= 0x7f || c == '@' || c == '\\' || c == '?' || c == '#' || c == '%') {
+            return false;
+        }
+    }
+    std::size_t pos = 0;
+    while (pos <= tail.size()) {
+        const auto slash = tail.find('/', pos);
+        const std::string_view segment =
+            slash == std::string_view::npos ? tail.substr(pos) : tail.substr(pos, slash - pos);
+        if (segment.empty() || segment == "." || segment == "..") {
+            return false;
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1;
+    }
+    return true;
+}
+
+std::optional<Common::Net::Release> SelectHeadchiiUpdate(
+    std::span<const Common::Net::Release> releases, const Version& current,
+    std::string_view repo) {
+    const Common::Net::Release* selected = nullptr;
+    Version newest = current;
+    for (const auto& release : releases) {
+        if (release.prerelease) {
+            continue;
+        }
+        const auto version = ParseHeadchiiTag(release.tag);
+        if (!version || *version <= newest) {
+            continue;
+        }
+        if (!IsValidReleaseUrl(release.html_url, repo)) {
+            continue;
+        }
+        newest = *version;
+        selected = &release;
+    }
+    return selected ? std::make_optional(*selected) : std::nullopt;
+}
+
+CheckResult CheckFromJson(std::string_view json, const Version& current, std::string_view repo) {
+    if (repo.empty()) {
         return {.failure = Failure::NoSource};
     }
-    if (const auto running = RunningVersion()) {
-        return CheckFritchii(*running);
+    const auto releases =
+        Common::Net::Release::TryListFromJson(json, "https://api.github.com", std::string{repo});
+    if (!releases) {
+        return {.failure = Failure::Parse};
     }
-    return {};
+    return {.update = SelectHeadchiiUpdate(*releases, current, repo), .failure = Failure::None};
+}
+
+CheckResult Check() {
+    if constexpr (Common::Net::UpdateRepository.empty()) {
+        return {.failure = Failure::NoSource};
+    } else {
+        const auto running = RunningVersion();
+        if (!running) {
+            return {};
+        }
+        const auto list = Common::Net::GetReleases();
+        if (!list.ok) {
+            const auto failure = list.status == 200 ? Failure::Parse : ClassifyFailure(list.status);
+            LOG_WARNING(Frontend, "Update check failed with status {}", list.status);
+            return {.failure = failure, .status = list.status};
+        }
+        auto update = SelectHeadchiiUpdate(list.releases, *running, Common::Net::UpdateRepository);
+        if (update) {
+            LOG_INFO(Frontend, "Update available: {}", update->tag);
+        }
+        return {.update = std::move(update), .failure = Failure::None, .status = list.status};
+    }
 }
 
 std::optional<Common::Net::Release> GetUpdate() {
     return Check().update;
-}
-
-std::string FritchiiVersion::ToString() const {
-    if (patch != 0) {
-        return fmt::format("{}.{}.{}", major, minor, patch);
-    }
-    return minor == 0 ? fmt::format("{}", major) : fmt::format("{}.{}", major, minor);
-}
-
-std::optional<FritchiiVersion> ParseFritchiiVersion(std::string_view text) {
-    const auto dot = text.find('.');
-    const auto major = ParseNumber(text.substr(0, dot));
-    if (!major || *major == 0) {
-        return std::nullopt;
-    }
-    if (dot == std::string_view::npos) {
-        return FritchiiVersion{.major = *major};
-    }
-    // N, N.M or N.M.P without leading zeros, and N.0 is spelled N, so each version has one tag
-    // and one package name (N.0.P is allowed: a fix of N). Builds before v5.6 read N.M with one
-    // digit only and skip the others.
-    const auto rest = text.substr(dot + 1);
-    const auto dot2 = rest.find('.');
-    const std::string_view minor_text = rest.substr(0, dot2);
-    const auto plain = [](std::string_view digits) {
-        return !digits.empty() && digits.size() <= 3 && (digits.size() == 1 || digits[0] != '0');
-    };
-    const auto minor = ParseNumber(minor_text);
-    if (!plain(minor_text) || !minor) {
-        return std::nullopt;
-    }
-    if (dot2 == std::string_view::npos) {
-        if (*minor == 0) {
-            return std::nullopt;
-        }
-        return FritchiiVersion{.major = *major, .minor = *minor};
-    }
-    const std::string_view patch_text = rest.substr(dot2 + 1);
-    const auto patch = ParseNumber(patch_text);
-    if (!plain(patch_text) || !patch || *patch == 0) {
-        return std::nullopt;
-    }
-    return FritchiiVersion{.major = *major, .minor = *minor, .patch = *patch};
-}
-
-std::optional<FritchiiVersion> ParseBuildVersion(std::string_view build_version) {
-    for (const std::string_view prefix : {"Fritchii v", "Frizti v"}) {
-        if (build_version.starts_with(prefix)) {
-            return ParseFritchiiVersion(build_version.substr(prefix.size()));
-        }
-    }
-    return std::nullopt;
-}
-
-std::optional<FritchiiVersion> RunningVersion() {
-    // Fritchii builds carry the name apart from the version ("Fritchii" + "v4").
-    if (std::string_view{Common::g_build_name} == "Fritchii") {
-        return ParseBuildVersion(fmt::format("Fritchii {}", Common::g_build_version));
-    }
-    return ParseBuildVersion(Common::g_build_version);
-}
-
-std::optional<FritchiiVersion> ParseFritchiiTag(std::string_view tag) {
-    constexpr std::string_view prefix = "headchii-v";
-    if (!tag.starts_with(prefix)) {
-        return std::nullopt;
-    }
-    return ParseFritchiiVersion(tag.substr(prefix.size()));
-}
-
-std::string FritchiiAssetName(const FritchiiVersion& version) {
-    return fmt::format("Headchii-v{}-Windows-x64.zip", version.ToString());
-}
-
-Source DefaultSource() {
-    return {.origin = "https://api.github.com",
-            .api_path = Common::Net::UpdateRepository.empty()
-                            ? std::string{}
-                            : fmt::format("/repos/{}/releases?per_page=100",
-                                          Common::Net::UpdateRepository),
-            .repo = std::string{Common::Net::UpdateRepository}};
-}
-
-std::optional<Source> ParseSourceOverride(std::string_view url) {
-    bool https = false;
-    if (url.starts_with("https://")) {
-        https = true;
-        url.remove_prefix(8);
-    } else if (url.starts_with("http://")) {
-        url.remove_prefix(7);
-    } else {
-        return std::nullopt;
-    }
-    if (std::ranges::any_of(url, [](unsigned char c) { return c <= ' ' || c >= 0x7f; })) {
-        return std::nullopt;
-    }
-    const auto slash = url.find('/');
-    const auto authority = url.substr(0, slash);
-    if (authority.empty() || authority.find_first_of("@?#\\") != std::string_view::npos) {
-        return std::nullopt;
-    }
-    if (!https) {
-        std::string host{authority.starts_with('[') ? authority.substr(0, authority.find(']') + 1)
-                                                    : authority.substr(0, authority.find(':'))};
-        std::ranges::transform(host, host.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (host != "127.0.0.1" && host != "localhost" && host != "[::1]") {
-            return std::nullopt;
-        }
-    }
-    return Source{.origin = fmt::format("{}://{}", https ? "https" : "http", authority),
-                  .api_path = slash == std::string_view::npos ? std::string{"/"}
-                                                              : std::string{url.substr(slash)},
-                  .test = true};
-}
-
-std::optional<Common::Net::Asset> SelectFritchiiAsset(const Common::Net::Release& release,
-                                                      const Source& source) {
-    const auto version = ParseFritchiiTag(release.tag);
-    if (!version) {
-        return std::nullopt;
-    }
-    const auto filename = FritchiiAssetName(*version);
-    for (const auto& url : release.assets) {
-        std::string origin;
-        if (source.test) {
-            if (url.starts_with(source.origin + "/") && url.ends_with("/" + filename) &&
-                url.find("..") == std::string::npos &&
-                url.find_first_of("?#\\") == std::string::npos) {
-                origin = source.origin;
-            }
-        } else if (!source.repo.empty() &&
-                   url == fmt::format("https://github.com/{}/releases/download/{}/{}", source.repo,
-                                      release.tag, filename)) {
-            origin = "https://github.com";
-        }
-        if (origin.empty()) {
-            continue;
-        }
-        Common::Net::Asset asset{.name = "Headchii",
-                                 .url = origin,
-                                 .path = url.substr(origin.size()),
-                                 .filename = filename};
-        if (const auto info = release.asset_info.find(url); info != release.asset_info.end()) {
-            asset.sha256 = info->second.sha256;
-            asset.size = info->second.size;
-        }
-        return asset;
-    }
-    return std::nullopt;
-}
-
-bool HiddenFromUpdater(const Common::Net::Release& release) {
-    return release.body.find(HiddenReleaseMarker) != std::string::npos;
-}
-
-std::optional<Common::Net::Release> SelectFritchiiUpdate(
-    std::span<const Common::Net::Release> releases, const FritchiiVersion& current,
-    const Source& source) {
-    const Common::Net::Release* selected = nullptr;
-    FritchiiVersion newest = current;
-    for (const auto& release : releases) {
-        if (HiddenFromUpdater(release)) {
-            LOG_INFO(Frontend, "Update check skips {}: its notes hide it from the updater",
-                     release.tag);
-            continue;
-        }
-        const auto version = ParseFritchiiTag(release.tag);
-        if (version && *version > newest && SelectFritchiiAsset(release, source)) {
-            newest = *version;
-            selected = &release;
-        }
-    }
-    return selected ? std::make_optional(*selected) : std::nullopt;
 }
 
 } // namespace UpdateChecker

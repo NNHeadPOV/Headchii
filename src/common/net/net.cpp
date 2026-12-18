@@ -121,19 +121,33 @@ std::optional<Release> Release::FromJson(const nlohmann::json& json, const std::
     Release rel;
     if (!json.is_object())
         return std::nullopt;
-    if (json.value("draft", false))
-        return std::nullopt;
+    if (json.contains("draft")) {
+        if (!json["draft"].is_boolean() || json["draft"].get<bool>())
+            return std::nullopt;
+    }
 
-    rel.tag = json.value("tag_name", std::string{});
+    if (!json.contains("tag_name") || !json["tag_name"].is_string())
+        return std::nullopt;
+    rel.tag = json["tag_name"].get<std::string>();
     if (rel.tag.empty())
         return std::nullopt;
 
     rel.title = json.contains("name") && json["name"].is_string()
                     ? json["name"].get<std::string>() : rel.tag;
-    rel.id = json.value("id", std::hash<std::string>{}(rel.title));
+    rel.id = json.contains("id") && json["id"].is_number_unsigned()
+                 ? json["id"].get<u64>()
+                 : std::hash<std::string>{}(rel.title);
 
-    rel.published = ParseIsoTimestamp(json.value("published_at", std::string{}));
-    rel.prerelease = json.value("prerelease", false);
+    rel.published = ParseIsoTimestamp(json.contains("published_at") && json["published_at"].is_string()
+                                          ? json["published_at"].get<std::string>()
+                                          : std::string{});
+    if (json.contains("prerelease")) {
+        if (!json["prerelease"].is_boolean())
+            return std::nullopt;
+        rel.prerelease = json["prerelease"].get<bool>();
+    } else {
+        rel.prerelease = false;
+    }
 
     auto body = json.contains("body") && json["body"].is_string()
                     ? json["body"].get<std::string>() : rel.title;
@@ -146,15 +160,25 @@ std::optional<Release> Release::FromJson(const nlohmann::json& json, const std::
     const auto release_base =
         fmt::format("{}/{}/releases", Common::g_build_auto_update_website, repo);
     const auto fallback_html = fmt::format("{}/tag/{}", release_base, rel.tag);
-    rel.html_url = json.value("html_url", fallback_html);
+    if (json.contains("html_url")) {
+        rel.html_url = json["html_url"].is_string() ? json["html_url"].get<std::string>() : std::string{};
+    } else {
+        rel.html_url = fallback_html;
+    }
 
     rel.base_download_url = fmt::format("/{}/releases/download/{}", repo, rel.tag);
-    const auto assets = json.value("assets", nlohmann::json::array());
+    const auto assets = json.contains("assets") ? json["assets"] : nlohmann::json::array();
     if (!assets.is_array()) {
         return std::nullopt;
     }
     for (const auto& asset : assets) {
-        const auto url = asset.value("browser_download_url", std::string{});
+        if (!asset.is_object()) {
+            continue;
+        }
+        const auto url = asset.contains("browser_download_url") &&
+                                 asset["browser_download_url"].is_string()
+                             ? asset["browser_download_url"].get<std::string>()
+                             : std::string{};
         rel.assets.emplace_back(url);
 
         AssetInfo info;
@@ -195,20 +219,33 @@ std::vector<Release> Release::ListFromJson(const nlohmann::json& json, const std
     return releases;
 }
 
-std::vector<Release> Release::ListFromJson(const std::string_view& json, const std::string& host,
-                                           const std::string& repo) {
+std::optional<std::vector<Release>> Release::TryListFromJson(std::string_view json,
+                                                             const std::string& host,
+                                                             const std::string& repo) {
+    if (json.empty()) {
+        return std::nullopt;
+    }
     try {
-        return ListFromJson(nlohmann::json::parse(json), host, repo);
+        const auto parsed = nlohmann::json::parse(json);
+        if (!parsed.is_array()) {
+            return std::nullopt;
+        }
+        return ListFromJson(parsed, host, repo);
     } catch (std::exception& e) {
         LOG_WARNING(Common, "Failed to parse JSON: {}", e.what());
     }
 
-    return {};
+    return std::nullopt;
+}
+
+std::vector<Release> Release::ListFromJson(const std::string_view& json, const std::string& host,
+                                           const std::string& repo) {
+    return TryListFromJson(json, host, repo).value_or(std::vector<Release>{});
 }
 
 RequestResult Fetch(const std::string& url, const std::string& path) {
     try {
-        constexpr std::size_t timeout_seconds = 15;
+        constexpr std::size_t timeout_seconds = 5;
 
         std::unique_ptr<httplib::Client> client = std::make_unique<httplib::Client>(url);
         client->set_connection_timeout(timeout_seconds);
@@ -261,27 +298,35 @@ std::optional<std::string> MakeRequest(const std::string& url, const std::string
 }
 
 ReleaseList GetReleases() {
-    if (UpdateRepository.empty()) {
+    if constexpr (UpdateRepository.empty()) {
         return {.ok = true};
+    } else {
+        const auto path = fmt::format("/repos/{}/releases?per_page=100", UpdateRepository);
+        const auto response = Fetch("https://api.github.com", path);
+        if (!response.body) {
+            LOG_WARNING(Common, "Failed to get Headchii releases");
+            return {.status = response.status};
+        }
+        auto releases = Release::TryListFromJson(std::string_view{*response.body},
+                                                 "https://api.github.com",
+                                                 std::string{UpdateRepository});
+        if (!releases) {
+            LOG_WARNING(Common, "Failed to parse Headchii releases");
+            return {.status = response.status};
+        }
+        return {.releases = std::move(*releases),
+                .ok = true,
+                .status = response.status};
     }
-    const auto path = fmt::format("/repos/{}/releases?per_page=100", UpdateRepository);
-    const auto response = Fetch("https://api.github.com", path);
-    if (!response.body) {
-        LOG_WARNING(Common, "Failed to get Headchii releases");
-        return {.status = response.status};
-    }
-    return {.releases = Release::ListFromJson(std::string_view{*response.body}, "https://api.github.com",
-                                              std::string{UpdateRepository}),
-            .ok = true,
-            .status = response.status};
 }
 
 std::optional<std::string> GetReleasesBody() {
-    if (UpdateRepository.empty()) {
+    if constexpr (UpdateRepository.empty()) {
         return std::nullopt;
+    } else {
+        return MakeRequest("https://api.github.com",
+                           fmt::format("/repos/{}/releases?per_page=100", UpdateRepository));
     }
-    return MakeRequest("https://api.github.com",
-                       fmt::format("/repos/{}/releases?per_page=100", UpdateRepository));
 }
 
 } // namespace Common::Net

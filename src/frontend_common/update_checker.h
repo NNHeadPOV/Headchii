@@ -12,7 +12,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <vector>
 #include "common/net/net.h"
 
 namespace UpdateChecker {
@@ -25,13 +24,13 @@ enum class Failure {
     Http,
     // No usable answer arrived, for example when offline.
     Network,
+    // The response body was not a valid JSON release list.
+    Parse,
     NoSource,
 };
 
 struct CheckResult {
     std::optional<Common::Net::Release> update;
-    // The package to download for `update` on Headchii builds.
-    std::optional<Common::Net::Asset> asset;
     Failure failure{Failure::None};
     int status{};
 };
@@ -45,62 +44,44 @@ std::optional<Common::Net::Release> SelectUpdate(
     std::span<const Common::Net::Release> releases, std::string_view build_tag,
     std::string_view platform, Common::Net::LinuxPackage package = Common::Net::LinuxPackage::Any);
 
-// Fritchii (formerly Frizti) releases are numbered N or N.M with one decimal: 4 < 4.1 < 4.9 < 5.
-struct FritchiiVersion {
+// Headchii release versions are numeric major[.minor]: 1 == 1.0 < 1.1 < 1.10 < 2 == 2.0.
+struct Version {
     u32 major{};
     u32 minor{};
-    u32 patch{}; ///< 5.6.1 (from v5.6 on: older builds read one decimal digit only)
 
-    auto operator<=>(const FritchiiVersion&) const = default;
+    auto operator<=>(const Version&) const = default;
     std::string ToString() const;
 };
 
-// "4", "3.5", "5.10" or "5.6.1", as in dist/frizti_version.txt.
-std::optional<FritchiiVersion> ParseFritchiiVersion(std::string_view text);
+// Parses numeric "major" or "major.minor" (rejects extra dots, suffixes, leading zeros, 0 / 0.0).
+std::optional<Version> ParseHeadchiiVersion(std::string_view text);
 
-// The build version "Fritchii v4" (or the older "Frizti v3.5"); nullopt for other builds.
-std::optional<FritchiiVersion> ParseBuildVersion(std::string_view build_version);
+// Parses only Headchii tags of the form "headchii-v<major>[.<minor>]".
+std::optional<Version> ParseHeadchiiTag(std::string_view tag);
 
-// The version of the running build, from Common::g_build_version.
-std::optional<FritchiiVersion> RunningVersion();
+// Returns the display version string (e.g. "v1.1", "v2") for a valid Headchii tag.
+std::optional<std::string> FormatReleaseVersion(std::string_view tag);
 
-// "headchii-v1" or "headchii-v4.1"; upstream tags are excluded.
-std::optional<FritchiiVersion> ParseFritchiiTag(std::string_view tag);
+// Parses a build version string such as "v1", "v1.0", "Headchii v1", or "Fritchii v1".
+std::optional<Version> ParseBuildVersion(std::string_view build_version);
 
-// "Headchii-v1-Windows-x64.zip". Other package names are excluded.
-std::string FritchiiAssetName(const FritchiiVersion& version);
+// The version of the running build, read from Common::g_build_version (dist/frizti_version.txt).
+std::optional<Version> RunningVersion();
 
-// Where Headchii releases are listed and downloaded from.
-struct Source {
-    // Scheme and authority of the release list, such as "https://api.github.com".
-    std::string origin;
-    std::string api_path;
-    // Set by EDEN_UPDATE_URL: packages are then accepted from `origin` instead of GitHub.
-    bool test{};
-    std::string repo;
-};
+// Strictly validates that `url` points to a release page on GitHub under `repo`:
+// must begin with "https://github.com/<repo>/releases/" with a clean relative path
+// (no whitespace/control characters, userinfo/@, query/fragment, backslashes, or traversal).
+[[nodiscard]] bool IsValidReleaseUrl(std::string_view url,
+                                     std::string_view repo = Common::Net::UpdateRepository);
 
-Source DefaultSource();
+// Picks the highest valid non-prerelease Headchii release newer than `current` whose `html_url`
+// passes IsValidReleaseUrl.
+std::optional<Common::Net::Release> SelectHeadchiiUpdate(
+    std::span<const Common::Net::Release> releases, const Version& current,
+    std::string_view repo = Common::Net::UpdateRepository);
 
-// Test-only release list from EDEN_UPDATE_URL, such as "http://127.0.0.1:8000/releases.json".
-// Plain HTTP is accepted only for a loopback host.
-std::optional<Source> ParseSourceOverride(std::string_view url);
-
-// The Windows package of a Headchii release, when its URL belongs to `source`.
-std::optional<Common::Net::Asset> SelectFritchiiAsset(const Common::Net::Release& release,
-                                                      const Source& source);
-
-// Put in a release's notes to keep the updater from ever offering it (a joke release, a test
-// build): an HTML comment, so GitHub shows nothing of it on the release page.
-inline constexpr std::string_view HiddenReleaseMarker = "<!-- fritchii:no-update -->";
-
-// Whether the release's notes carry HiddenReleaseMarker.
-[[nodiscard]] bool HiddenFromUpdater(const Common::Net::Release& release);
-
-// The newest release that is newer than `current`, has a Windows package and isn't hidden from
-// the updater.
-std::optional<Common::Net::Release> SelectFritchiiUpdate(
-    std::span<const Common::Net::Release> releases, const FritchiiVersion& current,
-    const Source& source);
+// End-to-end JSON parse + release selection against `current` and `repo`.
+CheckResult CheckFromJson(std::string_view json, const Version& current,
+                          std::string_view repo = Common::Net::UpdateRepository);
 
 } // namespace UpdateChecker

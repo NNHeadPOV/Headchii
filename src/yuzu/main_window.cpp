@@ -558,15 +558,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 #ifdef ENABLE_UPDATE_CHECKER
     connect(&update_watcher, &QFutureWatcher<UpdateChecker::CheckResult>::finished, this,
             &MainWindow::OnEmulatorUpdateAvailable);
-    // A swap that a crash interrupted is finished or undone before anything else.
-    if (!Updater::FinishPendingSwap(this)) {
-        if (auto note = Updater::TakeRestartNote()) {
-            restart_note = std::move(*note);
-            QTimer::singleShot(0, this, &MainWindow::ShowRestartNote);
-        }
-        if (UISettings::values.check_for_updates) {
-            StartUpdateCheck(false);
-        }
+    if (UISettings::values.check_for_updates) {
+        StartUpdateCheck(false);
     }
 #endif
 
@@ -1099,6 +1092,9 @@ MainWindow::~MainWindow() {
         nup_cancel->store(true);
     }
     nup_watcher.waitForFinished();
+#ifdef ENABLE_UPDATE_CHECKER
+    update_watcher.disconnect(this);
+#endif
 #ifdef __APPLE__
     AllowOSSleep();
 #endif
@@ -2244,22 +2240,10 @@ void MainWindow::ConnectMenuEvents() {
     ui->menu_Help->insertAction(ui->action_About, check_action);
 #ifdef ENABLE_UPDATE_CHECKER
     connect(check_action, &QAction::triggered, this, &MainWindow::OnCheckForUpdates);
-
-    auto* rollback_action = new QAction(tr("Roll Back to the Previous Version..."), this);
-    rollback_action->setVisible(false);
-    ui->menu_Help->insertAction(ui->action_About, rollback_action);
-    connect(ui->menu_Help, &QMenu::aboutToShow, this, [this, rollback_action] {
-        rollback_action->setVisible(Updater::RollbackVersion().has_value());
-        rollback_action->setEnabled(!emulation_running && !boot_in_progress);
-    });
-    connect(rollback_action, &QAction::triggered, this, [this] {
-        if (!emulation_running && !boot_in_progress) {
-            Updater::RollBack(this);
-        }
-    });
 #else
     connect(check_action, &QAction::triggered, this, [this] {
-        QMessageBox::information(this, tr("Check for Updates"), tr("No update source is set."));
+        QMessageBox::information(this, tr("Check for Updates"),
+                                 tr("Could not check for updates."));
     });
 #endif
 }
@@ -5619,55 +5603,39 @@ void MainWindow::OnCheckForUpdates() {
 void MainWindow::OnEmulatorUpdateAvailable() {
     const auto result = update_future.result();
     const bool manual = std::exchange(update_check_manual, false);
-    if (result.failure == UpdateChecker::Failure::NoSource) {
-        if (manual) {
-            QMessageBox::information(this, tr("Check for Updates"), tr("No update source is set."));
-        }
-        return;
-    }
     if (result.failure != UpdateChecker::Failure::None) {
-        QString text;
-        switch (result.failure) {
-        case UpdateChecker::Failure::RateLimited:
-            text = tr("Could not check for updates: GitHub rate limit reached. Headchii will try "
-                      "again at the next start.");
-            break;
-        case UpdateChecker::Failure::Http:
-            text =
-                tr("Could not check for updates: GitHub answered with HTTP %1.").arg(result.status);
-            break;
-        default:
-            text = tr("Could not check for updates. Check your internet connection.");
-            break;
-        }
-        // The check at startup stays quiet when offline.
         if (manual) {
-            QMessageBox::warning(this, tr("Check for Updates"), text);
-        } else if (result.failure != UpdateChecker::Failure::Network) {
-            statusBar()->showMessage(text, 15000);
+            QMessageBox::warning(this, tr("Check for Updates"),
+                                 tr("Could not check for updates."));
         }
         return;
     }
     if (!result.update) {
         if (manual) {
             QMessageBox::information(this, tr("Check for Updates"),
-                                     tr("You have the latest version (Headchii %1).")
-                                         .arg(QString::fromLatin1(Common::g_build_label)));
+                                     tr("You have the latest version."));
         }
         return;
     }
 
     const auto& release = *result.update;
-    const auto now = static_cast<unsigned long long>(QDateTime::currentSecsSinceEpoch());
-    if (!manual && (UISettings::values.skipped_update_tag.GetValue() == release.tag ||
-                    UISettings::values.update_remind_at.GetValue() > now)) {
+    if (!UpdateChecker::FormatReleaseVersion(release.tag) ||
+        !UpdateChecker::IsValidReleaseUrl(release.html_url)) {
+        if (manual) {
+            QMessageBox::warning(this, tr("Check for Updates"),
+                                 tr("Could not check for updates."));
+        }
+        return;
+    }
+    if (!manual && UISettings::values.skipped_update_tag.GetValue() == release.tag) {
+        return;
+    }
+    if (manual) {
+        ShowUpdate(result, true);
         return;
     }
     pending_update = result;
     if (emulation_running || boot_in_progress) {
-        statusBar()->showMessage(tr("%1 is available. It will be offered when the game closes.")
-                                     .arg(QString::fromStdString(release.title)),
-                                 15000);
         return;
     }
     OfferPendingUpdate();
@@ -5687,32 +5655,33 @@ void MainWindow::OfferPendingUpdate() {
     }
     const auto result = std::move(*pending_update);
     pending_update.reset();
-    ShowUpdate(result);
+    ShowUpdate(result, false);
 }
 
-void MainWindow::ShowRestartNote() {
-    if (QApplication::activeModalWidget() != nullptr) {
-        QTimer::singleShot(1000, this, &MainWindow::ShowRestartNote);
-        return;
-    }
-    QMessageBox::information(this, tr("Headchii"), restart_note);
-}
-
-void MainWindow::ShowUpdate(const UpdateChecker::CheckResult& result) {
+void MainWindow::ShowUpdate(const UpdateChecker::CheckResult& result, bool manual) {
     const auto& release = *result.update;
-    const auto now = static_cast<unsigned long long>(QDateTime::currentSecsSinceEpoch());
-    UpdateDialog dialog(release, result.asset, this);
-    switch (dialog.exec()) {
-    case UpdateDialog::SkipVersion:
-        UISettings::values.skipped_update_tag = release.tag;
-        break;
-    case QDialog::Rejected:
-        UISettings::values.update_remind_at = now + 24 * 60 * 60;
-        break;
-    default:
+    const auto version = UpdateChecker::FormatReleaseVersion(release.tag);
+    if (!version || !UpdateChecker::IsValidReleaseUrl(release.html_url)) {
         return;
     }
-    OnSaveConfig();
+    if (update_dialog) {
+        update_dialog->close();
+    }
+    auto* dialog = new UpdateDialog(QString::fromStdString(*version),
+                                    QString::fromStdString(release.html_url), this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setModal(manual);
+    const std::string tag = release.tag;
+    connect(dialog, &QDialog::finished, this, [this, tag](int code) {
+        if (code == UpdateDialog::SkipVersion) {
+            UISettings::values.skipped_update_tag = tag;
+            OnSaveConfig();
+        }
+    });
+    update_dialog = dialog;
+    dialog->show();
+    dialog->raise();
+    dialog->activateWindow();
 }
 #endif
 

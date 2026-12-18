@@ -14,7 +14,7 @@
 namespace Common::Net {
 
 // GitHub owner/repository. Leave empty to disable release requests.
-inline constexpr std::string_view UpdateRepository{};
+inline constexpr std::string_view UpdateRepository = "nnheadpov/Headchii";
 
 struct Asset {
     std::string name;
@@ -65,6 +65,8 @@ struct Release {
     static std::optional<Release> FromJson(const std::string_view& json, const std::string &host, const std::string& repo);
     static std::vector<Release> ListFromJson(const nlohmann::json &json, const std::string &host, const std::string &repo);
     static std::vector<Release> ListFromJson(const std::string_view &json, const std::string &host, const std::string &repo);
+    // Returns nullopt when `json` is invalid JSON or is not a JSON array.
+    static std::optional<std::vector<Release>> TryListFromJson(std::string_view json, const std::string &host, const std::string &repo);
 };
 
 struct RequestResult {

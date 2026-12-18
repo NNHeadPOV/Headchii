@@ -49,9 +49,6 @@
 #include "fritchii/fritchii_ui.h"
 #include "fritchii/switches_window.h"
 #include "util/profiling_mode.h"
-#ifdef ENABLE_UPDATE_CHECKER
-#include "updater/update_dialog.h"
-#endif
 
 #ifdef _WIN32
 #include <QScreen>
@@ -481,10 +478,6 @@ int main(int argc, char* argv[]) {
     if (int helper_exit_code = 0; Common::Windows::RunDumpHelper(helper_exit_code)) {
         return helper_exit_code;
     }
-#endif
-#ifdef ENABLE_UPDATE_CHECKER
-    // Before the switches are added to the environment, which a restart must not inherit.
-    Updater::PrepareLaunch();
 #endif
     // Resolving the profile can reject the root before the normal QApplication exists.
     try {

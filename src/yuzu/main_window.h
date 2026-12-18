@@ -58,6 +58,7 @@ class QPushButton;
 class QProgressDialog;
 class NupProgressDialog;
 class ShaderWarmDialog;
+class UpdateDialog;
 class NxTools;
 class QSlider;
 class QHBoxLayout;
@@ -566,16 +567,14 @@ private:
 #ifdef ENABLE_UPDATE_CHECKER
     void StartUpdateCheck(bool manual);
     void OfferPendingUpdate();
-    void ShowUpdate(const UpdateChecker::CheckResult& result);
-    void ShowRestartNote();
+    void ShowUpdate(const UpdateChecker::CheckResult& result, bool manual);
 
     QFuture<UpdateChecker::CheckResult> update_future;
     QFutureWatcher<UpdateChecker::CheckResult> update_watcher;
     bool update_check_manual = false;
     // An update waiting for the game to stop or for other dialogs to close.
     std::optional<UpdateChecker::CheckResult> pending_update;
-    // What the process this one replaced reported, such as "Fritchii v5 is installed".
-    QString restart_note;
+    QPointer<UpdateDialog> update_dialog;
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;

@@ -79,9 +79,14 @@ std::vector<u8> TryLoadFromDisk(const std::filesystem::path& path) {
     return data;
 }
 
+// Built-in remote news feeds are disabled in Headchii.
+bool BuiltinNewsEnabled() noexcept {
+    return false;
+}
+
 // TODO: Migrate to use Common::Net
 std::vector<u8> DownloadImage(const std::string& url_path, const std::filesystem::path& cache_path) {
-    if (Common::Net::UpdateRepository.empty()) {
+    if (!BuiltinNewsEnabled() || Common::Net::UpdateRepository.empty()) {
         return {};
     }
     LOG_DEBUG(Service_BCAT, "Downloading image: https://eden-emu.dev{}", url_path);
@@ -463,7 +468,7 @@ std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
 void EnsureBuiltinNewsLoaded() {
     static std::once_flag once;
     std::call_once(once, [] {
-        if (Common::Net::UpdateRepository.empty()) {
+        if (!BuiltinNewsEnabled() || Common::Net::UpdateRepository.empty()) {
             return;
         }
 

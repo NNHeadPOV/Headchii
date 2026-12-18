@@ -338,8 +338,7 @@ endif()
 set_source_files_properties(fritchii/fritchii_ui.cpp fritchii/main_window_fritchii.cpp
     PROPERTIES SKIP_AUTOUIC ON)
 
-# The updater unpacks the release zip (updater/update_dialog.cpp); Export Log writes one
-# (util/export_log.cpp).
+# Export Log writes a zip archive (util/export_log.cpp).
 target_link_libraries(yuzu PRIVATE QuaZip::QuaZip)
 
 target_sources(yuzu
