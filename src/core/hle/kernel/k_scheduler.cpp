@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 
 #include "common/assert.h"
 #include "common/lowend_sim.h"
@@ -230,6 +231,31 @@ bool YieldIsKnownNoOp(KernelCore& kernel, const KThread& cur, u8 kind, YieldStat
     return false; // busy for long: take the lock as today
 }
 
+/// HEADCHI_FAST_SWITCH=1 (boot switch, default off, multicore only): replaces std::mutex
+/// m_context_guard with atomic m_fast_context_guard (removing the Release-build try_lock() bug
+/// in Unload/retry), switches fibers with lockless refcount-free Common::Fiber::YieldToFast, and
+/// switches directly 1-hop between per-core m_idle_thread and guest threads without m_switch_fiber.
+bool FastSwitchEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HEADCHI_FAST_SWITCH");
+        const bool on = value != nullptr && value[0] != '\0' && value[0] != '0';
+        if (on) {
+            LOG_INFO(Kernel, "HEADCHI_FAST_SWITCH=1: atomic context guard + lockless "
+                             "Fiber::YieldToFast + direct 1-hop idle<->guest switch");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+void SwitchSpinPause() {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
 } // Anonymous namespace
 
 static void IncrementScheduledCount(Kernel::KThread* thread) {
@@ -375,6 +401,11 @@ void KScheduler::Initialize(KernelCore& kernel, KThread* main_thread, KThread* i
 
     // Set the current thread.
     m_current_thread = main_thread;
+
+    m_fast_switch = FastSwitchEnabled() && kernel.IsMulticore();
+    if (m_fast_switch && main_thread != nullptr) {
+        main_thread->m_fast_context_guard.store(true, std::memory_order_relaxed);
+    }
 }
 
 void KScheduler::Activate(KernelCore& kernel) {
@@ -604,6 +635,41 @@ void KScheduler::SwitchThread(KernelCore& kernel, KThread* next_thread) {
     next_thread->UpdateTlsThreadCpuTime(kernel, cur_tick);
 }
 
+void KScheduler::FinishPendingUnlock() {
+    if (KThread* const prev = m_pending_unlock; prev != nullptr) {
+        m_pending_unlock = nullptr;
+        if (!prev->m_fast_context_guard.exchange(false, std::memory_order_release)) [[unlikely]] {
+            m_fast_guard_violations.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void KScheduler::MaybeLogFastSwitchStats(KernelCore& kernel) {
+    const s64 now_ns = kernel.System().CoreTiming().GetGlobalTimeNs().count();
+    if (m_fast_stats_start_ns == 0) {
+        m_fast_stats_start_ns = now_ns;
+        return;
+    }
+    if (now_ns - m_fast_stats_start_ns < 10'000'000'000) {
+        return;
+    }
+    const double sec = static_cast<double>(now_ns - m_fast_stats_start_ns) / 1e9;
+    LOG_INFO(Kernel,
+             "HEADCHI_FAST_SWITCH core {} ({:.1f} s): idle->guest={} guest->idle={} "
+             "guest->guest={} idle_noop={} guard_spins={} fiber_busy_bad={} guard_bad={} "
+             "(both must be 0)",
+             m_core_id, sec, m_fast_idle_to_guest, m_fast_guest_to_idle, m_fast_guest_to_guest,
+             m_fast_idle_noop, m_fast_guard_spins,
+             m_fast_fiber_violations.load(std::memory_order_relaxed),
+             m_fast_guard_violations.load(std::memory_order_relaxed));
+    m_fast_idle_to_guest = 0;
+    m_fast_guest_to_idle = 0;
+    m_fast_guest_to_guest = 0;
+    m_fast_idle_noop = 0;
+    m_fast_guard_spins = 0;
+    m_fast_stats_start_ns = now_ns;
+}
+
 void KScheduler::ScheduleImpl(KernelCore& kernel) {
     // First, clear the needs scheduling bool.
     m_state.needs_scheduling.store(false, std::memory_order_relaxed);
@@ -625,6 +691,100 @@ void KScheduler::ScheduleImpl(KernelCore& kernel) {
     if (highest_priority_thread == cur_thread) {
         // If they're the same, then we can just issue a memory barrier and return.
         std::atomic_thread_fence(std::memory_order_seq_cst);
+        return;
+    }
+
+    if (m_fast_switch) {
+        // Case A: per-core m_idle_thread -> guest thread (direct 1-hop, skips m_switch_fiber).
+        if (cur_thread == m_idle_thread) {
+            while (true) {
+                if (highest_priority_thread == nullptr ||
+                    highest_priority_thread == m_idle_thread) {
+                    if (GetCurrentThreadPointer(kernel) != m_idle_thread) {
+                        SwitchThread(kernel, m_idle_thread);
+                    }
+                    if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                        m_state.needs_scheduling.store(false, std::memory_order_relaxed);
+                        std::atomic_thread_fence(std::memory_order_seq_cst);
+                        highest_priority_thread = m_state.interrupt_task_runnable
+                                                      ? nullptr
+                                                      : m_state.highest_priority_thread;
+                        continue;
+                    }
+                    ++m_fast_idle_noop;
+                    return;
+                }
+
+                while (highest_priority_thread->m_fast_context_guard.exchange(
+                    true, std::memory_order_acquire)) {
+                    ++m_fast_guard_spins;
+                    if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                        goto idle_retry;
+                    }
+                    SwitchSpinPause();
+                }
+
+                SwitchThread(kernel, highest_priority_thread);
+
+                if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                    if (!highest_priority_thread->m_fast_context_guard.exchange(
+                            false, std::memory_order_release)) [[unlikely]] {
+                        m_fast_guard_violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    goto idle_retry;
+                }
+
+                Reload(kernel, highest_priority_thread);
+                ++m_fast_idle_to_guest;
+                m_idle_in_schedule = true;
+                Common::Fiber::YieldToFast(*m_idle_thread->m_host_context,
+                                           *highest_priority_thread->m_host_context,
+                                           m_fast_fiber_violations);
+                m_idle_in_schedule = false;
+                FinishPendingUnlock();
+                MaybeLogFastSwitchStats(kernel);
+
+                if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                    goto idle_retry;
+                }
+                return;
+
+            idle_retry:
+                m_state.needs_scheduling.store(false, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                highest_priority_thread = m_state.interrupt_task_runnable
+                                              ? nullptr
+                                              : m_state.highest_priority_thread;
+            }
+        }
+
+        const bool terminating =
+            (cur_thread->GetStackParameters().dpc_flags & static_cast<u32>(DpcFlag::Terminated)) !=
+            0;
+
+        // Case B: live guest thread -> per-core m_idle_thread (direct 1-hop, skips m_switch_fiber).
+        if (highest_priority_thread == nullptr && m_idle_in_schedule && !terminating) {
+            kernel.PhysicalCore(m_core_id).SaveContext(cur_thread);
+            SwitchThread(kernel, m_idle_thread);
+            ++m_fast_guest_to_idle;
+            m_pending_unlock = cur_thread;
+            Common::Fiber::YieldToFast(*cur_thread->m_host_context, *m_idle_thread->m_host_context,
+                                       m_fast_fiber_violations);
+            // Returning here occurs after cur_thread is scheduled again (possibly on another core).
+            return;
+        }
+
+        // Case C: guest -> guest (or boot / terminating thread) via m_switch_fiber.
+        m_switch_cur_thread = cur_thread;
+        m_switch_highest_priority_thread = highest_priority_thread;
+        m_switch_from_schedule = true;
+        if (!terminating) {
+            ++m_fast_guest_to_guest;
+            Common::Fiber::YieldToFast(*cur_thread->m_host_context, *m_switch_fiber,
+                                       m_fast_fiber_violations);
+        } else {
+            Common::Fiber::YieldTo(cur_thread->m_host_context, *m_switch_fiber);
+        }
         return;
     }
 
@@ -668,6 +828,33 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
             // of the idle thread. If we ever remove singlecore, we should implement this
             // accurately to HOS.
             highest_priority_thread = m_idle_thread;
+        }
+
+        if (m_fast_switch) {
+            if (highest_priority_thread != m_idle_thread) {
+                while (highest_priority_thread->m_fast_context_guard.exchange(
+                    true, std::memory_order_acquire)) {
+                    ++m_fast_guard_spins;
+                    if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                        goto retry;
+                    }
+                    SwitchSpinPause();
+                }
+            }
+
+            SwitchThread(kernel, highest_priority_thread);
+
+            if (m_state.needs_scheduling.load(std::memory_order_seq_cst)) {
+                if (highest_priority_thread != m_idle_thread) {
+                    if (!highest_priority_thread->m_fast_context_guard.exchange(
+                            false, std::memory_order_release)) [[unlikely]] {
+                        m_fast_guard_violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                goto retry;
+            } else {
+                break;
+            }
         }
 
         // We want to try to lock the highest priority thread's context.
@@ -715,7 +902,12 @@ void KScheduler::ScheduleImplFiber(KernelCore& kernel) {
     Reload(kernel, highest_priority_thread);
 
     // Reload the host thread.
-    Common::Fiber::YieldTo(m_switch_fiber, *highest_priority_thread->m_host_context);
+    if (m_fast_switch) {
+        Common::Fiber::YieldToFast(*m_switch_fiber, *highest_priority_thread->m_host_context,
+                                   m_fast_fiber_violations);
+    } else {
+        Common::Fiber::YieldTo(m_switch_fiber, *highest_priority_thread->m_host_context);
+    }
 }
 
 void KScheduler::Unload(KernelCore& kernel, KThread* thread) {
@@ -723,6 +915,15 @@ void KScheduler::Unload(KernelCore& kernel, KThread* thread) {
 
     // Check if the thread is terminated by checking the DPC flags.
     if ((thread->GetStackParameters().dpc_flags & static_cast<u32>(DpcFlag::Terminated)) == 0) {
+        if (m_fast_switch) {
+            if (thread != m_idle_thread) {
+                if (!thread->m_fast_context_guard.exchange(false, std::memory_order_release))
+                    [[unlikely]] {
+                    m_fast_guard_violations.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            return;
+        }
         // Some libc++ lazily init mutex
         [[maybe_unused]] auto const can_lock = thread->m_context_guard.try_lock();
         DEBUG_ASSERT(!can_lock);

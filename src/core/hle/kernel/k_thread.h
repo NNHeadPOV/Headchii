@@ -993,6 +993,8 @@ private:
     bool m_is_kernel_address_key{};
     StackParameters m_stack_parameters{};
     std::mutex m_context_guard{};
+    // HEADCHI_FAST_SWITCH: atomic replacement for m_context_guard when multicore fast switch is on.
+    std::atomic<bool> m_fast_context_guard{false};
 
     // For emulation
     std::shared_ptr<Common::Fiber> m_host_context{};

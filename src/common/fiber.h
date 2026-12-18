@@ -5,8 +5,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
+
+#include "common/common_types.h"
 
 namespace boost::context::detail {
 struct transfer_t;
@@ -43,6 +46,9 @@ public:
     /// Yields control from Fiber 'from' to Fiber 'to'
     /// Fiber 'from' must be the currently running fiber.
     static void YieldTo(std::weak_ptr<Fiber> weak_from, Fiber& to);
+    /// HEADCHI_FAST_SWITCH: lockless, refcount-free fiber switch for callers that already enforce
+    /// mutual exclusion and lifetime (KScheduler::m_fast_context_guard + non-terminating source).
+    static void YieldToFast(Fiber& from, Fiber& to, std::atomic<u64>& busy_violations);
     [[nodiscard]] static std::shared_ptr<Fiber> ThreadToFiber();
     void SetRewindPoint(std::function<void()>&& rewind_func);
     /// Only call from main thread's fiber

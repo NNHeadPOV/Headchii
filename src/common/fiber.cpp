@@ -38,8 +38,11 @@ struct Fiber::FiberImpl {
     std::function<void()> entry_point;
     std::function<void()> rewind_point;
     std::shared_ptr<Fiber> previous_fiber;
+    Fiber* fast_previous_fiber = nullptr;
+    std::atomic<bool> fast_active{false};
 
     u8* stack_limit = nullptr;
+    bool guard_held = false;
     bool is_thread_fiber = false;
     bool released = false;
 };
@@ -57,12 +60,27 @@ Fiber::Fiber(std::function<void()>&& entry_point_func) : impl{std::make_unique<F
     u8* stack_base = impl->stack_limit + DEFAULT_STACK_SIZE;
     impl->context = boost::context::detail::make_fcontext(stack_base, DEFAULT_STACK_SIZE, [](boost::context::detail::transfer_t transfer) -> void {
         auto* fiber = static_cast<Fiber*>(transfer.data);
-        ASSERT(fiber && fiber->impl && fiber->impl->previous_fiber && fiber->impl->previous_fiber->impl);
+        ASSERT(fiber && fiber->impl);
         ASSERT(fiber->impl->canary_1 == CANARY_VALUE);
         ASSERT(fiber->impl->canary_2 == CANARY_VALUE);
-        fiber->impl->previous_fiber->impl->context = transfer.fctx;
-        fiber->impl->previous_fiber->impl->guard.unlock();
-        fiber->impl->previous_fiber.reset();
+        if (auto* const prev = fiber->impl->fast_previous_fiber; prev != nullptr) {
+            fiber->impl->fast_previous_fiber = nullptr;
+            prev->impl->context = transfer.fctx;
+            if (prev->impl->guard_held) [[unlikely]] {
+                prev->impl->guard_held = false;
+                prev->impl->guard.unlock();
+            }
+            prev->impl->fast_active.store(false, std::memory_order_release);
+        } else {
+            ASSERT(fiber->impl->previous_fiber && fiber->impl->previous_fiber->impl);
+            fiber->impl->previous_fiber->impl->context = transfer.fctx;
+            if (fiber->impl->previous_fiber->impl->guard_held) {
+                fiber->impl->previous_fiber->impl->guard_held = false;
+                fiber->impl->previous_fiber->impl->guard.unlock();
+            }
+            fiber->impl->previous_fiber->impl->fast_active.store(false, std::memory_order_release);
+            fiber->impl->previous_fiber.reset();
+        }
         fiber->impl->entry_point();
         UNREACHABLE();
     });
@@ -87,31 +105,76 @@ Fiber::~Fiber() {
 void Fiber::Exit() {
     ASSERT_MSG(impl->is_thread_fiber, "Exiting non main thread fiber");
     if (impl->is_thread_fiber) {
-        impl->guard.unlock();
+        if (impl->guard_held) {
+            impl->guard_held = false;
+            impl->guard.unlock();
+        }
         impl->released = true;
     }
 }
 
 void Fiber::YieldTo(std::weak_ptr<Fiber> weak_from, Fiber& to) {
     to.impl->guard.lock();
+    to.impl->guard_held = true;
     to.impl->previous_fiber = weak_from.lock();
 
     auto transfer = boost::context::detail::jump_fcontext(to.impl->context, &to);
     // "from" might no longer be valid if the thread was killed
     if (auto from = weak_from.lock()) {
-        if (from->impl->previous_fiber == nullptr) {
+        if (auto* const prev = from->impl->fast_previous_fiber; prev != nullptr) {
+            from->impl->fast_previous_fiber = nullptr;
+            prev->impl->context = transfer.fctx;
+            if (prev->impl->guard_held) [[unlikely]] {
+                prev->impl->guard_held = false;
+                prev->impl->guard.unlock();
+            }
+            prev->impl->fast_active.store(false, std::memory_order_release);
+        } else if (from->impl->previous_fiber == nullptr) {
             ASSERT(false && "previous_fiber is nullptr!");
         } else {
             from->impl->previous_fiber->impl->context = transfer.fctx;
-            from->impl->previous_fiber->impl->guard.unlock();
+            if (from->impl->previous_fiber->impl->guard_held) {
+                from->impl->previous_fiber->impl->guard_held = false;
+                from->impl->previous_fiber->impl->guard.unlock();
+            }
+            from->impl->previous_fiber->impl->fast_active.store(false, std::memory_order_release);
             from->impl->previous_fiber.reset();
         }
+    }
+}
+
+void Fiber::YieldToFast(Fiber& from, Fiber& to, std::atomic<u64>& busy_violations) {
+    if (to.impl->fast_active.exchange(true, std::memory_order_acquire)) [[unlikely]] {
+        busy_violations.fetch_add(1, std::memory_order_relaxed);
+    }
+    to.impl->fast_previous_fiber = &from;
+
+    auto transfer = boost::context::detail::jump_fcontext(to.impl->context, &to);
+
+    if (auto* const prev = from.impl->fast_previous_fiber; prev != nullptr) [[likely]] {
+        from.impl->fast_previous_fiber = nullptr;
+        prev->impl->context = transfer.fctx;
+        if (prev->impl->guard_held) [[unlikely]] {
+            prev->impl->guard_held = false;
+            prev->impl->guard.unlock();
+        }
+        prev->impl->fast_active.store(false, std::memory_order_release);
+    } else {
+        ASSERT(from.impl->previous_fiber != nullptr);
+        from.impl->previous_fiber->impl->context = transfer.fctx;
+        if (from.impl->previous_fiber->impl->guard_held) {
+            from.impl->previous_fiber->impl->guard_held = false;
+            from.impl->previous_fiber->impl->guard.unlock();
+        }
+        from.impl->previous_fiber->impl->fast_active.store(false, std::memory_order_release);
+        from.impl->previous_fiber.reset();
     }
 }
 
 std::shared_ptr<Fiber> Fiber::ThreadToFiber() {
     std::shared_ptr<Fiber> fiber = std::shared_ptr<Fiber>{new Fiber()};
     fiber->impl->guard.lock();
+    fiber->impl->guard_held = true;
     fiber->impl->is_thread_fiber = true;
     return fiber;
 }

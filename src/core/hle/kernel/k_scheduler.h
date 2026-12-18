@@ -131,6 +131,8 @@ private:
     void ScheduleImpl(KernelCore& kernel);
     void ScheduleImplFiber(KernelCore& kernel);
     void SwitchThread(KernelCore& kernel, KThread* next_thread);
+    void FinishPendingUnlock();
+    void MaybeLogFastSwitchStats(KernelCore& kernel);
 
     void Schedule(KernelCore& kernel);
     void ScheduleOnInterrupt(KernelCore& kernel);
@@ -165,6 +167,20 @@ private:
     KThread* m_switch_cur_thread{};
     KThread* m_switch_highest_priority_thread{};
     bool m_switch_from_schedule{};
+
+    // HEADCHI_FAST_SWITCH (boot switch, default off, multicore only): atomic m_fast_context_guard,
+    // lockless Fiber::YieldToFast, and direct 1-hop idle <-> guest switches bypassing m_switch_fiber.
+    bool m_fast_switch{false};
+    bool m_idle_in_schedule{false};
+    KThread* m_pending_unlock{nullptr};
+    u64 m_fast_idle_to_guest{0};
+    u64 m_fast_guest_to_idle{0};
+    u64 m_fast_guest_to_guest{0};
+    u64 m_fast_idle_noop{0};
+    u64 m_fast_guard_spins{0};
+    std::atomic<u64> m_fast_fiber_violations{0};
+    std::atomic<u64> m_fast_guard_violations{0};
+    s64 m_fast_stats_start_ns{0};
 };
 
 class KScopedSchedulerLock : public KScopedLock<KScheduler::LockType> {
