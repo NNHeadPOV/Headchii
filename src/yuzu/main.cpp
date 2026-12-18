@@ -667,7 +667,12 @@ int main(int argc, char* argv[]) {
         main_window.show();
         app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
                     &MainWindow::OnAppFocusStateChanged);
-        return app.exec();
+        const int result = app.exec();
+        // The loop can end with the game still running (every window closed without the close
+        // path's shutdown). Stop it here: GPU and CPU threads must not run into the static
+        // destructors after main() returns.
+        main_window.ShutdownIfRunning();
+        return result;
     } catch (const std::exception& exception) {
         QMessageBox::critical(nullptr, QObject::tr("Fritchii startup stopped"),
                               QString::fromUtf8(exception.what()));

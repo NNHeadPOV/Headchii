@@ -170,8 +170,11 @@ public:
 
 template <class Ref>
 [[nodiscard]] inline UniformStreamReuse<Ref>& UniformStreamReuseStateSlow() noexcept {
-    static UniformStreamReuse<Ref> state;
-    return state;
+    // Never destroyed: GPU threads can still bind uniforms while static destructors run at
+    // process exit (the close crash in TryPromoteAhead on GPUBack read freed `bytes`). The
+    // process exit gives the memory back.
+    static UniformStreamReuse<Ref>* const state = new UniformStreamReuse<Ref>();
+    return *state;
 }
 
 /// The state's address once made (no thread-safe-static guard on the bind path).

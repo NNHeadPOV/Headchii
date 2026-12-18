@@ -181,6 +181,10 @@ public:
     explicit MainWindow(bool has_broken_vulkan);
     ~MainWindow() override;
 
+    /// After the Qt event loop ended: stops and joins a game still running, so no emulator
+    /// thread outlives main() into the static destructors. Does nothing when no game runs.
+    void ShutdownIfRunning();
+
     bool DropAction(QDropEvent* event);
     void AcceptDropEvent(QDropEvent* event);
 

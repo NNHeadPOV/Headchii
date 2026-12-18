@@ -1079,7 +1079,20 @@ void MainWindow::AskOotFrameRate() {
     config->SaveAllValues();
 }
 
+void MainWindow::ShutdownIfRunning() {
+    if (QtCommon::emu_thread == nullptr || !emulation_running) {
+        return;
+    }
+    LOG_WARNING(Frontend, "The event loop ended with the game still running: stopping it first");
+    // As closeEvent's path: no game list scan and no offers after the stop.
+    close_pending = true;
+    game_list->SetScanEnabled(false);
+    ShutdownGame();
+    render_window->close();
+}
+
 MainWindow::~MainWindow() {
+    ShutdownIfRunning(); // a second net (exceptions out of exec); main() calls it first
     FileSys::PatchManager::SetNewModsCallback(nullptr);
     Common::ShutdownWatch::Exiting("main window destructor: waiting for the NUP task");
     if (nup_cancel) {
