@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Same application icon as headchii.exe.
-IDI_ICON1 ICON "../../dist/fritchii.ico"
+IDI_ICON1 ICON "../../dist/headchii.ico"
 
 1 VERSIONINFO
  FILEVERSION 1,0,0,0

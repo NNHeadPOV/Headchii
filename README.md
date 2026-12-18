@@ -6,7 +6,7 @@
 -->
 
 <p align="center">
-  <img src="dist/fritchii.png" alt="Headchii" width="256">
+  <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
 # Headchii v1

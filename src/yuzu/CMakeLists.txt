@@ -318,7 +318,8 @@ if (ENABLE_UPDATE_CHECKER)
 endif()
 # Headchii: rebuild yuzu.rc when the manifest changes (it is pulled in with RT_MANIFEST, which
 # ninja does not track), so manifest settings such as the segment heap reach the exe.
-set_source_files_properties(yuzu.rc PROPERTIES OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/dist/yuzu.manifest")
+set_source_files_properties(yuzu.rc PROPERTIES
+    OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/dist/yuzu.manifest;${PROJECT_SOURCE_DIR}/dist/headchii.ico")
 # Headchii: yuzu.rc embeds dist/yuzu.manifest as resource ID 1, the process manifest Windows
 # reads. Stop the linker from generating its own ID 1 (UAC only), which would replace it.
 if (MSVC)
@@ -343,10 +344,10 @@ if (APPLE)
 
     # Use the supplied artwork for all macOS generators.
     set(_dist "${CMAKE_SOURCE_DIR}/dist")
-    set(_icons "${_dist}/lichii.icns")
+    set(_icons "${_dist}/headchii.icns")
     if (CMAKE_GENERATOR MATCHES "Xcode")
         set_target_properties(yuzu PROPERTIES
-            MACOSX_BUNDLE_ICON_FILE lichii.icns
+            MACOSX_BUNDLE_ICON_FILE headchii.icns
             # Also force xcode to manage signing for us.
             XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED ON
             XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED ON)

@@ -780,9 +780,9 @@ endif()
 if(ENABLE_QT AND UNIX AND NOT APPLE)
     install(FILES "dist/io.github.zortos293.lichii.desktop"
         DESTINATION "share/applications")
-    install(FILES "dist/lichii.png"
+    install(FILES "dist/headchii-256.png"
         DESTINATION "share/icons/hicolor/256x256/apps"
-        RENAME "io.github.zortos293.lichii.png")
+        RENAME "headchii.png")
 
     install(FILES "dist/io.github.zortos293.lichii.metainfo.xml"
         DESTINATION "share/metainfo")

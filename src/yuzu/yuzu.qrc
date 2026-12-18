@@ -4,6 +4,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 <RCC>
     <qresource prefix="/img">
-        <file alias="lichii.ico">../../dist/fritchii.ico</file>
+        <file alias="headchii.ico">../../dist/headchii.ico</file>
     </qresource>
 </RCC>
