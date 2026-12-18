@@ -149,8 +149,8 @@ public:
     virtual void Destroy(KernelCore& kernel) override {
         const bool is_initialized = this->IsInitialized();
         uintptr_t arg = 0;
+        kernel.ObjectListContainer().Unregister(this);
         if (is_initialized) {
-            kernel.ObjectListContainer().Unregister(this);
             arg = this->GetPostDestroyArgument();
             this->Finalize(kernel);
         }

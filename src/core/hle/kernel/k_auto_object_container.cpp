@@ -17,7 +17,10 @@ void KAutoObjectWithListContainer::Unregister(KAutoObjectWithList* obj) {
     // KScopedInterruptDisable di;
     KScopedSpinLock lk(m_lock);
 
-    m_object_list.erase(*obj);
+    // Tree rotations also change linked hooks, so membership must be read under m_lock.
+    if (obj->is_linked()) {
+        m_object_list.erase(m_object_list.iterator_to(*obj));
+    }
 }
 
 size_t KAutoObjectWithListContainer::GetOwnedCount(KProcess* owner) {
