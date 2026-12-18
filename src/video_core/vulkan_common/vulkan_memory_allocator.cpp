@@ -1366,7 +1366,18 @@ bool MemoryAllocator::CreateBufferInSeparatePool(const VkBufferCreateInfo& ci, M
            VK_SUCCESS;
 }
 
-vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const {
+namespace {
+constexpr VkMemoryPropertyFlags RequiredBufferFlags(MemoryUsage usage,
+                                                     MemoryAllocator::HostMapping mapping) {
+    if (usage == MemoryUsage::DeviceLocal || mapping == MemoryAllocator::HostMapping::Automatic) {
+        return 0;
+    }
+    return VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+} // namespace
+
+vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
+                                         HostMapping mapping) const {
     const VideoCommon::MemoryStageLink::AllocatorOp allocator_op{allocator};
     // MESA will do memcpy() if not marked as host cached, so just force mark it for most buffers
     auto const anv_flags = (usage == MemoryUsage::Stream
@@ -1376,7 +1387,7 @@ vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | MemoryUsageVmaFlags(usage) |
                  PackStrategy(),
         .usage = MemoryUsageVma(usage),
-        .requiredFlags = 0,
+        .requiredFlags = RequiredBufferFlags(usage, mapping),
         .preferredFlags = MemoryUsagePreferredVmaFlags(usage) | anv_flags,
         .memoryTypeBits = usage == MemoryUsage::Stream ? 0u : valid_memory_types,
         .pool = VK_NULL_HANDLE,
@@ -1449,19 +1460,20 @@ vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
 }
 
 vk::Buffer MemoryAllocator::CreateBufferOverBudget(const VkBufferCreateInfo &ci, MemoryUsage usage,
-                                                   VkDeviceSize min_alignment) const {
+                                                   VkDeviceSize min_alignment,
+                                                   HostMapping mapping) const {
     static std::atomic<u32> logged{};
     if (logged.fetch_add(1, std::memory_order_relaxed) < RefusalDetailEvents) {
         LOG_WARNING(Render_Vulkan, "Buffer of {} KiB (usage {}) goes over the memory budget; {}",
                     ci.size >> 10, static_cast<u32>(usage), HeapBudgetsText(allocator));
     }
     return CreateAlignedBuffer(ci, usage, min_alignment > 1 ? min_alignment : VkDeviceSize{1},
-                               false);
+                               false, mapping);
 }
 
 vk::Buffer MemoryAllocator::CreateAlignedBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                                 VkDeviceSize min_alignment,
-                                                bool within_budget) const {
+                                                bool within_budget, HostMapping mapping) const {
     const VideoCommon::MemoryStageLink::AllocatorOp allocator_op{allocator};
     VkMemoryPropertyFlags anv_flags = 0;
     if (usage == MemoryUsage::Stream &&
@@ -1479,7 +1491,7 @@ vk::Buffer MemoryAllocator::CreateAlignedBuffer(const VkBufferCreateInfo &ci, Me
     const VmaAllocationCreateInfo alloc_ci = {
         .flags = budget_flag | MemoryUsageVmaFlags(usage) | PackStrategy(),
         .usage = MemoryUsageVma(usage),
-        .requiredFlags = 0,
+        .requiredFlags = RequiredBufferFlags(usage, mapping),
         .preferredFlags = MemoryUsagePreferredVmaFlags(usage) | anv_flags,
         .memoryTypeBits = memory_type_bits,
         .pool = VK_NULL_HANDLE,

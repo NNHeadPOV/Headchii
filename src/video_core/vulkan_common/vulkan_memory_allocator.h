@@ -161,7 +161,10 @@ namespace Vulkan {
         static ImageTiming ReadImageTiming() noexcept;
         static bool ImageTimingEnabled() noexcept;
 
-        vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
+        // Direct staging spans have no per-use flush or invalidate operation.
+        enum class HostMapping { Automatic, Coherent };
+        vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
+                                HostMapping mapping = HostMapping::Automatic) const;
 
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                 VkDeviceSize min_alignment) const;
@@ -169,7 +172,8 @@ namespace Vulkan {
         /// CreateBuffer without the memory budget, for a buffer the game can't go on without once
         /// what could be freed was freed: the driver pages rather than the emulator stopping.
         vk::Buffer CreateBufferOverBudget(const VkBufferCreateInfo &ci, MemoryUsage usage,
-                                          VkDeviceSize min_alignment = 1) const;
+                                          VkDeviceSize min_alignment = 1,
+                                          HostMapping mapping = HostMapping::Automatic) const;
 
         /**
          * Commits a memory with the specified requirements.
@@ -198,7 +202,8 @@ namespace Vulkan {
 
         /// The buffer through VMA's aligned create, within the memory budget or not.
         vk::Buffer CreateAlignedBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
-                                       VkDeviceSize min_alignment, bool within_budget) const;
+                                       VkDeviceSize min_alignment, bool within_budget,
+                                       HostMapping mapping = HostMapping::Automatic) const;
 
         /// CreateImage's fallbacks; the image is left null when the result is an error.
         /// may_fail: the caller handles VK_ERROR_OUT_OF_DEVICE_MEMORY (see UsesUnbackedFallback).

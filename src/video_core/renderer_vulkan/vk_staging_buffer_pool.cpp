@@ -244,7 +244,8 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     }
     const bool sim_bar_fits = SimBarFits(stream_ci.size);
     stream_buffer = memory_allocator.CreateBuffer(
-        stream_ci, sim_bar_fits ? MemoryUsage::Stream : MemoryUsage::Upload);
+        stream_ci, sim_bar_fits ? MemoryUsage::Stream : MemoryUsage::Upload,
+        MemoryAllocator::HostMapping::Coherent);
     {
         // Where it landed decides who pays for its bytes on a slow link: in device memory the CPU
         // while writing, in host memory the GPU while reading. It lands in host memory without a
@@ -261,8 +262,8 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
             // The allocator's budget check sent it to host memory. The window's budget is only an
             // estimate (some drivers report little more than what is free): try past it.
             try {
-                vk::Buffer retry =
-                    memory_allocator.CreateBufferOverBudget(stream_ci, MemoryUsage::Stream, 1);
+                vk::Buffer retry = memory_allocator.CreateBufferOverBudget(
+                    stream_ci, MemoryUsage::Stream, 1, MemoryAllocator::HostMapping::Coherent);
                 const u32 retry_type = retry.Location().memory_type;
                 if ((properties.memoryTypes[retry_type].propertyFlags &
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
@@ -752,7 +753,8 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(
     }
     if (!buffer) {
         try {
-            buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
+            buffer = memory_allocator.CreateBuffer(buffer_ci, usage,
+                                                    MemoryAllocator::HostMapping::Coherent);
         } catch (const vk::Exception& e) {
             // Out of memory: free every idle staging buffer (and EXP104's pooled ones) and try
             // once more.
@@ -761,7 +763,8 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(
                         "Staging buffer of {} MiB could not be made ({}); freed {} idle "
                         "staging buffers and retrying",
                         buffer_ci.size >> 20, e.what(), freed);
-            buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
+            buffer = memory_allocator.CreateBuffer(buffer_ci, usage,
+                                                    MemoryAllocator::HostMapping::Coherent);
         }
         VideoCommon::Churn::Add(VideoCommon::Churn::StagingBuffers);
         VideoCommon::Churn::Add(VideoCommon::Churn::StagingBytes, buffer_ci.size);
