@@ -57,6 +57,36 @@ bool TimerFixEnabled() {
     return enabled;
 }
 
+// This marker belongs to a single HostTiming jthread. The thread's
+// lifetime ends before Reset can replace it. Never inspect a live jthread.
+struct SelfWakeState {
+    const CoreTiming* owner{};
+    const EventType* firing{};
+    u64 mode{};
+    u64 pending{}, checked{}, passes{}, mismatches{};
+};
+thread_local SelfWakeState self_wake;
+
+int SelfWakeMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_TIMER_SELF_WAKE");
+        return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                   ? value[0] - '0'
+                   : 0;
+    }();
+    return mode;
+}
+
+bool IsSelfRearm(const CoreTiming* timing, const EventType* type) {
+    if (self_wake.owner != timing || !type || self_wake.firing != type) {
+        return false;
+    }
+    if (self_wake.mode == 2) {
+        ++self_wake.pending;
+    }
+    return true;
+}
+
 void SpinPause() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_pause();
@@ -375,6 +405,12 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                 Common::Windows::CloseWaitHandle(hires_timer);
             };
 #endif
+            if (const int mode = SelfWakeMode(); mode && TimerFixEnabled()) {
+                self_wake.owner = this;
+                self_wake.mode = static_cast<u64>(mode);
+            } else if (mode) {
+                LOG_INFO(Core_Timing, "HEADCHI_TIMER_SELF_WAKE inactive without HEADCHI_TIMER_FIX");
+            }
             has_started = true;
 
             // FRITCHII_HOSTTIMING_SPIN_BUDGET: what is left to spin, and when it last grew.
@@ -546,7 +582,9 @@ void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
         }
     }
 
-    Wake();
+    if (self_wake.owner != this || !IsSelfRearm(this, event_type.get())) {
+        Wake();
+    }
 }
 
 void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
@@ -627,7 +665,7 @@ bool CoreTiming::TryArmHardwareTimer(const std::shared_ptr<EventType>& timer, s6
             }
         }
     }
-    if (armed) {
+    if (armed && !IsSelfRearm(this, timer.get())) {
         Wake();
     }
     if (check) {
@@ -793,7 +831,17 @@ std::optional<s64> CoreTiming::Advance() {
                 basic_lock.unlock();
 
                 const s64 began = GetGlobalTimeNs().count();
-                event_type->callback(evt_time, std::chrono::nanoseconds{began - evt_time});
+                if (self_wake.owner == this && event_type->precise) {
+                    // Advance still holds advance_lock, and recomputes both
+                    // deadlines after the callback before this thread can wait.
+                    self_wake.firing = event_type.get();
+                    const auto reset_firing = SCOPE_GUARD {
+                        self_wake.firing = nullptr;
+                    };
+                    event_type->callback(evt_time, std::chrono::nanoseconds{began - evt_time});
+                } else {
+                    event_type->callback(evt_time, std::chrono::nanoseconds{began - evt_time});
+                }
                 NoteCallback(*event_type, began, GetGlobalTimeNs().count(), began - evt_time);
 
                 basic_lock.lock();
@@ -841,7 +889,8 @@ std::optional<s64> CoreTiming::Advance() {
 
     // The earliest precise event (the heap orders by time only; a few dozen events at most).
     next_precise_ns = (std::numeric_limits<s64>::max)();
-    if (TimerSpinNs() > 0) {
+    const bool spin_enabled = TimerSpinNs() > 0;
+    if (spin_enabled) {
         for (const Event& queued : event_queue) {
             if (queued.time < next_precise_ns) {
                 if (const auto type = queued.type.lock(); type && type->precise) {
@@ -856,6 +905,36 @@ std::optional<s64> CoreTiming::Advance() {
         advance_wake_count = wake_count.load(std::memory_order_acquire);
         earliest_after_advance_ns.store((std::numeric_limits<s64>::max)(),
                                         std::memory_order_release);
+    }
+
+    if (self_wake.owner == this && self_wake.pending != 0) {
+        // Independent queue walk under basic_lock after all callbacks, including
+        // cancellations and intervening producers. Do not require the rearmed
+        // node to survive: another callback may already have consumed it.
+        const auto minimum = std::min_element(event_queue.begin(), event_queue.end());
+        s64 precise = (std::numeric_limits<s64>::max)();
+        if (spin_enabled) {
+            for (const auto& e : event_queue) {
+                const auto type = e.type.lock();
+                if (type && type->precise) {
+                    precise = (std::min)(precise, e.time);
+                }
+            }
+        }
+        const bool bad = self_wake.firing != nullptr || wait_set.load(std::memory_order_relaxed) ||
+                         (minimum == event_queue.end() ? !event_queue.empty()
+                                                       : &*minimum != &event_queue.top()) ||
+                         next_precise_ns != precise;
+        ++self_wake.passes;
+        self_wake.checked += self_wake.pending;
+        self_wake.pending = 0;
+        self_wake.mismatches += bad;
+        if (self_wake.passes == 1 || self_wake.passes % 16384 == 0 ||
+            (bad && self_wake.mismatches == 1)) {
+            LOG_INFO(Core_Timing,
+                     "HEADCHI_TIMER_SELF_WAKE checked={} passes={} mismatches={}",
+                     self_wake.checked, self_wake.passes, self_wake.mismatches);
+        }
     }
 
     if (!event_queue.empty()) {
