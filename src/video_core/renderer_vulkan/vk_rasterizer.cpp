@@ -114,6 +114,7 @@
 #include "video_core/nx2_list_dispatch.h"
 #include "video_core/nx2_list_draw.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/headchi_compute_parts.h"
 #include "video_core/one_follower.h"
 
 // One follower (one_follower.h), step 1: on E (the back) every entry into the renderer runs lent
@@ -4787,6 +4788,8 @@ static_assert(sizeof(Tegra::Engines::KeplerCompute::LaunchParams) ==
 
 bool RasterizerVulkan::OneFollowerPostDispatch() {
     namespace OneF = VideoCommon::OneFollower;
+    // HEADCHI_COMPUTE_PARTS: stamps of the posted path (0 when the timer is off).
+    const u64 parts_start = Headchii::ComputeParts::Stamp();
     using Count = OneF::DispatchCount;
     bool off = false;
     const Count blocker = OneF::PostDispatchBlocker(off);
@@ -4836,10 +4839,13 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
         return lend(Count::Indirect);
     }
     // DispatchCompute's head, E's half: the stream's invalidations before the lookup reads.
+    const u64 parts_head = Headchii::ComputeParts::Stamp();
     gpu_memory->FlushCaching();
+    const u64 parts_flushed = Headchii::ComputeParts::Stamp();
     // A throw (a rejected program, a replaced pass) leaves DispatchCompute here on E, as a lent
     // dispatch's exception is rethrown on E.
     ComputePipeline* const pipeline = pipeline_cache.OneFollowerComputePipeline();
+    const u64 parts_looked_up = Headchii::ComputeParts::Stamp();
     if (pipeline == nullptr) {
         return lend(Count::LookupMiss); // nothing ran: the lent call looks up
     }
@@ -4933,6 +4939,7 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
         view.image_ranged = image_ranged ? 1 : 0;
         OneF::CountDispatch(image_ranged ? Count::ImageRanged : Count::ImageUnbounded);
     }
+    const u64 parts_valued = Headchii::ComputeParts::Stamp();
     const u64 position = VideoCommon::GpuSplit::Get().BackEntryPosition();
     u64 number = 0;
     bool list_copies = false;
@@ -4964,6 +4971,7 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
             buffer_cache.Nx2CollectListCopies(false);
         }
     }
+    const u64 parts_filled = Headchii::ComputeParts::Stamp();
     if (number == 0) {
         return lend_with(Count::FillRefused); // nothing filled: the lent call fills
     }
@@ -5039,6 +5047,8 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
         OneF::SetLendSite("DispatchCompute (posted, tail)");
         OneF::Lend(OneF::LentOp::Dispatch, tail);
     }
+    Headchii::ComputeParts::AddPost(parts_start, parts_head, parts_flushed, parts_looked_up, parts_valued,
+                                     parts_filled);
     return true;
 }
 
@@ -8359,6 +8369,7 @@ bool RasterizerVulkan::OneFollowerRunaheadOff(const char* where) {
 }
 
 void RasterizerVulkan::InvalidateGPUCache() {
+    const Headchii::ComputeParts::Scope gather_part{Headchii::ComputeParts::Part::Gather};
     if (onef_fence_posted && VideoCommon::OneFollower::OnRenderThread()) [[unlikely]] {
         return; // a posted fence's closing gather: E ran it at the fence's place
     }
@@ -8379,6 +8390,7 @@ void RasterizerVulkan::InvalidateGPUCache() {
     if (Link::RingActive() || Link::Get().PassPending()) [[unlikely]] {
         Link::Get().BackApplyPasses(VideoCommon::GpuSplit::Get().BackEntryPosition());
     }
+    const Headchii::ComputeParts::Scope take_part{Headchii::ComputeParts::Part::GatherTake};
     gpu.InvalidateGPUCache();
 }
 
@@ -8496,9 +8508,13 @@ void RasterizerVulkan::OneFollowerDeferredTick() {
 }
 
 void RasterizerVulkan::SignalSyncPoint(u32 value) {
+    const Headchii::ComputeParts::Scope sync_part{Headchii::ComputeParts::Part::SyncPoint};
     if (VideoCommon::OneFollower::ShouldLend()) [[unlikely]] {
-        OneFollowerDeferredTick();
-        OneFollowerCountFence();
+        {
+            const Headchii::ComputeParts::Scope tick_part{Headchii::ComputeParts::Part::SyncTick};
+            OneFollowerDeferredTick();
+            OneFollowerCountFence();
+        }
         if (OneFollowerPostKind(1) && OneFollowerFenceClean()) {
             // FRITCHII_ONEF_SEM_E (fable_b 20.3): the guest increment, then (after the buffer
             // half, as the fence's callback runs at once) the host increment, both at E's

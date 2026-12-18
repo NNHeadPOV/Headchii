@@ -26,6 +26,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/fire_emblem_upscale.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/headchi_compute_parts.h"
 #include "video_core/nx2_qmd_prediction.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_debug_control.h"
@@ -996,6 +997,7 @@ void KeplerCompute::ApplyPairs(Core::System& system, const u64* pairs, u32 count
 // (release / acquire / report only / trap), reduction enable bit 3 with the op in bits 11:9, and
 // a one-word (no timestamp) structure in bit 28. NVN2 releases queue syncs from compute this way.
 void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
+    const Headchii::ComputeParts::Scope report_part{Headchii::ComputeParts::Part::Report6c3};
     const GPUVAddr address = (GPUVAddr{native_registers[0x6c0] & 0x1ffffff} << 32) |
                              native_registers[0x6c1];
     const u32 payload = native_registers[0x6c2];
@@ -1216,10 +1218,14 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             return true;
         }
         // The QMD keeps grid placeholders for DispatchNativeCompute (nx2_indirect_grid.h).
-        Tegra::Nx2IndirectGrid::g_writing_qmd = true;
-        rasterizer->AccelerateInlineToMemory(address, 256,
-            std::span<const u8>{reinterpret_cast<const u8*>(native_registers.data() + 0xc8), 256});
-        Tegra::Nx2IndirectGrid::g_writing_qmd = false;
+        {
+            // HEADCHI_COMPUTE_PARTS: the QMD's write.
+            const Headchii::ComputeParts::Scope inline_part{Headchii::ComputeParts::Part::InlineWrite};
+            Tegra::Nx2IndirectGrid::g_writing_qmd = true;
+            rasterizer->AccelerateInlineToMemory(address, 256,
+                std::span<const u8>{reinterpret_cast<const u8*>(native_registers.data() + 0xc8), 256});
+            Tegra::Nx2IndirectGrid::g_writing_qmd = false;
+        }
         if ((control & (1U << 24)) || !(native_registers[0xcc] & (1U << 12))) {
             const u32 previous = native_registers[0xad];
             native_registers[0xad] = static_cast<u32>(address >> 8);
@@ -1267,6 +1273,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         // the dispatches it runs are "compute".
         const VideoCommon::Nx2Profile::FineScope signal_zone{
             VideoCommon::Nx2Profile::Zone::QmdSignal};
+        const Headchii::ComputeParts::Scope signal_part{Headchii::ComputeParts::Part::Signal};
         u64 running_qmd = 0; // The QMD the releases below belong to (read last), for EXP13
         const NativeQmdScheduler::Descriptor* running_descriptor = nullptr;
         u32 signal_dispatches = 0; // The dispatches this signal ran (fine counters below)
@@ -1413,6 +1420,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 return true;
             }, [&](const auto& descriptor) {
                 ++signal_dispatches;
+                const Headchii::ComputeParts::Scope dispatch_part{Headchii::ComputeParts::Part::Dispatch};
                 return DispatchNativeCompute(descriptor);
             });
         // fable_stage_compute 14 (GPU profile 2): the signal by the dispatches it ran (failed
@@ -1727,7 +1735,20 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
             return from_width >= 64 && to_width > from_width && to_width <= from_width * 4 &&
                    (cross_a > cross_b ? cross_a - cross_b : cross_b - cross_a) * 32 <= cross_a;
         };
-        const auto [reads, stores] = NativeImageHandles(regs.code_loc.Address());
+        // HEADCHI_COMPUTE_PUSH (headchi_compute_parts.h): 1 reads the cached lists in place;
+        // 0 copies both as before; 2 copies and compares the copy with them.
+        const auto& handles = NativeImageHandles(regs.code_loc.Address());
+        const int push = Headchii::ComputeParts::PushMode();
+        std::pair<std::vector<u32>, std::vector<u32>> handles_copy;
+        if (push != 1) {
+            handles_copy = handles;
+            if (push == 2) {
+                Headchii::ComputeParts::NoteCheck(handles_copy == handles);
+            }
+        } else {
+            Headchii::ComputeParts::NoteInPlace();
+        }
+        const auto& [reads, stores] = push == 1 ? handles : handles_copy;
         std::optional<Texture::TICEntry> replacement_input;
         std::optional<Texture::TICEntry> replacement_output;
         if (native_upscale_input && network_skip_remaining > 0 && !stores.empty()) {
@@ -1857,6 +1878,7 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
         }
     };
     try {
+        const Headchii::ComputeParts::Scope rasterizer_part{Headchii::ComputeParts::Part::Rasterizer};
         rasterizer->DispatchCompute();
     } catch (const VideoCommon::FireEmblemUpscale::DispatchReplaced&) {
         replaced = true;
@@ -2418,7 +2440,8 @@ std::atomic<u32> g_nx2_trace_draws_after_upscale{};
 
 // The cbuf0 byte offsets of the texture handles a native program reads (TEX, TLD, TLD4, TXD) and
 // the surface handles it stores to (SUST.P), from its code up to the first unconditional EXIT.
-std::pair<std::vector<u32>, std::vector<u32>> KeplerCompute::NativeImageHandles(GPUVAddr program) {
+const std::pair<std::vector<u32>, std::vector<u32>>& KeplerCompute::NativeImageHandles(
+    GPUVAddr program) {
     static std::unordered_map<GPUVAddr, std::pair<std::vector<u32>, std::vector<u32>>> cache;
     if (const auto it = cache.find(program); it != cache.end()) {
         return it->second;
