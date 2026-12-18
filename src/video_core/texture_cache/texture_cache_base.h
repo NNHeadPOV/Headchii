@@ -335,6 +335,18 @@ public:
     /// Fill image_view_ids with the graphics/compute images in indices
     void FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist = true);
 
+    /// HEADCHI_R_DRY=1: handle-sequence hash, resolved ImageViewId-sequence hash, count, and
+    /// monotonic call serial of the most recent graphics FillImageViews call.
+    struct DryViewsSnapshot {
+        u64 handle_hash{};
+        u64 id_hash{};
+        u32 count{};
+        u64 call_serial{};
+    };
+    [[nodiscard]] DryViewsSnapshot LastGraphicsViewsDry() const noexcept {
+        return dry_last_views;
+    }
+
     /// Handle feedback loops during draws.
     void CheckFeedbackLoop(std::span<const ImageViewInOut> views);
 
@@ -1552,6 +1564,7 @@ private:
     bool feedback_depth_dirty = true;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;
+    DryViewsSnapshot dry_last_views{};
 
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;

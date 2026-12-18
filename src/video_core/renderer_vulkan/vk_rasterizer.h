@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -473,6 +474,66 @@ private:
     void UpdateColorWriteEnable(Tegra::Engines::Maxwell3D::Regs& regs);
 
     void UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs);
+
+    /// HEADCHI_R_DRY=1: dry repetition + stream-order consecutive run-length histogram on R.
+    struct HeadchiDryState {
+        static constexpr size_t FRAME_CACHE_SETS = 512;
+        const GraphicsPipeline* prev_pipeline{};
+        u64 prev_rt_hash{};
+        u64 prev_views_handle_hash{};
+        u64 prev_views_id_hash{};
+        u32 prev_views_count{};
+        u64 prev_dyn_hash{};
+        u64 prev_vtx_strides_hash{};
+        u64 prev_vtx_input_hash{};
+        bool have_prev{};
+        std::vector<u64> cur_frame_views_handles;
+        std::vector<u64> cur_frame_views_ids;
+        std::vector<u64> prev_frame_views_handles;
+        std::vector<u64> prev_frame_views_ids;
+        std::array<std::array<u64, 2>, FRAME_CACHE_SETS> frame_seen_handles{};
+        u64 draws{};
+        u64 same_pipeline{};
+        u64 same_rt{};
+        u64 same_views_handles{};
+        u64 same_views_ids{};
+        u64 same_views_nonzero{};
+        u64 same_dyn_flags{};
+        u64 same_dyn_values{};
+        u64 same_vtx_strides{};
+        u64 same_vtx_input{};
+        u64 prev_frame_pos_total{};
+        u64 prev_frame_pos_handles{};
+        u64 prev_frame_pos_ids{};
+        u64 frame_cache_lookups{};
+        u64 frame_cache_hits{};
+        // Consecutive run-length histogram in stream order (decides Option (e)):
+        // Buckets: [0]=1, [1]=2, [2]=3-4, [3]=5-8, [4]=9-16, [5]=17-32, [6]=33+
+        u32 cur_run_pl_rt_vtx{};
+        u32 cur_run_pl_rt_vtx_dyn{};
+        u32 cur_run_pl_rt_vtx_dyn_views{};
+        u64 runs_pl_rt_vtx{};
+        u64 run_draws_ge2_pl_rt_vtx{};
+        u64 run_draws_ge4_pl_rt_vtx{};
+        std::array<u64, 7> run_hist_pl_rt_vtx{};
+        std::array<u64, 7> run_draws_pl_rt_vtx{};
+        u64 runs_pl_rt_vtx_dyn{};
+        u64 run_draws_ge2_pl_rt_vtx_dyn{};
+        u64 run_draws_ge4_pl_rt_vtx_dyn{};
+        u64 runs_pl_rt_vtx_dyn_views{};
+        u64 run_draws_ge2_pl_rt_vtx_dyn_views{};
+        u64 frames{};
+        std::chrono::steady_clock::time_point window_start{};
+    };
+
+    void InitHeadchiDryMask() noexcept;
+    void HeadchiDryNoteDraw(const GraphicsPipeline* pipeline, bool dyn_flags_clean,
+                            u64 views_handle_hash, u64 views_id_hash, u32 views_count);
+    void HeadchiDryTickFrame();
+
+    Tegra::Engines::Maxwell3D::DirtyState::Flags headchi_dry_dyn_mask{};
+    bool headchi_dry_mask_init{};
+    HeadchiDryState headchi_dry{};
 
     /// EXP83 (fable52_answer_microcuts 3.2): the vertex input state last recorded in this command
     /// buffer, so an identical one is not sent again. Valid while vertex_input_memo_generation

@@ -30,6 +30,7 @@
 #include <fmt/format.h>
 
 #include "video_core/fritchii_occl_flag.h"
+#include "video_core/headchi_r_lean.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
 #include "common/assert.h"
@@ -3003,6 +3004,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     bool configured{};
     const u64 configure_tick = scheduler.CurrentTick();
     const u64 index_plays_before = mem_player.IndexPlays();
+    const u64 dry_views_serial_before = VideoCommon::HeadchiR::DryOn()
+                                            ? texture_cache.LastGraphicsViewsDry().call_serial
+                                            : 0;
     {
         Profile::Scope scope{Profile::Zone::Configure};
         const MemStage::RestAtEnd rest{mem_stage};
@@ -3093,7 +3097,32 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     {
         Profile::Scope scope{Profile::Zone::DynamicState};
         UpdateOcarinaJitter();
+        const bool dry_on = VideoCommon::HeadchiR::DryOn();
+        bool dry_dyn_flags_clean = false;
+        if (dry_on) [[unlikely]] {
+            InitHeadchiDryMask();
+            const bool emu_mesh = pipeline->IsEmulatedMesh();
+            const auto topo = maxwell3d->draw_manager.draw_state.topology;
+            VkPrimitiveTopology host_topo = MaxwellToVK::PrimitiveTopology(device, topo);
+            if (pipeline->HasTessellation()) {
+                host_topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+            } else if (host_topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
+                host_topo = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+            }
+            dry_dyn_flags_clean = !emu_mesh &&
+                                  (maxwell3d->dirty.flags & headchi_dry_dyn_mask).none() &&
+                                  state_tracker.CurrentTopology() == topo &&
+                                  state_tracker.CurrentHostTopology() == host_topo;
+        }
         UpdateDynamicStates(pipeline);
+        if (dry_on) [[unlikely]] {
+            const auto views_snap = texture_cache.LastGraphicsViewsDry();
+            const bool sampled = views_snap.call_serial != dry_views_serial_before;
+            HeadchiDryNoteDraw(pipeline, dry_dyn_flags_clean,
+                               sampled ? views_snap.handle_hash : 0,
+                               sampled ? views_snap.id_hash : 0,
+                               sampled ? views_snap.count : 0);
+        }
     }
 
     {
@@ -10227,6 +10256,7 @@ void RasterizerVulkan::TickFrame() {
         }
     }
     async_compute_skip.TickFrame(); // FRITCHII_ASYNC_COMPUTE_SKIP's frame clock and 10 s line
+    HeadchiDryTickFrame();
     const bool frame_end_times = FrameEndTimes::On();
     if (frame_end_times) [[unlikely]] {
         g_frame_end_times.Begin();
@@ -11284,6 +11314,432 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
             vertex_input_memo_valid = false;
         }
     }
+}
+
+void RasterizerVulkan::InitHeadchiDryMask() noexcept {
+    if (headchi_dry_mask_init) [[likely]] {
+        return;
+    }
+    headchi_dry_mask_init = true;
+    headchi_dry_dyn_mask.reset();
+    headchi_dry_dyn_mask.set(Dirty::Viewports);
+    headchi_dry_dyn_mask.set(VideoCommon::Dirty::RescaleViewports);
+    headchi_dry_dyn_mask.set(Dirty::Scissors);
+    headchi_dry_dyn_mask.set(VideoCommon::Dirty::RescaleScissors);
+    headchi_dry_dyn_mask.set(Dirty::DepthBias);
+    headchi_dry_dyn_mask.set(VideoCommon::Dirty::DepthBiasGlobal);
+    headchi_dry_dyn_mask.set(Dirty::BlendConstants);
+    headchi_dry_dyn_mask.set(Dirty::DepthBounds);
+    headchi_dry_dyn_mask.set(Dirty::StencilProperties);
+    headchi_dry_dyn_mask.set(Dirty::LineWidth);
+    if (device.IsExtExtendedDynamicStateSupported()) {
+        headchi_dry_dyn_mask.set(Dirty::CullMode);
+        headchi_dry_dyn_mask.set(Dirty::DepthCompareOp);
+        headchi_dry_dyn_mask.set(Dirty::FrontFace);
+        headchi_dry_dyn_mask.set(Dirty::StencilOp);
+        headchi_dry_dyn_mask.set(Dirty::StateEnable);
+    }
+    if (device.IsExtExtendedDynamicState2Supported()) {
+        headchi_dry_dyn_mask.set(Dirty::PrimitiveRestartEnable);
+        headchi_dry_dyn_mask.set(Dirty::RasterizerDiscardEnable);
+        headchi_dry_dyn_mask.set(Dirty::DepthBiasEnable);
+    }
+    if (device.IsExtExtendedDynamicState2ExtrasSupported()) {
+        headchi_dry_dyn_mask.set(Dirty::LogicOp);
+    }
+    if (device.IsExtColorWriteEnableSupported()) {
+        headchi_dry_dyn_mask.set(Dirty::ColorMask);
+    }
+    if (device.IsExtVertexInputDynamicStateSupported()) {
+        headchi_dry_dyn_mask.set(Dirty::VertexInput);
+        headchi_dry_dyn_mask.set(VideoCommon::Dirty::VertexBuffers);
+    }
+}
+
+void RasterizerVulkan::HeadchiDryNoteDraw(const GraphicsPipeline* pipeline, bool dyn_flags_clean,
+                                          u64 views_handle_hash, u64 views_id_hash,
+                                          u32 views_count) {
+    auto& d = headchi_dry;
+    const auto mix = [](u64 h, u64 v) noexcept -> u64 {
+        return (h ^ v) * 0x100000001b3ULL;
+    };
+
+    // 1. Render targets hash
+    const auto& rt = texture_cache.GetRenderTargets();
+    u64 rt_hash = 0xcbf29ce484222325ULL;
+    for (const auto id : rt.color_buffer_ids) {
+        rt_hash = mix(rt_hash, id.index);
+    }
+    rt_hash = mix(rt_hash, rt.depth_buffer_id.index);
+    rt_hash = mix(rt_hash, std::bit_cast<u64>(rt.draw_buffers));
+    rt_hash = mix(rt_hash, std::bit_cast<u64>(rt.size));
+    rt_hash = mix(rt_hash, rt.is_rescaled ? 1ULL : 0ULL);
+
+    // 2. Effective EDS1/EDS2 dynamic state value hash
+    const auto& regs = maxwell3d->regs;
+    u64 dyn_hash = 0xcbf29ce484222325ULL;
+    dyn_hash = mix(dyn_hash, regs.viewport_scale_offset_enabled);
+    if (regs.viewport_scale_offset_enabled) {
+        const auto& vp0 = regs.viewport_transform[0];
+        dyn_hash = mix(dyn_hash, std::bit_cast<u32>(vp0.scale_x));
+        dyn_hash = mix(dyn_hash, std::bit_cast<u32>(vp0.scale_y));
+        dyn_hash = mix(dyn_hash, std::bit_cast<u32>(vp0.scale_z));
+        dyn_hash = mix(dyn_hash, std::bit_cast<u32>(vp0.translate_x));
+        dyn_hash = mix(dyn_hash, std::bit_cast<u32>(vp0.translate_y));
+        dyn_hash = mix(dyn_hash, std::bit_cast<u32>(vp0.translate_z));
+        const auto& sc0 = regs.scissor_test[0];
+        dyn_hash = mix(dyn_hash, (u64{sc0.enable} << 48) | (u64{sc0.min_x.Value()} << 32) |
+                                     (u64{sc0.max_x.Value()} << 16) | sc0.min_y.Value());
+        dyn_hash = mix(dyn_hash, sc0.max_y.Value());
+    } else {
+        dyn_hash = mix(dyn_hash, (u64{regs.surface_clip.x} << 32) | regs.surface_clip.y);
+        dyn_hash = mix(dyn_hash, (u64{regs.surface_clip.width} << 32) | regs.surface_clip.height);
+    }
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.depth_bias));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.depth_bias_clamp));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.slope_scale_depth_bias));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.blend_color.r));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.blend_color.g));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.blend_color.b));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.blend_color.a));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.depth_bounds[0]));
+    dyn_hash = mix(dyn_hash, std::bit_cast<u32>(regs.depth_bounds[1]));
+    dyn_hash = mix(dyn_hash, regs.stencil_two_side_enable);
+    dyn_hash = mix(dyn_hash, (u64{regs.stencil_front_ref} << 32) | regs.stencil_back_ref);
+    dyn_hash = mix(dyn_hash, (u64{regs.stencil_front_mask} << 32) | regs.stencil_back_mask);
+    dyn_hash =
+        mix(dyn_hash, (u64{regs.stencil_front_func_mask} << 32) | regs.stencil_back_func_mask);
+    dyn_hash = mix(dyn_hash,
+                   std::bit_cast<u32>(regs.line_anti_alias_enable ? regs.line_width_smooth
+                                                                  : regs.line_width_aliased));
+    dyn_hash = mix(dyn_hash, (u64{regs.gl_cull_test_enabled} << 16) |
+                                 static_cast<u32>(regs.gl_cull_face));
+    dyn_hash = mix(dyn_hash, static_cast<u32>(regs.depth_test_func));
+    dyn_hash = mix(dyn_hash, (u64{regs.window_origin.flip_y} << 16) |
+                                 static_cast<u32>(regs.gl_front_face));
+    dyn_hash = mix(dyn_hash, (u64{regs.depth_bounds_enable} << 3) |
+                                 (u64{regs.depth_test_enable} << 2) |
+                                 (u64{regs.depth_write_enabled} << 1) | regs.stencil_enable);
+    dyn_hash = mix(dyn_hash, static_cast<u32>(dynamic_host_topology));
+    dyn_hash = mix(dyn_hash, (u64{regs.primitive_restart.enabled} << 4) |
+                                 (u64{regs.rasterize_enable} << 3) |
+                                 (u64{regs.polygon_offset_point_enable} << 2) |
+                                 (u64{regs.polygon_offset_line_enable} << 1) |
+                                 regs.polygon_offset_fill_enable);
+    dyn_hash = mix(dyn_hash, static_cast<u32>(regs.logic_op.op));
+    u8 cw = 0;
+    for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+        const auto& cm = regs.color_mask[regs.color_mask_common ? 0 : i];
+        if (cm.R || cm.G || cm.B || cm.A) {
+            cw |= static_cast<u8>(1U << i);
+        }
+    }
+    dyn_hash = mix(dyn_hash, cw);
+
+    // 3. Vertex strides & full vertex input hashes (referenced bindings only)
+    u32 ref_bindings = 0;
+    u64 vtx_in_hash = 0xcbf29ce484222325ULL;
+    for (u32 i = 0; i < Maxwell::NumVertexAttributes; ++i) {
+        const Maxwell::VertexAttribute a{regs.vertex_attrib_format[i]};
+        const u32 b = a.buffer;
+        if (a.constant || b >= Maxwell::NumVertexArrays) {
+            continue;
+        }
+        ref_bindings |= 1U << b;
+        const u32 off = a.offset + (((back_repack_mask >> b) & 1) != 0 && a.offset >= 65 ? 3 : 0);
+        vtx_in_hash = mix(vtx_in_hash, (u64{i} << 48) | (u64{b} << 40) |
+                                           (u64{static_cast<u32>(a.type.Value())} << 32) |
+                                           (u64{static_cast<u32>(a.size.Value())} << 24) | off);
+    }
+    u64 vtx_strides_hash = mix(0xcbf29ce484222325ULL, ref_bindings);
+    for (u32 m = ref_bindings; m != 0; m &= m - 1) {
+        const u32 b = static_cast<u32>(std::countr_zero(m));
+        const auto& stream = regs.vertex_streams[b];
+        const u32 stride =
+            ((back_repack_mask >> b) & 1) != 0 ? 72U : stream.stride.Value();
+        const bool inst = regs.vertex_stream_instances.IsInstancingEnabled(b);
+        const u32 div = inst ? stream.frequency : 1U;
+        vtx_strides_hash = mix(vtx_strides_hash, (u64{b} << 32) | stride);
+        vtx_in_hash = mix(vtx_in_hash, (u64{b} << 40) | (u64{inst ? 1U : 0U} << 32) | stride);
+        vtx_in_hash = mix(vtx_in_hash, div);
+    }
+
+    // Draw-to-draw comparison & stream-order consecutive run tracking
+    const auto flush_pl_rt_vtx = [&](u32 len) {
+        if (len == 0) {
+            return;
+        }
+        ++d.runs_pl_rt_vtx;
+        const size_t b = len == 1    ? 0
+                         : len == 2  ? 1
+                         : len <= 4  ? 2
+                         : len <= 8  ? 3
+                         : len <= 16 ? 4
+                         : len <= 32 ? 5
+                                     : 6;
+        ++d.run_hist_pl_rt_vtx[b];
+        d.run_draws_pl_rt_vtx[b] += len;
+        if (len >= 2) {
+            d.run_draws_ge2_pl_rt_vtx += len;
+        }
+        if (len >= 4) {
+            d.run_draws_ge4_pl_rt_vtx += len;
+        }
+    };
+    const auto flush_pl_rt_vtx_dyn = [&](u32 len) {
+        if (len == 0) {
+            return;
+        }
+        ++d.runs_pl_rt_vtx_dyn;
+        if (len >= 2) {
+            d.run_draws_ge2_pl_rt_vtx_dyn += len;
+        }
+        if (len >= 4) {
+            d.run_draws_ge4_pl_rt_vtx_dyn += len;
+        }
+    };
+    const auto flush_pl_rt_vtx_dyn_views = [&](u32 len) {
+        if (len == 0) {
+            return;
+        }
+        ++d.runs_pl_rt_vtx_dyn_views;
+        if (len >= 2) {
+            d.run_draws_ge2_pl_rt_vtx_dyn_views += len;
+        }
+    };
+
+    ++d.draws;
+    if (d.have_prev) {
+        const bool same_pl = pipeline == d.prev_pipeline;
+        const bool same_rt = rt_hash == d.prev_rt_hash;
+        const bool same_vh =
+            views_count == d.prev_views_count && views_handle_hash == d.prev_views_handle_hash;
+        const bool same_vi =
+            views_count == d.prev_views_count && views_id_hash == d.prev_views_id_hash;
+        const bool same_dv = dyn_hash == d.prev_dyn_hash;
+        const bool same_vs = vtx_strides_hash == d.prev_vtx_strides_hash;
+        const bool same_vin = vtx_in_hash == d.prev_vtx_input_hash;
+
+        d.same_pipeline += same_pl ? 1 : 0;
+        d.same_rt += same_rt ? 1 : 0;
+        if (same_vh) {
+            ++d.same_views_handles;
+            if (views_count > 0) {
+                ++d.same_views_nonzero;
+            }
+        }
+        if (same_vi) {
+            ++d.same_views_ids;
+        }
+        d.same_dyn_flags += dyn_flags_clean ? 1 : 0;
+        d.same_dyn_values += same_dv ? 1 : 0;
+        d.same_vtx_strides += same_vs ? 1 : 0;
+        d.same_vtx_input += same_vin ? 1 : 0;
+
+        const bool same_batch_key = same_pl && same_rt && same_vin;
+        if (same_batch_key) {
+            ++d.cur_run_pl_rt_vtx;
+        } else {
+            flush_pl_rt_vtx(d.cur_run_pl_rt_vtx);
+            d.cur_run_pl_rt_vtx = 1;
+        }
+        if (same_batch_key && same_dv) {
+            ++d.cur_run_pl_rt_vtx_dyn;
+        } else {
+            flush_pl_rt_vtx_dyn(d.cur_run_pl_rt_vtx_dyn);
+            d.cur_run_pl_rt_vtx_dyn = 1;
+        }
+        if (same_batch_key && same_dv && same_vh) {
+            ++d.cur_run_pl_rt_vtx_dyn_views;
+        } else {
+            flush_pl_rt_vtx_dyn_views(d.cur_run_pl_rt_vtx_dyn_views);
+            d.cur_run_pl_rt_vtx_dyn_views = 1;
+        }
+    } else {
+        d.cur_run_pl_rt_vtx = 1;
+        d.cur_run_pl_rt_vtx_dyn = 1;
+        d.cur_run_pl_rt_vtx_dyn_views = 1;
+    }
+    d.prev_pipeline = pipeline;
+    d.prev_rt_hash = rt_hash;
+    d.prev_views_handle_hash = views_handle_hash;
+    d.prev_views_id_hash = views_id_hash;
+    d.prev_views_count = views_count;
+    d.prev_dyn_hash = dyn_hash;
+    d.prev_vtx_strides_hash = vtx_strides_hash;
+    d.prev_vtx_input_hash = vtx_in_hash;
+    d.have_prev = true;
+
+    // Frame-to-frame same draw position & 1024-slot in-frame view-set cache probe
+    const size_t pos = d.cur_frame_views_handles.size();
+    d.cur_frame_views_handles.push_back(views_handle_hash);
+    d.cur_frame_views_ids.push_back(views_id_hash);
+    if (pos < d.prev_frame_views_handles.size()) {
+        ++d.prev_frame_pos_total;
+        if (d.prev_frame_views_handles[pos] == views_handle_hash) {
+            ++d.prev_frame_pos_handles;
+        }
+        if (d.prev_frame_views_ids[pos] == views_id_hash) {
+            ++d.prev_frame_pos_ids;
+        }
+    }
+    if (views_count > 0 && views_handle_hash != 0) {
+        ++d.frame_cache_lookups;
+        const size_t set =
+            static_cast<size_t>((views_handle_hash ^ (views_handle_hash >> 17)) &
+                                (HeadchiDryState::FRAME_CACHE_SETS - 1));
+        auto& ways = d.frame_seen_handles[set];
+        if (ways[0] == views_handle_hash || ways[1] == views_handle_hash) {
+            ++d.frame_cache_hits;
+        } else {
+            ways[1] = ways[0];
+            ways[0] = views_handle_hash;
+        }
+    }
+}
+
+void RasterizerVulkan::HeadchiDryTickFrame() {
+    if (!VideoCommon::HeadchiR::DryOn()) [[likely]] {
+        return;
+    }
+    auto& d = headchi_dry;
+    if (d.cur_run_pl_rt_vtx > 0) {
+        const u32 len = d.cur_run_pl_rt_vtx;
+        ++d.runs_pl_rt_vtx;
+        const size_t b = len == 1    ? 0
+                         : len == 2  ? 1
+                         : len <= 4  ? 2
+                         : len <= 8  ? 3
+                         : len <= 16 ? 4
+                         : len <= 32 ? 5
+                                     : 6;
+        ++d.run_hist_pl_rt_vtx[b];
+        d.run_draws_pl_rt_vtx[b] += len;
+        if (len >= 2) {
+            d.run_draws_ge2_pl_rt_vtx += len;
+        }
+        if (len >= 4) {
+            d.run_draws_ge4_pl_rt_vtx += len;
+        }
+        d.cur_run_pl_rt_vtx = 0;
+    }
+    if (d.cur_run_pl_rt_vtx_dyn > 0) {
+        const u32 len = d.cur_run_pl_rt_vtx_dyn;
+        ++d.runs_pl_rt_vtx_dyn;
+        if (len >= 2) {
+            d.run_draws_ge2_pl_rt_vtx_dyn += len;
+        }
+        if (len >= 4) {
+            d.run_draws_ge4_pl_rt_vtx_dyn += len;
+        }
+        d.cur_run_pl_rt_vtx_dyn = 0;
+    }
+    if (d.cur_run_pl_rt_vtx_dyn_views > 0) {
+        const u32 len = d.cur_run_pl_rt_vtx_dyn_views;
+        ++d.runs_pl_rt_vtx_dyn_views;
+        if (len >= 2) {
+            d.run_draws_ge2_pl_rt_vtx_dyn_views += len;
+        }
+        d.cur_run_pl_rt_vtx_dyn_views = 0;
+    }
+    d.have_prev = false;
+    ++d.frames;
+    d.prev_frame_views_handles.swap(d.cur_frame_views_handles);
+    d.prev_frame_views_ids.swap(d.cur_frame_views_ids);
+    d.cur_frame_views_handles.clear();
+    d.cur_frame_views_ids.clear();
+    d.frame_seen_handles.fill({});
+
+    const auto now = std::chrono::steady_clock::now();
+    if (d.window_start == std::chrono::steady_clock::time_point{}) {
+        d.window_start = now;
+        return;
+    }
+    const double sec = std::chrono::duration<double>(now - d.window_start).count();
+    if (sec < 5.0) {
+        return;
+    }
+    d.window_start = now;
+    const double inv_s = 1.0 / sec;
+    const double pct_base = d.draws != 0 ? 100.0 / static_cast<double>(d.draws) : 0.0;
+    const double pf_pct =
+        d.prev_frame_pos_total != 0 ? 100.0 / static_cast<double>(d.prev_frame_pos_total) : 0.0;
+    const double fc_pct =
+        d.frame_cache_lookups != 0 ? 100.0 / static_cast<double>(d.frame_cache_lookups) : 0.0;
+
+    LOG_INFO(Render_Vulkan,
+             "Headchii R dry (HEADCHI_R_DRY=1) {:.1f} s ({:.1f} fps, {:.0f} draws/s): "
+             "same-as-prev pipeline {:.0f}/s ({:.1f}%), rt {:.0f}/s ({:.1f}%), "
+             "views_handles {:.0f}/s ({:.1f}%, nonzero {:.1f}%), views_ids {:.0f}/s ({:.1f}%), "
+             "dyn_flags_clean {:.0f}/s ({:.1f}%), dyn_values {:.0f}/s ({:.1f}%), "
+             "vtx_strides {:.0f}/s ({:.1f}%), vtx_input {:.0f}/s ({:.1f}%); "
+             "same-as-prev-frame-pos views_handles {:.0f}/s ({:.1f}%), views_ids {:.0f}/s "
+             "({:.1f}%); in-frame-1024-cache {:.0f}/{:.0f}/s ({:.1f}%)",
+             sec, static_cast<double>(d.frames) * inv_s, static_cast<double>(d.draws) * inv_s,
+             static_cast<double>(d.same_pipeline) * inv_s,
+             static_cast<double>(d.same_pipeline) * pct_base,
+             static_cast<double>(d.same_rt) * inv_s, static_cast<double>(d.same_rt) * pct_base,
+             static_cast<double>(d.same_views_handles) * inv_s,
+             static_cast<double>(d.same_views_handles) * pct_base,
+             static_cast<double>(d.same_views_nonzero) * pct_base,
+             static_cast<double>(d.same_views_ids) * inv_s,
+             static_cast<double>(d.same_views_ids) * pct_base,
+             static_cast<double>(d.same_dyn_flags) * inv_s,
+             static_cast<double>(d.same_dyn_flags) * pct_base,
+             static_cast<double>(d.same_dyn_values) * inv_s,
+             static_cast<double>(d.same_dyn_values) * pct_base,
+             static_cast<double>(d.same_vtx_strides) * inv_s,
+             static_cast<double>(d.same_vtx_strides) * pct_base,
+             static_cast<double>(d.same_vtx_input) * inv_s,
+             static_cast<double>(d.same_vtx_input) * pct_base,
+             static_cast<double>(d.prev_frame_pos_handles) * inv_s,
+             static_cast<double>(d.prev_frame_pos_handles) * pf_pct,
+             static_cast<double>(d.prev_frame_pos_ids) * inv_s,
+             static_cast<double>(d.prev_frame_pos_ids) * pf_pct,
+             static_cast<double>(d.frame_cache_hits) * inv_s,
+             static_cast<double>(d.frame_cache_lookups) * inv_s,
+             static_cast<double>(d.frame_cache_hits) * fc_pct);
+
+    const double mean_prv =
+        d.runs_pl_rt_vtx != 0 ? static_cast<double>(d.draws) / static_cast<double>(d.runs_pl_rt_vtx)
+                              : 0.0;
+    const double mean_prvd =
+        d.runs_pl_rt_vtx_dyn != 0
+            ? static_cast<double>(d.draws) / static_cast<double>(d.runs_pl_rt_vtx_dyn)
+            : 0.0;
+    const double mean_prvdv =
+        d.runs_pl_rt_vtx_dyn_views != 0
+            ? static_cast<double>(d.draws) / static_cast<double>(d.runs_pl_rt_vtx_dyn_views)
+            : 0.0;
+    LOG_INFO(Render_Vulkan,
+             "Headchii R dry runs (HEADCHI_R_DRY=1, stream order): "
+             "pl+rt+vtx_layout mean_len {:.2f} ({:.0f} runs/s, draws>=2 {:.1f}%, >=4 {:.1f}%) "
+             "hist[1,2,3-4,5-8,9-16,17-32,33+] runs=[{},{},{},{},{},{},{}] "
+             "draws=[{},{},{},{},{},{},{}]; "
+             "+dyn mean_len {:.2f} (draws>=2 {:.1f}%, >=4 {:.1f}%); "
+             "+dyn+views mean_len {:.2f} (draws>=2 {:.1f}%)",
+             mean_prv, static_cast<double>(d.runs_pl_rt_vtx) * inv_s,
+             static_cast<double>(d.run_draws_ge2_pl_rt_vtx) * pct_base,
+             static_cast<double>(d.run_draws_ge4_pl_rt_vtx) * pct_base, d.run_hist_pl_rt_vtx[0],
+             d.run_hist_pl_rt_vtx[1], d.run_hist_pl_rt_vtx[2], d.run_hist_pl_rt_vtx[3],
+             d.run_hist_pl_rt_vtx[4], d.run_hist_pl_rt_vtx[5], d.run_hist_pl_rt_vtx[6],
+             d.run_draws_pl_rt_vtx[0], d.run_draws_pl_rt_vtx[1], d.run_draws_pl_rt_vtx[2],
+             d.run_draws_pl_rt_vtx[3], d.run_draws_pl_rt_vtx[4], d.run_draws_pl_rt_vtx[5],
+             d.run_draws_pl_rt_vtx[6], mean_prvd,
+             static_cast<double>(d.run_draws_ge2_pl_rt_vtx_dyn) * pct_base,
+             static_cast<double>(d.run_draws_ge4_pl_rt_vtx_dyn) * pct_base, mean_prvdv,
+             static_cast<double>(d.run_draws_ge2_pl_rt_vtx_dyn_views) * pct_base);
+
+    d.draws = d.same_pipeline = d.same_rt = 0;
+    d.same_views_handles = d.same_views_ids = d.same_views_nonzero = 0;
+    d.same_dyn_flags = d.same_dyn_values = d.same_vtx_strides = d.same_vtx_input = 0;
+    d.prev_frame_pos_total = d.prev_frame_pos_handles = d.prev_frame_pos_ids = 0;
+    d.frame_cache_lookups = d.frame_cache_hits = d.frames = 0;
+    d.runs_pl_rt_vtx = d.run_draws_ge2_pl_rt_vtx = d.run_draws_ge4_pl_rt_vtx = 0;
+    d.run_hist_pl_rt_vtx.fill(0);
+    d.run_draws_pl_rt_vtx.fill(0);
+    d.runs_pl_rt_vtx_dyn = d.run_draws_ge2_pl_rt_vtx_dyn = d.run_draws_ge4_pl_rt_vtx_dyn = 0;
+    d.runs_pl_rt_vtx_dyn_views = d.run_draws_ge2_pl_rt_vtx_dyn_views = 0;
 }
 
 void RasterizerVulkan::HandleTransformFeedback() {

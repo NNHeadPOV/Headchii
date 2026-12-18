@@ -333,6 +333,14 @@ public:
         return previous;
     }
 
+    [[nodiscard]] Maxwell::PrimitiveTopology CurrentTopology() const noexcept {
+        return current_topology;
+    }
+
+    [[nodiscard]] VkPrimitiveTopology CurrentHostTopology() const noexcept {
+        return current_host_topology;
+    }
+
 private:
     static constexpr auto INVALID_TOPOLOGY = static_cast<Maxwell::PrimitiveTopology>(~0u);
 

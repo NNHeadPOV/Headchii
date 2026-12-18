@@ -35,6 +35,7 @@
 #include "video_core/early_compute.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/guest_memory.h"
+#include "video_core/headchi_r_lean.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_stage_link.h"
 #include "video_core/nx2_debug_control.h"
@@ -3315,6 +3316,19 @@ void TextureCache<P>::MarkModification(ImageId id) noexcept {
 
 template <class P>
 void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist) {
+    const bool dry_record = !compute && VideoCommon::HeadchiR::DryOn();
+    SCOPE_EXIT {
+        if (dry_record) [[unlikely]] {
+            u64 hh = 0xcbf29ce484222325ULL;
+            u64 ih = 0xcbf29ce484222325ULL;
+            for (const ImageViewInOut& v : views) {
+                hh = (hh ^ v.index) * 0x100000001b3ULL;
+                ih = (ih ^ v.id.index) * 0x100000001b3ULL;
+            }
+            dry_last_views = DryViewsSnapshot{hh, ih, static_cast<u32>(views.size()),
+                                              dry_last_views.call_serial + 1};
+        }
+    };
     bool has_blacklisted = false;
     do {
         has_deleted_images = false;
