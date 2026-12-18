@@ -2839,6 +2839,7 @@ bool MainWindow::OnShutdownBegin() {
     QtCommon::system->SetShuttingDown(true);
     status_bar_update_timer.stop();
     LOG_INFO(Frontend, "Shutdown requested; waiting for emulation thread");
+    Common::ShutdownWatch::DumpPgoProfileAtStop();
     Common::ShutdownWatch::Begin("frontend: game exit requested, waiting for the emulation thread");
     discord_rpc->Pause();
 

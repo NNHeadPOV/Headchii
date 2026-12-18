@@ -26,6 +26,28 @@
 
 namespace Common::ShutdownWatch {
 
+#ifdef HEADCHI_PGO_GEN
+extern "C" int __llvm_profile_dump(void);
+#endif
+
+// Shared by OnShutdownBegin and by EndProcess / EndProcessAfter. One once_flag,
+// so a GUI thread and a TerminateProcess thread cannot both write. LLVM 22.1.8
+// also sets the dumped flag, and a second __llvm_profile_dump does not double
+// the counts. HEADCHI_PGO_DUMP_AT_STOP=0 leaves the write to process exit.
+void DumpPgoProfileAtStop() {
+#ifdef HEADCHI_PGO_GEN
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* value = std::getenv("HEADCHI_PGO_DUMP_AT_STOP");
+        if (value != nullptr && value[0] == '0' && value[1] == '\0') {
+            return;
+        }
+        const int result = __llvm_profile_dump();
+        LOG_INFO(Frontend, "HEADCHI_PGO_DUMP_AT_STOP: profile written at stop (result {})", result);
+    });
+#endif
+}
+
 namespace {
 
 using namespace std::chrono_literals;
@@ -107,6 +129,7 @@ std::string StepList(const State& state) {
 }
 
 [[noreturn]] void EndProcess() {
+    DumpPgoProfileAtStop();
     Common::Log::Stop(); // flushes the log
 #ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 2);
@@ -271,6 +294,7 @@ void EndProcessAfter(std::chrono::seconds delay) {
         std::thread([delay] {
             std::this_thread::sleep_for(delay);
             // No log flush here: the log may be what is stuck.
+            DumpPgoProfileAtStop();
 #ifdef _WIN32
             TerminateProcess(GetCurrentProcess(), 2);
 #endif

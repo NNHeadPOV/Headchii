@@ -34,5 +34,7 @@ void End();
 /// A safety net for a report made on the way out: ends the process after `delay` whatever the
 /// other threads are doing, without flushing the log.
 void EndProcessAfter(std::chrono::seconds delay);
+/// One process-wide profile write for every stop path. Empty unless HEADCHI_PGO_GEN.
+void DumpPgoProfileAtStop();
 
 } // namespace Common::ShutdownWatch
