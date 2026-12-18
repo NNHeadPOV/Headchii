@@ -65,7 +65,10 @@ struct GraphicsHooks {
 
 /// The upstream Fritchii donation page, opened in the browser.
 inline constexpr const char* DonateLink = "https://buymeacoffee.com/frizti";
+/// The Headchii donation page, opened in the browser.
+inline constexpr const char* HeadchiiDonateLink = "https://buymeacoffee.com/nnheadpov";
 void OpenDonate();
+void OpenHeadchiiDonate();
 /// Help > Copy Data from Eden or Lichii (v5.8.1): asks, then restarts into the import.
 void CopyDataFromOldFolder(QMainWindow& window);
 

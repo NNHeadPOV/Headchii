@@ -279,9 +279,17 @@ QWidget* Home::MakePage() {
         ShowSavesWindow(window, hooks.emulation_running);
     });
     links->addWidget(saves);
+    auto* support_headchii =
+        new QPushButton(Icon(QStringLiteral("heart"), 18), tr("Support Headchii"), page);
+    support_headchii->setObjectName(QStringLiteral("FritchiiLink"));
+    support_headchii->setIconSize(QSize(18, 18));
+    support_headchii->setCursor(Qt::PointingHandCursor);
+    support_headchii->setFocusPolicy(Qt::NoFocus);
+    connect(support_headchii, &QPushButton::clicked, this, [] { OpenHeadchiiDonate(); });
+    links->addWidget(support_headchii);
     // Buy Me a Coffee (owner, 2026-11-12): the support link in its own yellow, so it is seen.
     auto* coffee = new QPushButton(IconTinted(QStringLiteral("coffee"), QColor(0x1b, 0x1b, 0x1f), 18),
-                                   tr("Buy me a coffee"), page);
+                                   tr("Support Frizti (Fritchii)"), page);
     coffee->setObjectName(QStringLiteral("FritchiiCoffee"));
     coffee->setIconSize(QSize(18, 18));
     coffee->setCursor(Qt::PointingHandCursor);

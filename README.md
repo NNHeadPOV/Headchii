@@ -23,6 +23,8 @@ Prebuilt Windows x64 releases are available on the [Headchii Releases](https://g
 
 Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.com/nnheadpov/Headchii/issues) (please do not report Headchii issues to Fritchii or Lichii).
 
+Support: Headchii https://buymeacoffee.com/nnheadpov · Frizti (Fritchii, the base emulator) https://buymeacoffee.com/frizti
+
 ## What Headchii changes
 
 Compared to Fritchii v6.5, Headchii adds:
