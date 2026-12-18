@@ -102,7 +102,7 @@ No `*.nx2recipe` files are shipped in this repository. See [docs/RECIPES.md](doc
 ## Credits
 
 - **Frizti (Fritchii)**: base emulator (**Fritchii v6.5**) and **Shader precompile system by Frizti (Fritchii)** (`src/video_core/nx2_precompile.*`, `src/yuzu/fritchii/precompile_gate.h`).
-- **Dark** (Eglantine developer): **Dynamic FPS**. Thank you to Dark for Dynamic FPS and for allowing forks to use it with credit.
+- **Dark** (Eglantine developer): **Dynamic FPS by Dark**. Thank you to Dark for Dynamic FPS and for allowing forks to use it with credit.
 - **Freshdyno**: pear icon artwork (`dist/fritchii.png`, `dist/fritchii.ico`) originally created for Fritchii.
 - **Lichii project and contributors** for ported fixes and JIT optimizations (cited by commit hash, title, and author on Lichii `nx2`):
   - `92b5580bea` by Daniel Jesús Martín Flores — *video_core: stop the fencing thread before a fence manager's derived part is gone (#2619)* (with `2f54434916` by Zortos — *video_core: synchronize fence thread stop with its wait (#2609)*)
