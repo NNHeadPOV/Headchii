@@ -67,8 +67,24 @@ public:
     // Fritchii: the table's size is chosen once per JIT (FRITCHII_JIT_DISPATCH_BITS, entries =
     // 2^bits, 12..20, default 20 = 0x100000 entries). The mask is a byte offset into the table,
     // so its low 4 bits are 0 (16-byte entries): default 0xFFFFF0.
+    // Headchii (HEADCHI_JIT_DISPATCH_4WAY, boot, default 0; port of Lichii #1531 aab5393019 / #717
+    // by stephenjayakar & Zortos): 0 = today's direct-mapped table; 1 = 4-way set-associative 1 MiB
+    // table (2^16 entries, 4 ways/64-byte cache line); 12..20 = 4-way with 2^N entries.
     static constexpr unsigned fast_dispatch_table_default_bits = 20;
+    static constexpr unsigned fast_dispatch_table_4way_default_bits = 16;
     static constexpr unsigned fast_dispatch_table_min_bits = 12;
+    static constexpr size_t fast_dispatch_ways = 4;
+
+    struct FastDispatchTableDeleter {
+        void operator()(FastDispatchEntry* p) const noexcept {
+            if (p != nullptr) {
+                ::operator delete[](p, std::align_val_t{64});
+            }
+        }
+    };
+    using FastDispatchTablePtr = std::unique_ptr<FastDispatchEntry[], FastDispatchTableDeleter>;
+    static FastDispatchTablePtr AllocateFastDispatchTable(size_t count);
+    static unsigned Dispatch4WayBits();
 
     void ClearFastDispatchTable();
     void GenMemory128Accessors();
@@ -151,9 +167,10 @@ public:
     const A64::UserConfig conf;
     RegAlloc reg_alloc; //reusable reg alloc
     BlockRangeInformation<u64> block_ranges;
+    const size_t fast_dispatch_set_size;
     const size_t fast_dispatch_table_size;
     const u32 fast_dispatch_table_mask;
-    std::unique_ptr<FastDispatchEntry[]> fast_dispatch_table;
+    FastDispatchTablePtr fast_dispatch_table;
     std::vector<FastmemPatchInfo> fastmem_patch_info;  // sorted by rip
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> read_fallbacks;
     ::Common::unordered_map<std::tuple<bool, size_t, int, int>, void (*)()> write_fallbacks;

@@ -990,7 +990,7 @@ private:
         indirect_slots = emitter.indirect_slots.get();
         indirect_counters = emitter.indirect_counters.data();
         if (!creator) {
-            own_dispatch_table.reset(new A64EmitX64::FastDispatchEntry[emitter.fast_dispatch_table_size]);
+            own_dispatch_table = A64EmitX64::AllocateFastDispatchTable(emitter.fast_dispatch_table_size);
             dispatch_table = own_dispatch_table.get();
             if (emitter.indirect_slots) {
                 own_indirect_slots.reset(new A64EmitX64::FastDispatchEntry[A64EmitX64::indirect_slot_capacity]);
@@ -1159,9 +1159,11 @@ private:
             if (conf.HasOptimization(OptimizationFlag::FastDispatch) && emitter.fast_dispatch_table_lookup_in != nullptr) {
                 for (u64 i = seen_removal; i < seq; ++i) {
                     const u64 key = shared->removal_log[size_t(i - shared->removal_base)];
-                    A64EmitX64::FastDispatchEntry& entry = (*emitter.fast_dispatch_table_lookup_in)(key, dispatch_table);
-                    if (entry.location_descriptor == key) {
-                        entry = {};
+                    A64EmitX64::FastDispatchEntry* const set = &(*emitter.fast_dispatch_table_lookup_in)(key, dispatch_table);
+                    for (size_t way = 0; way < emitter.fast_dispatch_set_size; ++way) {
+                        if (set[way].location_descriptor == key) {
+                            set[way] = {};
+                        }
                     }
                 }
             }
@@ -1459,7 +1461,7 @@ private:
     A64EmitX64::FastDispatchEntry* dispatch_table = nullptr;
     A64EmitX64::FastDispatchEntry* indirect_slots = nullptr;
     u64* indirect_counters = nullptr;
-    std::unique_ptr<A64EmitX64::FastDispatchEntry[]> own_dispatch_table;
+    A64EmitX64::FastDispatchTablePtr own_dispatch_table;
     std::unique_ptr<A64EmitX64::FastDispatchEntry[]> own_indirect_slots;
     std::array<u64, A64EmitX64::IndirectCounterCount> own_indirect_counters{};
     A64EmitX64::IndirectLog indirect_log;

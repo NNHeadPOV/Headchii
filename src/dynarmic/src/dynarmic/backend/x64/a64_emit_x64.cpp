@@ -73,25 +73,25 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
 namespace {
 
 // Fritchii: FRITCHII_JIT_DISPATCH_BITS, the A64 fast dispatch table holds 2^bits entries
-// (12..20, default 20, which is the old fixed size). The table only caches block lookups (a
-// miss takes the full lookup and refills the slot), so its size changes nothing the guest
-// sees. Read once per process; logged once.
-unsigned FastDispatchTableBits(unsigned default_bits, unsigned min_bits) {
-    static const unsigned bits = [default_bits, min_bits] {
+// (12..20, default 20, or 16 when HEADCHI_JIT_DISPATCH_4WAY=1). The table only caches block
+// lookups (a miss takes the full lookup and refills the slot), so its size changes nothing the
+// guest sees. Read once per process; logged once.
+unsigned FastDispatchTableBits(unsigned default_bits, unsigned min_bits, unsigned max_bits, size_t ways) {
+    static const unsigned bits = [default_bits, min_bits, max_bits, ways] {
         unsigned value = default_bits;
         const char* text = std::getenv("FRITCHII_JIT_DISPATCH_BITS");
         if (text != nullptr && *text != '\0') {
             char* end = nullptr;
             const unsigned long parsed = std::strtoul(text, &end, 10);
-            if (end != text && parsed >= min_bits && parsed <= default_bits) {
+            if (end != text && parsed >= min_bits && parsed <= max_bits) {
                 value = unsigned(parsed);
             } else {
                 LOG_WARNING(Core_ARM, "FRITCHII_JIT_DISPATCH_BITS={} is outside {}..{}, using {}",
-                            text, min_bits, default_bits, default_bits);
+                            text, min_bits, max_bits, default_bits);
             }
         }
-        LOG_INFO(Core_ARM, "JIT fast dispatch table: 2^{} entries ({} KiB per core)", value,
-                 (size_t{1} << value) * 16 / 1024);
+        LOG_INFO(Core_ARM, "JIT fast dispatch table: 2^{} entries ({} KiB per core, {}-way)", value,
+                 (size_t{1} << value) * 16 / 1024, ways);
         return value;
     }();
     return bits;
@@ -104,6 +104,33 @@ int EnvSwitch(const char* name) {
 }
 
 }  // namespace
+
+unsigned A64EmitX64::Dispatch4WayBits() {
+    static const unsigned bits = [] {
+        const int value = EnvSwitch("HEADCHI_JIT_DISPATCH_4WAY");
+        if (value <= 0) {
+            return 0u;
+        }
+        unsigned result = fast_dispatch_table_4way_default_bits;
+        if (value >= int(fast_dispatch_table_min_bits) && value <= int(fast_dispatch_table_default_bits)) {
+            result = unsigned(value);
+        }
+        LOG_INFO(Core_ARM, "HEADCHI_JIT_DISPATCH_4WAY={}: 4-way set-associative fast dispatch table "
+                           "(2^{} entries, {} KiB per core)",
+                 value, result, (size_t{1} << result) * sizeof(FastDispatchEntry) / 1024);
+        return result;
+    }();
+    return bits;
+}
+
+A64EmitX64::FastDispatchTablePtr A64EmitX64::AllocateFastDispatchTable(size_t count) {
+    FastDispatchEntry* const mem = static_cast<FastDispatchEntry*>(
+        ::operator new[](count * sizeof(FastDispatchEntry), std::align_val_t{64}));
+    for (size_t i = 0; i < count; ++i) {
+        new (&mem[i]) FastDispatchEntry{};
+    }
+    return FastDispatchTablePtr{mem};
+}
 
 int A64EmitX64::IndirectCacheMode() {
     static const int mode = [] {
@@ -582,9 +609,14 @@ bool FlagsOptEnabled() {
 
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
         : EmitX64(code), conf(conf)
-        , fast_dispatch_table_size{size_t{1} << FastDispatchTableBits(fast_dispatch_table_default_bits, fast_dispatch_table_min_bits)}
-        , fast_dispatch_table_mask{u32((fast_dispatch_table_size - 1) * sizeof(FastDispatchEntry))}
-        , fast_dispatch_table{new FastDispatchEntry[fast_dispatch_table_size]}
+        , fast_dispatch_set_size{Dispatch4WayBits() != 0 ? fast_dispatch_ways : 1}
+        , fast_dispatch_table_size{size_t{1} << (Dispatch4WayBits() != 0
+              ? Dispatch4WayBits()
+              : FastDispatchTableBits(fast_dispatch_table_default_bits, fast_dispatch_table_min_bits,
+                                      fast_dispatch_table_default_bits, 1))}
+        , fast_dispatch_table_mask{u32((fast_dispatch_table_size - 1) * sizeof(FastDispatchEntry)) &
+                                   ~u32(fast_dispatch_set_size * sizeof(FastDispatchEntry) - 1)}
+        , fast_dispatch_table{AllocateFastDispatchTable(fast_dispatch_table_size)}
         , jit_interface{jit_interface} {
     // Fritchii: the per-site caches fall back on the fast dispatch table.
     indirect_cache_mode = conf.HasOptimization(OptimizationFlag::FastDispatch) ? IndirectCacheMode() : 0;
@@ -1161,10 +1193,32 @@ void A64EmitX64::GenTerminalHandlers() {
         }
         code.and_(r12d, fast_dispatch_table_mask);
         code.lea(r12, ptr[r8 + r12]);
-        code.cmp(rbx, qword[r12 + offsetof(FastDispatchEntry, location_descriptor)]);
-        code.jne(fast_dispatch_cache_miss, code.T_NEAR);
-        code.jmp(ptr[r12 + offsetof(FastDispatchEntry, code_ptr)]);
+        if (fast_dispatch_set_size > 1) {
+            for (size_t way = 0; way < fast_dispatch_set_size; ++way) {
+                const size_t entry = way * sizeof(FastDispatchEntry);
+                Xbyak::Label next_way;
+                code.cmp(rbx, qword[r12 + entry + offsetof(FastDispatchEntry, location_descriptor)]);
+                code.jne(way + 1 < fast_dispatch_set_size ? next_way : fast_dispatch_cache_miss, code.T_NEAR);
+                code.jmp(ptr[r12 + entry + offsetof(FastDispatchEntry, code_ptr)]);
+                code.L(next_way);
+            }
+        } else {
+            code.cmp(rbx, qword[r12 + offsetof(FastDispatchEntry, location_descriptor)]);
+            code.jne(fast_dispatch_cache_miss, code.T_NEAR);
+            code.jmp(ptr[r12 + offsetof(FastDispatchEntry, code_ptr)]);
+        }
         code.L(fast_dispatch_cache_miss);
+        if (fast_dispatch_set_size > 1) {
+            // Insert at way 0: older ways move down one and the oldest is dropped.
+            for (size_t way = fast_dispatch_set_size - 1; way > 0; --way) {
+                const size_t to = way * sizeof(FastDispatchEntry);
+                const size_t from = to - sizeof(FastDispatchEntry);
+                code.mov(rax, qword[r12 + from + offsetof(FastDispatchEntry, location_descriptor)]);
+                code.mov(rcx, qword[r12 + from + offsetof(FastDispatchEntry, code_ptr)]);
+                code.mov(qword[r12 + to + offsetof(FastDispatchEntry, location_descriptor)], rax);
+                code.mov(qword[r12 + to + offsetof(FastDispatchEntry, code_ptr)], rcx);
+            }
+        }
         code.mov(qword[r12 + offsetof(FastDispatchEntry, location_descriptor)], rbx);
         code.LookupBlock();
         code.mov(ptr[r12 + offsetof(FastDispatchEntry, code_ptr)], rax);
@@ -1249,9 +1303,25 @@ void A64EmitX64::GenTerminalHandlers() {
         }
         code.and_(r12d, fast_dispatch_table_mask);
         code.lea(r12, ptr[r8 + r12]);
-        code.cmp(rbx, qword[r12 + offsetof(FastDispatchEntry, location_descriptor)]);
-        code.jne(terminal_handler_fast_dispatch_after_calc);
-        code.mov(rcx, qword[r12 + offsetof(FastDispatchEntry, code_ptr)]);
+        if (fast_dispatch_set_size > 1) {
+            Xbyak::Label hit;
+            for (size_t way = 0; way < fast_dispatch_set_size; ++way) {
+                const size_t entry = way * sizeof(FastDispatchEntry);
+                Xbyak::Label next_way;
+                code.cmp(rbx, qword[r12 + entry + offsetof(FastDispatchEntry, location_descriptor)]);
+                code.jne(way + 1 < fast_dispatch_set_size ? next_way : fast_dispatch_cache_miss, code.T_NEAR);
+                code.mov(rcx, qword[r12 + entry + offsetof(FastDispatchEntry, code_ptr)]);
+                if (way + 1 < fast_dispatch_set_size) {
+                    code.jmp(hit, code.T_SHORT);
+                }
+                code.L(next_way);
+            }
+            code.L(hit);
+        } else {
+            code.cmp(rbx, qword[r12 + offsetof(FastDispatchEntry, location_descriptor)]);
+            code.jne(terminal_handler_fast_dispatch_after_calc);
+            code.mov(rcx, qword[r12 + offsetof(FastDispatchEntry, code_ptr)]);
+        }
         code.mov(qword[rax + offsetof(FastDispatchEntry, location_descriptor)], rbx);
         code.mov(qword[rax + offsetof(FastDispatchEntry, code_ptr)], rcx);
         code.jmp(rcx);
@@ -2123,10 +2193,17 @@ void A64EmitX64::Unpatch(const IR::LocationDescriptor& location) {
     }
     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
         code.DisableWriting();
-        if (fast_dispatch_table_lookup_in != nullptr) {
-            (*fast_dispatch_table_lookup_in)(location.Value(), fast_dispatch_table.get()) = {};
+        FastDispatchEntry* const set = fast_dispatch_table_lookup_in != nullptr
+                                           ? &(*fast_dispatch_table_lookup_in)(location.Value(), fast_dispatch_table.get())
+                                           : &(*fast_dispatch_table_lookup)(location.Value());
+        if (fast_dispatch_set_size > 1) {
+            for (size_t way = 0; way < fast_dispatch_set_size; ++way) {
+                if (set[way].location_descriptor == location.Value()) {
+                    set[way] = {};
+                }
+            }
         } else {
-            (*fast_dispatch_table_lookup)(location.Value()) = {};
+            *set = {};
         }
         code.EnableWriting();
     }
