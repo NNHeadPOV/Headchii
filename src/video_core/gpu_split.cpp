@@ -487,16 +487,29 @@ void GpuSplit::MaybeStart(Core::System& system_) {
              front_macros ? ", macros on the first" : "");
 }
 
+namespace {
+// True from just before the back joins until OneFollower::Stop() returns. R can
+// still be playing in that window. A mid-game accuracy stop clears it, so later
+// presents still run.
+std::atomic<bool> back_stopping{false};
+} // namespace
+
 void GpuSplit::Stop() {
     if (!back_thread.joinable()) {
         return;
     }
-    back_thread.request_stop();
-    wake.fetch_add(1, std::memory_order_seq_cst);
-    wake.notify_one();
-    back_thread.join();
-    // After the back: every lent packet it pushed has been played.
-    OneFollower::Stop();
+    {
+        back_stopping.store(true, std::memory_order_release);
+        SCOPE_EXIT {
+            back_stopping.store(false, std::memory_order_release);
+        };
+        back_thread.request_stop();
+        wake.fetch_add(1, std::memory_order_seq_cst);
+        wake.notify_one();
+        back_thread.join();
+        // After the back: every lent packet it pushed has been played.
+        OneFollower::Stop();
+    }
     MemoryStageLink::Get().Stop();
     active = false;
     // The split is static and outlives the emulation session. The next session's back thread
@@ -4559,7 +4572,12 @@ void GpuSplit::CallOnBack(std::function<void()> func) {
         }
     }
     if (!call) {
-        func();
+        // Skip only while R can still be playing: from the back's join until
+        // OneFollower::Stop() returns. Outside that, including after a mid-game
+        // accuracy stop, run the call here.
+        if (!back_stopping.load(std::memory_order_acquire)) {
+            func();
+        }
         return;
     }
     RequestIdleHook();
@@ -4684,6 +4702,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             // The front usually sends more within microseconds: spin briefly before sleeping.
             for (u32 spins = 0; spins < 8192 && available == read_position &&
                                 !hook_requested.load(std::memory_order_relaxed) &&
+                                back_calls_pending.load(std::memory_order_acquire) == 0 &&
                                 !(ring_on && link.BackRequestPending());
                  ++spins) {
                 Pause();
@@ -4748,6 +4767,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 // A request made after the hook ran (RequestIdleHook) runs it before sleeping.
                 if (available == read_position && !stop_token.stop_requested() &&
                     !hook_requested.load(std::memory_order_seq_cst) &&
+                    back_calls_pending.load(std::memory_order_acquire) == 0 &&
                     MemoryStageLink::RingActive() == ring_on &&
                     !(ring_on && link.BackRequestPending()) && !link.BackRingStartWanted()) {
                     timeline_span.Set(0, {"phase", 2});
