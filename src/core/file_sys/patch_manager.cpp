@@ -543,8 +543,12 @@ constexpr size_t HR_FIX_STATE_OFFSET = 0x4E9EE00;
 // whole steps and sound keeps real time.
 //   gate ; x16 = state ; cbnz w2, other ; s16 = step ; s17 = 1.0 ; step >= 1: every
 //   s18 = [x16] + step ; s18 < 1: wait ; [x16] = s18 - 1 ; every: [x16 + 4] = 1 ; b run
-//   wait: [x16] = s18 ; [x16 + 4] = 0 ; ret ; other: [x16 + 4] == 0: ret
+//   wait: [x16] = s18 ; [x16 + 4] = 0 ; b SOUND_BGM_ENTRY
+//   other: [x16 + 4] == 0: b SOUND_BGM_ENTRY
 //   run: pacibsp ; b 0x415304
+// Those two returns are the only skips. A frame whose call word is not the high refresh
+// routine still takes `run`. Skipping BGM with the rest of the job leaves battle music stuck
+// above 60 fps, so both skips branch to SOUND_BGM_ENTRY (Bgm on phase 0, BgmSub on phase 1).
 // SOUND_FEED: ldr s0, [x8, #0x10] ; gate ; q16 saved ; fmaxnm s0, s0, 1.0 ; b 0x415338
 constexpr std::array<u8, 136> SOUND_GATE{
     0xF0, 0x47, 0xBF, 0xA9, 0x10, 0x55, 0xFE, 0x90, 0x10, 0xC6, 0x4C, 0xB9,
@@ -556,10 +560,70 @@ constexpr std::array<u8, 136> SOUND_GATE{
     0x52, 0x2A, 0x30, 0x1E, 0x40, 0x22, 0x31, 0x1E, 0xCB, 0x00, 0x00, 0x54,
     0x52, 0x3A, 0x31, 0x1E, 0x12, 0x02, 0x00, 0xBD, 0x29, 0x00, 0x80, 0x52,
     0x09, 0x06, 0x00, 0xB9, 0x06, 0x00, 0x00, 0x14, 0x12, 0x02, 0x00, 0xBD,
-    0x1F, 0x06, 0x00, 0xB9, 0xC0, 0x03, 0x5F, 0xD6, 0x09, 0x06, 0x40, 0xB9,
+    0x1F, 0x06, 0x00, 0xB9, 0xE5, 0xE7, 0x6C, 0x17, 0x09, 0x06, 0x40, 0xB9,
     0x69, 0x00, 0x00, 0x34, 0x7F, 0x23, 0x03, 0xD5, 0xB9, 0x3B, 0x1F, 0x17, // b 0x415304
-    0xC0, 0x03, 0x5F, 0xD6,
+    0xE0, 0xE7, 0x6C, 0x17,
 };
+
+
+// Battle music above 60 fps. The sound gate runs the sound job at 60 Hz, and
+// skipping the job also skips game::Bgm and game::BgmSub, so combat music
+// starts late and never stops. The gate's two skip returns branch here and run
+// only those two objects. Port of the bytes Lichii #2385 took from Fritchii
+// ac52b42c80. The adrp words and the branches between these gaps are assembled
+// for these addresses: do not move a piece.
+// S = *[main+0x4E84E08]. Phase 0 scans S+0xE0/+0xE8 (Bgm), phase 1 scans
+// S+0xF0/+0xF8 (BgmSub). As in the game's loops (main+0x415878 and
+// main+0x4154B0): call vf+0x28 with flags & 1, reload the list, then call
+// vf+0x30 only while bit 0 is clear. LR is still unsigned on entry (the job's
+// pacibsp is on the run path, which these returns do not take).
+constexpr size_t SOUND_BGM_ENTRY_OFFSET = 0x17803A4;
+constexpr std::array<u8, 28> SOUND_BGM_ENTRY{
+    0x5F, 0x04, 0x00, 0x71, 0xA8, 0x00, 0x00, 0x54, // cmp w2, #1; b.hi ret
+    0x28, 0xB8, 0x01, 0x90, 0x08, 0x05, 0x47, 0xF9, // adrp x8, #0x4e84000; ldr x8, [x8, #0xe08]
+    0x48, 0x00, 0x00, 0xB4, 0x2B, 0x01, 0x00, 0x14, // cbz x8, ret; b select
+    0xC0, 0x03, 0x5F, 0xD6,                         // ret
+};
+constexpr std::array<u8, 24> SOUND_BGM_SELECT{
+    0x08, 0x51, 0x22, 0x8B, 0xA9, 0xA2, 0x01, 0xF0, // add x8, x8, w2, uxtw #4; adrp x9, #0x4bd7000
+    0x2A, 0xE1, 0x20, 0xD1, 0x29, 0x01, 0x21, 0x91, // sub x10, x9, #0x838; add x9, x9, #0x840
+    0x49, 0x31, 0x89, 0x9A, 0x13, 0x00, 0x00, 0x14, // csel x9, x10, x9, lo (Bgm); b frame
+};
+constexpr std::array<u8, 28> SOUND_BGM_FRAME{
+    0x7F, 0x23, 0x03, 0xD5, 0xFD, 0x7B, 0xBC, 0xA9, // pacibsp; stp x29, x30, [sp, #-0x40]!
+    0xF3, 0x53, 0x01, 0xA9, 0xF5, 0x5B, 0x02, 0xA9, // stp x19, x20, [sp, #0x10]; stp x21, x22, [sp, #0x20]
+    0xF7, 0x1B, 0x00, 0xF9, 0xFD, 0x03, 0x00, 0x91, // str x23, [sp, #0x30]; mov x29, sp
+    0x82, 0x00, 0x00, 0x14,                         // b list
+};
+constexpr std::array<u8, 28> SOUND_BGM_LIST{
+    0xF3, 0x03, 0x08, 0xAA, 0xF4, 0x03, 0x09, 0xAA, // mov x19, x8; mov x20, x9
+    0x17, 0x05, 0x80, 0x52, 0x76, 0xE2, 0x40, 0xB9, // mov w23, #0x28; reload: ldr w22, [x19, #0xe0]
+    0xD6, 0x2A, 0x00, 0x34, 0x75, 0x76, 0x40, 0xF9, // cbz w22, restore; ldr x21, [x19, #0xe8]
+    0x9A, 0x00, 0x00, 0x14,                         // b scan
+};
+constexpr std::array<u8, 28> SOUND_BGM_SCAN{
+    0xA0, 0x86, 0x40, 0xF8, 0x08, 0x00, 0x40, 0xF9, // ldr x0, [x21], #8; ldr x8, [x0]
+    0x1F, 0x01, 0x14, 0xEB, 0x21, 0x0A, 0x00, 0x54, // cmp x8, x20; b.ne advance
+    0x01, 0x60, 0x40, 0x39, 0x21, 0x00, 0x00, 0x12, // ldrb w1, [x0, #0x18]; and w1, w1, #1
+    0x4A, 0x00, 0x00, 0x14,                         // b call
+};
+constexpr std::array<u8, 28> SOUND_BGM_CALL{
+    0x3F, 0x10, 0x57, 0x6A, 0x61, 0x00, 0x00, 0x54, // tst w1, w23, lsr #4; b.ne advance
+    0x08, 0x69, 0x77, 0xF8, 0x00, 0x01, 0x3F, 0xD6, // ldr x8, [x8, x23]; blr x8
+    0xD6, 0x06, 0x00, 0x71, 0x61, 0xF5, 0xFF, 0x54, // subs w22, w22, #1; b.ne scan
+    0x62, 0x00, 0x00, 0x14,                         // b next
+};
+constexpr std::array<u8, 28> SOUND_BGM_NEXT{
+    0xF7, 0x22, 0x00, 0x11, 0x57, 0xD5, 0x1F, 0x36, // add w23, w23, #8; tbz w23, #3, reload
+    0xF7, 0x1B, 0x40, 0xF9, 0xF5, 0x5B, 0x42, 0xA9, // ldr x23, [sp, #0x30]; ldp x21, x22, [sp, #0x20]
+    0xF3, 0x53, 0x41, 0xA9, 0xFD, 0x7B, 0xC4, 0xA8, // ldp x19, x20, [sp, #0x10]; ldp x29, x30, [sp], #0x40
+    0xFF, 0x0F, 0x5F, 0xD6,                         // retab
+};
+
+static_assert(InstructionAt(SOUND_GATE, 0x70) ==
+              EncodeBl(0x3C463A0 + 0x70, SOUND_BGM_ENTRY_OFFSET) - 0x80000000U);
+static_assert(InstructionAt(SOUND_GATE, 0x84) ==
+              EncodeBl(0x3C463A0 + 0x84, SOUND_BGM_ENTRY_OFFSET) - 0x80000000U);
 constexpr std::array<u8, 56> SOUND_FEED{
     0x00, 0x11, 0x40, 0xBD, 0xF0, 0x47, 0xBF, 0xA9, 0x10, 0x55, 0xFE, 0x90,
     0x10, 0xC6, 0x4C, 0xB9, 0xF1, 0x09, 0x90, 0x52, 0xB1, 0x9A, 0xB2, 0x72,
@@ -1025,6 +1089,29 @@ static_assert([] {
     }
     return true;
 }());
+
+// Same gaps as #2385, after the song stubs (those end at main+0x177F6A8).
+constexpr std::array HR_FIX_BGM_STUBS{
+    OotFixStub{SOUND_BGM_ENTRY_OFFSET, SOUND_BGM_ENTRY},
+    OotFixStub{0x1780864, SOUND_BGM_SELECT},
+    OotFixStub{0x17808C4, SOUND_BGM_FRAME},
+    OotFixStub{0x1780AE4, SOUND_BGM_LIST},
+    OotFixStub{0x1780D64, SOUND_BGM_SCAN},
+    OotFixStub{0x1780EA4, SOUND_BGM_CALL},
+    OotFixStub{0x1781044, SOUND_BGM_NEXT},
+};
+static_assert([] {
+    size_t end = 0x177F6A8;
+    for (const OotFixStub& stub : HR_FIX_BGM_STUBS) {
+        if (stub.offset < end || stub.offset % 4 != 0 || stub.bytes.size() % 4 != 0 ||
+            stub.bytes.size() > 28 || stub.offset + stub.bytes.size() > 0x1781060) {
+            return false;
+        }
+        end = stub.offset + stub.bytes.size();
+    }
+    return HR_FIX_BGM_STUBS.size() == 7;
+}());
+
 // Stubs past the pickup stub, also in address order.
 constexpr std::array HR_FIX_LATE_STUBS{
     OotFixStub{0x3C46BB0, HR_HORSE_STUB},
@@ -1119,6 +1206,9 @@ constexpr size_t HR_FIX_RECORD_COUNT = HR_FIX_HOOKS.size() + HR_FIX_VARIANTS.siz
     for (const OotFixStub& stub : HR_FIX_SLOT_STUBS) {
         words += stub.bytes.size() / 4;
     }
+    for (const OotFixStub& stub : HR_FIX_BGM_STUBS) {
+        words += stub.bytes.size() / 4;
+    }
     return words;
 }();
 constexpr auto HR_FIX_RECORDS = [] {
@@ -1151,6 +1241,7 @@ constexpr auto HR_FIX_RECORDS = [] {
     add_stubs(HR_FIX_STUBS);
     add_stubs(HR_FIX_LATE_STUBS);
     add_stubs(HR_FIX_SLOT_STUBS);
+    add_stubs(HR_FIX_BGM_STUBS);
     for (const OotFixVariant& variant : HR_FIX_VARIANTS) {
         records[i++] = BuiltinPatchRecord{.module_offset = variant.offset,
                                           .bytes = variant.old_bytes,

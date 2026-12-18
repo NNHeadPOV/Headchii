@@ -783,7 +783,8 @@ TEST_CASE("High refresh fixes built-in hooks its sites in both modes", "[patch_m
         u32 last;
     };
     constexpr std::array Stubs{
-        Stub{0x3C463A0, 0x88, 0xA9BF47F0, 0xD65F03C0}, // sound gate: stp x16, x17 ... ret
+        // Headchii (Lichii #2385 port): the gate's last word now branches to the BGM entry.
+        Stub{0x3C463A0, 0x88, 0xA9BF47F0, 0x176CE7E0}, // sound gate: stp x16, x17 ... b 0x17803a4
         Stub{0x3C46430, 0x38, 0xBD401100, 0x176CE450}, // sound feed: ldr s0 ... b 0x177f5a4 (run count)
         Stub{0x3C46470, 0x88, 0xADBF07E0, 0xD65F03C0}, // step ticks: stp q0, q1 ... ret
         Stub{0x3C46500, 0x50, 0xA9BF47F0, 0x17D933B2}, // playback ... b 0x3293414
