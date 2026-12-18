@@ -62,6 +62,23 @@ static inline bool AddressSpaceContains(const Common::PageTable& table, const Co
     return addr + size >= addr && addr + size <= max_addr;
 }
 
+[[nodiscard]] static int HeadchiMemFastMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_MEM_FAST");
+        if (value == nullptr) {
+            return 0;
+        }
+        if (std::strcmp(value, "1") == 0) {
+            return 1;
+        }
+        if (std::strcmp(value, "2") == 0) {
+            return 2;
+        }
+        return 0;
+    }();
+    return mode;
+}
+
 // Implementation class used to keep the specifics of the memory subsystem hidden
 // from outside classes. This also allows modification to the internals of the memory
 // subsystem without needing to rebuild all files that make use of the memory interface.
@@ -1267,21 +1284,80 @@ struct Memory::Impl {
             });
             return;
         }
-        auto& current_area = rasterizer_read_areas[core];
-        if (const u64 generation = read_trap_generation.load(std::memory_order_acquire);
-            read_area_generations[core] != generation) {
+        const int mode = HeadchiMemFastMode();
+        if (mode == 0) {
+            DownloadForCore<false>(core, p, v_address, size, rasterizer_read_areas[core],
+                                   read_area_generations[core]);
+            return;
+        }
+        auto& state = core_read_areas[core];
+        if (mode == 2) [[unlikely]] {
+            DownloadForCore<true>(core, p, v_address, size, state.area, state.generation);
+            return;
+        }
+        DownloadForCore<false>(core, p, v_address, size, state.area, state.generation);
+    }
+
+    template <bool Verify>
+    void DownloadForCore(size_t core, const u8* p, VAddr v_address, size_t size,
+                         VideoCore::RasterizerDownloadArea& current_area, u64& area_generation) {
+        const u64 generation = read_trap_generation.load(std::memory_order_acquire);
+        if (area_generation != generation) {
             current_area = {};
-            read_area_generations[core] = generation;
+            area_generation = generation;
+        }
+        if constexpr (Verify) {
+            // Replay the original decision with its own storage and the same generation sample.
+            if (read_area_generations[core] != generation) {
+                rasterizer_read_areas[core] = {};
+                read_area_generations[core] = generation;
+            }
         }
         gpu_device_memory->ApplyOpOnPointer(p, scratch_buffers[core], [&](DAddr address) {
             const DAddr end_address = address + size;
-            if (current_area.start_address <= address && end_address <= current_area.end_address)
-                [[likely]] {
+            bool hit = current_area.start_address <= address &&
+                       end_address <= current_area.end_address;
+            if constexpr (Verify) {
+                const auto& legacy_area = rasterizer_read_areas[core];
+                const bool legacy_hit = legacy_area.start_address <= address &&
+                                        end_address <= legacy_area.end_address;
+                NoteMemFastReadAreaCheck(hit, legacy_hit);
+                if (hit != legacy_hit) {
+                    current_area = legacy_area;
+                    area_generation = read_area_generations[core];
+                    hit = legacy_hit;
+                }
+            }
+            if (hit) [[likely]] {
                 return;
             }
             DisarmReadTraps(v_address, size);
-            current_area = system.GPU().OnCPURead(address, size);
+            const auto downloaded_area = system.GPU().OnCPURead(address, size);
+            current_area = downloaded_area;
+            if constexpr (Verify) {
+                // The legacy decision selected the side effect on a mismatch. Replay only its
+                // result, so verification never issues its own download or changes trap order.
+                rasterizer_read_areas[core] = downloaded_area;
+            }
         });
+    }
+
+    static void NoteMemFastReadAreaCheck(bool hit, bool legacy_hit) {
+        static std::atomic<u64> checks{};
+        static std::atomic<u64> mismatches{};
+        if (hit != legacy_hit) {
+            const u64 count = mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (count <= 16) {
+                LOG_ERROR(HW_Memory,
+                          "HEADCHI_MEM_FAST=2 read-area mismatch #{} (hit={} legacy={})",
+                          count, hit, legacy_hit);
+            }
+        }
+        const u64 count = checks.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1 || (count & 0xffff) == 0) {
+            LOG_INFO(HW_Memory, "HEADCHI_MEM_FAST=2 read-area checks={} mismatches={}", count,
+                     mismatches.load(std::memory_order_relaxed));
+        }
     }
 
     /// FRITCHII_WRITE_REMARK: read before a write marks its pages (HandleRasterizerWrite), for
@@ -1608,6 +1684,11 @@ struct Memory::Impl {
     Tegra::MaxwellDeviceMemoryManager* gpu_device_memory{};
     Common::PageTable* current_page_table = nullptr;
 
+    struct alignas(64) CoreReadArea {
+        VideoCore::RasterizerDownloadArea area{};
+        u64 generation{};
+    };
+    std::array<CoreReadArea, Core::Hardware::NUM_CPU_CORES> core_read_areas{};
     std::array<VideoCore::RasterizerDownloadArea, Core::Hardware::NUM_CPU_CORES> rasterizer_read_areas{};
     std::array<u64, Core::Hardware::NUM_CPU_CORES> read_area_generations{};
     std::atomic<u64> read_trap_generation{};
