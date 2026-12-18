@@ -147,8 +147,8 @@ void PinCurrentThread(PinnedRole role, int guest_core = -1);
 /// cores pinned to the GPU threads (and their L3 cache where the CPU has several). 0 while nothing
 /// is pinned, and elsewhere.
 [[nodiscard]] u64 BackgroundWorkCpuMask();
-/// Windows: hard affinity to `mask` (group 0), or with 0 to every CPU the process may use.
-void SetCurrentThreadCpuMask(u64 mask);
+/// Apply a group-zero worker mask, or pass zero to restore the original affinity.
+bool SetCurrentThreadCpuMask(u64 mask);
 
 // GPU core siblings (helper DE, 2026-11-17). The pinned GPU threads own a whole physical core each
 // (front 0xc, back 0x30 on a 7800X3D) but use one of its two logical processors; the other one is

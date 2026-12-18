@@ -539,6 +539,7 @@ private:
     private:
         uintptr_t next_tagged = 1; // default: needs destroy unless cleared by Record()
     };
+    static_assert(alignof(Command) >= 2, "Command pointer bit zero is reserved");
     static_assert(sizeof(Command) == sizeof(void*) + sizeof(uintptr_t),
                   "Command must contain only vptr and next_tagged for trivial-dtor skip");
 
@@ -567,6 +568,7 @@ private:
         template <typename T>
         bool Record(T& command) {
             using FuncType = TypedCommand<T>;
+            static_assert(alignof(FuncType) <= alignof(std::max_align_t));
             static_assert(sizeof(FuncType) < sizeof(data), "Lambda is too large");
 
             command_offset = Common::AlignUp(command_offset, alignof(FuncType));

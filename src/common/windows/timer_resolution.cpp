@@ -51,11 +51,11 @@ struct TimerResolution {
 };
 
 TimerResolution GetTimerResolution() {
-    ULONG MinimumTimerResolution;
-    ULONG MaximumTimerResolution;
-    ULONG CurrentTimerResolution;
-    NtQueryTimerResolution(&MinimumTimerResolution, &MaximumTimerResolution,
-                           &CurrentTimerResolution);
+    ULONG MinimumTimerResolution{}, MaximumTimerResolution{}, CurrentTimerResolution{};
+    if (NtQueryTimerResolution(&MinimumTimerResolution, &MaximumTimerResolution,
+                               &CurrentTimerResolution) < 0) {
+        return {};
+    }
     return {
         .minimum{ToNS(MinimumTimerResolution)},
         .maximum{ToNS(MaximumTimerResolution)},
@@ -93,8 +93,11 @@ nanoseconds GetCurrentTimerResolution() {
 nanoseconds SetCurrentTimerResolution(nanoseconds timer_resolution) {
     // Set the timer resolution, and return the current timer resolution.
     const auto DesiredTimerResolution = ToHundredNS(timer_resolution);
-    ULONG CurrentTimerResolution;
-    NtSetTimerResolution(DesiredTimerResolution, TRUE, &CurrentTimerResolution);
+    ULONG CurrentTimerResolution{};
+    if (DesiredTimerResolution == 0 ||
+        NtSetTimerResolution(DesiredTimerResolution, TRUE, &CurrentTimerResolution) < 0) {
+        return GetCurrentTimerResolution();
+    }
     return ToNS(CurrentTimerResolution);
 }
 
@@ -140,8 +143,8 @@ bool WaitHighResolution(void* timer, void* wake_event, std::chrono::nanoseconds 
         return false;
     }
     const HANDLE handles[2]{static_cast<HANDLE>(wake_event), static_cast<HANDLE>(timer)};
-    WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-    return true;
+    const DWORD result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    return result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1;
 }
 
 void CloseWaitHandle(void* handle) {

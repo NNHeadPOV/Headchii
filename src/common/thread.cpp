@@ -555,11 +555,30 @@ const char* HybridModeName(HybridMode mode, bool from_switch) {
     return "?";
 }
 
+// Our hard masks describe group zero only. Do not override a launcher's CPU
+// allocation or treat the first 64 processors as the whole machine.
+bool AllowLocalPlacement() {
+    DWORD_PTR process{}, system{};
+    if (GetActiveProcessorGroupCount() != 1 ||
+        !GetProcessAffinityMask(GetCurrentProcess(), &process, &system) ||
+        process == 0 || process != system) {
+        return false;
+    }
+    using Query = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static const auto query = reinterpret_cast<Query>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcessDefaultCpuSets"));
+    ULONG count{};
+    return query && query(GetCurrentProcess(), nullptr, 0, &count) && count == 0;
+}
+
 const WindowsCpuSets& CpuSets() {
     static const WindowsCpuSets sets = [] {
         WindowsCpuSets result;
         result.mode = ParseHybridMode();
         result.mode_from_switch = HybridSwitchValue() >= 0;
+        if (!AllowLocalPlacement()) {
+            return result;
+        }
         using PFN_GetSystemCpuSetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG,
                                                              PULONG, HANDLE, ULONG);
         const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -876,6 +895,9 @@ std::array<std::array<std::atomic<u32>, 64>, static_cast<size_t>(Common::CensusT
 
 Common::ThreadPinning::Topology ReadPinningTopology() {
     Common::ThreadPinning::Topology topology;
+    if (!AllowLocalPlacement()) {
+        return topology;
+    }
     DWORD length = 0;
     GetLogicalProcessorInformationEx(RelationAll, nullptr, &length);
     std::vector<u8> buffer(length);
@@ -981,7 +1003,9 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
         default: return THREAD_PRIORITY_NORMAL;
         }
     }();
-    SetThreadPriority(GetCurrentThread(), windows_priority);
+    if (!SetThreadPriority(GetCurrentThread(), windows_priority)) {
+        LOG_WARNING(Common, "Could not set thread priority: {}", GetLastErrorMsg());
+    }
     // FRITCHII_THREAD_QOS tags these later (docs/fritchii/switches.md).
     if (new_priority >= ThreadPriority::High) {
         Windows::FritchiiFocus::RegisterHotThread();
@@ -1148,6 +1172,12 @@ void PinCurrentThread(PinnedRole role, int guest_core) {
                         std::popcount(mem_mask) > 1) {
                         mem_mask = u64{1} << (63 - std::countl_zero(mem_mask));
                     }
+                    if (mode == ThreadPinning::Mode::Auto &&
+                        static_cast<std::size_t>(std::popcount(result.guest & ~mem_mask)) <
+                            ThreadPinning::MinAutoGuestProcessors) {
+                        mem_mask = 0; // Keep the guest capacity that qualified for Auto.
+                        continue;
+                    }
                     result.guest &= ~mem_mask;
                     break;
                 }
@@ -1195,6 +1225,9 @@ void PinCurrentThread(PinnedRole role, int guest_core) {
     }
     }
     if (mask != 0) {
+        if (!AllowLocalPlacement()) {
+            return;
+        }
         GROUP_AFFINITY affinity{};
         affinity.Mask = static_cast<KAFFINITY>(mask);
         affinity.Group = 0;
@@ -1276,19 +1309,30 @@ u64 BackgroundWorkCpuMask() {
 #endif
 }
 
-void SetCurrentThreadCpuMask(u64 mask) {
+bool SetCurrentThreadCpuMask(u64 mask) {
 #ifdef _WIN32
-    if (mask == 0) {
-        DWORD_PTR process{};
-        DWORD_PTR system{};
-        if (!GetProcessAffinityMask(GetCurrentProcess(), &process, &system) || process == 0) {
-            return;
-        }
-        mask = process;
+    thread_local DWORD_PTR original{};
+    if (mask == 0 && original == 0) {
+        return true;
     }
-    SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(mask));
+    if (mask != 0 && !AllowLocalPlacement()) {
+        return false;
+    }
+    const DWORD_PTR previous = SetThreadAffinityMask(
+        GetCurrentThread(), mask == 0 ? original : static_cast<DWORD_PTR>(mask));
+    if (!previous) {
+        LOG_WARNING(Common, "Could not set worker affinity: {}", GetLastErrorMsg());
+        return false;
+    }
+    if (mask == 0) {
+        original = 0;
+    } else if (!original) {
+        original = previous;
+    }
+    return true;
 #else
     static_cast<void>(mask);
+    return false;
 #endif
 }
 
@@ -1691,8 +1735,7 @@ void KeepOffGpuCores(int& applied) {
             return; // Nothing pinned yet (the GPU threads pin as they start): next time.
         }
         if (mask != 0) {
-            SetCurrentThreadCpuMask(mask);
-            applied = 3;
+            applied = SetCurrentThreadCpuMask(mask) ? 3 : 1;
         } else {
             applied = 1; // Refused on this CPU: nothing changes.
         }
@@ -2028,7 +2071,7 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
                               std::chrono::steady_clock::now().time_since_epoch());
     };
     const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
-    if (caps.monitorx) {
+    if (caps.monitorx && Common::g_wall_clock.IsNative()) {
         while (true) {
             // Armed monitor, as per manual, MWAITX must be conditional if the condition isn't satisfied
             // to prevent a race condition.
@@ -2051,7 +2094,7 @@ bool Event::WaitFor(const std::chrono::nanoseconds time) {
                 return true;
         }
     }
-    if (caps.waitpkg) {
+    if (caps.waitpkg && Common::g_wall_clock.IsNative()) {
         // #UD If CPUID.7.0:ECX.WAITPKG[bit 5]=0.
         while (true) {
             _umonitor(std::addressof(is_set));
@@ -2113,7 +2156,8 @@ __attribute__((target("waitpkg,mwaitx")))
 #endif
 bool WaitForFlag(const std::atomic<bool>& flag, std::chrono::steady_clock::time_point deadline) {
 #ifdef ARCHITECTURE_x86_64
-    if (const auto& caps = Common::g_cpu_caps; caps.monitorx || caps.waitpkg) {
+    if (const auto& caps = Common::g_cpu_caps;
+        (caps.monitorx || caps.waitpkg) && Common::g_wall_clock.IsNative()) {
         auto* const line = const_cast<std::atomic<bool>*>(std::addressof(flag));
         const u64 ticks_per_second = Common::g_wall_clock.NsToTicks(std::chrono::seconds{1});
         while (true) {

@@ -145,63 +145,6 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
 // in the real environment always wins, so a launcher script can still override one run; between
 // files the later one wins, so the copy next to the executable (shipped with the build) can be
 // overridden by %APPDATA%\headchii\nx2_switches.txt without editing the one that gets replaced.
-// Fritchii 6.2, once per switch file: v6.1 tied the GPU threads to the P-cores of hybrid Intel
-// CPUs, and players worked around the fps it cost with EDEN_HYBRID_CORES=0. 6.2's default lets
-// Windows place them, and the switch would keep it (and the Intel P-cores setting) from applying.
-// The line is turned into a comment saying why, a marker line records the check, and a line the
-// player adds back afterwards stays. Returns what was done, for the switch summary in the log.
-static std::string RetireHybridCoresOff(std::string& text, const std::filesystem::path& path,
-                                        bool persist) {
-    constexpr std::string_view Marker = "# Fritchii 6.2 checked EDEN_HYBRID_CORES";
-    if (text.find(Marker) != std::string::npos) {
-        return {};
-    }
-    const std::string newline = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
-    std::string out;
-    bool retired = false;
-    size_t start = 0;
-    while (start < text.size()) {
-        size_t end = text.find('\n', start);
-        const bool last = end == std::string::npos;
-        std::string line = text.substr(start, last ? std::string::npos : end - start);
-        start = last ? text.size() : end + 1;
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        std::string bare = line;
-        bare.erase(std::remove_if(bare.begin(), bare.end(),
-                                  [](char c) { return c == ' ' || c == '\t'; }),
-                   bare.end());
-        if (bare == "EDEN_HYBRID_CORES=0") {
-            out += "# " + line + "   (turned off by Headchii: no longer needed. Remove the # "
-                   "to use it again.)" + newline;
-            retired = true;
-        } else {
-            out += line;
-            if (!last) {
-                out += newline;
-            }
-        }
-    }
-    if (!out.empty() && !out.ends_with(newline)) {
-        out += newline;
-    }
-    out += std::string{Marker} + newline;
-    // A legacy file is only an input. Apply the same first-run filter in memory.
-    if (!persist) {
-        text = std::move(out);
-        return retired ? "EDEN_HYBRID_CORES=0 ignored for this launch (read-only switches)" : "";
-    }
-    std::ofstream file{path, std::ios::binary | std::ios::trunc};
-    if (!file || !file.write(out.data(), static_cast<std::streamsize>(out.size()))) {
-        return {};
-    }
-    text = std::move(out);
-    return retired ? "EDEN_HYBRID_CORES=0 turned off in " + path.filename().string() +
-                         " (no longer needed with 6.2)"
-                   : std::string{};
-}
-
 static void ParseSwitchEntries(std::istream& file,
                                std::map<std::string, std::string>& entries) {
     constexpr const char* blank = " \t\r";
@@ -227,19 +170,6 @@ static void ParseSwitchEntries(std::istream& file,
             entries.insert_or_assign(std::move(name), std::move(value));
         }
     }
-}
-
-// Only the ordinary, singly linked file under the global Headchii root may be rewritten.
-static bool OwnsSwitchFile(const std::filesystem::path& path) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const auto root = fs::canonical(path.parent_path().parent_path(), ec);
-    if (ec || !fs::is_regular_file(fs::symlink_status(path, ec)) || ec) {
-        return false;
-    }
-    const auto resolved = fs::canonical(path, ec);
-    return !ec && resolved == root / EDEN_DIR / "nx2_switches.txt" &&
-           fs::hard_link_count(path, ec) == 1 && !ec;
 }
 
 static std::filesystem::path GetSwitchExeDirectory(const char* argv0) {
@@ -466,15 +396,13 @@ static void LoadNx2Switches(const char* argv0) {
         legacy = true;
     }
     bool user_opened = false;
-    std::string hybrid_note;
     if (!user_file.empty()) {
         if (std::ifstream input{user_file, std::ios::binary}; input) {
             user_opened = true;
             std::string text{std::istreambuf_iterator<char>(input), {}};
             input.close();
-            hybrid_note = RetireHybridCoresOff(text, user_file, !legacy && OwnsSwitchFile(user_file));
 #ifdef _WIN32
-            // Preserve the original text-mode EOF when parsing the binary retirement buffer.
+            // Preserve text-mode EOF when reading the file in binary mode.
             if (const auto eof = text.find('\x1a'); eof != std::string::npos) {
                 text.resize(eof);
             }
@@ -534,9 +462,6 @@ static void LoadNx2Switches(const char* argv0) {
     g_switch_summary += fmt::format("{}opened nx2_switches.txt: exe={}, headchii={}, eden={}",
                                     g_switch_summary.empty() ? "" : "; ", exe_opened,
                                     user_opened && !legacy, user_opened && legacy);
-    if (!hybrid_note.empty()) {
-        g_switch_summary += fmt::format("{}{}", g_switch_summary.empty() ? "" : "; ", hybrid_note);
-    }
 
     for (const auto& [name, value] : entries) {
         if (std::getenv(name.c_str()) != nullptr) {

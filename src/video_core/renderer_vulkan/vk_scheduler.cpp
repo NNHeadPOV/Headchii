@@ -950,11 +950,13 @@ void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBuffe
 
 void Scheduler::FlushUploads() {
     const int card_copies = CardCopies();
+    bool each = card_copies == 3;
     if (card_copies >= 2) [[unlikely]] {
         // HEADCHI_CARD_COPIES: every batch checked byte by byte before it is recorded.
         ++card_copy_batches;
         const u32 hazards = UploadBatch::CountHazards(upload_batch->copies, upload_batch->groups);
         if (hazards != 0) [[unlikely]] {
+            each = true;
             card_copy_hazards += hazards;
             if (card_copy_hazards - hazards < 8) {
                 LOG_ERROR(Render_Vulkan,
@@ -967,7 +969,7 @@ void Scheduler::FlushUploads() {
     }
     // Copy the vectors so the recording thread retains their capacity while the worker uses them.
     auto command = [copies = upload_batch->copies, groups = upload_batch->groups,
-                    each = card_copies == 3](vk::CommandBuffer cmdbuf) {
+                    each](vk::CommandBuffer cmdbuf) {
         if (each) [[unlikely]] {
             UploadBatch::RecordEach(cmdbuf, copies, groups);
         } else {

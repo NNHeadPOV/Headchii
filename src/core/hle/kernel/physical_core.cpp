@@ -92,7 +92,7 @@ bool FastCoreWakeEnabled() {
         const bool on = value != nullptr && value[0] != '\0' && value[0] != '0';
         if (on) {
             LOG_INFO(Core_ARM, "HEADCHI_FAST_CORE_WAKE=1: lock-free PhysicalCore wake/context "
-                               "(UMWAIT C0.1 + RDTSC + Dekker WaitOnAddress)");
+                               "(adaptive poll if enabled, atomic park)");
         }
         return on;
     }();

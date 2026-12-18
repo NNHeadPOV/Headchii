@@ -230,14 +230,18 @@ void PlaceTimerSpin() {
     if (mode == 0) {
         if (applied_mode != 0) {
             // Back from 1: the placement mode 0 had (or every processor if it had none).
-            Common::SetCurrentThreadCpuMask(placed_mask);
+            if (!Common::SetCurrentThreadCpuMask(placed_mask)) {
+                return;
+            }
             applied_mode = 0;
             log_place("FRITCHII_HOSTTIMING_OFF_GPU=0", placed_mask, 0);
         }
         if (!placed) {
             // Off the GPU threads' cores, once they are pinned.
             if (const u64 mask = Common::BackgroundWorkCpuMask(); mask != 0) {
-                Common::SetCurrentThreadCpuMask(mask);
+                if (!Common::SetCurrentThreadCpuMask(mask)) {
+                    return;
+                }
                 placed = true;
                 placed_mask = mask;
                 log_place("first spin after a GPU pin", mask, 0);
@@ -257,7 +261,9 @@ void PlaceTimerSpin() {
         applied_mode = 1;
         return;
     }
-    Common::SetCurrentThreadCpuMask(mask);
+    if (!Common::SetCurrentThreadCpuMask(mask)) {
+        return;
+    }
     applied_mode = 1;
     log_place("FRITCHII_HOSTTIMING_OFF_GPU=1", mask, gpu_cores);
 }
