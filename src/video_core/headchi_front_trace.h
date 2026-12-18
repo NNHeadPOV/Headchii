@@ -121,7 +121,10 @@ enum class Reason : u8 {
     GridMarker,        ///< the list guard's data RAM marker
     Tick,              ///< a 1-in-1024 switch refresh or report tick of the old path
     Declined,          ///< the handler declined the call (the JIT runs it)
-    Escape,            ///< check mode: a write/e2c that needs the old path (live: sent the old way)
+    Escape,            ///< check mode: a write that needs the old path (live: sent the old way)
+    CheckE2cOrder,     ///< prior work can still affect the DMA read
+    CheckE2cSnapshot,  ///< cannot prove a clean, ordinary DMA snapshot hit
+    CheckE2cReport,    ///< a cached report makes the old path flush the query cache
     Count,
 };
 
@@ -158,6 +161,9 @@ enum class Reason : u8 {
         "tick",
         "declined",
         "escape",
+        "check e2c order",
+        "check e2c snapshot",
+        "check e2c cached report",
     };
     static_assert(std::size(names) == static_cast<size_t>(Reason::Count));
     const auto index = static_cast<size_t>(r);
@@ -221,6 +227,8 @@ struct Stats {
     // Check mode
     u64 checked{};
     u64 differ{};
+    u64 e2c_checked{};
+    u64 e2c_differ{};
     u64 abandoned{};
     u64 sampled_out{};
     std::chrono::steady_clock::time_point report{};
@@ -281,6 +289,7 @@ struct State {
     u64 macro_sunk{};
     // Check mode
     bool check_open{};
+    bool check_e2c{};        ///< the candidate simulated an E2C read
     u64 check_tick{};
     u64 check_position{};
     Program* check_program{};

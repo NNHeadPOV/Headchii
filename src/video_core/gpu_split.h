@@ -716,6 +716,16 @@ public:
         delta_header = nullptr;
         cb_header = nullptr;
     }
+
+    /// Conservative snapshot proof for the front-trace checker. Read only front-owned positions;
+    /// the normal writer/dispatch walks can update cursors, page watches and counters.
+    [[nodiscard]] bool TraceDmaSnapshotClean(u64 since) const {
+        return last_writer_position <= since && last_unbounded_writer_position <= since &&
+               last_unranged_position <= since && last_memory_writer_position <= since &&
+               last_dispatch_position <= since && last_function_position <= since &&
+               (writer_range_count == 0 ||
+                writer_ranges[(writer_range_count - 1) % writer_ranges.size()].position <= since);
+    }
     /// Check mode: the ring words of the entries committed between positions `from` (an entry's
     /// start) and `to`, entry by entry (a Wrap skips to the ring's start, as ReserveSlow did).
     /// Returns false for an entry it can't size.
