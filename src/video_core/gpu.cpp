@@ -6,11 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <list>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "common/assert.h"
 #include "common/scope_exit.h"
@@ -199,9 +203,42 @@ struct GPU::Impl {
                 return;
             }
         }
-        std::vector<std::pair<DAddr, u64>> writes;
+        // Reuse just the range list. A nested invalidation on this thread needs its own list
+        // until the outer one has finished applying its writes and has been unlisted.
+        static const int scratch_mode = [] {
+            const char* value = std::getenv("HEADCHI_GATHER_SCRATCH");
+            if (value && std::strcmp(value, "1") == 0) {
+                return 1;
+            }
+            return value && std::strcmp(value, "2") == 0 ? 2 : 0;
+        }();
+        using WriteRanges = std::vector<std::pair<DAddr, u64>>;
+        WriteRanges local_writes;
+        static thread_local bool scratch_busy = false;
+        WriteRanges* scratch = nullptr;
+        if ((scratch_mode == 1 || scratch_mode == 2) && !scratch_busy) {
+            static thread_local WriteRanges scratch_writes;
+            scratch = &scratch_writes;
+            scratch_busy = true;
+        }
+        SCOPE_EXIT {
+            if (scratch != nullptr) {
+                scratch->clear();
+                scratch_busy = false;
+            }
+        };
+        auto& writes = scratch != nullptr ? *scratch : local_writes;
+        WriteRanges reference_writes;
         std::function<void(PAddr, size_t)> callback_writes(
             [&writes](PAddr address, size_t size) { writes.emplace_back(address, size); });
+        if (scratch_mode == 2) [[unlikely]] {
+            // Gather is destructive. Feed the original, fresh list from the same ordered
+            // callbacks so the comparison observes any stale or misdirected scratch ranges.
+            callback_writes = [&](PAddr address, size_t size) {
+                reference_writes.emplace_back(address, size);
+                writes.emplace_back(address, size);
+            };
+        }
         // EDEN_NX2_EXP49: gathered writes stay pending (ForEachPendingCpuWrite) until they are
         // applied. A read download written to guest memory meanwhile on a reading thread
         // (FinishRead) would otherwise write the GPU's older bytes over them. Read downloads are
@@ -209,8 +246,29 @@ struct GPU::Impl {
         // with none pending and the switch off nothing is tracked and no lock is taken.
         const bool track = VideoCore::g_read_downloads.load(std::memory_order_acquire) != 0 ||
                            VideoCore::Nx2Debug::Experiment(49) != 0;
-        if (!track) {
+        const auto gather = [&] {
             system.GatherGPUDirtyMemory(callback_writes);
+            if (scratch_mode == 2) [[unlikely]] {
+                if (writes != reference_writes) {
+                    LOG_ERROR(HW_GPU, "HEADCHI_GATHER_SCRATCH=2: scratch range list mismatch");
+                    writes.swap(reference_writes);
+                }
+                static std::atomic<u64> empty_checked{};
+                static std::atomic<u64> tracked_checked{};
+                static std::atomic<u64> untracked_checked{};
+                auto& checked = writes.empty() ? empty_checked
+                                               : (track ? tracked_checked : untracked_checked);
+                if (std::has_single_bit(checked.fetch_add(1, std::memory_order_relaxed) + 1)) {
+                    LOG_INFO(HW_GPU,
+                             "HEADCHI_GATHER_SCRATCH=2: checked empty={} tracked={} untracked={}",
+                             empty_checked.load(std::memory_order_relaxed),
+                             tracked_checked.load(std::memory_order_relaxed),
+                             untracked_checked.load(std::memory_order_relaxed));
+                }
+            }
+        };
+        if (!track) {
+            gather();
             if (!writes.empty()) {
                 renderer->ReadRasterizer()->OnCacheInvalidations(writes);
             }
@@ -218,7 +276,7 @@ struct GPU::Impl {
         }
         {
             std::scoped_lock lock{applying_writes_mutex};
-            system.GatherGPUDirtyMemory(callback_writes);
+            gather();
             if (writes.empty()) {
                 return;
             }
