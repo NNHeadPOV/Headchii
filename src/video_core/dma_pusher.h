@@ -131,6 +131,24 @@ struct DefaultInitAllocator : std::allocator<T> {
     }
 };
 
+struct F3ControlSource {
+    u64 boot;
+    u64 ordinal;
+    u64 descriptor;
+    u64 previous;
+    u64 epoch;
+    u64 map_serial;
+    u64 host_serial;
+    size_t manager;
+    size_t index;
+    size_t count;
+    s32 channel;
+    u32 mode;
+    u32 target;
+    u32 width;
+    std::array<u32, 53> words;
+};
+
 struct CommandList;
 /// FRITCHII_STEP_LEAN=1 (live, default 0; F6 of work\FRONT_SPLIT_DESIGN.md 2d): a command list's
 /// heap storage (its entries past the inline 512, its submitted words, offsets and deferred
@@ -176,6 +194,8 @@ struct CommandList final {
     u64 snapshot_suspensions = 0;
     /// FRITCHII_FRONT_SPLIT_COUNT: refreshes of the words so far (counted only while on).
     u32 refreshes = 0;
+    // One original submit receipt. The command-storage recycler never moves this field.
+    std::unique_ptr<const F3ControlSource> f3_control;
 };
 
 /// FNV-1a over pushbuffer words (EDEN_NX2_PB_CHECK).
@@ -236,6 +256,7 @@ private:
     static constexpr u32 non_puller_methods = 0x40;
     static constexpr u32 max_subchannels = 8;
     bool Step();
+    const F3ControlSource* BeginF3Control(const CommandList& list, u64 epoch);
     /// Pops the list that ran out (FRITCHII_STEP_LEAN=1: its storage goes back to the submitter).
     void PopFrontList();
     /// Returns how many words were processed: fewer than given when a semaphore acquire

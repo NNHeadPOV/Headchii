@@ -5,6 +5,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
 #include <cstring>
 #include <immintrin.h>
 #include <atomic>
@@ -31,6 +37,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/engines/puller.h"
 #include "video_core/gpu.h"
+#include "video_core/headchi_f3_events.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_debug_control.h"
@@ -442,9 +449,148 @@ void NotePbSnapshot(int mode, size_t entries, u64 reads, std::chrono::steady_clo
              "{:.0f} reads ({:.1f} entries each), loop {:.2f} ms/s",
              mode, s / 5.0, e / 5.0, r / 5.0, r != 0 ? static_cast<double>(e) / r : 0.0, t / 5e6);
 }
+
+struct F3ControlSetting {
+    u64 boot;
+    u32 mode;
+    Tegra::F3Events::Config selector;
+};
+
+const F3ControlSetting* F3ControlSettings() {
+    static const auto setting = []() -> std::optional<F3ControlSetting> {
+        const char* request = std::getenv("HEADCHI_F3_CONTROL");
+        if (request == nullptr) {
+            return {};
+        }
+        const std::string_view boot{request};
+        u64 id{};
+        if (boot.size() != 16 || boot.find_first_not_of("0123456789abcdef") != boot.npos ||
+            std::from_chars(boot.data(), boot.data() + boot.size(), id, 16).ec != std::errc{} ||
+            id == 0) {
+            return {};
+        }
+        const char* trace = std::getenv("HEADCHI_FRONT_TRACE");
+        if (trace == nullptr || (std::string_view(trace) != "0" && std::string_view(trace) != "2")) {
+            return {};
+        }
+        const auto& selector = Tegra::F3Events::Settings();
+        const auto [channel, gp, start, width, target] = selector.fields;
+        if (selector.kind != Tegra::F3Events::Config::Exact || gp == 0 || gp >= (u64{1} << 40) ||
+            gp % sizeof(u32) != 0 || (gp & 0xfff) + width * sizeof(u32) > 0x1000 ||
+            start != 0 || (width != 53 && width != 48) || target + 4 > width) {
+            return {};
+        }
+        return F3ControlSetting{id, static_cast<u32>(*trace - '0'), selector};
+    }();
+    return setting ? &*setting : nullptr;
+}
+
+struct F3ControlProbe {
+    size_t index;
+    Tegra::MemoryManager::MapRead map;
+    u64 host_serial;
+};
+
+std::atomic<u64> f3_control_recorded{};
+
+std::optional<F3ControlProbe> ProbeF3Control(const F3ControlSetting& setting, s32 bind_id,
+                                            const Tegra::CommandList& list,
+                                            Tegra::MemoryManager& memory) {
+    const auto [channel, gp, start, width, target] = setting.selector.fields;
+    if (bind_id < 0 || u64(bind_id) != channel || (list.snapshot_suspensions & 1) != 0 ||
+        f3_control_recorded.load(std::memory_order_relaxed) >= Tegra::F3Events::Limit ||
+        list.submitted_words.size() > (std::numeric_limits<u32>::max)()) {
+        return {};
+    }
+    size_t index = list.command_lists.size();
+    for (size_t at = 0; at < list.command_lists.size(); ++at) {
+        const auto& entry = list.command_lists[at];
+        if (entry.addr == gp) {
+            if (index != list.command_lists.size() || entry.size != width || entry.is_push_buffer) {
+                return {};
+            }
+            index = at;
+        }
+    }
+    const auto map = memory.BeginMapRead();
+    const u64 host_serial = memory.HostPointerSerial();
+    if (index == list.command_lists.size() || map.busy || memory.GetPointer(gp) == nullptr ||
+        !memory.MapReadStable(map)) {
+        return {};
+    }
+    return F3ControlProbe{index, map, host_serial};
+}
+
+bool F3ControlShape(std::span<const Tegra::CommandHeader> words, size_t target) {
+    // Framing of the original words, before any decoder or trace compiler sees the span.
+    size_t headers = 0;
+    size_t macros = 0;
+    bool has_target = false;
+    const u32 subchannel = words.front().subchannel;
+    for (size_t at = 0; at < words.size();) {
+        const auto& word = words[at];
+        using Tegra::SubmissionMode;
+        const SubmissionMode mode = word.mode;
+        if (mode != SubmissionMode::Increasing && mode != SubmissionMode::NonIncreasing &&
+            mode != SubmissionMode::Inline && mode != SubmissionMode::IncreaseOnce) {
+            return false;
+        }
+        const u32 args = mode == SubmissionMode::Inline ? 0 : u32(word.arg_count);
+        if (args >= words.size() - at || word.method < 0x40 || word.subchannel != subchannel) {
+            return false;
+        }
+        if (word.method == 0xe2c) {
+            if (at != target || mode != SubmissionMode::NonIncreasing || args != 3) {
+                return false;
+            }
+            has_target = true;
+        }
+        ++headers;
+        macros += word.method >= 0xe00 && (args != 0 || mode == SubmissionMode::Inline);
+        at += 1 + args;
+    }
+    return has_target && (words.size() == 53 ? headers == 26 && macros == 18
+                                             : headers == 25 && macros == 17);
+}
+
+void SaveF3Control(const F3ControlSetting& setting, const F3ControlProbe& probe, s32 channel,
+                   Tegra::CommandList& list, Tegra::MemoryManager& memory,
+                   const Tegra::DmaPusher& pusher) {
+    const size_t index = probe.index;
+    const auto& descriptor = list.command_lists[index];
+    const size_t offset = list.submitted_offsets[index];
+    const size_t width = descriptor.size;
+    if (std::ranges::binary_search(list.deferred_entries, static_cast<u32>(index)) ||
+        offset > list.submitted_words.size() || width > list.submitted_words.size() - offset ||
+        !memory.MapReadStable(probe.map) || memory.HostPointerSerial() != probe.host_serial ||
+        pusher.suspensions.load(std::memory_order_acquire) != list.snapshot_suspensions) {
+        return;
+    }
+    const auto words = std::span<const Tegra::CommandHeader>{list.submitted_words}.subspan(offset,
+                                                                                          width);
+    const u32 target = static_cast<u32>(setting.selector.fields[4]);
+    if (!F3ControlShape(words, target)) {
+        return;
+    }
+    u64 ordinal = f3_control_recorded.load(std::memory_order_relaxed);
+    if (ordinal >= Tegra::F3Events::Limit ||
+        !f3_control_recorded.compare_exchange_strong(ordinal, ordinal + 1,
+                                                    std::memory_order_relaxed)) {
+        return;
+    }
+    Tegra::F3ControlSource source{
+        setting.boot, ordinal + 1, descriptor.raw, index == 0 ? 0 : list.command_lists[index - 1].raw,
+        list.snapshot_suspensions, probe.map.serial, probe.host_serial, memory.GetID(), index,
+        list.command_lists.size(), channel, setting.mode, target, static_cast<u32>(width), {}};
+    for (size_t at = 0; at < width; ++at) {
+        source.words[at] = words[at].argument;
+    }
+    list.f3_control = std::make_unique<const Tegra::F3ControlSource>(source);
+}
 } // namespace
 
-NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries) {
+NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries,
+                                     bool direct_descriptors) {
     LOG_TRACE(Service_NVDRV, "called, gpfifo={:X}, num_entries={:X}, flags={:X}", params.address,
               params.num_entries, params.flags.raw);
 
@@ -587,6 +733,15 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
                 NotePbSnapshot(run_mode, lists.size(), runs_read,
                                std::chrono::steady_clock::now() - loop_begin);
             }
+            const auto* control =
+                run_mode == 0 && direct_descriptors &&
+                        channel_state->program_id == 0x0400486024dec000ULL
+                    ? F3ControlSettings()
+                    : nullptr;
+            const auto probe = control != nullptr
+                                   ? ProbeF3Control(*control, bind_id, entries,
+                                                    *channel_state->memory_manager)
+                                   : std::nullopt;
             for (u32 i = 0; run_mode == 0 && i < entries.command_lists.size(); ++i) {
                 const auto& entry = entries.command_lists[i];
                 entries.submitted_offsets.push_back(static_cast<u32>(offset));
@@ -602,6 +757,10 @@ NvResult nvhost_gpu::SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandL
                         entry.size * sizeof(u32));
                 }
                 offset += entry.size;
+            }
+            if (probe) {
+                SaveF3Control(*control, *probe, bind_id, entries, *channel_state->memory_manager,
+                              channel_state->payload->dma_pusher);
             }
             // submitted_words is not zero-filled when sized: the entries copied above wrote
             // theirs; a deferred entry's words stay zero, as before, until DmaPusher::Push copies
@@ -738,7 +897,7 @@ NvResult nvhost_gpu::SubmitGPFIFOBase1(IoctlSubmitGpfifo& params,
                     params.num_entries * sizeof(Tegra::CommandListHeader));
     }
 
-    return SubmitGPFIFOImpl(params, std::move(entries));
+    return SubmitGPFIFOImpl(params, std::move(entries), !kickoff);
 }
 
 namespace {
@@ -807,7 +966,7 @@ NvResult nvhost_gpu::SubmitGPFIFOBase2(IoctlSubmitGpfifo& params,
     Tegra::CommandList entries(params.num_entries, boost::container::default_init);
     std::memcpy(entries.command_lists.data(), commands.data(),
                 params.num_entries * sizeof(Tegra::CommandListHeader));
-    return SubmitGPFIFOImpl(params, std::move(entries));
+    return SubmitGPFIFOImpl(params, std::move(entries), true);
 }
 
 NvResult nvhost_gpu::GetWaitbase(IoctlGetWaitbase& params) {

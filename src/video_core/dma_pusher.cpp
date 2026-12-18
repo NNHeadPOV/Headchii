@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <cstdlib>
 #include <cstdio>
+#include <iterator>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -593,6 +594,55 @@ void DmaPusher::DispatchCalls() {
     system.GPU().OnCommandListEnd();
 }
 
+const F3ControlSource* DmaPusher::BeginF3Control(const CommandList& list, u64 epoch) {
+    const auto& source = *list.f3_control;
+    if (source.channel != channel_state.bind_id || source.manager != memory_manager.GetID() ||
+        source.index != dma_pushbuffer_subindex || source.count != list.command_lists.size() ||
+        source.descriptor != list.command_lists[source.index].raw ||
+        (source.index != 0 && source.previous != list.command_lists[source.index - 1].raw) ||
+        source.epoch != epoch || source.epoch != list.snapshot_suspensions ||
+        source.epoch != suspensions.load(std::memory_order_acquire) || dma_state.method_count != 0 ||
+        !parked_methods.empty() || puller.HasPendingAcquire()) {
+        return nullptr;
+    }
+    const size_t offset = list.submitted_offsets[source.index];
+    if (source.width > source.words.size() || offset > list.submitted_words.size() ||
+        source.width > list.submitted_words.size() - offset) {
+        return nullptr;
+    }
+    for (size_t at = 0; at < source.width; ++at) {
+        if (source.words[at] != list.submitted_words[offset + at].argument) {
+            return nullptr;
+        }
+    }
+    const u32 sub = (source.words.front() >> 13) & 7;
+    const auto& split = VideoCommon::GpuSplit::Get();
+    const auto map = memory_manager.BeginMapRead();
+    const u64 bytes = u64(source.width) * sizeof(u32);
+    const u64 played = split.PlayedNow(std::memory_order_acquire);
+    if (subchannels[sub] == nullptr || subchannel_type[sub] != Engines::EngineTypes::Maxwell3D ||
+        !g_nx2_ampere.load(std::memory_order_relaxed) || !split.Active() ||
+        split.PendingFlushHeld() || g_last_copy_writer > played ||
+        !split.TraceDmaSnapshotClean(played) ||
+        IsGpuWrittenCommands(dma_state.dma_get, bytes) ||
+        map.serial != source.map_serial || !memory_manager.MapReadStable(map) ||
+        memory_manager.HostPointerSerial() != source.host_serial) {
+        return nullptr;
+    }
+    std::string raw;
+    for (size_t at = 0; at < source.width; ++at) {
+        fmt::format_to(std::back_inserter(raw), " {:08x}", source.words[at]);
+    }
+    LOG_INFO(HW_GPU,
+             "F3 control begin v=1 boot={:016x} ordinal={} mode={} selector={:x}:{:x}:0:{:x}:{:x} "
+             "manager={} index={} count={} epoch={} map={} host={} previous={:016x} gp={:016x}"
+             " words{}",
+             source.boot, source.ordinal, source.mode, source.channel, dma_state.dma_get,
+             source.width, source.target, source.manager, source.index, source.count, source.epoch,
+             source.map_serial, source.host_serial, source.previous, source.descriptor, raw);
+    return &source;
+}
+
 bool DmaPusher::Step() {
     if (!ib_enable || dma_pushbuffer.empty()) {
         return false;
@@ -891,6 +941,20 @@ bool DmaPusher::Step() {
             FrontSplit::GpuListCheck();
         }
         if (submitted) {
+            const auto* control = command_list.f3_control
+                                      ? BeginF3Control(command_list, suspensions_before)
+                                      : nullptr;
+            SCOPE_EXIT {
+                if (control != nullptr) {
+                    const bool complete =
+                        command_resume_offset == control->width && !puller.HasPendingAcquire() &&
+                        suspensions.load(std::memory_order_acquire) == control->epoch &&
+                        memory_manager.MapSerial() == control->map_serial &&
+                        memory_manager.HostPointerSerial() == control->host_serial;
+                    LOG_INFO(HW_GPU, "F3 control end v=1 boot={:016x} ordinal={} complete={}",
+                             control->boot, control->ordinal, complete);
+                }
+            };
             const std::span<const CommandHeader> commands{
                 command_list.submitted_words.data() +
                     command_list.submitted_offsets[dma_pushbuffer_subindex],

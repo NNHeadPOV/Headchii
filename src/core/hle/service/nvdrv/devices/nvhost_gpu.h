@@ -198,7 +198,8 @@ private:
     s32_le GetObjectContextClassNumberIndex(CtxClasses class_number);
     NvResult AllocateObjectContext(IoctlAllocObjCtx& params);
 
-    NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries);
+    NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries,
+                             bool direct_descriptors);
 
     Core::Memory::Memory& GetSessionMemory(DeviceFD fd);
 
