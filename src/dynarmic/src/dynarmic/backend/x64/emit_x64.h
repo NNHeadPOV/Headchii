@@ -106,6 +106,8 @@ struct EmitContext {
     bool check_bit_in_host_zf = false;
     /// Set by an emitter whose code left the host flags as recorded above.
     bool host_flags_set_here = false;
+    /// Headchii (HEADCHI_JIT_ZEXT): eliminate redundant zero-extensions when producer already zero-extended.
+    bool zext_opt = false;
 
     void HostFlagsHoldNZCV(IR::Inst* nzcv) noexcept {
         host_flags_nzcv = nzcv;
@@ -125,6 +127,10 @@ struct EmitContext {
         check_bit_in_host_zf = false;
     }
 };
+
+bool IsZeroExtended8(const IR::Inst* inst) noexcept;
+bool IsZeroExtended16(const IR::Inst* inst) noexcept;
+bool IsZeroExtended32(const IR::Inst* inst) noexcept;
 
 class EmitX64 {
 public:

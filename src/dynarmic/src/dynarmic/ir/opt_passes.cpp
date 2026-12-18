@@ -550,6 +550,26 @@ static void A64GetSetElimination(IR::Block& block) {
                 ir.SetInsertionPointBefore(&*get_inst);
                 get_inst->ReplaceUsesWith(ir.LeastSignificantWord(IR::U64{info.register_value}));
             }
+        } else if (!info.register_value.IsEmpty()
+            && info.set_instruction_present
+            && tracking_type == TrackingType::X
+            && info.tracking_type == TrackingType::W
+            && [] {
+                static const bool on = [] {
+                    const char* text = std::getenv("HEADCHI_JIT_ZEXT");
+                    return text != nullptr && std::atoi(text) != 0;
+                }();
+                return on;
+            }()) {
+            // Headchii (HEADCHI_JIT_ZEXT): SetW r -> GetX r is ZeroExtendWordToLong of the W value.
+            // Guard on info.set_instruction_present so GetW r -> GetX r never zeroes the upper 32 bits.
+            if (info.register_value.IsImmediate()) {
+                ReplaceUsesWith(*get_inst, false, u64(u32(info.register_value.GetImmediateAsU64())));
+            } else {
+                A64::IREmitter ir{block};
+                ir.SetInsertionPointBefore(&*get_inst);
+                get_inst->ReplaceUsesWith(ir.ZeroExtendWordToLong(IR::U32{info.register_value}));
+            }
         } else {
             info = {};
             info.register_value = IR::Value(&*get_inst);

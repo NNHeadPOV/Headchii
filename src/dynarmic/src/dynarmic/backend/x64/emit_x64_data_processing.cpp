@@ -56,6 +56,11 @@ void EmitX64::EmitPack2x64To1x128(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitLeastSignificantWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
 
+    if (ctx.zext_opt && !args[0].IsImmediate() && args[0].IsInGpr(ctx.reg_alloc) && IsZeroExtended32(inst->GetArg(0).GetInst())) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
+
     // TODO: DefineValue directly on Argument
     const Xbyak::Reg64 res = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     code.mov(res.cvt32(), res.cvt32());
@@ -1511,8 +1516,98 @@ void EmitX64::EmitSignExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+bool IsZeroExtended8(const IR::Inst* inst) noexcept {
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::A64ReadMemory8:
+    case IR::Opcode::A64ReadMemory8Disp:
+    case IR::Opcode::A64AtomicCAS8:
+    case IR::Opcode::A64AtomicAdd8:
+    case IR::Opcode::A64AtomicSwap8:
+    case IR::Opcode::A64AtomicBitOp8:
+    case IR::Opcode::LeastSignificantByte:
+    case IR::Opcode::ZeroExtendByteToWord:
+    case IR::Opcode::ZeroExtendByteToLong:
+    case IR::Opcode::IsZero32:
+    case IR::Opcode::IsZero64:
+    case IR::Opcode::MostSignificantBit:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsZeroExtended16(const IR::Inst* inst) noexcept {
+    if (IsZeroExtended8(inst)) {
+        return true;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::A64ReadMemory16:
+    case IR::Opcode::A64ReadMemory16Disp:
+    case IR::Opcode::A64AtomicCAS16:
+    case IR::Opcode::A64AtomicAdd16:
+    case IR::Opcode::A64AtomicSwap16:
+    case IR::Opcode::A64AtomicBitOp16:
+    case IR::Opcode::LeastSignificantHalf:
+    case IR::Opcode::ZeroExtendHalfToWord:
+    case IR::Opcode::ZeroExtendHalfToLong:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsZeroExtended32(const IR::Inst* inst) noexcept {
+    if (IsZeroExtended16(inst)) {
+        return true;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::A64GetW:
+    case IR::Opcode::A64ReadMemory32:
+    case IR::Opcode::A64ReadMemory32Disp:
+    case IR::Opcode::A64AtomicAdd32:
+    case IR::Opcode::A64AtomicSwap32:
+    case IR::Opcode::A64AtomicBitOp32:
+    case IR::Opcode::Add32:
+    case IR::Opcode::Sub32:
+    case IR::Opcode::Mul32:
+    case IR::Opcode::UnsignedDiv32:
+    case IR::Opcode::And32:
+    case IR::Opcode::AndNot32:
+    case IR::Opcode::Or32:
+    case IR::Opcode::Eor32:
+    case IR::Opcode::Not32:
+    case IR::Opcode::ConditionalSelect32:
+    case IR::Opcode::SignExtendByteToWord:
+    case IR::Opcode::SignExtendHalfToWord:
+    case IR::Opcode::ZeroExtendWordToLong:
+    case IR::Opcode::LeastSignificantWord:
+    case IR::Opcode::MostSignificantWord:
+    case IR::Opcode::ByteReverseWord:
+    case IR::Opcode::CountLeadingZeros32:
+    case IR::Opcode::ExtractRegister32:
+        return true;
+    case IR::Opcode::LogicalShiftLeft32:
+    case IR::Opcode::LogicalShiftRight32:
+    case IR::Opcode::ArithmeticShiftRight32:
+        return !inst->HasAssociatedPseudoOperation() && inst->GetArg(1).IsImmediate() && inst->GetArg(1).GetU8() != 0;
+    case IR::Opcode::BitRotateRight32:
+        return !inst->HasAssociatedPseudoOperation() && inst->GetArg(1).IsImmediate() && (inst->GetArg(1).GetU8() & 0x1F) != 0;
+    case IR::Opcode::LogicalShiftLeftMasked32:
+    case IR::Opcode::LogicalShiftRightMasked32:
+    case IR::Opcode::ArithmeticShiftRightMasked32:
+    case IR::Opcode::RotateRightMasked32:
+        return inst->GetArg(1).IsImmediate() && (inst->GetArg(1).GetU32() & 0x1F) != 0;
+    default:
+        return false;
+    }
+}
+
 void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.zext_opt && !args[0].IsImmediate() && args[0].IsInGpr(ctx.reg_alloc) && IsZeroExtended8(inst->GetArg(0).GetInst())) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     code.movzx(result.cvt32(), result.cvt8());
     ctx.reg_alloc.DefineValue(code, inst, result);
@@ -1520,6 +1615,10 @@ void EmitX64::EmitZeroExtendByteToWord(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendHalfToWord(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.zext_opt && !args[0].IsImmediate() && args[0].IsInGpr(ctx.reg_alloc) && IsZeroExtended16(inst->GetArg(0).GetInst())) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     code.movzx(result.cvt32(), result.cvt16());
     ctx.reg_alloc.DefineValue(code, inst, result);
@@ -1537,6 +1636,10 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ctx.zext_opt && !args[0].IsImmediate() && args[0].IsInGpr(ctx.reg_alloc) && IsZeroExtended32(inst->GetArg(0).GetInst())) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
     code.mov(result.cvt32(), result.cvt32());  // x64 zeros upper 32 bits on a 32-bit move
     ctx.reg_alloc.DefineValue(code, inst, result);

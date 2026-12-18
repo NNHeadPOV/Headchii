@@ -669,6 +669,15 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained) noe
     // previous block's, never recorded.
     const bool track_host_flags = flag_branch_mode != 0;
     ctx.track_host_flags = track_host_flags;
+    // Headchii (HEADCHI_JIT_ZEXT, boot, default 0): skip redundant zero-extensions.
+    static const bool zext_opt = [] {
+        const bool on = EnvSwitch("HEADCHI_JIT_ZEXT") != 0;
+        if (on) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_ZEXT=1: eliminating redundant zero-extensions and bitfield masks");
+        }
+        return on;
+    }();
+    ctx.zext_opt = zext_opt;
 
     // Start emitting.
     if (!chained) {
@@ -1358,6 +1367,9 @@ void A64EmitX64::EmitA64SetW(A64EmitContext& ctx, IR::Inst* inst) {
     }
     if (args[1].FitsInImmediateS32()) {
         code.mov(addr, args[1].GetImmediateS32());
+    } else if (ctx.zext_opt && !args[1].IsImmediate() && args[1].IsInGpr(ctx.reg_alloc) && IsZeroExtended32(inst->GetArg(1).GetInst())) {
+        const Xbyak::Reg64 to_store = ctx.reg_alloc.UseGpr(code, args[1]);
+        code.mov(addr, to_store);
     } else {
         // TODO: zext tracking, xmm variant
         const Xbyak::Reg64 to_store = ctx.reg_alloc.UseScratchGpr(code, args[1]);
