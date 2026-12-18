@@ -591,6 +591,12 @@ public:
     [[nodiscard]] u64 NextRingPacketIndex() const noexcept {
         return ring_packets_sent.load(std::memory_order_relaxed) + 1;
     }
+    /// HEADCHI_PAR_DRAW=3, E before FillRingDraw: the next draw packet holds room for `count`
+    /// handle values that slot `serial` writes (0: none, today's copy). FillRingDraw resets it.
+    void SetParValues(u64 serial, u32 count) noexcept {
+        par_serial = serial;
+        par_count = count;
+    }
     /// The back: the packet of its draw `seq` (packets of earlier draws are played whole first),
     /// held as a filled draw is; null when there is none. `hash`: the back's compare b hash.
     const DrawPacket* TakeRingDraw(u64 seq, u64 back_position, u64 hash, bool verify);
@@ -1107,6 +1113,8 @@ private:
                           const void* view, u32 view_bytes, u64 position);
     static_assert(sizeof(RingHeader) % 8 == 0, "op entries are played in place (8-aligned)");
     std::unique_ptr<u8[]> ring_b;
+    u64 par_serial{}; ///< HEADCHI_PAR_DRAW=3 (SetParValues)
+    u32 par_count{};
     // Each thread's control fields on their own cache line (step 7: with the window open both
     // write theirs for every packet, and one shared line bounced between the cores).
     alignas(64) u64 ring_b_write{};       ///< GPUMem

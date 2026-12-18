@@ -51,6 +51,7 @@
 #include "video_core/nx2_list_draw.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/one_follower.h"
+#include "video_core/headchi_par_draw.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_report_census.h"
 #include "video_core/nx2_runahead.h"
@@ -1159,6 +1160,9 @@ void Maxwell3D::FillConstantWordsTarget(VideoCommon::ESplit::CbTarget& target, u
 
 void Maxwell3D::WriteConstantWords(const VideoCommon::ESplit::CbTarget& target, const u32* values,
                                    u32 bytes, bool block) {
+    // HEADCHI_PAR_DRAW: constant buffer words over pages a slot in flight reads (every path
+    // below, the direct copy included). Off: one load and a branch.
+    Headchii::ParDraw::NoteGuestWrite(target.address + target.offset, bytes);
     if (!block) {
         // ProcessCBMultiData's write (its words clipped to the buffer by the caller).
         const GPUVAddr address = target.address + target.offset;

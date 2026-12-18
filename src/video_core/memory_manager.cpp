@@ -36,6 +36,7 @@
 #include "video_core/memstage_shadow.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/one_follower.h"
+#include "video_core/headchi_par_draw.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 #include "video_core/texture_cache/util.h"
@@ -558,6 +559,7 @@ T MemoryManager::Read(GPUVAddr addr) const {
 
 template <typename T>
 void MemoryManager::Write(GPUVAddr addr, T data) {
+    Headchii::ParDraw::NoteGuestWrite(addr, sizeof(T)); // HEADCHI_PAR_DRAW (off: a load)
     // One follower: as WriteBlockImpl's guard (the puller's semaphore words, reports).
     if (VideoCommon::OneFollower::OnEngineThread()) [[unlikely]] {
         if (const auto address = GpuToCpuAddress(addr)) {
@@ -898,6 +900,7 @@ void MemoryManager::ReadWordsUnsafe(GPUVAddr gpu_src_addr, u32* dest, std::size_
 }
 
 void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffer, std::size_t size, [[maybe_unused]] VideoCommon::CacheType which, bool unsafe, bool note_keeps) {
+    Headchii::ParDraw::NoteGuestWrite(gpu_dest_addr, size); // HEADCHI_PAR_DRAW (off: a load)
     // Give Switch 2 sparse pages the write lands on their memory first (otherwise it is dropped).
     Tegra::Nx2BackSparseWrite(gpu_dest_addr, size, src_buffer);
     auto just_advance = [&]([[maybe_unused]] std::size_t page_index, [[maybe_unused]] std::size_t offset, std::size_t copy_amount) {
@@ -1094,6 +1097,7 @@ void MemoryManager::WriteConstantBufferData(DAddr device_addr, GPUVAddr gpu_addr
     if (size == 0) {
         return;
     }
+    Headchii::ParDraw::NoteGuestWrite(gpu_addr, size); // HEADCHI_PAR_DRAW (off: a load)
     // FRITCHII_ESPLIT's queued mode: the cached-write state is E2's (ESplitCachingOwner).
     VideoCommon::ESplit::NoteCachingTouch();
     // One follower: as WriteBlockImpl's guard.

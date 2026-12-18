@@ -56,6 +56,7 @@
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/nx2_indirect_grid.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/headchi_par_draw.h"
 #include "video_core/one_follower_stats.h"
 #include "video_core/render_trace.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
@@ -533,6 +534,9 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
     const int program_keep =
         pipeline != nullptr ? VideoCommon::FillCuts::Mode(VideoCommon::FillCuts::Cut::HandleProgKeep)
                             : 0;
+    // HEADCHI_PAR_DRAW=3: the slot whose values a worker writes into the packet (0: none).
+    u64 par_serial = 0;
+    u32 par_count = 0;
     if (program_keep != 0 &&
         std::ranges::any_of(handle_infos, [](const Shader::Info& info) {
             return !info.handle_programs.empty();
@@ -540,13 +544,42 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
         FillHandleValuesKept(engine, handle_infos, pipeline, facts.hashes, null_pointer_handles,
                              program_keep);
     } else {
-        VideoCommon::FillGraphicsHandleValues(
-            handle_infos, engine.GetMemoryManager(),
-            [&stages](size_t stage) {
-                return VideoCommon::GraphicsHandleCbufs<Cbufs>{stages[stage].const_buffers};
-            },
-            r.device.GetStorageBufferAlignment(), null_pointer_handles,
-            [this](u32 raw) { handle_values.push_back(raw); });
+        // HEADCHI_PAR_DRAW (headchi_par_draw.h): 1 counts the draw into a batch, 2 captures
+        // it into a slot and computes here too (a worker compares), 3 captures only (a worker
+        // writes the packet's values). Only with E's own pipeline (its infos outlive the
+        // packet), outside ESPLIT and the price timers. Off: one load and a branch.
+        const Headchii::ParDraw::PartTimer par_part_timer;
+        Headchii::ParDraw::Capture par{};
+        if (const int par_mode = Headchii::ParDraw::Mode(); par_mode != 0) [[unlikely]] {
+            if (pipeline != nullptr && esplit_view == nullptr && !esplit_async &&
+                !price_handles) {
+                std::array<const Tegra::Engines::ConstBufferInfo*, 5> par_cbufs{};
+                for (size_t stage = 0; stage < par_cbufs.size(); ++stage) {
+                    par_cbufs[stage] = stages[stage].const_buffers.data();
+                }
+                Headchii::ParDraw::CaptureDraw(engine.GetMemoryManager(), handle_infos,
+                                              par_cbufs, r.device.GetStorageBufferAlignment(),
+                                              null_pointer_handles, par);
+            } else {
+                Headchii::ParDraw::NoteKeptOther();
+            }
+            if (par.serial != 0 && par_mode >= 3) {
+                par_serial = par.serial;
+                par_count = par.count;
+            }
+        }
+        if (par_serial == 0) {
+            VideoCommon::FillGraphicsHandleValues(
+                handle_infos, engine.GetMemoryManager(),
+                [&stages](size_t stage) {
+                    return VideoCommon::GraphicsHandleCbufs<Cbufs>{stages[stage].const_buffers};
+                },
+                r.device.GetStorageBufferAlignment(), null_pointer_handles,
+                [this](u32 raw) { handle_values.push_back(raw); });
+            if (par.serial != 0) [[unlikely]] {
+                Headchii::ParDraw::PublishExpected(par, handle_values); // mode 2
+            }
+        }
     }
     handles_zone.reset(); // helper CP: "draw handle values"
     if (price_handles) [[unlikely]] {
@@ -578,9 +611,14 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
         r.mem_stage.SetRingLean(bracket_lean, slots);
         VideoCommon::FillCuts::MaybeReport();
     }
+    // HEADCHI_PAR_DRAW=3: the packet gets room for the slot's values (PushRingDraw).
+    r.mem_stage.SetParValues(par_serial, par_count);
     const bool filled =
         r.mem_stage.FillRingDraw(r.buffer_cache, draw_facts, is_indexed, position, seq, 0, nullptr,
                                  nullptr, &handle_values, null_pointer_handles, list_args);
+    if (par_serial != 0 && !filled) [[unlikely]] {
+        Headchii::ParDraw::Cancel(par_serial); // not pushed: the draw is lent, R reads E's engine
+    }
     // FRITCHII_ONEF_MESH_EMU: a lent emulated mesh draw leaves VertexBuffer0..31 raised on E's
     // engine (InvalidateInputState after its compute passes: the next draw binds its vertex
     // buffers again). Posted, R raises them on its view only, and they are E's flags: E raises
@@ -877,6 +915,8 @@ bool OneFollowerDraw::AsyncTailFits(const Maxwell3D& engine,
 
 bool OneFollowerDraw::FillAndPush(Maxwell3D& engine, bool is_indexed, u64 seq, bool list,
                                   LentReason& reason) {
+    // HEADCHI_PAR_DRAW >= 1: 1 in 16 unlent draws timed whole (off: one load and a branch).
+    const Headchii::ParDraw::FillTimer par_fill_timer;
     // FRITCHII_ONEF_NULL_FILL=1 (test only, the picture breaks; the front split's front-wall
     // probe): no flush, fill or push, R draws nothing; TickWork as after a push. Off: one
     // relaxed load.
@@ -1223,6 +1263,10 @@ bool OneFollowerDraw::RouteDraw(bool is_indexed, u32 instance_count) {
     // E. The engine is the channel's (the rasterizer's own pointer names the view while R plays).
     Maxwell3D& engine = rasterizer.channel_state->maxwell3d;
     const u64 seq = ++e_draw_seq;
+    // HEADCHI_PAR_DRAW: a moved first colour or depth target ends the open batch.
+    Headchii::ParDraw::NoteDraw(
+        (GPUVAddr{engine.regs.rt[0].address_high} << 32) | engine.regs.rt[0].address_low,
+        engine.regs.zeta.Address());
     const u32 kind = Classify(engine, is_indexed, instance_count);
     // The draw span's caller-known values (part a/b: the packet's kind for the counters, and
     // `indexed` and `instance_arg`, which PlayDraw reads): set for whichever packet comes next.

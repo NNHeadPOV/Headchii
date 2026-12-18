@@ -46,6 +46,7 @@
 #include "video_core/nx2_debug_control.h"
 #include "video_core/one_follower.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/headchi_par_draw.h"
 #include "video_core/one_follower_stats.h"
 #include "video_core/page_filter.h"
 
@@ -1234,6 +1235,9 @@ void RenderMain(std::stop_token stop) {
     g.system->RegisterHostThread();
     g.r_thread.store(std::this_thread::get_id(), std::memory_order_relaxed);
     for (;;) {
+        // EDEN_NX2_GPU_PROFILE: R's own zones (the draws it plays), on R's line every window
+        // (HEADCHI_PROFILE_WINDOW_MS). Off: one load and a branch.
+        Nx2Profile::Report("GPU render thread");
         u64 sent = g.sent.load(std::memory_order_acquire);
         if (sent == g.read_at && !stop.stop_requested()) {
             const bool timing = Stats::Timing();
@@ -1894,6 +1898,8 @@ void Lend(LentOp op, LentReason reason, void (*function)(void*), void* argument)
         function(argument); // R, another thread, or R not running: in place, as today
         return;
     }
+    // HEADCHI_PAR_DRAW: a lent call ends E's open batch (R plays the batch's slots first).
+    Headchii::ParDraw::NoteOp(static_cast<u8>(op), true);
     // FRITCHII_ESPLIT (S2): E1 drains E2 first (one producer, the flags on the engine); a lend
     // of E2's holds E1 at a safe point while R runs it (fritchii_e_split_thread.h).
     const ESplit::PushGuard esplit_push{true, op == LentOp::Fence || op == LentOp::Query,
@@ -2027,6 +2033,8 @@ void PushOp(LentOp op, void (*function)(void*), const void* payload, u32 size,
         function(const_cast<void*>(payload));
         return;
     }
+    // HEADCHI_PAR_DRAW: a posted op ends E's open batch.
+    Headchii::ParDraw::NoteOp(static_cast<u8>(op), false);
     // FRITCHII_ESPLIT_ASYNC_KINDS bit 3: a posted op from E1 queues. E1 packs the spans (its
     // registers at the op's place) and the payload; E2 commits the packet in ring order (R's
     // queue keeps E2 as its one producer), as an async draw's packet. No drain.

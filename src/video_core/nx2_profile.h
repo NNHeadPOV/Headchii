@@ -205,12 +205,25 @@ inline bool g_enabled = false;
 /// TEST: EDEN_NX2_GPU_PROFILE=2 adds the fine zones (FineScope) and counters (FineCounter), at
 /// the cost of more time stamp reads: =1 keeps the zones runs compare with.
 inline bool g_fine = false;
+/// HEADCHI_PROFILE_WINDOW_MS (boot, read in Initialize): the window of the profile lines, 200 to
+/// 10,000 ms (unset: 10,000, as before). 1,000 shows each second of a route on its own (the time
+/// per camera direction). The one follower lines (one_follower_stats.cpp) and HEADCHI_PAR_DRAW's
+/// line use it too, with or without the profile.
+inline u64 g_window_ns = 10'000'000'000ULL;
+[[nodiscard]] inline u64 WindowNs() {
+    return g_window_ns;
+}
 
 inline void Initialize() {
     g_enabled = std::getenv("EDEN_NX2_GPU_PROFILE") != nullptr &&
                 std::getenv("EDEN_NX2_SAMPLE_PROFILE") == nullptr;
     const char* value = std::getenv("EDEN_NX2_GPU_PROFILE");
     g_fine = g_enabled && value != nullptr && value[0] == '2';
+    if (const char* const window = std::getenv("HEADCHI_PROFILE_WINDOW_MS");
+        window != nullptr && window[0] != '\0') {
+        const long long ms = std::clamp<long long>(std::atoll(window), 200, 10'000);
+        g_window_ns = static_cast<u64>(ms) * 1'000'000ULL;
+    }
     // Scope's entry test (one load for the profiler and the timeline).
     if (g_enabled) {
         Common::Nx2Timeline::g_zone_gate.fetch_or(Common::Nx2Timeline::ZoneGateProfile,
@@ -920,7 +933,7 @@ inline void Report(const char* thread_name = "GPU thread") {
         return;
     }
     const u64 window = now - data.window_start;
-    if (window < 10'000'000'000ULL) {
+    if (window < g_window_ns) { // HEADCHI_PROFILE_WINDOW_MS (10 s unset)
         return;
     }
     const auto cpu_now = Common::CurrentThreadCpuTimeNs();

@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "video_core/nx2_profile.h"
 #include "video_core/one_follower.h"
 #include "video_core/one_follower_stats.h"
 
@@ -157,7 +158,8 @@ void MaybeLog(const Logged& now) {
         TakeBehindMax();
         return;
     }
-    if (time - last_log < std::chrono::seconds{10}) {
+    // HEADCHI_PROFILE_WINDOW_MS (nx2_profile.h; 10 s unset).
+    if (time - last_log < std::chrono::nanoseconds{Nx2Profile::WindowNs()}) {
         return;
     }
     const double seconds = std::chrono::duration<double>(time - last_log).count();

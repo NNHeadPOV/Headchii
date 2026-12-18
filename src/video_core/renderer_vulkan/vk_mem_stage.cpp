@@ -224,6 +224,7 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/one_follower.h"
+#include "video_core/headchi_par_draw.h"
 
 namespace Vulkan {
 namespace {
@@ -1813,6 +1814,8 @@ bool MemStage::FillRingDraw(Cache& cache_, const DrawFacts& facts, bool is_index
     // The cache's lock, held by GPUMem, goes to the back with each sync it serves (OnBackImpl).
     lent_mutex = cache_.mutex.IsHeldByCurrentThread() ? &cache_.mutex : nullptr;
     SCOPE_EXIT {
+        par_serial = 0; // HEADCHI_PAR_DRAW=3: for this fill only
+        par_count = 0;
         ring_fill = false;
         ring_pre = nullptr;
         ring_pre_argument = nullptr;
@@ -1869,7 +1872,11 @@ bool MemStage::RingRoom() const noexcept {
 
 void MemStage::PushRingDraw() {
     const u32 entries = arena.Size();
-    const u32 value_count = ring_values != nullptr ? static_cast<u32>(ring_values->size()) : 0U;
+    // HEADCHI_PAR_DRAW=3: room for the values slot par_serial writes; none copied here.
+    const bool par_values = par_serial != 0;
+    const u32 value_count = par_values              ? par_count
+                            : ring_values != nullptr ? static_cast<u32>(ring_values->size())
+                                                     : 0U;
     const u32 tracker_bytes = static_cast<u32>(fill_tracker_data.size());
     const u64 bytes = Align8(static_cast<u32>(sizeof(RingHeader) + sizeof(DrawPacket) + entries +
                                               value_count * sizeof(u32) + tracker_bytes));
@@ -1907,7 +1914,10 @@ void MemStage::PushRingDraw() {
     header.entry_bytes = entries;
     header.hashes = fill_hashes;
     header.value_count = value_count;
-    header.value_flags = (ring_values != nullptr ? 1U : 0U) | (ring_null_pointers ? 2U : 0U);
+    header.value_flags = (ring_values != nullptr || par_values ? 1U : 0U) |
+                         (ring_null_pointers ? 2U : 0U) |
+                         (par_values ? Headchii::ParDraw::SlotValuesFlag : 0U);
+    header.reserved = par_values ? static_cast<u32>(par_serial) : 0U;
     header.tracker_bytes = tracker_bytes;
     header.stage_writes = Link::Get().StageWriteCount();
     // FRITCHII_MEMSTAGE_MARKS_AHEAD: the fill's marks wait for this packet's play (GPUMem holds
@@ -1927,7 +1937,13 @@ void MemStage::PushRingDraw() {
     if (entries != 0) {
         std::memcpy(out + sizeof(header) + sizeof(DrawPacket), arena.At(0), entries);
     }
-    if (value_count != 0) {
+    if (par_values) {
+        // Published before ring_b_sent below: the taker sees the slot captured at least.
+        Headchii::ParDraw::PublishTo(
+            par_serial,
+            reinterpret_cast<u32*>(out + sizeof(header) + sizeof(DrawPacket) + entries));
+        par_serial = 0;
+    } else if (value_count != 0) {
         std::memcpy(out + sizeof(header) + sizeof(DrawPacket) + entries, ring_values->data(),
                     value_count * sizeof(u32));
     }
@@ -2439,6 +2455,10 @@ u64 MemStage::RingOldestNumber() {
 }
 
 void MemStage::TakeRingHeader(const RingHeader& header) {
+    // HEADCHI_PAR_DRAW=3: the packet's values come from a slot: done before they are read.
+    if ((header.value_flags & Headchii::ParDraw::SlotValuesFlag) != 0) [[unlikely]] {
+        Headchii::ParDraw::Await(header.reserved);
+    }
     // The back holds the packet as a held one: PlayHeld and PlayRest play it as today.
     PlayRest();
     // TEST (EDEN_NX2_GPU_PROFILE=2): the copies out of ring B, up to the tracker bytes.
@@ -2590,6 +2610,10 @@ void MemStage::PlayPostCopyBarrier() {
 }
 
 void MemStage::DiscardRingHeader(const RingHeader& header) {
+    // HEADCHI_PAR_DRAW=3: a worker may still write into these bytes: done before they are freed.
+    if ((header.value_flags & Headchii::ParDraw::SlotValuesFlag) != 0) [[unlikely]] {
+        Headchii::ParDraw::Await(header.reserved);
+    }
     if ((header.flags & 2) != 0) {
         // Not played: its read log is not compared.
         RecycleRingLog(TakeRingLog(header.number));

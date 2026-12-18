@@ -180,6 +180,8 @@ add_library(video_core STATIC
     one_follower_draw.cpp
     one_follower_hooks.h
     one_follower_view.cpp
+    headchi_par_draw.cpp
+    headchi_par_draw.h
     one_follower_stats.cpp
     one_follower_stats.h
     pending_maps.h
