@@ -2854,22 +2854,28 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     std::optional<u32> graphics;
     std::optional<u32> present;
     for (u32 index = 0; index < static_cast<u32>(queue_family_properties.size()); ++index) {
-        if (graphics && (present || !surface)) {
-            break;
-        }
         const VkQueueFamilyProperties& queue_family = queue_family_properties[index];
         if (queue_family.queueCount == 0) {
             continue;
         }
-        if (queue_family.queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+        // The main command buffers contain both draws and compute dispatches.
+        constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        const bool main = (queue_family.queueFlags & required) == required;
+        const bool can_present = surface && physical.GetSurfaceSupportKHR(index, surface);
+        if (main && (!surface || can_present)) {
+            graphics = index;
+            present = index;
+            break;
+        }
+        if (main && !graphics) {
             graphics = index;
         }
-        if (surface && physical.GetSurfaceSupportKHR(index, surface)) {
+        if (can_present && !present) {
             present = index;
         }
     }
     if (!graphics) {
-        LOG_ERROR(Render_Vulkan, "Device lacks a graphics queue");
+        LOG_ERROR(Render_Vulkan, "Device lacks a queue supporting both graphics and compute");
         throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
     }
     if (surface && !present) {
