@@ -11,52 +11,106 @@
 
 # Headchii v1
 
-Headchii is an experimental, open-source Nintendo Switch and Switch 2 emulator written in C++, tuned for The Legend of Zelda: Ocarina of Time. Headchii is not affiliated with Nintendo.
+**Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
-Headchii is a modified version of GPL-licensed software: see [LICENSE.txt](LICENSE.txt) and the copyright notices in the source files.
+Headchii is an independent fork and is **not affiliated with or endorsed by Fritchii/Frizti, Lichii, or Nintendo**, and is not presented as Frizti's original work.
 
-## Downloads and setup
+**Shader precompile system by Frizti (Fritchii)** (see [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt)). **Fritchii's shader precompile recipe files (`*.nx2recipe`) are not included** (see [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)). Only use games and system files you have legally obtained; games, keys, firmware, and shader caches are not included.
 
-Upstream Fritchii builds are on the [releases page](https://github.com/Frizti/Fritchii/releases).
+## What Headchii changes
 
-On Windows, extract the entire build archive and run **lichii.exe** (the executable keeps that name for now). Only use games and system files you have legally obtained. Games, keys and firmware are not included.
+Compared to Fritchii v6.5, Headchii adds:
 
-### Existing saves and settings
+- **ARM64-to-x86-64 translator (Dynarmic)**
+  - Register-allocator spill avoidance (`HEADCHI_JIT_REGALLOC_NOSPILL`), redundant 32-bit zero-extension elision (`HEADCHI_JIT_ZEXT`), host EFLAGS reuse (`HEADCHI_JIT_FLAGS`), constant address displacement folding (`HEADCHI_JIT_FOLD_DISP`), and independent `LDP`/`STP` pair offsets (`HEADCHI_JIT_LDP_OFFSET`).
+  - Native x86-64 atomic instructions for ARM64 LSE operations (`HEADCHI_JIT_NATIVE_LSE`), scalar XMM floating-point paths (`HEADCHI_JIT_SCALAR_FP_XMM`), AVX vector floating-point paths (`HEADCHI_JIT_VEC_FP_AVX2`), vector element get/set optimizations (`HEADCHI_JIT_VEC_GETSET`), and fused `FCMP`/`FCSEL` lowering (`HEADCHI_JIT_FCMP_FUSE`).
+  - Ports from Lichii: 4-way set-associative 1 MiB fast dispatch table (`HEADCHI_JIT_DISPATCH_4WAY`), lock-free `ExclusiveMonitor::ClearProcessor` (`HEADCHI_JIT_LOCKFREE_CLREX`), and native host `call`/`ret` with a 32-entry RSB (`HEADCHI_JIT_HOST_CALL_RETURN`).
+- **Scheduler, kernel, and stability**
+  - Faster idle emulated CPU core wake (`HEADCHI_FAST_CORE_WAKE`), lighter guest thread context switches (`HEADCHI_FAST_SWITCH`), and a `CoreTiming` fix for short sleeps waking up to ~0.58 ms late (`HEADCHI_TIMER_FIX`).
+  - Stability, shutdown, memory, IPC, query-cache, syncpoint, and BGM gate fixes ported from Lichii and developed for Headchii (see [CHANGES.md](CHANGES.md)).
+- **Graphics and Vulkan**
+  - Batched GPU buffer copies (`HEADCHI_CARD_COPIES=2`), grouped compute dispatch barriers (`HEADCHI_CARD_DISPATCH=2`), leaner render-thread command and view handling (`HEADCHI_R_LEAN_CMD=1`, `HEADCHI_R_LEAN_VIEWS=1`), leaner queue submissions (`HEADCHI_SUBMIT_LEAN=2`), and reduced constant-buffer counting overhead on the engine thread.
+  - Windows `SegmentHeap` enabled via process manifest (`dist/yuzu.manifest` embedded as `RT_MANIFEST` ID 1) to eliminate shader-compiler heap-lock contention, and Steam's Fossilize Vulkan layer disabled by default in `dist/nx2_switches.txt`.
+- **Defaults and UI**
+  - Headchii branding and isolated user data directory (`%APPDATA%\headchii` on Windows, `$XDG_*_HOME/headchii` on Linux/macOS; portable `user/` still takes priority).
+  - Blue UI theme, PNG toolbar icons for static Qt builds without QtSvg, and 21 verified performance switches enabled in `dist/nx2_switches.txt`.
 
-Headchii keeps its own profile: `%APPDATA%\headchii` on Windows, and the `headchii` directories under `$XDG_DATA_HOME`, `$XDG_CONFIG_HOME` and `$XDG_CACHE_HOME` on Linux and macOS. An existing portable `user/` directory still takes priority and is not imported or changed.
+## Measured performance
 
-On the first launch Headchii can import a compatible profile (Eden in `%APPDATA%\eden`, Lichii 150+ in `%APPDATA%\lichii`, else yuzu, suyu, sudachi or citron) into its folder and shows what it copied. Settings, keys, mods and saves are copied; caches are not, so shaders are prepared again once. The old folder is never changed. If the emulator using it is still open, close it and start Headchii again. An interrupted copy is put back and retried on the next launch.
+- **+11.0% fps** over our previous build at the **Castle Town fountain** on **one PC**:
+  - Hardware & settings: **Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA**, 5 paired rounds (`100.56 fps` / `73.0` 1% low vs `90.57 fps` / `70.1` 1% low; `+9.99 fps`, `+4.1%` 1% low).
+- **Not tested on other hardware or games.** Performance and stability vary by CPU, GPU, driver, and game; no universal frame-rate guarantee is made.
 
-## Compatibility and issue reports
+## Switches
 
-Compatibility and performance vary by game, hardware and driver. Rendering errors, stutters and crashes remain possible. Passing automated tests does not establish that a game renders correctly, and this project makes no universal frame-rate guarantee.
+Headchii reads `nx2_switches.txt` beside the executable at startup (and lets a user copy in `%APPDATA%\headchii\nx2_switches.txt` or process environment variables override it).
 
-When [reporting an upstream issue](https://github.com/Frizti/Fritchii/issues), include:
+### Enabled by default (21 switches in `dist/nx2_switches.txt`)
 
-- The exact build, game version, CPU, GPU and driver version.
-- Relevant settings and steps to reproduce the problem.
-- A screenshot and the log from the affected session (Help > Export Log), after checking it for personal information.
+| Switch | Default | What it does |
+|---|---:|---|
+| `HEADCHI_JIT_REGALLOC_NOSPILL` | `1` | Keeps working values in CPU registers to avoid temporary memory writes. |
+| `HEADCHI_JIT_ZEXT` | `1` | Fills the upper bits with zeros when widening an integer. |
+| `HEADCHI_JIT_FLAGS` | `1` | Reduces work tracking CPU condition flags in translated code. |
+| `HEADCHI_JIT_LDP_OFFSET` | `1` | Handles the address offset when loading a pair of values. |
+| `HEADCHI_JIT_NATIVE_LSE` | `1` | Uses native CPU instructions for ARM atomic operations. |
+| `HEADCHI_JIT_FOLD_DISP` | `1` | Folds fixed offsets into memory addresses. |
+| `HEADCHI_JIT_SCALAR_FP_XMM` | `1` | Uses XMM registers for individual floating-point values. |
+| `HEADCHI_JIT_VEC_FP_AVX2` | `1` | Uses AVX for groups of floating-point values (falls back to SSE when unavailable). |
+| `HEADCHI_FAST_CORE_WAKE` | `1` | Speeds up waking an idle emulated CPU core. |
+| `HEADCHI_FAST_SWITCH` | `1` | Reduces the work of switching between game threads. |
+| `HEADCHI_TIMER_FIX` | `1` | Fixes a timer bug that could end short sleeps up to 0.58 ms late. |
+| `HEADCHI_CARD_COPIES` | `2` | Groups GPU copies into batches. |
+| `HEADCHI_CARD_DISPATCH` | `2` | Groups synchronization barriers for GPU compute dispatches. |
+| `HEADCHI_R_LEAN_CMD` | `1` | Reduces command handling work on the render thread. |
+| `HEADCHI_R_LEAN_VIEWS` | `1` | Reduces the work of setting views on the render thread. |
+| `HEADCHI_SUBMIT_LEAN` | `2` | Reduces the number of calls that submit work to the GPU. |
+| `HEADCHI_JIT_DISPATCH_4WAY` | `1` | Uses four-way dispatch to find the next translated code block. |
+| `HEADCHI_JIT_LOCKFREE_CLREX` | `1` | Clears an ARM exclusive reservation without taking a lock. |
+| `HEADCHI_JIT_HOST_CALL_RETURN` | `1` | Uses the host CPU's call and return instructions for translated code. |
+| `HEADCHI_JIT_VEC_GETSET` | `1` | Reduces work reading and writing vector values. |
+| `HEADCHI_JIT_FCMP_FUSE` | `1` | Combines floating-point comparisons with related operations. |
 
-Do not upload game files, keys, firmware or private account information. Questions and help: [discord.gg/fritchii](https://discord.gg/fritchii).
+`dist/nx2_switches.txt` also keeps `EDEN_NX2_SPLIT=2`, `EDEN_NX2_FENCE_BATCH=1`, and `DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`.
 
-## Building and contributing
+### Notable opt-in switches (off by default)
 
-See the [build guide](docs/Build.md) and [coding guidelines](docs/Coding.md). Some internal build target names still use older names: the GUI build target is `yuzu`, and its output is `lichii.exe` on Windows and `lichii` on other desktop platforms.
+- `EDEN_NX2_TC_CEILING_MIB=0`: disables the built-in 7680 MiB texture-cache ceiling (commented out by default; only appropriate on GPUs with more than 16 GB VRAM).
+- `HEADCHI_MEM_FAST=1` (or `2` for verification): cache-line-aligned per-core memory read-area storage.
+- `HEADCHI_R_LEAN_STATE=1`: lean Vulkan render-state tracking (off by default; did not improve fps in testing).
+- `HEADCHI_JIT_SDK_NATIVE=1`: native fast paths for selected guest SDK routines.
+- `HEADCHI_SVC_RETURN=1`, `HEADCHI_SVC_TRACE_GUARD=1`, `HEADCHI_HARDWARE_CANCEL=1`, `HEADCHI_TIMER_ARM=1`, `HEADCHI_TIMER_SELF_WAKE=1`, `HEADCHI_TIMER_WAITPKG=1`: experimental kernel/timer optimizations (tied in testing; off by default).
+- `FRITCHII_HOST_ZSTD=2`: host zstd piece-commit path (off by default).
+- `FRITCHII_PIN_FAVORED=1`: hybrid CPU favored-core thread pinning (off by default).
 
-Keep changes focused and distinguish code-level checks from actual gameplay testing.
+## Building from source
 
-## Artwork
+See **[BUILDING.md](BUILDING.md)** for full Windows x64 build instructions (prerequisites, default PGO build using the supplied path-cleaned `headchii-oot.profdata` and `localize-profile.py`, building without a profile, and optional local CPU tuning) and **[PGO-TRAINING.md](PGO-TRAINING.md)** if you want to train your own PGO profile. See [docs/Build.md](docs/Build.md) for general platform prerequisites.
 
-The Fritchii logo, the pear (`dist/fritchii.png`, `dist/fritchii.ico`), was made for Fritchii by Freshdyno.
+The default public Windows x64 build targets a **generic x64 CPU** (SSE4.1 + CMPXCHG16B floor from the `clang-cl` x64 toolchain) and uses the supplied path-cleaned **Ocarina of Time IR profile** (`headchii-oot.profdata`, localized to your checkout with `localize-profile.py`). All PC-specific CPU tuning flags (`HEADCHI_MARCH`, `HEADCHI_MTUNE`) default to empty, and `HEADCHI_PGO_MODE` defaults to `OFF` in CMake so plain builds configure cleanly without extra steps.
 
-## Credits and license
+## Shader precompile recipes
 
-Headchii is a modified version of GPL-licensed software. The original copyright notices and third-party licenses are kept in the source files; see [LICENSE.txt](LICENSE.txt) for the license terms.
+No `*.nx2recipe` files are shipped in this repository. See [docs/RECIPES.md](docs/RECIPES.md) for clean-room recipe analysis notes and [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt) for terms governing Frizti's recipe files.
 
-Dynamic FPS by Dark, bundled with his permission.
+## Credits
 
-### Fritchii shader precompile recipe
+- **Frizti (Fritchii)**: base emulator (**Fritchii v6.5**) and **Shader precompile system by Frizti (Fritchii)** (`src/video_core/nx2_precompile.*`, `src/yuzu/fritchii/precompile_gate.h`).
+- **Dark**: **Dynamic FPS by Dark**, kept with attribution.
+- **Freshdyno**: pear icon artwork (`dist/fritchii.png`, `dist/fritchii.ico`) originally created for Fritchii.
+- **Lichii project and contributors** for ported fixes and JIT optimizations (cited by commit hash, title, and author on Lichii `nx2`):
+  - `92b5580bea` by Daniel Jesús Martín Flores — *video_core: stop the fencing thread before a fence manager's derived part is gone (#2619)* (with `2f54434916` by Zortos — *video_core: synchronize fence thread stop with its wait (#2609)*)
+  - `cf3f547d8a` by Daniel Jesús Martín Flores — *query_cache: keep queries and banks in place for the fencing thread (#2627)*
+  - `00764b489c` by win — *patch_manager: run Ocarina's BGM objects on the sound gate's skipped frames* (merged in `80f0c401db` by Zortos — *Merge PR #2385: patch_manager: run Ocarina's BGM objects on the sound gate's skipped frames (stuck battle music above 60 fps)*)
+  - `aab5393019` by Zortos — *dynarmic: x86-64 code generation from #831 (host call/ret, live flags, address folding, cold code) (#1531)* (and `115ab2b87b` by Zortos — *dynarmic arm64: share fastmem fault records across cores, fix stale RSB returns after a cache clear (#1861)*)
+  - `8ff6f22848` by Zortos — *perf(common,core,dynarmic,shader_recompiler): port PR #3166 common/core, shared x64 JIT, LSE atomics & HMMA K=8* (and `d6b380ff1b` by Zortos — *fix: address all 6 CodeRabbit review findings from #3514*, merged in `07bdba2888` after `e789e0a010`)
+  - Additional bug-fix and memory ports: `9701b9ca2d` by Liam McFadden (*#2536*), `eec4e96443` (*#2746*) & `5c77177805` (*#1794*) by RomainROCH, `5e428570d2` (*#1586*), `26bf0e1131` (*#1591*), `58e418db65` (*#1783*), `57f54fbc6a` (*#1802*), `ae4ea4d430` (*#1896/#1911*), `0f13dd08c9` (*#3206*), `c8aa9e0a82` (*#3300*), `4e9c4cb4a1` (*#435*), `eadb9c5714` (*#1574*) by Zortos, `555e326e2a` by cerroverb (*#1568*), `bd8f2faa9d` by Agent Studio (merged in `68e035b450` by Zortos), `aec4f97c12` by Brett Tegart (*#333*), `117ed0285f` by Hutch (*#1105*), and `fe9004db79` (*kernel: close each core's main and idle thread at shutdown*) & `01bb6bac30` (*kernel: leave the cores' main and idle threads to Shutdown when initialization fails*) by danieljesus (merged in `bedfed238a` by Zortos).
+- Upstream emulator projects **Eden**, **Eglantine**, **Lichii**, and **yuzu** and their contributors (original copyright notices preserved in source files).
 
-The shader precompile recipes (the `*.nx2recipe` files in the `recipes` folder) were made by Frizti for Fritchii. They are not part of the GPL-licensed source code and are all rights reserved: **to use them in your own build, fork or package, you need Frizti's direct permission first. Ask Frizti by direct message on Discord.** See [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt).
+## License
 
-The precompile system itself (`src/video_core/nx2_precompile.*`, `src/yuzu/fritchii/precompile_gate.h`) is GPL code with additional terms under GPLv3 section 7: keep the credit "Shader precompile system by Frizti (Fritchii)", mark modified versions, and don't use the Fritchii name for other builds. See [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt). If you want to use it, please ask Frizti on Discord first.
+Headchii is licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**; see [LICENSE.txt](LICENSE.txt) and the `LICENSES/` directory.
+
+Code written by Frizti for Fritchii—in particular the shader precompile system (`src/video_core/nx2_precompile.cpp`, `src/video_core/nx2_precompile.h`, and `src/yuzu/fritchii/precompile_gate.h`)—carries additional terms under GNU GPL v3 section 7. Those terms remain intact in [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt): modified versions must be marked as changed, must retain the attribution `"Shader precompile system by Frizti (Fritchii)"`, and must not use the name `"Fritchii"` as the fork's product name.
+
+Frizti's shader precompile recipe files (`*.nx2recipe`) are all rights reserved (see [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)) and are **not included** in this repository.
