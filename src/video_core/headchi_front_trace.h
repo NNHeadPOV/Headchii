@@ -5,23 +5,25 @@
 
 // HEADCHI_FRONT_TRACE (boot, read once, default 0): the front's trace compiler (m9 part 2b).
 //
-// A "run" is what the front decodes between two draws: the command-list headers after a draw
-// macro call, up to and with the next draw macro call (0xea0, 0xe52, 0xe04 by their OoT handler).
-// Its shape is the sequence of its header words (method, subchannel, count, mode), never the
-// data words. A shape seen twice is compiled once into steps with every decision that depends on
-// the shape made then: which registers a list word writes and whether they are plain state, which
-// OoT handler a macro call runs, where every argument word is. Running a compiled run:
+// A "run" is a sequence of 3D command-list headers starting after a draw macro call (or at a
+// clean 3D GP entry start) up to and with the next draw macro call (0xea0, 0xe52, 0xe04 by their
+// OoT handler), or cleanly to the end of a GP chunk (chunk run). Its shape is the sequence of its
+// header words (method, subchannel, count, mode), never the data words. A shape seen twice is
+// compiled once into steps with every decision that depends on the shape made then: which
+// registers a list word writes (plain state, constant buffer data, safe executable), which OoT
+// handler a macro call runs, and where every argument word is. Running a compiled run:
 //   - list state words: compared 8 at a time (AVX2) with the front's registers and shadow words,
-//     both stored at once, a Pairs word for each one that changed (FrontWrite's same-value test);
-//   - macro calls: the OoT handler (macro_hle_oot.h) with a context whose emit makes FrontWrite's
-//     decision for the method's kind (Maxwell3D::FrontState::op_kinds) inline;
+//     both stored at once, a Pairs word (or joined CbWords word under FRITCHII_CB_MERGE=3) for
+//     each one that changed (FrontWrite's same-value test);
+//   - list executable words (draw manager, bind_groups, clear_report_value, report_semaphore.query,
+//     render_enable.mode, barriers, WFI, sync_info, RootTables): FrontTraceWrite inline;
+//   - macro calls (including Inline, Increasing > 2, 0xe2a, 0xe2c): the OoT handler
+//     (macro_hle_oot.h) with FrontTraceWrite as emit, supporting EDEN_NX2_FOLD_INSTANCES;
 //   - everything the old path would have sent goes, as the very ring words it would have written
-//     (Pairs blocks, Method words, CbWords blocks, Multi, the FinishMacro calls), into one buffer,
-//     sent as ONE Call entry whose thunk runs them through GpuSplit::Execute in order. The engine
-//     side is Execute itself: nothing new runs there.
-// Anything else (an unknown or odd shape, a puller method, another subchannel, a macro without
-// handler, 0xe2c / 0xe2a, a tool, a switch that changes FrontWrite's lanes, a pending call) runs
-// the old path; every reason is counted.
+//     (Pairs blocks, Method words, CbWords blocks, Multi, FinishMacro / AddLoopInstances calls),
+//     into one buffer, sent as ONE Call entry whose thunk runs them through GpuSplit::Execute in
+//     order. The engine side is Execute itself: nothing new runs there.
+// Anything else runs the old path; every reason is counted separately.
 //
 // Modes: 0 off (the old code, one branch per chunk); 1 dry count (shapes, share of draws, reasons;
 // nothing changes); 2 check (a compiled run is executed on the front's state, its ring words and
@@ -77,6 +79,8 @@ inline constexpr u32 MaxRunWords = 8192;
 inline constexpr size_t MaxPrograms = 16384;
 /// A shape is compiled the second time it is seen (half of the 2,060 shapes are rare).
 inline constexpr u32 CompileAfter = 2;
+/// Minimum work (list words + macro calls) for a chunk run (no draw macro) to compile.
+inline constexpr u32 MinChunkWork = 4;
 /// The stream goes out in pieces past this many words (the ring takes entries of any size up to
 /// its 1M words; a piece is still one Call entry).
 inline constexpr size_t FlushWords = 4096;
@@ -89,39 +93,73 @@ enum class Reason : u8 {
     Puller,          ///< a puller method (semaphores, ...) before the draw
     OldMode,         ///< a header in the old submission modes 0 or 2
     TooLong,         ///< over MaxRunHeaders headers or MaxRunWords words
-    CrossesEntry,    ///< the run continues in the next GP entry
+    CrossesEntry,    ///< the run continues in the next GP entry (too short for a chunk run)
     SlotUnknown,     ///< a macro slot whose handler lookup is not current
     // Compilation (the shape)
-    ListMethod,      ///< a list word to an executable method other than constant buffer data
-    ListNonIncreasing, ///< a non-increasing list run other than constant buffer data
-    ListIncreaseOnce,  ///< an increase-once list run (not a macro call)
-    MacroNoHandler,  ///< a macro without an OoT handler (the JIT runs it)
-    MacroMemory,     ///< 0xe2c (MME DMA read) or 0xe2a (render_enable.mode)
-    MacroShape,      ///< a macro call header the compiler does not take (no words, odd mode)
-    NotYet,          ///< seen fewer than CompileAfter times
-    HashClash,       ///< same hash, other headers
-    Bad,             ///< a check found this shape differing (check mode)
+    ListMethod,        ///< a list word to an unsupported executable/special method
+    ListNonIncreasing, ///< a non-increasing list run to an unsupported method
+    ListIncreaseOnce,  ///< an increase-once list run to an unsupported method
+    MacroNoHandler,    ///< a macro without an OoT handler (the JIT runs it)
+    MacroMemory,       ///< reserved (0xe2c/0xe2a are now compiled)
+    MacroShape,        ///< a macro call header the compiler does not take (e.g. Inline with !is_last)
+    NotYet,            ///< seen fewer than CompileAfter times
+    HashClash,         ///< same hash, other headers
+    Bad,               ///< a check found this shape differing (check mode)
     // Preconditions (the front's state at the run's start)
-    Switches,        ///< a switch generation moved, or a per-call switch that changes the lanes
-    Lanes,           ///< ring pairs / macro sink off, CB merge on, instance folding, CbWords verify
-    Tools,           ///< profile, split verify, delay tests, split count, fast-draw count, memory stage
-    Busy,            ///< a macro call's words pending, a list draw's stale registers, ops active
+    Switches,          ///< a switch generation moved, or a per-call switch that changes the lanes
+    LaneExp22,         ///< EDEN_NX2_EXP22 != 0
+    LaneExp2,          ///< EDEN_NX2_EXP2 != 0
+    LaneNoSkipSame,    ///< EDEN_NX2_SKIP_SAME or EDEN_NX2_SPLIT_SKIP off
+    LaneShadowControl, ///< shadow_ram_control not Track / TrackWithFilter
+    LaneNoRingPairs,   ///< EDEN_NX2_RING_PAIRS off
+    LaneNoMacroSink,   ///< EDEN_NX2_MACRO_SINK off
+    LaneCbMerge,       ///< FRITCHII_CB_MERGE not 0 or 3 (1 = dry, 2 = verify)
+    LaneCbBlock,       ///< FRITCHII_CB_WORDS_BLOCK not 0 or 1 (2 = verify)
+    Tools,             ///< profile, split verify, delay tests, split count, fast-draw count, memory stage
+    Busy,              ///< pending macro words / flush, stale list draw, ops active, e2c state
     // Inside a run (before the step's first effect)
-    GridMarker,      ///< the list guard's data RAM marker
-    Tick,            ///< a 1-in-1024 switch refresh or report tick of the old path
-    Declined,        ///< the handler declined the call (the JIT runs it)
-    Escape,          ///< check mode: a write that needs the old FrontWrite (live: sent the old way)
+    GridMarker,        ///< the list guard's data RAM marker
+    Tick,              ///< a 1-in-1024 switch refresh or report tick of the old path
+    Declined,          ///< the handler declined the call (the JIT runs it)
+    Escape,            ///< check mode: a write/e2c that needs the old path (live: sent the old way)
     Count,
 };
 
 [[nodiscard]] constexpr const char* ReasonName(Reason r) noexcept {
     constexpr const char* names[]{
-        "none",          "other subchannel", "puller method", "old mode",      "too long",
-        "crosses entry", "slot unknown",     "list method",   "list non-increasing",
-        "list increase-once", "macro without handler", "macro e2c/e2a", "macro header shape",
-        "not compiled yet", "hash clash",  "differed in a check", "switches",      "lanes",         "tools",
-        "busy",          "grid marker",      "tick",          "declined",      "escape",
+        "none",
+        "other subchannel",
+        "puller method",
+        "old mode",
+        "too long",
+        "crosses entry",
+        "slot unknown",
+        "list method",
+        "list non-increasing",
+        "list increase-once",
+        "macro without handler",
+        "macro e2c/e2a",
+        "macro header shape",
+        "not compiled yet",
+        "hash clash",
+        "differed in a check",
+        "switches",
+        "lane exp22",
+        "lane exp2",
+        "lane skip_same off",
+        "lane shadow_ram_control",
+        "lane ring_pairs off",
+        "lane macro_sink off",
+        "lane cb_merge",
+        "lane cb_words_block",
+        "tools",
+        "busy",
+        "grid marker",
+        "tick",
+        "declined",
+        "escape",
     };
+    static_assert(std::size(names) == static_cast<size_t>(Reason::Count));
     const auto index = static_cast<size_t>(r);
     return index < std::size(names) ? names[index] : "?";
 }
@@ -130,14 +168,16 @@ enum class StepKind : u8 {
     State,   ///< count words to state registers method.. (Increasing), or 1 (Inline)
     Cb,      ///< count words to constant buffer data registers method.. (Increasing), or 1 (Inline)
     CbMulti, ///< a non-increasing run of count words to constant buffer data (one Multi entry)
-    Macro,   ///< a macro call with count words
+    Exec,    ///< count words to safe executable methods method.. (Increasing), or 1 (Inline)
+    Multi,   ///< a non-increasing run of count words to a safe non-CB method (one Multi entry)
+    Macro,   ///< a macro call with count words (Inline: 1 immediate word in the header)
 };
 
 struct Step {
     StepKind kind{};
-    u8 mode{};   ///< submission mode of the header
-    u8 id{};     ///< macro: OotMacros::Id
-    u8 draw{};   ///< macro: a draw macro (the run ends with it)
+    u8 mode{};    ///< submission mode of the header
+    u8 id{};      ///< macro: OotMacros::Id
+    u8 draw{};    ///< macro: a draw macro (the run ends with it)
     u16 method{}; ///< the first word's method
     u16 count{};  ///< data words (Inline: 1, the header's immediate)
     u16 slot{};   ///< macro: slot
@@ -153,28 +193,30 @@ struct Program {
     std::vector<u16> slots;   ///< macro slots the run calls (validated at each run's start)
     std::vector<u8> ids;      ///< their handlers as compiled
     u32 words{};              ///< headers and data words of the run
-    u32 list_words{};         ///< list data words (state and constant buffer)
+    u32 list_words{};         ///< list data words (state, constant buffer, exec, multi)
     u32 macro_calls{};
     u32 seen{};
     Reason reason{Reason::NotYet}; ///< Reason::None: compiled
     u16 reason_method{};
+    bool ends_with_draw{};    ///< true: ended on a draw macro; false: ended at chunk boundary
     bool bad{};               ///< a check found a difference: never run live again
     u64 runs{};
     u64 checked{};
 };
 
 struct Stats {
-    u64 starts{};       ///< run starts looked at
-    u64 runs{};         ///< runs executed compiled (mode 3) / that would be (mode 1)
-    u64 draws_old{};    ///< draw macro calls the old path made
-    u64 list_words{};   ///< list data words in compiled runs
+    u64 starts{};         ///< run starts looked at
+    u64 runs{};           ///< draw runs executed compiled (mode 3) / that would be (mode 1/2)
+    u64 chunk_runs{};     ///< chunk runs (no draw macro) compiled / that would be
+    u64 draws_old{};      ///< draw macro calls the old path made
+    u64 list_words{};     ///< list data words in compiled runs
     u64 macro_calls{};
     u64 old_list_words{}; ///< data words of runs recognised but not compiled (mode 1 and 3)
-    u64 pairs{};        ///< Pairs words sent (mode 3)
-    u64 dropped{};      ///< list and macro writes dropped as unchanged inside compiled runs
-    u64 entries{};      ///< Call entries sent
-    u64 escapes{};      ///< writes sent the old way inside a compiled run
-    u64 clears{};       ///< cache clears
+    u64 pairs{};          ///< Pairs words sent (mode 3)
+    u64 dropped{};        ///< list and macro writes dropped as unchanged inside compiled runs
+    u64 entries{};        ///< Call entries sent
+    u64 escapes{};        ///< writes sent the old way inside a compiled run
+    u64 clears{};         ///< cache clears
     std::array<u64, static_cast<size_t>(Reason::Count)> reasons{};
     // Check mode
     u64 checked{};
@@ -185,16 +227,24 @@ struct Stats {
     u64 ticks{};
 };
 
-/// One note FrontWriteNotes (or FrontCallMultiMethod) makes after a constant buffer word's entry.
+enum class NoteKind : u8 {
+    MethodOnly, ///< NoteMethodWrite only (e.g. wait_for_idle, sync_info, Multi on memory_write_mask)
+    CbWord,     ///< constant buffer single word (NoteMethodWrite, NoteWrite, RangeLastWrite)
+    CbMulti,    ///< constant buffer multi upload (NoteMethodWrite, RangeLastWrite, NoteWrite)
+    Report,     ///< report_semaphore.query (NoteMethodWrite, NoteWrite, RangeLastWrite, Release, MemoryWrite)
+};
+
+/// One note FrontWriteNotes (or FrontCallMultiMethod) makes after a word/entry.
 struct Note {
-    u32 method;
-    u32 value;
-    u32 amount;       ///< 0: one word (`value`); else a Multi of `amount` words at `data`
-    const u32* data;
-    u64 cb_write;
-    u64 begin;
-    u64 end;
-    bool method_only{}; ///< only the entry's NoteMethodWrite (a draw method that writes memory)
+    NoteKind kind{NoteKind::MethodOnly};
+    u32 method{};
+    u32 value{};    ///< single word value, or query word for Report
+    u32 payload{};  ///< Report: report_semaphore.payload captured at write time
+    u32 amount{};   ///< CbMulti: word count
+    const u32* data{};
+    u64 cb_write{}; ///< CbWord/CbMulti: CB write address; Report: ReportAddress(fs.regs)
+    u64 begin{};
+    u64 end{};
 };
 
 struct State {
@@ -209,7 +259,7 @@ struct State {
     std::unordered_map<u64, std::unique_ptr<Program>> cache;
     Stats stats{};
     u64 differ_total{};
-    u32 rejected_method{};          ///< the last list method a shape was refused for (log)
+    u32 rejected_method{};                 ///< the last list method a shape was refused for (log)
     std::array<u64, 8> rejected_methods{}; ///< method | count << 16, most seen (log)
     // The stream being built: the ring words of the entries the old path would have sent.
     std::vector<u64> stream;
@@ -218,9 +268,11 @@ struct State {
     u32 pairs_count{};
     size_t cb_head{~size_t{0}};
     u32 cb_count{};
-    u8 effect{1};  ///< SplitWriteTracker::Effect::None
-    int cb_block{}; ///< FRITCHII_CB_WORDS_BLOCK for the run (0 or 1)
-    u32 macro_method{}; ///< the macro call running (an escaped 0x157/0x158 write's FrontDmaRead)
+    u8 effect{1};         ///< SplitWriteTracker::Effect::None
+    int cb_block{};       ///< FRITCHII_CB_WORDS_BLOCK for the run (0 or 1)
+    int cb_merge{};       ///< FRITCHII_CB_MERGE for the run (0 or 3)
+    u32 folded_instances{}; ///< EDEN_NX2_FOLD_INSTANCES: pending folded instances in stream
+    u32 macro_method{};   ///< the macro call running (an escaped 0x157/0x158 write's FrontDmaRead)
     /// A write of the running macro call went the old way (it may change the lanes): the call's
     /// later writes go that way too, and the run continues on the old path after the call.
     bool escaped{};

@@ -1106,6 +1106,11 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     const bool trace = FrontRuns::Mode() != 0 && lane != nullptr && !lane_verify;
     if (!trace) {
         trace_run_start = false;
+    } else if (!trace_run_start && dma_state.method_count == 0 && !commands.empty() &&
+               commands[0].subchannel == lane_sub && commands[0].method >= non_puller_methods) {
+        // Start a run at a clean 3D GP entry boundary too (recovers after chunk boundaries,
+        // puller semaphores or other subchannels).
+        trace_run_start = true;
     }
     const auto trace_check_end_here = [&] {
         const DmaState& a = dma_state;
@@ -1187,7 +1192,7 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                         TraceReplayState(commands, index, index + out.used, word_offset,
                                          dma_state, dma_increment_once, headers);
                         index += out.used;
-                        trace_run_start = out.draw;
+                        trace_run_start = out.draw || index == commands.size();
                         if (puller.HasPendingAcquire()) {
                             VideoCommon::FrontSplit::NoteParsed(headers, index);
                             return index;
@@ -1277,21 +1282,43 @@ void DmaPusher::TraceReplayState(std::span<const CommandHeader> commands, size_t
         const u32 count = header.method_count;
         switch (header.mode) {
         case SubmissionMode::Increasing:
-        case SubmissionMode::IncreaseOnce:
             state.method = header.method;
             state.subchannel = header.subchannel;
             state.method_count = count;
             state.non_incrementing = false;
-            increment_once = header.mode == SubmissionMode::IncreaseOnce;
+            increment_once = false;
             ++index;
             // Each data word: its offset, is_last_call, the method step, the count.
             for (u32 i = 0; i < count; ++i) {
                 state.dma_word_offset = u64((word_offset + index) * sizeof(u32));
                 state.is_last_call = state.method_count <= 1;
-                state.method += !state.non_incrementing ? 1 : 0;
-                state.non_incrementing |= increment_once;
+                ++state.method;
                 --state.method_count;
                 ++index;
+            }
+            break;
+        case SubmissionMode::IncreaseOnce:
+            state.method = header.method;
+            state.subchannel = header.subchannel;
+            state.method_count = count;
+            state.non_incrementing = false;
+            increment_once = true;
+            ++index;
+            if (count != 0) {
+                // Word 0 runs in the Increasing branch, then flips non_incrementing to true.
+                state.dma_word_offset = u64((word_offset + index) * sizeof(u32));
+                state.is_last_call = count == 1;
+                ++state.method;
+                state.non_incrementing = true;
+                --state.method_count;
+                ++index;
+                if (count > 1) {
+                    // Words 1..count-1 run in one shot in the NonIncreasing CallMultiMethod branch.
+                    state.dma_word_offset = u64((word_offset + index) * sizeof(u32));
+                    state.method_count = 0;
+                    state.is_last_call = true;
+                    index += count - 1;
+                }
             }
             break;
         case SubmissionMode::NonIncreasing:

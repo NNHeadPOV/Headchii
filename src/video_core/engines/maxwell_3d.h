@@ -3767,6 +3767,12 @@ private:
                          bool from_macro, bool is_last_call, bool live);
     /// Sends the stream built so far as one entry, then the notes its writes made.
     void FrontTraceFlush(FrontState& state, VideoCommon::GpuSplit& split);
+    void FrontTraceFlushFolded(FrontState& state);
+    void FrontTraceStreamPair(FrontState& state, u32 method, u32 argument);
+    void FrontNoteReportRelease(VideoCommon::GpuSplit& split, GPUVAddr address, u32 payload,
+                                u32 query) const;
+    void FrontNoteReportMemoryWrite(VideoCommon::GpuSplit& split, GPUVAddr address, u32 payload,
+                                    u32 query);
     void FrontTraceReport(FrontState& state);
     bool FrontSkipsIndexFirst(FrontState& state, u32 method, u32 value, bool shadow_kept);
     void FrontReportSameWrites(FrontState& state);

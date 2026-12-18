@@ -102,6 +102,7 @@ struct Maxwell3D::StageCall {
     struct AddLoopInstances {
         Maxwell3D* engine;
         u32 count;
+        u32 pad{};
         void operator()() const {
             engine->draw_manager.AddLoopInstances(*engine, count);
         }
@@ -7829,6 +7830,7 @@ namespace {
 
 namespace Runs = ::Tegra::FrontRuns;
 using TraceEffect = VideoCommon::GpuSplit::Effect;
+constexpr u32 TraceCbSize = MAXWELL3D_REG_INDEX(const_buffer.size);
 constexpr u32 TraceCbData = MAXWELL3D_REG_INDEX(const_buffer.buffer);
 constexpr u32 TraceCbOffset = MAXWELL3D_REG_INDEX(const_buffer.offset);
 constexpr size_t TraceNone = ~size_t{0};
@@ -7850,30 +7852,19 @@ void TraceStreamReset(Runs::State& t) {
     t.cb_head = TraceNone;
     t.cb_count = 0;
     t.effect = static_cast<u8>(TraceEffect::None);
+    t.folded_instances = 0;
     t.pairs_written = 0;
     t.pair_blocks = 0;
     t.macro_sunk = 0;
 }
 
-/// PairWrite's word: appended to the open Pairs block, or a new one (its Commit: None).
-void TraceStreamPair(Runs::State& t, u32 method, u32 argument) {
-    using Split = VideoCommon::GpuSplit;
+/// Anything else reserved ends the open blocks (Reserve).
+void TraceStreamClose(Runs::State& t) {
+    t.pairs_head = TraceNone;
     t.cb_head = TraceNone;
-    if (t.pairs_head != TraceNone && t.pairs_count < Split::TraceMaxPairs()) [[likely]] {
-        t.stream.push_back(Split::TracePair(method, argument));
-        ++t.pairs_count;
-        t.stream[t.pairs_head] = Split::TracePairsHead(t.pairs_count);
-    } else {
-        t.pairs_head = t.stream.size();
-        t.pairs_count = 1;
-        t.stream.push_back(Split::TracePairsHead(1));
-        t.stream.push_back(Split::TracePair(method, argument));
-        ++t.pair_blocks;
-    }
-    ++t.pairs_written;
 }
 
-/// MacroWrite's or Method's word: an entry of its own.
+/// MacroWrite's or Method's word: an entry of its own (caller flushed folded instances).
 void TraceStreamMethod(Runs::State& t, u64 word, TraceEffect effect) {
     t.pairs_head = TraceNone;
     t.cb_head = TraceNone;
@@ -7881,14 +7872,15 @@ void TraceStreamMethod(Runs::State& t, u64 word, TraceEffect effect) {
     TraceEffectAdd(t, effect);
 }
 
-/// CbWord's word: appended to the open CbWords block, or a new one.
+/// CbWord's word: appended to the open CbWords block (preserving CbJoined), or a new one
+/// (caller flushed folded instances).
 void TraceStreamCb(Runs::State& t, u64 word, TraceEffect effect) {
     using Split = VideoCommon::GpuSplit;
     t.pairs_head = TraceNone;
     if (t.cb_head != TraceNone && t.cb_count < Split::TraceMaxCbWords()) [[likely]] {
         t.stream.push_back(word);
         ++t.cb_count;
-        t.stream[t.cb_head] = Split::TraceCbWordsHead(t.cb_count);
+        t.stream[t.cb_head] = (t.stream[t.cb_head] & 0xffff'ffffULL) | (u64{t.cb_count} << 32);
     } else {
         t.cb_head = t.stream.size();
         t.cb_count = 1;
@@ -7898,10 +7890,25 @@ void TraceStreamCb(Runs::State& t, u64 word, TraceEffect effect) {
     TraceEffectAdd(t, effect);
 }
 
-/// Anything else reserved ends the open blocks (Reserve).
-void TraceStreamClose(Runs::State& t) {
-    t.pairs_head = TraceNone;
-    t.cb_head = TraceNone;
+/// Executable methods outside the draw manager (FrontHandledOutsideDrawManager) that have no
+/// control/macro-code/upload side effects on the front, so FrontTraceWrite reproduces FrontWrite
+/// inline (report_semaphore.query carries its note to FrontTraceFlush).
+[[nodiscard]] bool TraceSafeOutside(u32 method) noexcept {
+    switch (method) {
+    case Maxwell3D::RootTables::SelectMethod:
+    case Maxwell3D::RootTables::LoadMethod:
+    case MAXWELL3D_REG_INDEX(render_enable.mode):
+    case MAXWELL3D_REG_INDEX(clear_report_value):
+    case MAXWELL3D_REG_INDEX(fragment_barrier):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_data_cache):
+    case MAXWELL3D_REG_INDEX(tiled_cache_barrier):
+    case MAXWELL3D_REG_INDEX(wait_for_idle):
+    case MAXWELL3D_REG_INDEX(sync_info):
+    case MAXWELL3D_REG_INDEX(report_semaphore.query):
+        return true;
+    default:
+        return false;
+    }
 }
 
 /// The handler context of a compiled macro call: OotFrontContext's (the lean body's: the call's
@@ -7983,7 +7990,7 @@ u8 Maxwell3D::FrontTraceReady(FrontState& fs, VideoCommon::GpuSplit& split) {
     // The switches FrontWriteSend and FrontRunMacro read live. A first read bumps the
     // generation, so they are read before it is compared (the old path then refreshes).
     t.cb_block = Debug::SwitchValue(Debug::g_cb_words_block, "FRITCHII_CB_WORDS_BLOCK");
-    const int cb_merge = VideoCommon::GpuSplit::CbMergeMode();
+    t.cb_merge = VideoCommon::GpuSplit::CbMergeMode();
     const int delay = Debug::SwitchValue(Debug::g_delay_front_us, "FRITCHII_DELAY_FRONT_US");
     const u32 generation = Debug::g_switch_generation.load(std::memory_order_acquire);
     if (fs.experiments_generation != generation || fs.switches_seen != generation) {
@@ -7997,26 +8004,45 @@ u8 Maxwell3D::FrontTraceReady(FrontState& fs, VideoCommon::GpuSplit& split) {
         sw.e2c_on_e != 0) {
         return static_cast<u8>(Reason::Switches);
     }
-    // FrontWriteDecide's and FrontWriteSend's lanes as FrontTraceWrite takes them.
-    if (fs.exp22 != 0 || fs.same_experiment != 0 || !fs.skip_same ||
-        (fs.control != Regs::ShadowRamControl::Track &&
-         fs.control != Regs::ShadowRamControl::TrackWithFilter) ||
-        !VideoCommon::GpuSplit::RingPairs() || !VideoCommon::GpuSplit::MacroSink() ||
-        cb_merge != 0 || (t.cb_block != 0 && t.cb_block != 1) || FoldInstancesEnabled()) {
-        return static_cast<u8>(Reason::Lanes);
+    // FrontWriteDecide's and FrontWriteSend's lanes, split into one reason per condition.
+    // EDEN_NX2_FOLD_INSTANCES (default on) and FRITCHII_CB_MERGE=3 are supported directly.
+    if (fs.exp22 != 0) {
+        return static_cast<u8>(Reason::LaneExp22);
+    }
+    if (fs.same_experiment != 0) {
+        return static_cast<u8>(Reason::LaneExp2);
+    }
+    if (!fs.skip_same) {
+        return static_cast<u8>(Reason::LaneNoSkipSame);
+    }
+    if (fs.control != Regs::ShadowRamControl::Track &&
+        fs.control != Regs::ShadowRamControl::TrackWithFilter) {
+        return static_cast<u8>(Reason::LaneShadowControl);
+    }
+    if (!VideoCommon::GpuSplit::RingPairs()) {
+        return static_cast<u8>(Reason::LaneNoRingPairs);
+    }
+    if (!VideoCommon::GpuSplit::MacroSink()) {
+        return static_cast<u8>(Reason::LaneNoMacroSink);
+    }
+    if (t.cb_merge != 0 && t.cb_merge != 3) {
+        return static_cast<u8>(Reason::LaneCbMerge);
+    }
+    if (t.cb_block != 0 && t.cb_block != 1) {
+        return static_cast<u8>(Reason::LaneCbBlock);
     }
     // Tools that count or time the old path's steps, and readers of the ring that follow its
     // entries by kind (the memory stage, the E split thread).
     if (VideoCommon::Nx2Profile::Enabled() || FrontVerifyEnabled() || delay != 0 ||
         VideoCommon::FrontSplit::g_state != 0 || VideoCommon::Nx2FastDrawCount::g_on ||
         VideoCommon::MemoryStageLink::RingActive() || VideoCommon::ESplit::g_thread ||
-        !split.Active()) {
+        Nx2ListDraw::Diagnostics() || !split.Active()) {
         return static_cast<u8>(Reason::Tools);
     }
     if (!fs.parameters.empty() || fs.executing_macro != 0 || !fs.call_words.empty() ||
         fs.list_draw_stale != 0 || fs.op_active || fs.packet_on || fs.guard_list_reads ||
         fs.seq_dry != nullptr || fs.e2c_call || fs.e2c_deferred || fs.e2c_mode_unknown ||
-        fs.e2c_shadow_unknown) {
+        fs.e2c_shadow_unknown || split.PendingFlushHeld()) {
         return static_cast<u8>(Reason::Busy);
     }
     return static_cast<u8>(Reason::None);
@@ -8041,13 +8067,18 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
         return slot < FrontState::MacroSlots && fs.oot_known[slot] &&
                fs.oot_generation[slot] == code_generation && fs.oot_start[slot] == positions[slot];
     };
-    // 1. The shape: the header words up to and with the draw macro call.
+    // 1. The shape: the header words up to and with the draw macro call, or cleanly to the
+    // chunk end (chunk run when at least 2 complete headers fit before the boundary).
     std::array<u32, Runs::MaxRunHeaders> heads;
     u32 header_count = 0;
     u64 hash = 0xcbf29ce484222325ULL;
     size_t at = 0;
+    bool ends_with_draw = false;
     for (;;) {
         if (at >= in.available) {
+            if (header_count >= 2) {
+                break;
+            }
             return fail(Reason::CrossesEntry);
         }
         if (header_count >= Runs::MaxRunHeaders || at >= Runs::MaxRunWords) {
@@ -8066,19 +8097,23 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
         if (method < 0x40) {
             return fail(Reason::Puller);
         }
-        heads[header_count++] = h;
-        hash = Runs::HashStep(hash, h);
         const size_t data = mode == Runs::ModeInline ? 0 : Runs::HeaderCount(h);
         if (at + 1 + data > in.available) {
+            if (header_count >= 2) {
+                break;
+            }
             return fail(Reason::CrossesEntry);
         }
+        heads[header_count++] = h;
+        hash = Runs::HashStep(hash, h);
         at += 1 + data;
-        if (method >= MacroRegistersStart && mode != Runs::ModeInline && data != 0) {
+        if (method >= MacroRegistersStart && (mode == Runs::ModeInline || data != 0)) {
             size_t slot;
             if (!slot_of(method, slot)) {
                 return fail(Reason::SlotUnknown);
             }
             if (IsDrawMacro(fs.oot_id[slot])) {
+                ends_with_draw = true;
                 break;
             }
         }
@@ -8105,11 +8140,16 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
     }
     // A program compiled against other handlers (macro code or positions reloaded): again.
     if (p.reason == Reason::None) {
-        for (size_t k = 0; k < p.slots.size(); ++k) {
-            if (static_cast<u8>(fs.oot_id[p.slots[k]]) != p.ids[k]) {
-                p.reason = Reason::NotYet;
-                p.seen = Runs::CompileAfter - 1;
-                break;
+        if (p.ends_with_draw != ends_with_draw) {
+            p.reason = Reason::NotYet;
+            p.seen = Runs::CompileAfter - 1;
+        } else {
+            for (size_t k = 0; k < p.slots.size(); ++k) {
+                if (static_cast<u8>(fs.oot_id[p.slots[k]]) != p.ids[k]) {
+                    p.reason = Reason::NotYet;
+                    p.seen = Runs::CompileAfter - 1;
+                    break;
+                }
             }
         }
     }
@@ -8123,19 +8163,45 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
         p.ids.clear();
         p.list_words = 0;
         p.macro_calls = 0;
+        p.ends_with_draw = ends_with_draw;
         p.reason = Reason::None;
         const auto refuse = [&p](Reason r, u32 method) {
             p.reason = r;
             p.reason_method = static_cast<u16>(method);
         };
-        const auto kind_of = [this](u32 m) {
-            if (m < Regs::NUM_REGS && front_lane_methods[m] != 0) {
-                return 0; // a state register FrontWrite only compares, stores and sends
+        // 0 = plain state (AVX2 Pairs), 1 = CB data, 2 = safe executable, 3 = unsupported.
+        const auto kind_of = [this, &fs](u32 m) {
+            if (m >= Regs::NUM_REGS || m >= MacroRegistersStart) {
+                return 3;
+            }
+            if (front_lane_methods[m] != 0) {
+                return 0;
             }
             if (m - TraceCbData < 16) {
-                return 1; // constant buffer data
+                return 1;
             }
-            return 2;
+            const u8 op = fs.op_kinds[m];
+            if (op == FrontState::OpDraw || op == FrontState::OpNoDraw || TraceSafeOutside(m)) {
+                return 2;
+            }
+            return 3;
+        };
+        // Safe for StepKind::Multi (FrontCallMultiMethod without report/upload/control/MME load).
+        const auto multi_safe = [this, &fs](u32 m) {
+            if (m >= Regs::NUM_REGS || m >= MacroRegistersStart ||
+                m == MAXWELL3D_REG_INDEX(report_semaphore.query)) {
+                return false;
+            }
+            if (front_lane_methods[m] != 0) {
+                return true;
+            }
+            const u8 op = fs.op_kinds[m];
+            return op == FrontState::OpDraw || op == FrontState::OpNoDraw || TraceSafeOutside(m);
+        };
+        const auto step_kind_for = [](int kind) {
+            return kind == 0 ? Runs::StepKind::State
+                 : kind == 1 ? Runs::StepKind::Cb
+                             : Runs::StepKind::Exec;
         };
         size_t offset = 0;
         for (u32 k = 0; k < header_count && p.reason == Reason::None; ++k) {
@@ -8149,11 +8215,6 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
                 if (count == 0 && mode != Runs::ModeInline) {
                     continue; // no word, no call
                 }
-                if (mode == Runs::ModeInline || (mode == Runs::ModeIncreasing && count > 2)) {
-                    // An Inline call's one word, or words reaching into the next macro's slots.
-                    refuse(Reason::MacroShape, method);
-                    break;
-                }
                 size_t slot;
                 if (!slot_of(method, slot)) {
                     refuse(Reason::SlotUnknown, method);
@@ -8164,21 +8225,17 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
                     refuse(Reason::MacroNoHandler, method);
                     break;
                 }
-                if (id == OotMacros::Id::E2C || id == OotMacros::Id::E2A) {
-                    refuse(Reason::MacroMemory, method);
-                    break;
-                }
                 Runs::Step s{};
                 s.kind = Runs::StepKind::Macro;
                 s.mode = static_cast<u8>(mode);
                 s.id = static_cast<u8>(id);
                 s.draw = IsDrawMacro(id) ? 1 : 0;
                 s.method = static_cast<u16>(method);
-                s.count = static_cast<u16>(count);
+                s.count = static_cast<u16>(mode == Runs::ModeInline ? 1 : count);
                 s.slot = static_cast<u16>(slot);
-                s.last = 1;
+                s.last = mode == Runs::ModeInline ? 0 : 1;
                 s.header = header;
-                s.data = header + 1;
+                s.data = mode == Runs::ModeInline ? header : header + 1;
                 p.steps.push_back(s);
                 p.slots.push_back(static_cast<u16>(slot));
                 p.ids.push_back(static_cast<u8>(id));
@@ -8188,12 +8245,12 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
             switch (mode) {
             case Runs::ModeInline: {
                 const int kind = kind_of(method);
-                if (kind == 2) {
+                if (kind == 3) {
                     refuse(Reason::ListMethod, method);
                     break;
                 }
                 Runs::Step s{};
-                s.kind = kind == 0 ? Runs::StepKind::State : Runs::StepKind::Cb;
+                s.kind = step_kind_for(kind);
                 s.mode = static_cast<u8>(mode);
                 s.method = static_cast<u16>(method);
                 s.count = 1;
@@ -8205,22 +8262,22 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
                 break;
             }
             case Runs::ModeIncreasing: {
-                // Words of one kind in a row make a step (0x8e0-0x8e3 then 0x8e4..: two).
+                // Words of one kind in a row make a step (0x8e0-0x8e3 then 0x8e4..: two;
+                // report_semaphore.address..payload then query: two).
                 u32 i = 0;
                 while (i < count && p.reason == Reason::None) {
                     const u32 m = method + i;
-                    const int kind = m < MacroRegistersStart ? kind_of(m) : 2;
-                    if (kind == 2) {
+                    const int kind = kind_of(m);
+                    if (kind == 3) {
                         refuse(Reason::ListMethod, m);
                         break;
                     }
                     u32 n = 1;
-                    while (i + n < count && method + i + n < MacroRegistersStart &&
-                           kind_of(method + i + n) == kind) {
+                    while (i + n < count && kind_of(method + i + n) == kind) {
                         ++n;
                     }
                     Runs::Step s{};
-                    s.kind = kind == 0 ? Runs::StepKind::State : Runs::StepKind::Cb;
+                    s.kind = step_kind_for(kind);
                     s.mode = static_cast<u8>(mode);
                     s.method = static_cast<u16>(m);
                     s.count = static_cast<u16>(n);
@@ -8237,11 +8294,7 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
                 if (count == 0) {
                     break;
                 }
-                if (method - TraceCbData >= 16) {
-                    refuse(Reason::ListNonIncreasing, method);
-                    break;
-                }
-                {
+                if (method - TraceCbData < 16) {
                     Runs::Step s{};
                     s.kind = Runs::StepKind::CbMulti;
                     s.mode = static_cast<u8>(mode);
@@ -8252,17 +8305,75 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
                     s.data = header + 1;
                     p.steps.push_back(s);
                     p.list_words += count;
+                } else if (multi_safe(method)) {
+                    Runs::Step s{};
+                    s.kind = Runs::StepKind::Multi;
+                    s.mode = static_cast<u8>(mode);
+                    s.method = static_cast<u16>(method);
+                    s.count = static_cast<u16>(count);
+                    s.last = 1;
+                    s.header = header;
+                    s.data = header + 1;
+                    p.steps.push_back(s);
+                    p.list_words += count;
+                } else {
+                    refuse(Reason::ListNonIncreasing, method);
                 }
                 break;
-            default: // IncreaseOnce, not a macro call
-                if (count != 0) {
+            default: { // IncreaseOnce, not a macro call (e.g. 0x8e3 offset + 0x8e4.. CB upload)
+                if (count == 0) {
+                    break;
+                }
+                const int kind0 = kind_of(method);
+                if (kind0 == 3) {
                     refuse(Reason::ListIncreaseOnce, method);
+                    break;
+                }
+                if (count > 1) {
+                    const u32 m1 = method + 1;
+                    const bool m1_cb = m1 - TraceCbData < 16;
+                    if (!m1_cb && !multi_safe(m1)) {
+                        refuse(Reason::ListIncreaseOnce, m1);
+                        break;
+                    }
+                }
+                // Word 0 via CallMethod (is_last_call = count == 1).
+                Runs::Step s0{};
+                s0.kind = step_kind_for(kind0);
+                s0.mode = static_cast<u8>(Runs::ModeIncreasing);
+                s0.method = static_cast<u16>(method);
+                s0.count = 1;
+                s0.last = count == 1 ? 1 : 0;
+                s0.header = header;
+                s0.data = header + 1;
+                p.steps.push_back(s0);
+                ++p.list_words;
+                if (count > 1) {
+                    // Words 1..count-1 via CallMultiMethod on method + 1.
+                    const u32 m1 = method + 1;
+                    Runs::Step s1{};
+                    s1.kind = (m1 - TraceCbData < 16) ? Runs::StepKind::CbMulti
+                                                      : Runs::StepKind::Multi;
+                    s1.mode = static_cast<u8>(Runs::ModeNonIncreasing);
+                    s1.method = static_cast<u16>(m1);
+                    s1.count = static_cast<u16>(count - 1);
+                    s1.last = 1;
+                    s1.header = header;
+                    s1.data = header + 2;
+                    p.steps.push_back(s1);
+                    p.list_words += count - 1;
                 }
                 break;
             }
+            }
         }
         p.words = static_cast<u32>(offset);
-        if (p.reason == Reason::ListMethod) {
+        if (p.reason == Reason::None && !ends_with_draw &&
+            p.list_words + p.macro_calls < Runs::MinChunkWork) {
+            refuse(Reason::CrossesEntry, 0);
+        }
+        if (p.reason == Reason::ListMethod || p.reason == Reason::ListNonIncreasing ||
+            p.reason == Reason::ListIncreaseOnce) {
             // The list methods shapes are refused for, for the log line (eight kept).
             const u32 m = p.reason_method;
             size_t pick = 0;
@@ -8299,15 +8410,15 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
 bool Maxwell3D::FrontTraceWrite(FrontState& fs, VideoCommon::GpuSplit& split, u32 method,
                                 u32 value, bool from_macro, bool is_last_call, bool live) {
     // FrontWriteDecide, then FrontWriteSend's lane, for the method's kind, under the run's
-    // preconditions (FrontTraceReady): the shadow RAM tracks (value = argument), same-value
-    // skipping on, EXP2, EXP22, the list guard, the draw packet, instance folding, the E2C
-    // modes and CB merge off; ring pairs and the macro sink on. EXP14's early drop gives the
-    // same outcome as the later one for a state register.
+    // preconditions (FrontTraceReady): shadow RAM tracks (value = argument), same-value skipping
+    // on, EXP2, EXP22, the list guard, the draw packet and E2C-on-E off; ring pairs and macro
+    // sink on; EDEN_NX2_FOLD_INSTANCES and FRITCHII_CB_MERGE=3 supported directly.
     using Effect = TraceEffect;
     auto& t = *fs.trace;
     const u8 kind = fs.op_kinds[method];
-    if (kind == FrontState::OpGeneric || method == 0x157 || method == 0x158 || t.escaped)
-        [[unlikely]] {
+    const bool safe_outside = kind == FrontState::OpGeneric && TraceSafeOutside(method);
+    if ((kind == FrontState::OpGeneric && !safe_outside) || method == 0x157 || method == 0x158 ||
+        t.escaped) [[unlikely]] {
         // FrontRunMacroFeaturesT's emit for it: FrontWrite, then the MME DMA read. It goes that
         // way, after what the run built so far, and so does every later write of the call (this
         // one may change the lanes: shadow_ram_control, a macro upload). A list word never gets
@@ -8333,7 +8444,7 @@ bool Maxwell3D::FrontTraceWrite(FrontState& fs, VideoCommon::GpuSplit& split, u3
         }
         fs.regs[method] = value;
         // A list word's PairWrite, or a macro's (EDEN_NX2_MACRO_SINK with RING_PAIRS).
-        TraceStreamPair(t, method, value);
+        FrontTraceStreamPair(fs, method, value);
         if (from_macro) {
             ++t.macro_sunk;
         }
@@ -8343,6 +8454,14 @@ bool Maxwell3D::FrontTraceWrite(FrontState& fs, VideoCommon::GpuSplit& split, u3
     // Executable: the instance loop's writes the back would ignore (this tracks the loop too).
     if (FrontSkipsLoopWrite(fs, method, value, shadow_kept)) {
         ++t.stats.dropped;
+        return true;
+    }
+    // Instance folding (EDEN_NX2_FOLD_INSTANCES): a later instance of an instance loop.
+    if (method == MAXWELL3D_REG_INDEX(draw.begin) && fs.instance_loop &&
+        ((value >> 26) & 3) == 1 && !fs.sink_pending && shadow_kept &&
+        fs.regs[method] == value && FoldInstancesEnabled()) {
+        fs.draw_pending = true;
+        ++t.folded_instances;
         return true;
     }
     Effect effect = fs.draw_pending ? Effect::Gpu : Effect::None;
@@ -8355,35 +8474,136 @@ bool Maxwell3D::FrontTraceWrite(FrontState& fs, VideoCommon::GpuSplit& split, u3
         fs.regs[TraceCbOffset] += sizeof(u32);
         const u64 word = VideoCommon::GpuSplit::TraceMethodWord(
             method, value, from_macro || is_last_call, from_macro);
+        FrontTraceFlushFolded(fs);
         if (t.cb_block != 0) {
             TraceStreamCb(t, word, effect); // CbWord
         } else {
             TraceStreamMethod(t, word, effect); // MacroWrite, or the list's Method
         }
         fs.sink_pending = false;
-        t.notes.push_back(
-            Runs::Note{method, value, 0, nullptr, cb_write, write_begin, write_end, false});
+        t.notes.push_back(Runs::Note{Runs::NoteKind::CbWord, method, value, 0, 0, nullptr, cb_write,
+                                     write_begin, write_end});
         return true;
     }
-    // OpDraw (a draw manager method) or OpNoDraw (a bind group's raw_config): macro writes only,
-    // each a Direct MacroWrite.
+    // OpDraw, OpNoDraw, or safe_outside (render_enable.mode, clear_report_value,
+    // report_semaphore.query, barriers, WFI, sync_info, RootTables).
+    const bool is_report = method == MAXWELL3D_REG_INDEX(report_semaphore.query);
+    const auto [write_begin, write_end] =
+        is_report ? FrontWriteRange(fs, method, 1) : std::pair<GPUVAddr, GPUVAddr>{0, 0};
     fs.regs[method] = value;
     FrontTrackIndexDraws(fs, method);
     effect = VideoCommon::SplitWriteTracker::Combine(effect, FrontMethodEffect(method));
     if (kind == FrontState::OpDraw) {
         fs.draw_pending = true;
     }
-    TraceStreamMethod(t, VideoCommon::GpuSplit::TraceMethodWord(method, value, true, true),
+    FrontTraceFlushFolded(fs);
+    TraceStreamMethod(t,
+                      VideoCommon::GpuSplit::TraceMethodWord(
+                          method, value, from_macro || is_last_call, from_macro),
                       effect);
     fs.sink_pending = false;
-    if (memory_write_mask[method]) {
-        t.notes.push_back(Runs::Note{method, value, 0, nullptr, 0, 0, 0, true});
+    if (is_report) {
+        t.notes.push_back(Runs::Note{Runs::NoteKind::Report, method, value,
+                                     fs.regs[MAXWELL3D_REG_INDEX(report_semaphore.payload)], 0,
+                                     nullptr, ReportAddress(fs.regs), write_begin, write_end});
+    } else if (memory_write_mask[method]) {
+        t.notes.push_back(Runs::Note{Runs::NoteKind::MethodOnly, method});
     }
     return true;
 }
 
+void Maxwell3D::FrontNoteReportRelease(VideoCommon::GpuSplit& split, GPUVAddr address, u32 payload,
+                                       u32 query) const {
+    Regs::ReportSemaphore report{};
+    report.query.raw = query;
+    if (report.query.operation != Regs::ReportSemaphore::Operation::Release ||
+        report.query.report != Regs::ReportSemaphore::Report::Payload ||
+        report.query.reduction_enable != 0) {
+        return;
+    }
+    if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+        split.NoteRelease(*device, address, payload,
+                          report.query.short_query != 0
+                              ? VideoCommon::GpuSplit::ReleaseKind::Payload3DShort
+                              : VideoCommon::GpuSplit::ReleaseKind::Payload3DLong);
+        if (VideoCommon::QmdPrediction::MirrorMode()) {
+            namespace Prediction = VideoCommon::QmdPrediction;
+            Prediction::Note(*device,
+                             {.writer = Prediction::Writer::Report,
+                              .kind = Prediction::Kind::Plain,
+                              .payload = payload,
+                              .op = 0,
+                              .is_signed = false},
+                             memory_manager.Read<u32>(address), split.SentPosition(), 0);
+        }
+    }
+}
+
+void Maxwell3D::FrontNoteReportMemoryWrite(VideoCommon::GpuSplit& split, GPUVAddr address,
+                                           u32 payload, u32 query) {
+    split.NoteMemoryWriter();
+    Regs::ReportSemaphore query_regs{};
+    query_regs.query.raw = query;
+    const auto device = memory_manager.GpuToCpuAddress(address);
+    if (!device) {
+        return;
+    }
+    if (query_regs.query.operation == Regs::ReportSemaphore::Operation::Release &&
+        query_regs.query.short_query != 0 &&
+        query_regs.query.report == Regs::ReportSemaphore::Report::Payload) {
+        split.NoteMemoryWriteData(*device, &payload, 1, VideoCommon::NotedPayloadRelease);
+    } else {
+        split.NoteAsyncWrite(*device, 16);
+        split.NoteMemoryWrite(*device, 16,
+                              query_regs.query.report == Regs::ReportSemaphore::Report::Payload
+                                  ? VideoCommon::NotedPayloadReport
+                                  : VideoCommon::NotedCounterReport);
+    }
+}
+
+void Maxwell3D::FrontTraceFlushFolded(FrontState& fs) {
+    auto& t = *fs.trace;
+    if (t.folded_instances == 0) [[likely]] {
+        return;
+    }
+    const u32 count = std::exchange(t.folded_instances, 0);
+    TraceStreamClose(t);
+    VideoCommon::GpuSplit::TraceCall(
+        t.stream, StageCall::AddLoopInstances{this, count},
+        VideoCommon::Nx2FastDrawCount::Neutral() | StageCall::AddLoopInstancesFlags);
+    TraceEffectAdd(t, TraceEffect::Gpu);
+}
+
+void Maxwell3D::FrontTraceStreamPair(FrontState& fs, u32 method, u32 argument) {
+    using Split = VideoCommon::GpuSplit;
+    auto& t = *fs.trace;
+    FrontTraceFlushFolded(fs);
+    if (t.cb_merge == 3 && t.cb_block == 1 && (method - TraceCbSize) <= 3 &&
+        t.cb_head != TraceNone && t.cb_count < Split::TraceMaxCbWords()) [[unlikely]] {
+        t.stream.push_back(Split::TraceCbJoinWord(method, argument));
+        ++t.cb_count;
+        t.stream[t.cb_head] = Split::TraceCbWordsJoinedHead(t.cb_count);
+        ++t.pairs_written;
+        return;
+    }
+    t.cb_head = TraceNone;
+    if (t.pairs_head != TraceNone && t.pairs_count < Split::TraceMaxPairs()) [[likely]] {
+        t.stream.push_back(Split::TracePair(method, argument));
+        ++t.pairs_count;
+        t.stream[t.pairs_head] = Split::TracePairsHead(t.pairs_count);
+    } else {
+        t.pairs_head = t.stream.size();
+        t.pairs_count = 1;
+        t.stream.push_back(Split::TracePairsHead(1));
+        t.stream.push_back(Split::TracePair(method, argument));
+        ++t.pair_blocks;
+    }
+    ++t.pairs_written;
+}
+
 void Maxwell3D::FrontTraceFlush(FrontState& fs, VideoCommon::GpuSplit& split) {
     auto& t = *fs.trace;
+    FrontTraceFlushFolded(fs);
     if (t.stream.empty()) {
         return;
     }
@@ -8399,21 +8619,32 @@ void Maxwell3D::FrontTraceFlush(FrontState& fs, VideoCommon::GpuSplit& split) {
         if (memory_write_mask[n.method]) {
             split.NoteMethodWrite(this, n.method);
         }
-        if (n.method_only) {
-            continue;
-        }
-        if (n.amount == 0) {
+        switch (n.kind) {
+        case Runs::NoteKind::MethodOnly:
+            break;
+        case Runs::NoteKind::CbWord:
             split.NoteWrite(memory_manager, n.cb_write, sizeof(u32));
             if (n.end != 0) {
                 split.RangeLastWrite(n.begin, n.end, &n.value, memory_manager.GetID() + 1,
                                      &memory_manager);
             }
-        } else {
+            break;
+        case Runs::NoteKind::CbMulti:
             if (n.end != 0) {
                 split.RangeLastWrite(n.begin, n.end, n.data, memory_manager.GetID() + 1,
                                      &memory_manager);
             }
             split.NoteWrite(memory_manager, n.cb_write, u64{n.amount} * sizeof(u32));
+            break;
+        case Runs::NoteKind::Report:
+            split.NoteWrite(memory_manager, n.cb_write, ReportBytes);
+            if (n.end != 0) {
+                split.RangeLastWrite(n.begin, n.end, nullptr, memory_manager.GetID() + 1,
+                                     &memory_manager);
+                FrontNoteReportRelease(split, n.cb_write, n.payload, n.value);
+            }
+            FrontNoteReportMemoryWrite(split, n.cb_write, n.payload, n.value);
+            break;
         }
     }
     split.CountBatched(Batched::Pairs, t.pairs_written);
@@ -8433,7 +8664,7 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
     bool is_last = is_last_call;
     reason = static_cast<u8>(Reason::None);
     for (const Runs::Step& s : p.steps) {
-        if (live && t.stream.size() >= Runs::FlushWords) [[unlikely]] {
+        if (live && t.stream.size() >= Runs::FlushWords && t.folded_instances == 0) [[unlikely]] {
             FrontTraceFlush(fs, split);
         }
         const u32* const data = words + s.data;
@@ -8467,7 +8698,7 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                     ~static_cast<u32>(_mm256_movemask_ps(_mm256_castsi256_ps(same))) & 0xffU;
                 while (changed != 0) {
                     const u32 j = static_cast<u32>(std::countr_zero(changed));
-                    TraceStreamPair(t, s.method + i + j, data[i + j]);
+                    FrontTraceStreamPair(fs, s.method + i + j, data[i + j]);
                     ++sent;
                     changed &= changed - 1;
                 }
@@ -8479,7 +8710,7 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                 regs_at[i] = value;
                 shadow_at[i] = value;
                 if (!same) {
-                    TraceStreamPair(t, s.method + i, value);
+                    FrontTraceStreamPair(fs, s.method + i, value);
                     ++sent;
                 }
             }
@@ -8492,7 +8723,8 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
             }
             break;
         }
-        case Runs::StepKind::Cb: {
+        case Runs::StepKind::Cb:
+        case Runs::StepKind::Exec: {
             if (s.mode == Runs::ModeInline) {
                 (void)FrontTraceWrite(fs, split, s.method, Runs::HeaderCount(words[s.header]),
                                       false, is_last, live);
@@ -8518,16 +8750,60 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
             const Effect effect = fs.draw_pending ? Effect::Gpu : Effect::None;
             const GPUVAddr cb_write = ConstBufferWriteAddress(fs.regs);
             fs.regs[TraceCbOffset] += amount * sizeof(u32);
+            FrontTraceFlushFolded(fs);
             TraceStreamClose(t);
             VideoCommon::GpuSplit::TraceMulti(t.stream, s.method, data, amount, amount);
             TraceEffectAdd(t, effect);
             fs.sink_pending = false;
-            t.notes.push_back(Runs::Note{s.method, 0, amount, data, cb_write, write_begin,
-                                         write_end, false});
+            t.notes.push_back(Runs::Note{Runs::NoteKind::CbMulti, s.method, 0, 0, amount, data,
+                                         cb_write, write_begin, write_end});
+            is_last = true;
+            break;
+        }
+        case Runs::StepKind::Multi: {
+            // FrontCallMultiMethod for a safe non-CB method.
+            const u32 amount = s.count;
+            const u32 m = s.method;
+            if (m == MAXWELL3D_REG_INDEX(draw.begin)) {
+                for (u32 i = 0; i < amount; ++i) {
+                    FrontTrackInstanceLoop(fs, m, data[i]);
+                }
+            } else {
+                FrontTrackInstanceLoop(fs, m, data[amount - 1]);
+            }
+            FrontTrackIndexDraws(fs, m);
+            Effect effect = fs.draw_pending ? Effect::Gpu : Effect::None;
+            const u32 last_val = data[amount - 1];
+            fs.shadow[m] = last_val;
+            fs.regs[m] = last_val;
+            if (m == MAXWELL3D_REG_INDEX(draw_inline_index) ||
+                m == MAXWELL3D_REG_INDEX(inline_index_2x16.even) ||
+                m == MAXWELL3D_REG_INDEX(inline_index_4x8.index0)) {
+                fs.draw_pending = true;
+                effect = VideoCommon::SplitWriteTracker::Combine(effect, Effect::Gpu);
+            } else if (execution_mask[m]) {
+                effect = VideoCommon::SplitWriteTracker::Combine(effect, FrontMethodEffect(m));
+                if (!FrontHandledOutsideDrawManager(m)) {
+                    fs.draw_pending = true;
+                }
+            }
+            FrontTraceFlushFolded(fs);
+            TraceStreamClose(t);
+            VideoCommon::GpuSplit::TraceMulti(t.stream, m, data, amount, amount);
+            TraceEffectAdd(t, effect);
+            fs.sink_pending = false;
+            if (memory_write_mask[m]) {
+                t.notes.push_back(Runs::Note{Runs::NoteKind::MethodOnly, m});
+            }
             is_last = true;
             break;
         }
         case Runs::StepKind::Macro: {
+            // An Inline macro call only runs when is_last_call is true (else it only queues).
+            if (s.mode == Runs::ModeInline && !is_last) [[unlikely]] {
+                reason = static_cast<u8>(Reason::MacroShape);
+                return s.header;
+            }
             // Before the call's first effect: what FrontRunMacro and FrontRunMacroLean test first.
             if (grid_marker.In(dram) || fs.list_draw_stale != 0) [[unlikely]] {
                 reason = static_cast<u8>(Reason::GridMarker);
@@ -8540,28 +8816,98 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                 reason = static_cast<u8>(Reason::Tick);
                 return s.header;
             }
+            const u32 inline_param =
+                s.mode == Runs::ModeInline ? Runs::HeaderCount(words[s.header]) : 0U;
+            const u32* const param_ptr = s.mode == Runs::ModeInline ? &inline_param : data;
+            const u32 param_count = s.count;
             t.macro_method = s.method;
-            bool escaped = false;
-            const auto write = [&](u32 method, u32 value) {
-                if (!FrontTraceWrite(fs, split, method, value, true, true, live)) {
-                    escaped = true;
+            const auto id = static_cast<OotMacros::Id>(s.id);
+            const char* macro_error = nullptr;
+            if (id == OotMacros::Id::E2C) {
+                // 0xe2c: 0x154=p1, 0x155=p2, 0x158=6 (FrontDmaRead -> 6 words), 0x556=mode.
+                if (param_count < 3) {
+                    reason = static_cast<u8>(Reason::Declined);
+                    return s.header;
                 }
-            };
-            if (live) {
-                GetNativeMacroEngine().native_interpreter.active_dram = &native_data_ram;
-            }
-            t.escaped = false;
-            TraceContext<decltype(write)> context{data, s.count, dram.data(), fs.regs.data(),
-                                                  write};
-            const bool handled = OotMacros::Run(static_cast<OotMacros::Id>(s.id), context);
-            if (!handled) {
-                // Declined before any effect (macro_hle_oot.h): the old path runs it (the JIT).
-                reason = static_cast<u8>(Reason::Declined);
-                return s.header;
-            }
-            if (escaped) [[unlikely]] {
-                reason = static_cast<u8>(Reason::Escape);
-                return s.header;
+                const u32 p0 = param_ptr[0];
+                const u32 p1 = param_ptr[1];
+                const u32 p2 = param_ptr[2];
+                const GPUVAddr source = (GPUVAddr{p1 & 0x1ffffff} << 32) | p2;
+                if (!live) {
+                    // Check mode: if an earlier un-flushed note in this run is a report, sync,
+                    // or touches the same 4 KiB page as the read, abandon (live mode flushes
+                    // before FrontDmaRead, so it is exact).
+                    const u64 p_lo = source >> 12;
+                    const u64 p_hi = (source + 23) >> 12;
+                    for (const Runs::Note& n : t.notes) {
+                        if (n.kind == Runs::NoteKind::Report ||
+                            n.kind == Runs::NoteKind::MethodOnly ||
+                            (n.end > n.begin && (n.begin >> 12) <= p_hi &&
+                             ((n.end - 1) >> 12) >= p_lo)) {
+                            reason = static_cast<u8>(Reason::Escape);
+                            return s.header;
+                        }
+                    }
+                }
+                const auto emit_state = [&](u32 m, u32 val) {
+                    const bool shadow_kept = fs.shadow[m] == val;
+                    fs.shadow[m] = val;
+                    if (fs.regs[m] == val && shadow_kept) {
+                        ++t.stats.dropped;
+                        return;
+                    }
+                    fs.regs[m] = val;
+                    FrontTraceStreamPair(fs, m, val);
+                    ++t.macro_sunk;
+                    fs.sink_pending = false;
+                };
+                emit_state(0x154, p1);
+                emit_state(0x155, p2);
+                emit_state(0x158, 6);
+                if (live) {
+                    FrontTraceFlush(fs, split);
+                }
+                FrontDmaRead(split, fs, s.method, 0x158, 6);
+                const size_t total = size_t{param_count} + fs.parameters.size();
+                if (total < 9) {
+                    macro_error = "parameter FIFO underflow";
+                    fs.parameters.clear();
+                } else {
+                    const auto param_at = [&](u32 idx) -> u32 {
+                        return idx < param_count ? param_ptr[idx]
+                                                 : fs.parameters[idx - param_count];
+                    };
+                    const u32 differ =
+                        (param_at(3) ^ param_at(7)) | (param_at(4) ^ param_at(8));
+                    const u32 mode_val = differ != 0 ? (p0 ^ 1) : p0;
+                    fs.parameters.clear();
+                    (void)FrontTraceWrite(fs, split, 0x556, mode_val, true, true, live);
+                }
+                t.escaped = false;
+            } else {
+                bool escaped = false;
+                const auto write = [&](u32 method, u32 value) {
+                    if (!FrontTraceWrite(fs, split, method, value, true, true, live)) {
+                        escaped = true;
+                    }
+                };
+                if (live) {
+                    GetNativeMacroEngine().native_interpreter.active_dram = &native_data_ram;
+                }
+                t.escaped = false;
+                TraceContext<decltype(write)> context{param_ptr, param_count, dram.data(),
+                                                      fs.regs.data(), write};
+                const bool handled = OotMacros::Run(id, context);
+                if (!handled) {
+                    // Declined before any effect (macro_hle_oot.h): the old path runs it (JIT).
+                    reason = static_cast<u8>(Reason::Declined);
+                    return s.header;
+                }
+                if (escaped) [[unlikely]] {
+                    reason = static_cast<u8>(Reason::Escape);
+                    return s.header;
+                }
+                macro_error = context.error;
             }
             if (live) {
                 // The counters the old path's call keeps (FrontRunMacro, FrontCallMultiMethod,
@@ -8574,10 +8920,10 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                 ++fs.call_lean_stats.ticks;
                 ++fs.oot_stats.native;
                 ++fs.oot_ticks;
-                if (context.error != nullptr) [[unlikely]] {
+                if (macro_error != nullptr) [[unlikely]] {
                     GetNativeMacroEngine().native_execution_failed = true;
                     LOG_ERROR(HW_GPU, "Native MME (split front, OoT macro {:#x}) failed: {}",
-                              s.method, context.error);
+                              s.method, macro_error);
                 }
                 // An escaped MME DMA read may have filled the FIFO the lean body then clears.
                 fs.parameters.clear();
@@ -8597,6 +8943,7 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
             }
             if (fs.draw_pending) {
                 fs.draw_pending = false;
+                FrontTraceFlushFolded(fs);
                 TraceStreamClose(t);
                 VideoCommon::GpuSplit::TraceCall(
                     t.stream, StageCall::FinishMacro{this, fs.system},
@@ -8648,25 +8995,33 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         return;
     }
     auto& p = *static_cast<Runs::Program*>(program);
-    if (mode == 1) {
-        ++t.stats.runs;
+    const auto count_run = [&t, &p] {
+        if (p.ends_with_draw) {
+            ++t.stats.runs;
+        } else {
+            ++t.stats.chunk_runs;
+        }
         ++p.runs;
         t.stats.list_words += p.list_words;
         t.stats.macro_calls += p.macro_calls;
+    };
+    if (mode == 1) {
+        count_run();
         return;
     }
     if (mode == 3) {
         TraceStreamReset(t);
         const size_t stopped =
             FrontTraceExecute(fs, split, program, in.words, in.is_last_call, true, reason);
+        const u32 left_folded = std::exchange(t.folded_instances, 0);
         FrontTraceFlush(fs, split);
+        for (u32 k = 0; k < left_folded; ++k) {
+            split.FoldInstance(&FlushFoldedInstances, this);
+        }
         out.used = stopped;
-        out.draw = stopped == p.words;
+        out.draw = stopped == p.words && p.ends_with_draw;
         if (stopped == p.words) {
-            ++t.stats.runs;
-            ++p.runs;
-            t.stats.list_words += p.list_words;
-            t.stats.macro_calls += p.macro_calls;
+            count_run();
         } else {
             TraceCount(t, static_cast<Reason>(reason));
         }
@@ -8674,6 +9029,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     }
     // Mode 2: every run of a shape for its first 64, then 1 in 16.
     if (p.checked >= 64 && (++t.check_tick & 15) != 0) {
+        count_run();
         ++t.stats.sampled_out;
         return;
     }
@@ -8698,10 +9054,12 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     TraceStreamReset(t);
     const size_t stopped =
         FrontTraceExecute(fs, split, program, in.words, in.is_last_call, false, reason);
-    if (stopped != p.words) {
+    if (stopped != p.words || t.folded_instances != 0) {
         put_back();
         TraceStreamReset(t);
-        TraceCount(t, static_cast<Reason>(reason));
+        if (stopped != p.words) {
+            TraceCount(t, static_cast<Reason>(reason));
+        }
         ++t.stats.abandoned;
         return;
     }
@@ -8716,6 +9074,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         ++t.stats.abandoned;
         return;
     }
+    count_run();
     // The old path runs the same words into entries of their own (an open block ends here, as
     // a publish would end it), then FrontTraceCheckEnd compares.
     split.TraceEndBlocks();
@@ -8827,10 +9186,11 @@ void Maxwell3D::FrontTraceReport(FrontState& fs) {
         return;
     }
     const int mode = Runs::Mode();
-    // Draws: the old path's draw macro calls, plus the compiled runs' in mode 3 (each ends with
-    // one); in modes 1 and 2 every draw goes the old way, so draws_old has them all.
+    // Draws: the old path's draw macro calls, plus the compiled draw runs in mode 3 (each ends
+    // with one); in modes 1 and 2 every draw goes the old way, so draws_old has them all.
     const u64 draws = s.draws_old + (mode == 3 ? s.runs : 0);
     const double share = draws != 0 ? 100.0 * static_cast<double>(s.runs) / draws : 0.0;
+    const u64 total_runs = s.runs + s.chunk_runs;
     u64 compiled = 0;
     for (const auto& [key, program] : t.cache) {
         compiled += program->reason == Runs::Reason::None && !program->bad ? 1 : 0;
@@ -8851,17 +9211,19 @@ void Maxwell3D::FrontTraceReport(FrontState& fs) {
     }
     LOG_INFO(HW_GPU,
              "Front trace (HEADCHI_FRONT_TRACE={}) {:.0f} s: draws {:.0f}/s, run starts {:.0f}/s, "
-             "runs {} {:.0f}/s = {:.1f}% of draws ({:.1f} list words and {:.2f} macro calls a "
-             "run); shapes {} compiled of {} seen, {} cache clears; writes dropped as unchanged "
-             "{:.0f}/s, pairs sent {:.0f}/s, entries {:.0f}/s, writes sent the old way {:.0f}/s; "
-             "old path by reason: {}; list methods shapes were refused for (shapes):{}; check: "
-             "{} runs checked, {} differ ({} since boot, must be 0), {} abandoned, {} not sampled",
+             "runs {} {:.0f}/s = {:.1f}% of draws (+ {:.0f}/s chunk runs; {:.1f} list words and "
+             "{:.2f} macro calls a run); shapes {} compiled of {} seen, {} cache clears; writes "
+             "dropped as unchanged {:.0f}/s, pairs sent {:.0f}/s, entries {:.0f}/s, writes sent "
+             "the old way {:.0f}/s; old path by reason: {}; list methods shapes were refused for "
+             "(shapes):{}; check: {} runs checked, {} differ ({} since boot, must be 0), {} "
+             "abandoned, {} not sampled",
              mode, seconds, static_cast<double>(draws) / seconds,
              static_cast<double>(s.starts) / seconds,
-             mode == 1 ? "that would be compiled" : "compiled",
+             mode == 3 ? "compiled" : "that would be compiled",
              static_cast<double>(s.runs) / seconds, share,
-             s.runs != 0 ? static_cast<double>(s.list_words) / s.runs : 0.0,
-             s.runs != 0 ? static_cast<double>(s.macro_calls) / s.runs : 0.0, compiled,
+             static_cast<double>(s.chunk_runs) / seconds,
+             total_runs != 0 ? static_cast<double>(s.list_words) / total_runs : 0.0,
+             total_runs != 0 ? static_cast<double>(s.macro_calls) / total_runs : 0.0, compiled,
              t.cache.size(), s.clears, static_cast<double>(s.dropped) / seconds,
              static_cast<double>(s.pairs) / seconds, static_cast<double>(s.entries) / seconds,
              static_cast<double>(s.escapes) / seconds, reasons.empty() ? "none" : reasons,

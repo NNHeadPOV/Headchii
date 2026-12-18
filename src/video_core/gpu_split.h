@@ -654,6 +654,13 @@ public:
     [[nodiscard]] static constexpr u64 TraceCbWordsHead(u32 count) noexcept {
         return static_cast<u64>(Kind::CbWords) | (u64{count} << 32);
     }
+    [[nodiscard]] static constexpr u64 TraceCbWordsJoinedHead(u32 count) noexcept {
+        return static_cast<u64>(Kind::CbWords) | CbJoined | (u64{count} << 32);
+    }
+    [[nodiscard]] static constexpr u64 TraceCbJoinWord(u32 method, u32 argument) noexcept {
+        return static_cast<u64>(Kind::Method) | Sink | (u64{method & 0xffff} << 8) |
+               (u64{argument} << 32);
+    }
     [[nodiscard]] static constexpr u32 TraceMaxPairs() noexcept {
         return MaxPairs;
     }
@@ -797,15 +804,29 @@ public:
                 break;
             }
             case Kind::CbWords: {
-                if ((head & (CbVerify | CbJoined)) != 0) {
+                if ((head & CbVerify) != 0) {
                     return false;
                 }
+                const bool joined = (head & CbJoined) != 0;
                 const size_t n = static_cast<size_t>(head >> 32);
                 if (i + 1 + n > count) {
                     return false;
                 }
                 for (size_t k = 0; k < n; ++k) {
-                    item(2, words + i + 1 + k, 1);
+                    const u64 w = words[i + 1 + k];
+                    if (joined && (w & Sink) != 0) {
+                        if ((w & HasSegment) != 0) {
+                            return false;
+                        }
+                        const u32 method = static_cast<u32>((w >> 8) & 0xffff);
+                        if (method == CbMarkMethod) {
+                            return false;
+                        }
+                        const u64 pair = u64{method} | (w & 0xffff'ffff'0000'0000ULL);
+                        item(1, &pair, 1);
+                    } else {
+                        item(2, words + i + 1 + k, 1);
+                    }
                 }
                 i += 1 + n;
                 break;
