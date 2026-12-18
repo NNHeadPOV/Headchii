@@ -304,11 +304,8 @@ void RestructureMenus(Ui::MainWindow& ui, QMainWindow& window, const MenuHooks& 
     ui.menu_Help->insertAction(first_help, delete_cache);
     ui.menu_Help->insertSeparator(first_help);
     ui.menu_Help->insertAction(first_help, whats_new);
-    auto* discord = new QAction(Icon(QStringLiteral("community"), 16), tr("Upstream &Discord"), &window);
-    QObject::connect(discord, &QAction::triggered, &window, [] { OpenDiscord(); });
     auto* donate = new QAction(Icon(QStringLiteral("heart"), 16), tr("D&onate"), &window);
     QObject::connect(donate, &QAction::triggered, &window, [] { OpenDonate(); });
-    ui.menu_Help->insertAction(first_help, discord);
     ui.menu_Help->insertAction(first_help, donate);
     // v5.8.1: copy a profile again after the first launch's automatic import (a player whose
     // newest saves were in Lichii 150+'s folder got the older eden copy).
@@ -578,10 +575,6 @@ bool RestoreSettingsFiles(const QString& backup) {
 QString& PendingSettingsRestore() {
     static QString pending;
     return pending;
-}
-
-void OpenDiscord() {
-    QDesktopServices::openUrl(QUrl(QString::fromLatin1(DiscordInvite)));
 }
 
 void CopyDataFromOldFolder(QMainWindow& window) {

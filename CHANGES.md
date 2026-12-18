@@ -4,7 +4,7 @@ Public release **Headchii v1** (v1 corresponds to our internal build M10).
 
 Base: Fritchii tag `fritchii-v6.5`, commit `61fa4fdda878f80337f538ead46ec6289e751a9c` (2026-11-21). License: `GPL-3.0-or-later` (with Fritchii's GPLv3 section 7 additional terms intact in [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt)).
 
-All upstream attributions are kept intact: **"Shader precompile system by Frizti (Fritchii)"**, **"Dynamic FPS by Dark"**, and Lichii pull request numbers and authors for every ported change.
+All upstream attributions are kept intact: **"Shader precompile system by Frizti (Fritchii)"**, **"Dynamic FPS by Dark"** (thank you to Dark, Eglantine developer, for Dynamic FPS and for allowing forks to use it with credit), and Lichii pull request numbers and authors for every ported change.
 
 ## Foundation changes
 

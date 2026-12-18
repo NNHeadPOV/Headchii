@@ -18,6 +18,13 @@ The Windows x64 clang-cl build enables SSE4.1 and CMPXCHG16B even with CPU tunin
 
 ## Configure and build
 
+Clone the repository (`headchii` branch) if you do not already have a checkout:
+
+```powershell
+git clone -b headchii https://github.com/nnheadpov/Headchii.git
+cd Headchii
+```
+
 Open **Developer PowerShell for Visual Studio** with the x64 target selected. Change to the directory containing the top-level `CMakeLists.txt`. Start with a fresh build directory. Remove any local compiler flag or toolchain overrides from the shell before configuring.
 
 Run both setup blocks once per shell. The same `$options` array is used for [optional profile training](PGO-TRAINING.md).

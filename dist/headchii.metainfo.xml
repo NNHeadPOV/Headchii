@@ -10,6 +10,8 @@
   <launchable type="desktop-id">headchii.desktop</launchable>
   <provides><binary>headchii</binary></provides>
   <categories><category>Game</category><category>Emulator</category></categories>
+  <url type="homepage">https://github.com/nnheadpov/Headchii</url>
+  <url type="bugtracker">https://github.com/nnheadpov/Headchii/issues</url>
   <project_license>GPL-3.0-or-later</project_license>
   <developer_name>Headchii</developer_name>
   <content_rating type="oars-1.0"/>

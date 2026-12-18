@@ -128,7 +128,7 @@ li.checked::marker { content: &quot;\2612&quot;; }
        <item>
         <widget class="QLabel" name="labelLinks">
          <property name="text">
-          <string>&lt;html&gt;&lt;body&gt;&lt;p&gt;&lt;a href=&quot;https://github.com/Frizti/Fritchii&quot;&gt;Source Code&lt;/a&gt; | &lt;a href=&quot;https://github.com/Frizti/Fritchii/issues&quot;&gt;Report an Issue&lt;/a&gt; | &lt;a href=&quot;https://github.com/Frizti/Fritchii#credits-and-license&quot;&gt;Credits and License&lt;/a&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+          <string>&lt;html&gt;&lt;body&gt;&lt;p&gt;&lt;a href=&quot;https://github.com/nnheadpov/Headchii&quot;&gt;Source Code&lt;/a&gt; | &lt;a href=&quot;https://github.com/nnheadpov/Headchii/issues&quot;&gt;Report an Issue&lt;/a&gt; | &lt;a href=&quot;https://github.com/nnheadpov/Headchii#credits&quot;&gt;Credits&lt;/a&gt; | &lt;a href=&quot;https://github.com/nnheadpov/Headchii#license&quot;&gt;License&lt;/a&gt;&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
          </property>
          <property name="openExternalLinks">
           <bool>true</bool>

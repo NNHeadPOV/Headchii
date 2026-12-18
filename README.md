@@ -17,6 +17,12 @@ Headchii is an independent fork and is **not affiliated with or endorsed by Frit
 
 **Shader precompile system by Frizti (Fritchii)** (see [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt)). **Fritchii's shader precompile recipe files (`*.nx2recipe`) are not included** (see [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)). Only use games and system files you have legally obtained; games, keys, firmware, and shader caches are not included.
 
+## Download
+
+Prebuilt Windows x64 releases are available on the [Headchii Releases](https://github.com/nnheadpov/Headchii/releases) page. Unzip the entire archive into a folder and run `headchii.exe` (keep `nx2_switches.txt` beside it). Games, keys, firmware, and shader caches are not included.
+
+Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.com/nnheadpov/Headchii/issues) (please do not report Headchii issues to Fritchii or Lichii).
+
 ## What Headchii changes
 
 Compared to Fritchii v6.5, Headchii adds:
@@ -96,7 +102,7 @@ No `*.nx2recipe` files are shipped in this repository. See [docs/RECIPES.md](doc
 ## Credits
 
 - **Frizti (Fritchii)**: base emulator (**Fritchii v6.5**) and **Shader precompile system by Frizti (Fritchii)** (`src/video_core/nx2_precompile.*`, `src/yuzu/fritchii/precompile_gate.h`).
-- **Dark**: **Dynamic FPS by Dark**, kept with attribution.
+- **Dark** (Eglantine developer): **Dynamic FPS**. Thank you to Dark for Dynamic FPS and for allowing forks to use it with credit.
 - **Freshdyno**: pear icon artwork (`dist/fritchii.png`, `dist/fritchii.ico`) originally created for Fritchii.
 - **Lichii project and contributors** for ported fixes and JIT optimizations (cited by commit hash, title, and author on Lichii `nx2`):
   - `92b5580bea` by Daniel Jesús Martín Flores — *video_core: stop the fencing thread before a fence manager's derived part is gone (#2619)* (with `2f54434916` by Zortos — *video_core: synchronize fence thread stop with its wait (#2609)*)
