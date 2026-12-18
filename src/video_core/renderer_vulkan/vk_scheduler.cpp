@@ -24,6 +24,7 @@
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 
 #include "common/logging.h"
+#include "video_core/headchi_r_lean.h"
 #include "common/scope_exit.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "common/settings.h"
@@ -197,11 +198,20 @@ void ReportSubmitCounts() {
 void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf,
                                          vk::CommandBuffer upload_cmdbuf) {
     auto command = first;
+    u64 trivial_dtors = 0;
     while (command != nullptr) {
         auto next = command->GetNext();
         ++vk::t_card_command_index; // HEADCHI_CARD_DISPATCH: command numbers on the worker
         command->Execute(cmdbuf, upload_cmdbuf);
-        command->~Command();
+        if (command->NeedsDestroy()) {
+            command->~Command();
+        } else {
+            ++trivial_dtors;
+        }
+        if (next == nullptr && trivial_dtors != 0) {
+            VideoCommon::HeadchiR::AddAtomic(
+                VideoCommon::HeadchiR::CmdStats().chunk_trivial_dtors, trivial_dtors);
+        }
         command = next;
     }
     submit = false;

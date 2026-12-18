@@ -203,6 +203,7 @@
 #include "common/spin_recursive_mutex.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/gpu.h"
+#include "video_core/headchi_r_lean.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/memory_stage_link.h"
@@ -3087,6 +3088,37 @@ void MemStage::PlayHeldTo(u32 end, bool rest) {
                 Bump(counters.form_mismatch);
             }
         }
+        // HEADCHI_R_LEAN_CMD: coalesce adjacent BindIndex + BindVertices into 1 Scheduler::Record.
+        if (VideoCommon::HeadchiR::LeanCmdOn() &&
+            (entry.kind == Cmd::BindIndex || entry.kind == Cmd::BindIndexAlways) &&
+            held_cursor < stop) {
+            const Entry& next_entry = *reinterpret_cast<const Entry*>(held_arena.At(held_cursor));
+            if ((next_entry.flags & Played) == 0 && next_entry.kind == Cmd::BindVertices &&
+                ((next_entry.flags ^ entry.flags) & OutsideRenderPass) == 0) {
+                constexpr u32 HEAD = Align8(static_cast<u32>(sizeof(Entry)));
+                const auto& idx_p =
+                    *reinterpret_cast<const IndexPayload*>(reinterpret_cast<const u8*>(&entry) +
+                                                           HEAD);
+                const auto& vtx_p = *reinterpret_cast<const VerticesPayload*>(
+                    reinterpret_cast<const u8*>(&next_entry) + HEAD);
+                const u32 vtx_count = vtx_p.count;
+                if (vtx_count >= 1 && vtx_count <= 4) {
+                    held_cursor += next_entry.bytes;
+                    const u32 handles_at =
+                        HEAD + Align8(static_cast<u32>(sizeof(VerticesPayload)));
+                    const u32 array_bytes = vtx_count * 8;
+                    const u8* const base = reinterpret_cast<const u8*>(&next_entry);
+                    player.PlayIndexAndVertices(
+                        entry.kind, entry.flags, idx_p.buffer, idx_p.offset, idx_p.type,
+                        next_entry.flags, vtx_p.first, vtx_count,
+                        reinterpret_cast<const VkBuffer*>(base + handles_at),
+                        reinterpret_cast<const VkDeviceSize*>(base + handles_at + array_bytes),
+                        reinterpret_cast<const VkDeviceSize*>(base + handles_at + 2 * array_bytes),
+                        reinterpret_cast<const VkDeviceSize*>(base + handles_at + 3 * array_bytes));
+                    continue;
+                }
+            }
+        }
         player.Exec(entry);
     }
     if (timed) {
@@ -5508,6 +5540,104 @@ void MemPlayer::PlayVertices(u8 flags, u32 first, u32 binding_count, const VkBuf
     Bump(vertex_runs_recorded);
     using Handles = boost::container::static_vector<VkBuffer, NUM_BOUND_VERTEX_BUFFERS>;
     using Sizes = boost::container::static_vector<VkDeviceSize, NUM_BOUND_VERTEX_BUFFERS>;
+    // HEADCHI_R_LEAN_CMD: compact vertex bind command (40 B for 1 binding, 136 B for 2-4 bindings
+    // instead of 1,056 B static_vector<..., 32>), eliminating ~190 MB/s of CommandChunk bloat.
+    // Mode 2 builds the old static_vectors too and compares every argument on the worker right
+    // before issuing vkCmdBindVertexBuffers*.
+    if (VideoCommon::HeadchiR::LeanCmdOn() && binding_count >= 1 && binding_count <= 4) {
+        const bool dynamic = (flags & MemStage::DynamicState) != 0;
+        const bool check = VideoCommon::HeadchiR::LeanCmdCheck();
+        VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::CmdStats().vtx_compact_cmds);
+        if (binding_count == 1) {
+            const VkBuffer h0 = handles[0];
+            const VkDeviceSize o0 = offsets[0];
+            const VkDeviceSize s0 = sizes[0];
+            const VkDeviceSize st0 = strides[0];
+            if (check) {
+                Handles old_h(handles, handles + 1);
+                Sizes old_o(offsets, offsets + 1);
+                Sizes old_s(sizes, sizes + 1);
+                Sizes old_st(strides, strides + 1);
+                scheduler.Record([first, dynamic, h0, o0, s0, st0, old_h = std::move(old_h),
+                                  old_o = std::move(old_o), old_s = std::move(old_s),
+                                  old_st = std::move(old_st)](vk::CommandBuffer cmdbuf) {
+                    VideoCommon::HeadchiR::AddAtomic(
+                        VideoCommon::HeadchiR::CmdStats().vtx_compact_checked);
+                    const bool ok = old_h.size() == 1 && h0 == old_h[0] && o0 == old_o[0] &&
+                                    (!dynamic || (s0 == old_s[0] && st0 == old_st[0]));
+                    if (!ok) [[unlikely]] {
+                        VideoCommon::HeadchiR::AddAtomic(
+                            VideoCommon::HeadchiR::CmdStats().vtx_compact_mismatches);
+                    }
+                    if (dynamic) {
+                        cmdbuf.BindVertexBuffers2EXT(first, 1, &h0, &o0, &s0, &st0);
+                    } else {
+                        cmdbuf.BindVertexBuffers(first, 1, &h0, &o0);
+                    }
+                });
+                return;
+            }
+            if (dynamic) {
+                scheduler.Record([first, h0, o0, s0, st0](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.BindVertexBuffers2EXT(first, 1, &h0, &o0, &s0, &st0);
+                });
+            } else {
+                scheduler.Record([first, h0, o0](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.BindVertexBuffers(first, 1, &h0, &o0);
+                });
+            }
+            return;
+        }
+        std::array<VkBuffer, 4> h{};
+        std::array<VkDeviceSize, 4> o{};
+        std::array<VkDeviceSize, 4> s{};
+        std::array<VkDeviceSize, 4> st{};
+        for (u32 i = 0; i < binding_count; ++i) {
+            h[i] = handles[i];
+            o[i] = offsets[i];
+            s[i] = sizes[i];
+            st[i] = strides[i];
+        }
+        if (check) {
+            Handles old_h(handles, handles + binding_count);
+            Sizes old_o(offsets, offsets + binding_count);
+            Sizes old_s(sizes, sizes + binding_count);
+            Sizes old_st(strides, strides + binding_count);
+            scheduler.Record([first, binding_count, dynamic, h, o, s, st, old_h = std::move(old_h),
+                              old_o = std::move(old_o), old_s = std::move(old_s),
+                              old_st = std::move(old_st)](vk::CommandBuffer cmdbuf) {
+                VideoCommon::HeadchiR::AddAtomic(
+                    VideoCommon::HeadchiR::CmdStats().vtx_compact_checked);
+                bool ok = old_h.size() == binding_count;
+                for (u32 i = 0; ok && i < binding_count; ++i) {
+                    ok = h[i] == old_h[i] && o[i] == old_o[i] &&
+                         (!dynamic || (s[i] == old_s[i] && st[i] == old_st[i]));
+                }
+                if (!ok) [[unlikely]] {
+                    VideoCommon::HeadchiR::AddAtomic(
+                        VideoCommon::HeadchiR::CmdStats().vtx_compact_mismatches);
+                }
+                if (dynamic) {
+                    cmdbuf.BindVertexBuffers2EXT(first, binding_count, h.data(), o.data(), s.data(),
+                                                 st.data());
+                } else {
+                    cmdbuf.BindVertexBuffers(first, binding_count, h.data(), o.data());
+                }
+            });
+            return;
+        }
+        if (dynamic) {
+            scheduler.Record([first, binding_count, h, o, s, st](vk::CommandBuffer cmdbuf) {
+                cmdbuf.BindVertexBuffers2EXT(first, binding_count, h.data(), o.data(), s.data(),
+                                             st.data());
+            });
+        } else {
+            scheduler.Record([first, binding_count, h, o](vk::CommandBuffer cmdbuf) {
+                cmdbuf.BindVertexBuffers(first, binding_count, h.data(), o.data());
+            });
+        }
+        return;
+    }
     Handles buffer_handles(handles, handles + binding_count);
     Sizes buffer_offsets(offsets, offsets + binding_count);
     if ((flags & MemStage::DynamicState) != 0) {
@@ -5525,6 +5655,191 @@ void MemPlayer::PlayVertices(u8 flags, u32 first, u32 binding_count, const VkBuf
                           offsets_ = std::move(buffer_offsets)](vk::CommandBuffer cmdbuf) {
             cmdbuf.BindVertexBuffers(first, binding_count, buffer_handles_.data(),
                                      offsets_.data());
+        });
+    }
+}
+
+void MemPlayer::PlayIndexAndVertices(MemStage::Cmd idx_kind, u8 idx_flags, VkBuffer idx_buffer,
+                                     VkDeviceSize idx_offset, VkIndexType idx_type, u8 vtx_flags,
+                                     u32 vtx_first, u32 vtx_count, const VkBuffer* handles,
+                                     const VkDeviceSize* offsets, const VkDeviceSize* sizes,
+                                     const VkDeviceSize* strides) {
+    BeginPlay(idx_flags);
+    ++index_plays;
+    last_index_valid = (idx_flags & MemStage::ForgetOnly) == 0;
+    last_index_buffer = idx_buffer;
+    last_index_offset = idx_offset;
+    last_index_type = idx_type;
+    last_index_vertex_epoch = scheduler.VertexEpoch();
+
+    bool need_index = true;
+    if (idx_kind == MemStage::Cmd::BindIndexAlways) {
+        bound_index_valid = false;
+        if ((idx_flags & MemStage::ForgetOnly) != 0) {
+            need_index = false;
+        }
+    } else if (VideoCommon::Nx2Perf::On(VideoCommon::Nx2Perf::Opt::IndexRebind) &&
+               !VideoCommon::Nx2Perf::Verify()) {
+        const u64 rec_epoch = scheduler.RecordingEpoch();
+        if (bound_index_valid && idx_buffer == bound_index_buffer &&
+            idx_offset == bound_index_offset && idx_type == bound_index_type &&
+            rec_epoch == bound_index_epoch) {
+            need_index = false;
+        } else {
+            bound_index_valid = true;
+            bound_index_buffer = idx_buffer;
+            bound_index_offset = idx_offset;
+            bound_index_type = idx_type;
+            bound_index_epoch = rec_epoch;
+        }
+    }
+
+    if (!need_index) {
+        PlayVertices(vtx_flags, vtx_first, vtx_count, handles, offsets, sizes, strides);
+        return;
+    }
+
+    const u64 vtx_epoch = scheduler.VertexEpoch();
+    bool need_vtx = true;
+    if (!VideoCommon::Nx2Perf::Verify()) {
+        const bool keep_size = (vtx_flags & MemStage::KeepSize) != 0;
+        bool unchanged = true;
+        for (u32 i = 0; unchanged && i < vtx_count; ++i) {
+            const BoundVertexBuffer& bound = bound_vertex_buffers[vtx_first + i];
+            unchanged = bound.epoch == vtx_epoch && bound.buffer == handles[i] &&
+                        bound.offset == offsets[i] && (keep_size || bound.size == sizes[i]) &&
+                        bound.stride == strides[i];
+        }
+        if (unchanged) {
+            Bump(vertex_runs_dropped);
+            need_vtx = false;
+        }
+    }
+    const bool dynamic = (vtx_flags & MemStage::DynamicState) != 0;
+    if (!need_vtx) {
+        scheduler.Record([idx_buffer, idx_offset, idx_type](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+        });
+        return;
+    }
+    for (u32 i = 0; i < vtx_count; ++i) {
+        bound_vertex_buffers[vtx_first + i] = {handles[i], offsets[i], sizes[i], strides[i],
+                                               vtx_epoch, dynamic};
+    }
+    Bump(vertex_runs_recorded);
+
+    using Handles = boost::container::static_vector<VkBuffer, NUM_BOUND_VERTEX_BUFFERS>;
+    using Sizes = boost::container::static_vector<VkDeviceSize, NUM_BOUND_VERTEX_BUFFERS>;
+    const bool check = VideoCommon::HeadchiR::LeanCmdCheck();
+    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::CmdStats().geom_coalesced_cmds);
+    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::CmdStats().vtx_compact_cmds);
+    if (vtx_count == 1) {
+        const VkBuffer h0 = handles[0];
+        const VkDeviceSize o0 = offsets[0];
+        const VkDeviceSize s0 = sizes[0];
+        const VkDeviceSize st0 = strides[0];
+        if (check) {
+            Handles old_h(handles, handles + 1);
+            Sizes old_o(offsets, offsets + 1);
+            Sizes old_s(sizes, sizes + 1);
+            Sizes old_st(strides, strides + 1);
+            const VkBuffer old_ib = idx_buffer;
+            const VkDeviceSize old_io = idx_offset;
+            const VkIndexType old_it = idx_type;
+            scheduler.Record([idx_buffer, idx_offset, idx_type, vtx_first, dynamic, h0, o0, s0, st0,
+                              old_ib, old_io, old_it, old_h = std::move(old_h),
+                              old_o = std::move(old_o), old_s = std::move(old_s),
+                              old_st = std::move(old_st)](vk::CommandBuffer cmdbuf) {
+                VideoCommon::HeadchiR::AddAtomic(
+                    VideoCommon::HeadchiR::CmdStats().vtx_compact_checked);
+                const bool ok = idx_buffer == old_ib && idx_offset == old_io &&
+                                idx_type == old_it && old_h.size() == 1 && h0 == old_h[0] &&
+                                o0 == old_o[0] && (!dynamic || (s0 == old_s[0] && st0 == old_st[0]));
+                if (!ok) [[unlikely]] {
+                    VideoCommon::HeadchiR::AddAtomic(
+                        VideoCommon::HeadchiR::CmdStats().vtx_compact_mismatches);
+                }
+                cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+                if (dynamic) {
+                    cmdbuf.BindVertexBuffers2EXT(vtx_first, 1, &h0, &o0, &s0, &st0);
+                } else {
+                    cmdbuf.BindVertexBuffers(vtx_first, 1, &h0, &o0);
+                }
+            });
+            return;
+        }
+        if (dynamic) {
+            scheduler.Record([idx_buffer, idx_offset, idx_type, vtx_first, h0, o0, s0,
+                              st0](vk::CommandBuffer cmdbuf) {
+                cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+                cmdbuf.BindVertexBuffers2EXT(vtx_first, 1, &h0, &o0, &s0, &st0);
+            });
+        } else {
+            scheduler.Record([idx_buffer, idx_offset, idx_type, vtx_first, h0,
+                              o0](vk::CommandBuffer cmdbuf) {
+                cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+                cmdbuf.BindVertexBuffers(vtx_first, 1, &h0, &o0);
+            });
+        }
+        return;
+    }
+
+    std::array<VkBuffer, 4> h{};
+    std::array<VkDeviceSize, 4> o{};
+    std::array<VkDeviceSize, 4> s{};
+    std::array<VkDeviceSize, 4> st{};
+    for (u32 i = 0; i < vtx_count; ++i) {
+        h[i] = handles[i];
+        o[i] = offsets[i];
+        s[i] = sizes[i];
+        st[i] = strides[i];
+    }
+    if (check) {
+        Handles old_h(handles, handles + vtx_count);
+        Sizes old_o(offsets, offsets + vtx_count);
+        Sizes old_s(sizes, sizes + vtx_count);
+        Sizes old_st(strides, strides + vtx_count);
+        const VkBuffer old_ib = idx_buffer;
+        const VkDeviceSize old_io = idx_offset;
+        const VkIndexType old_it = idx_type;
+        scheduler.Record([idx_buffer, idx_offset, idx_type, vtx_first, vtx_count, dynamic, h, o, s,
+                          st, old_ib, old_io, old_it, old_h = std::move(old_h),
+                          old_o = std::move(old_o), old_s = std::move(old_s),
+                          old_st = std::move(old_st)](vk::CommandBuffer cmdbuf) {
+            VideoCommon::HeadchiR::AddAtomic(
+                VideoCommon::HeadchiR::CmdStats().vtx_compact_checked);
+            bool ok = idx_buffer == old_ib && idx_offset == old_io && idx_type == old_it &&
+                      old_h.size() == vtx_count;
+            for (u32 i = 0; ok && i < vtx_count; ++i) {
+                ok = h[i] == old_h[i] && o[i] == old_o[i] &&
+                     (!dynamic || (s[i] == old_s[i] && st[i] == old_st[i]));
+            }
+            if (!ok) [[unlikely]] {
+                VideoCommon::HeadchiR::AddAtomic(
+                    VideoCommon::HeadchiR::CmdStats().vtx_compact_mismatches);
+            }
+            cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+            if (dynamic) {
+                cmdbuf.BindVertexBuffers2EXT(vtx_first, vtx_count, h.data(), o.data(), s.data(),
+                                             st.data());
+            } else {
+                cmdbuf.BindVertexBuffers(vtx_first, vtx_count, h.data(), o.data());
+            }
+        });
+        return;
+    }
+    if (dynamic) {
+        scheduler.Record([idx_buffer, idx_offset, idx_type, vtx_first, vtx_count, h, o, s,
+                          st](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+            cmdbuf.BindVertexBuffers2EXT(vtx_first, vtx_count, h.data(), o.data(), s.data(),
+                                         st.data());
+        });
+    } else {
+        scheduler.Record([idx_buffer, idx_offset, idx_type, vtx_first, vtx_count, h,
+                          o](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindIndexBuffer(idx_buffer, idx_offset, idx_type);
+            cmdbuf.BindVertexBuffers(vtx_first, vtx_count, h.data(), o.data());
         });
     }
 }

@@ -10256,6 +10256,7 @@ void RasterizerVulkan::TickFrame() {
         }
     }
     async_compute_skip.TickFrame(); // FRITCHII_ASYNC_COMPUTE_SKIP's frame clock and 10 s line
+    VideoCommon::HeadchiR::MaybeLogLeanCmd();
     HeadchiDryTickFrame();
     const bool frame_end_times = FrameEndTimes::On();
     if (frame_end_times) [[unlikely]] {

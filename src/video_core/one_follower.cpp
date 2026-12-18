@@ -42,6 +42,7 @@
 #include "video_core/fritchii_e_split_thread.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_wait_site.h"
+#include "video_core/headchi_r_lean.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/one_follower.h"
@@ -631,6 +632,16 @@ void WakeEngine() {
     }
 }
 
+/// HEADCHI_R_LEAN_CMD: caller already executed g.freed.store(release), g.played.store(release),
+/// and std::atomic_thread_fence(seq_cst). That fence pairs with EngineWait's seq_cst fence
+/// between g.e_waiting.store(true) and ready()'s acquire loads of g.freed / g.played.
+void WakeEngineAfterFence() {
+    if (g.e_waiting.load(std::memory_order_acquire)) {
+        g.e_wake.fetch_add(1, std::memory_order_seq_cst);
+        g.e_wake.notify_one();
+    }
+}
+
 /// E: copies a finished packet (its header first, `bytes` in all) into the ring. `windowed`: an
 /// unparked packet, held to FRITCHII_ONEF_AHEAD (a lent packet waits for its own play anyway).
 void Commit(const u8* packet, u32 bytes, u64 number, u64 position, bool windowed) {
@@ -697,6 +708,14 @@ void RaisePlayed() {
     // packet comes with that packet's count.
     const u64 intended = g.intended.load(std::memory_order_acquire);
     const u64 played = g.played.load(std::memory_order_acquire);
+    const u64 sent_packets = g.sent_packets.load(std::memory_order_acquire);
+    GpuSplit::Get().RaisePlayed((std::min)(intended, Floor(played, sent_packets)));
+}
+
+/// HEADCHI_R_LEAN_CMD: caller already executed g.played.store(played_number, release) followed by
+/// std::atomic_thread_fence(seq_cst), which pairs with EngineConsumed/RaisePlayed's seq_cst fence.
+void RaisePlayedAfterFence(u64 played) {
+    const u64 intended = g.intended.load(std::memory_order_acquire);
     const u64 sent_packets = g.sent_packets.load(std::memory_order_acquire);
     GpuSplit::Get().RaisePlayed((std::min)(intended, Floor(played, sent_packets)));
 }
@@ -1086,14 +1105,33 @@ Stats::RenderTime Play(const PacketHeader& header, const u8* spans) {
         RunCarried(header, spans - sizeof(PacketHeader));
     }
     RegisterView& view = View();
+    static thread_local bool t_gview_stale = false;
     Maxwell3D* const engine = g.engine.load(std::memory_order_acquire);
     const bool view_on = Step() >= StepLevel::View;
     if (header.kind == PacketKind::Lent && view_on && engine != nullptr &&
         ((header.flags & PacketSeed) != 0 || !view.seeded)) {
         SeedView(view, *engine); // E is parked: its engine is at this packet's place
+        t_gview_stale = false;
     }
+    // HEADCHI_R_LEAN_CMD: in FRITCHII_ONEF_LEAN=1 (verify_every == 0) at Step >= Build, the only
+    // reader of g_view is VerifyView (gated by PacketVerify); BeforeLentCall is a no-op,
+    // AfterLentCall/SeedAfterBind only write, and vk_one_follower_draw.cpp:1104 reads
+    // ESplit::ThreadView(), not g_view. Mode 2 poisons g_view and counts any read (must be 0).
+    const int cur_verify_every = g.verify_every.load(std::memory_order_relaxed);
+    const bool skip_gview = VideoCommon::HeadchiR::LeanCmdOn() && Step() >= StepLevel::Build &&
+                            cur_verify_every == 0 && (header.flags & PacketVerify) == 0;
     if (header.spans != 0 && view.seeded) {
-        ApplySpans(view, header, spans);
+        if (skip_gview) {
+            t_gview_stale = true;
+            if (VideoCommon::HeadchiR::LeanCmdCheck()) {
+                view.regs.reg_array[0] = 0xDEADBEEFU;
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::CmdStats().gview_checked);
+            } else {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::CmdStats().gview_skips);
+            }
+        } else {
+            ApplySpans(view, header, spans);
+        }
     }
     // Part (c)'s view engine (from step 3): every packet after the spans, a lent one before its
     // call runs (E parked). Below step 3 it is idle and costs nothing.
@@ -1112,7 +1150,20 @@ Stats::RenderTime Play(const PacketHeader& header, const u8* spans) {
         if (around) {
             BeforeLentCall(view, *engine);
             if ((header.flags & PacketVerify) != 0) {
+                if (t_gview_stale) [[unlikely]] {
+                    if (VideoCommon::HeadchiR::LeanCmdCheck()) {
+                        VideoCommon::HeadchiR::Add(
+                            VideoCommon::HeadchiR::CmdStats().gview_mismatches);
+                    }
+                    // Live verify_every switch-on: E is parked, so reseed cleanly before VerifyView.
+                    SeedView(view, *engine);
+                    t_gview_stale = false;
+                }
                 VerifyView(view, *engine);
+            } else if (t_gview_stale && cur_verify_every != 0) [[unlikely]] {
+                // Live verify_every switch-on before next PacketVerify: reseed while E is parked.
+                SeedView(view, *engine);
+                t_gview_stale = false;
             }
         }
         const bool timing = Stats::Timing();
@@ -1134,6 +1185,7 @@ Stats::RenderTime Play(const PacketHeader& header, const u8* spans) {
             Maxwell3D* const bound = g.engine.load(std::memory_order_acquire);
             if (bound != nullptr && bound != engine && BindSeedOn()) {
                 Detail::SeedAfterBind(view, *bound);
+                t_gview_stale = false;
             }
         }
         if (player != nullptr) {
@@ -1310,11 +1362,22 @@ void RenderMain(std::stop_token stop) {
         }
         g.read_at += header.bytes;
         g.freed.store(g.read_at, std::memory_order_release);
-        g.played.store(header.number, std::memory_order_seq_cst);
-        WakeEngine();
-        if (header.kind != PacketKind::Lent) {
-            // Step 4: E raised `played` only to this packet while it was unplayed.
-            RaisePlayed();
+        if (VideoCommon::HeadchiR::LeanCmdOn()) {
+            // Collapse 3 seq_cst barriers/packet (played.store(seq_cst), WakeEngine fence,
+            // RaisePlayed fence) into 1 seq_cst fence after both release stores (freed + played).
+            g.played.store(header.number, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            WakeEngineAfterFence();
+            if (header.kind != PacketKind::Lent) {
+                RaisePlayedAfterFence(header.number);
+            }
+        } else {
+            g.played.store(header.number, std::memory_order_seq_cst);
+            WakeEngine();
+            if (header.kind != PacketKind::Lent) {
+                // Step 4: E raised `played` only to this packet while it was unplayed.
+                RaisePlayed();
+            }
         }
     }
 }

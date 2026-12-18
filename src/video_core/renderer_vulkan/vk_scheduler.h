@@ -22,6 +22,7 @@
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "video_core/headchi_r_lean.h"
 #include "common/dkb_frame_trace.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
@@ -446,16 +447,31 @@ private:
         virtual void Execute(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) const = 0;
 
         Command* GetNext() const {
-            return next;
+            return reinterpret_cast<Command*>(next_tagged & ~uintptr_t{1});
         }
 
         void SetNext(Command* next_) {
-            next = next_;
+            next_tagged = reinterpret_cast<uintptr_t>(next_) | (next_tagged & uintptr_t{1});
+        }
+
+        /// HEADCHI_R_LEAN_CMD: bit 0 of next_tagged marks commands needing virtual ~Command().
+        [[nodiscard]] bool NeedsDestroy() const noexcept {
+            return (next_tagged & uintptr_t{1}) != 0;
+        }
+
+        void SetNeedsDestroy(bool needs) noexcept {
+            if (needs) {
+                next_tagged |= uintptr_t{1};
+            } else {
+                next_tagged &= ~uintptr_t{1};
+            }
         }
 
     private:
-        Command* next = nullptr;
+        uintptr_t next_tagged = 1; // default: needs destroy unless cleared by Record()
     };
+    static_assert(sizeof(Command) == sizeof(void*) + sizeof(uintptr_t),
+                  "Command must contain only vptr and next_tagged for trivial-dtor skip");
 
     template <typename T>
     class TypedCommand final : public Command {
@@ -490,6 +506,14 @@ private:
             }
             Command* const current_last = last;
             last = new (data.data() + command_offset) FuncType(std::move(command));
+            // FuncType (TypedCommand<T>) has a virtual destructor so is_trivially_destructible_v
+            // on FuncType is always false; test the wrapped callable T instead. Command owns only
+            // next_tagged (checked above) and TypedCommand<T> owns only T.
+            if constexpr (std::is_trivially_destructible_v<std::remove_cvref_t<T>>) {
+                if (VideoCommon::HeadchiR::LeanCmdOn()) {
+                    last->SetNeedsDestroy(false);
+                }
+            }
 
             if (current_last) {
                 current_last->SetNext(last);

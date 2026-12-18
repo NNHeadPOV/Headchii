@@ -1319,6 +1319,12 @@ public:
     void PlayVertices(u8 flags, u32 first, u32 binding_count, const VkBuffer* handles,
                       const VkDeviceSize* offsets, const VkDeviceSize* sizes,
                       const VkDeviceSize* strides);
+    /// HEADCHI_R_LEAN_CMD: coalesces adjacent BindIndex + BindVertices into one Scheduler::Record.
+    void PlayIndexAndVertices(MemStage::Cmd idx_kind, u8 idx_flags, VkBuffer idx_buffer,
+                              VkDeviceSize idx_offset, VkIndexType idx_type, u8 vtx_flags,
+                              u32 vtx_first, u32 vtx_count, const VkBuffer* handles,
+                              const VkDeviceSize* offsets, const VkDeviceSize* sizes,
+                              const VkDeviceSize* strides);
 
     void AddDescriptors(const DescriptorUpdateEntry* entries, size_t count);
 
