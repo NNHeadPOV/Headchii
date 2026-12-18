@@ -335,6 +335,71 @@ Xbyak::Label EmitX64::EmitCondFromHostFlags(IR::Cond cond) {
     return pass;
 }
 
+Xbyak::Label EmitX64::EmitCondFromFpHostFlags(IR::Cond cond, EmitContext::FpFlagsMode mode) {
+    ASSERT(CanUseLiveFpFlags(cond, mode));
+    Xbyak::Label pass;
+    switch (cond) {
+    case IR::Cond::EQ: {
+        // ARM EQ (Z==1) = [GT=0, LT=0, EQ=1, NaN=0] => ZF==1 && PF==0
+        Xbyak::Label skip;
+        code.jp(skip);
+        code.je(pass);
+        code.L(skip);
+        break;
+    }
+    case IR::Cond::NE:
+        // ARM NE (Z==0) = [GT=1, LT=1, EQ=0, NaN=1] => ZF==0 || PF==1
+        code.jp(pass);
+        code.jne(pass);
+        break;
+    case IR::Cond::VS:
+        // ARM VS (V==1) = [0, 0, 0, 1] => PF==1
+        code.jp(pass);
+        break;
+    case IR::Cond::VC:
+        // ARM VC (V==0) = [1, 1, 1, 0] => PF==0
+        code.jnp(pass);
+        break;
+    case IR::Cond::GT:
+        // Direct ucomis*(a, b): [1, 0, 0, 0] => CF==0 && ZF==0
+        code.ja(pass);
+        break;
+    case IR::Cond::LE:
+        // Direct ucomis*(a, b): [0, 1, 1, 1] => CF==1 || ZF==1
+        code.jbe(pass);
+        break;
+    case IR::Cond::GE:
+        // Direct ucomis*(a, b): [1, 0, 1, 0] => CF==0
+        code.jae(pass);
+        break;
+    case IR::Cond::LT:
+        // Direct ucomis*(a, b): [0, 1, 0, 1] => CF==1
+        code.jb(pass);
+        break;
+    case IR::Cond::MI:
+    case IR::Cond::CC:
+        // Swapped ucomis*(b, a): [0, 1, 0, 0] => CF==0 && ZF==0
+        code.ja(pass);
+        break;
+    case IR::Cond::PL:
+    case IR::Cond::CS:
+        // Swapped ucomis*(b, a): [1, 0, 1, 1] => CF==1 || ZF==1
+        code.jbe(pass);
+        break;
+    case IR::Cond::HI:
+        // Swapped ucomis*(b, a): [1, 0, 0, 1] => CF==1
+        code.jb(pass);
+        break;
+    case IR::Cond::LS:
+        // Swapped ucomis*(b, a): [0, 1, 1, 0] => CF==0
+        code.jae(pass);
+        break;
+    default:
+        UNREACHABLE();
+    }
+    return pass;
+}
+
 void EmitX64::EmitCondJump(IR::Cond cond, Xbyak::Label& pass) {
     switch (cond) {
     case IR::Cond::EQ:

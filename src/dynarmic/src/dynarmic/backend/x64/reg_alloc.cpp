@@ -239,6 +239,16 @@ RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(const IR::Inst* inst) noexcept 
     return ret;
 }
 
+Argument RegAlloc::UseDeferredValue(IR::Inst* value) noexcept {
+    Argument arg{};
+    arg.value = IR::Value{value};
+    auto const loc = ValueLocation(value);
+    ASSERT(loc && "deferred value must already be defined");
+    LocInfo(*loc).AddArgReference();
+    MarkDirty(*loc);
+    return arg;
+}
+
 void RegAlloc::RegisterPseudoOperation(const IR::Inst* inst) noexcept {
     ASSERT(IsValueLive(inst) || !inst->HasUses());
     for (size_t i = 0; i < inst->NumArgs(); i++) {

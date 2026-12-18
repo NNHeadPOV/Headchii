@@ -178,6 +178,147 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
 static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const IR::Cond cond = args[0].GetImmediateCond();
+
+    // Headchii (HEADCHI_JIT_FCMP_FUSE): Mode 1 â€” fused dead-NZCV FCMP + XMM FCSEL via AVX vblendvps/vblendvpd.
+    if (ctx.fcmp_fuse && inst->GetOpcode() != IR::Opcode::ConditionalSelectNZCV) {
+        if (const auto* plan = ctx.FindFcmpPlanByCsel(inst);
+            plan != nullptr && plan->kind == EmitContext::FcmpActionKind::XmmMask) {
+            Argument mask_arg = ctx.reg_alloc.UseDeferredValue(plan->cmp_inst);
+            const Xbyak::Xmm mask = ctx.reg_alloc.UseXmm(code, mask_arg);
+            const Xbyak::Xmm then_ = ctx.reg_alloc.UseXmm(code, args[1]);
+            const Xbyak::Xmm else_ = ctx.reg_alloc.UseXmm(code, args[2]);
+            const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+            if (bitsize == 32) {
+                code.vblendvps(result, else_, then_, mask);
+            } else {
+                // Replicate lane-0 mask dword across [63:0] so bit 63 is exact even if mask spilled as 32-bit NZCVFlags.
+                code.vpshufd(result, mask, 0x00);
+                code.vblendvpd(result, else_, then_, result);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            return;
+        }
+    }
+
+    // Headchii (HEADCHI_JIT_FCMP_FUSE): Mode 2 â€” live ucomis*/comis* EFLAGS in CSEL/CSET/FCSEL.
+    if (ctx.fcmp_fuse && ctx.guest_fp_in_host_flags && CanUseLiveFpFlags(cond, ctx.host_flags_fp_mode)) {
+        const auto load_preserve_flags = [&](size_t arg_idx, bool scratch) -> Xbyak::Reg {
+            if (args[arg_idx].IsImmediate() && inst->GetArg(arg_idx).GetImmediateAsU64() == 0) {
+                const Xbyak::Reg64 reg = ctx.reg_alloc.ScratchGpr(code);
+                code.mov(reg.cvt32(), 0);  // mov does not clobber EFLAGS (unlike LoadImmediate's xor)
+                return reg.changeBit(bitsize);
+            }
+            return (scratch ? ctx.reg_alloc.UseScratchGpr(code, args[arg_idx]) : ctx.reg_alloc.UseGpr(code, args[arg_idx])).changeBit(bitsize);
+        };
+
+        if (cond == IR::Cond::AL || cond == IR::Cond::NV) {
+            const Xbyak::Reg then_ = load_preserve_flags(1, true);
+            if (bitsize == 32) {
+                code.mov(then_, then_);
+            }
+            ctx.reg_alloc.DefineValue(code, inst, then_);
+            ctx.host_flags_set_here = true;
+            return;
+        }
+
+        // Fast CSET path (ConditionalSelect(cond, 1, 0) or (cond, 0, 1)) for all 12 single-cc FP conditions.
+        if (cond != IR::Cond::EQ && cond != IR::Cond::NE && args[1].IsImmediate() && args[2].IsImmediate()) {
+            const u64 v_then = inst->GetArg(1).GetImmediateAsU64();
+            const u64 v_else = inst->GetArg(2).GetImmediateAsU64();
+            if ((v_then == 1 && v_else == 0) || (v_then == 0 && v_else == 1)) {
+                const IR::Cond eff_cond = (v_then == 1) ? cond : IR::Cond(u32(cond) ^ 1);
+                const Xbyak::Reg64 res = ctx.reg_alloc.ScratchGpr(code);
+                code.mov(res.cvt32(), 0);  // preserves EFLAGS, zeroes all 64 bits
+                switch (eff_cond) {
+                case IR::Cond::GT:
+                case IR::Cond::MI:
+                case IR::Cond::CC:
+                    code.seta(res.cvt8());
+                    break;
+                case IR::Cond::LE:
+                case IR::Cond::PL:
+                case IR::Cond::CS:
+                    code.setbe(res.cvt8());
+                    break;
+                case IR::Cond::GE:
+                case IR::Cond::LS:
+                    code.setae(res.cvt8());
+                    break;
+                case IR::Cond::LT:
+                case IR::Cond::HI:
+                    code.setb(res.cvt8());
+                    break;
+                case IR::Cond::VS:
+                    code.setp(res.cvt8());
+                    break;
+                case IR::Cond::VC:
+                    code.setnp(res.cvt8());
+                    break;
+                default:
+                    UNREACHABLE();
+                }
+                ctx.reg_alloc.DefineValue(code, inst, res.changeBit(bitsize));
+                ctx.host_flags_set_here = true;
+                return;
+            }
+        }
+
+        if (cond == IR::Cond::EQ) {
+            // ARM EQ = (ZF==1 && PF==0) => result = then_; if (ZF==0 || PF==1) result = else_
+            const Xbyak::Reg then_ = load_preserve_flags(1, true);
+            const Xbyak::Reg else_ = load_preserve_flags(2, false);
+            code.cmovne(then_, else_);
+            code.cmovp(then_, else_);
+            ctx.reg_alloc.DefineValue(code, inst, then_);
+            ctx.host_flags_set_here = true;
+            return;
+        }
+        if (cond == IR::Cond::NE) {
+            // ARM NE = (ZF==0 || PF==1) => result = else_; if (ZF==0 || PF==1) result = then_
+            const Xbyak::Reg then_ = load_preserve_flags(1, false);
+            const Xbyak::Reg else_ = load_preserve_flags(2, true);
+            code.cmovne(else_, then_);
+            code.cmovp(else_, then_);
+            ctx.reg_alloc.DefineValue(code, inst, else_);
+            ctx.host_flags_set_here = true;
+            return;
+        }
+
+        const Xbyak::Reg then_ = load_preserve_flags(1, false);
+        const Xbyak::Reg else_ = load_preserve_flags(2, true);
+        switch (cond) {
+        case IR::Cond::GT:
+        case IR::Cond::MI:
+        case IR::Cond::CC:
+            code.cmova(else_, then_);
+            break;
+        case IR::Cond::LE:
+        case IR::Cond::PL:
+        case IR::Cond::CS:
+            code.cmovbe(else_, then_);
+            break;
+        case IR::Cond::GE:
+        case IR::Cond::LS:
+            code.cmovae(else_, then_);
+            break;
+        case IR::Cond::LT:
+        case IR::Cond::HI:
+            code.cmovb(else_, then_);
+            break;
+        case IR::Cond::VS:
+            code.cmovp(else_, then_);
+            break;
+        case IR::Cond::VC:
+            code.cmovnp(else_, then_);
+            break;
+        default:
+            UNREACHABLE();
+        }
+        ctx.reg_alloc.DefineValue(code, inst, else_);
+        ctx.host_flags_set_here = true;
+        return;
+    }
+
     const bool use_live_flags = ctx.flags_opt && ctx.guest_nzcv_in_host_flags;
 
     const auto emit_cmov = [&](const Xbyak::Reg& else_, const Xbyak::Reg& then_) {

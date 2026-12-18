@@ -156,6 +156,8 @@ public:
                std::optional<s32> new_spill_jit_offset = std::nullopt) noexcept;
 
     ArgumentInfo GetArgumentInfo(const IR::Inst* inst) noexcept;
+    /// Headchii (HEADCHI_JIT_FCMP_FUSE): consume a deferred single-use value held live in RegAlloc.
+    Argument UseDeferredValue(IR::Inst* value) noexcept;
     void RegisterPseudoOperation(const IR::Inst* inst) noexcept;
     inline bool IsValueLive(const IR::Inst* inst) const noexcept {
         return !!ValueLocation(inst);

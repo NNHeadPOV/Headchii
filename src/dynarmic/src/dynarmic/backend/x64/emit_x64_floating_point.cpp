@@ -1437,36 +1437,94 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
     return nzcv;
 }
 
-void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
+static Xbyak::Reg64 SetFpscrNzcvFromFlagsPreservingEflags(BlockOfCode& code, EmitContext& ctx, bool swapped) {
+    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(code);
+    const Xbyak::Reg64 tmp = ctx.reg_alloc.ScratchGpr(code);
+
+    // Direct ucomis*(a, b):  GT(CF=0,ZF=0)->0x0100, LT(CF=1)->0x8000, EQ(ZF=1)->0x4100, NaN(PF=1)->0x0101
+    // Swapped ucomis*(b, a): LT(CF=0,ZF=0)->0x8000, GT(CF=1)->0x0100, EQ(ZF=1)->0x4100, NaN(PF=1)->0x0101
+    code.mov(nzcv.cvt32(), swapped ? 0x8000u : 0x0100u);
+    code.mov(tmp.cvt32(), swapped ? 0x0100u : 0x8000u);
+    code.cmovb(nzcv.cvt32(), tmp.cvt32());
+    code.mov(tmp.cvt32(), 0x4100u);
+    code.cmove(nzcv.cvt32(), tmp.cvt32());
+    code.mov(tmp.cvt32(), 0x0101u);
+    code.cmovp(nzcv.cvt32(), tmp.cvt32());
+
+    return nzcv;
+}
+
+template<size_t fsize>
+static void EmitFPCompareImpl(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(code, args[0]);
     const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(code, args[1]);
     const bool exc_on_qnan = args[2].GetImmediateU1();
 
-    if (exc_on_qnan) {
-        code.comiss(reg_a, reg_b);
-    } else {
-        code.ucomiss(reg_a, reg_b);
+    const auto emit_comi = [&](Xbyak::Xmm lhs, Xbyak::Xmm rhs) {
+        if constexpr (fsize == 32) {
+            if (exc_on_qnan) {
+                code.comiss(lhs, rhs);
+            } else {
+                code.ucomiss(lhs, rhs);
+            }
+        } else {
+            if (exc_on_qnan) {
+                code.comisd(lhs, rhs);
+            } else {
+                code.ucomisd(lhs, rhs);
+            }
+        }
+    };
+
+    if (ctx.fcmp_fuse) {
+        if (const auto* plan = ctx.FindFcmpPlanByCmp(inst)) {
+            switch (plan->kind) {
+            case EmitContext::FcmpActionKind::DeadOnly:
+                emit_comi(reg_a, reg_b);
+                return;
+            case EmitContext::FcmpActionKind::XmmMask: {
+                const Xbyak::Xmm mask = ctx.reg_alloc.ScratchXmm(code);
+                if constexpr (fsize == 32) {
+                    code.vcmpss(mask, reg_a, reg_b, plan->vcmp_imm);
+                } else {
+                    code.vcmpsd(mask, reg_a, reg_b, plan->vcmp_imm);
+                }
+                ctx.reg_alloc.DefineValue(code, inst, mask);
+                return;
+            }
+            case EmitContext::FcmpActionKind::LiveFlagsDead: {
+                const bool swapped = plan->flags_mode == EmitContext::FpFlagsMode::Swapped;
+                emit_comi(swapped ? reg_b : reg_a, swapped ? reg_a : reg_b);
+                ctx.HostFlagsHoldFp(inst, plan->flags_mode);
+                return;
+            }
+            case EmitContext::FcmpActionKind::LiveFlagsStore: {
+                const bool swapped = plan->flags_mode == EmitContext::FpFlagsMode::Swapped;
+                emit_comi(swapped ? reg_b : reg_a, swapped ? reg_a : reg_b);
+                const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlagsPreservingEflags(code, ctx, swapped);
+                ctx.reg_alloc.DefineValue(code, inst, nzcv);
+                ctx.HostFlagsHoldFp(inst, plan->flags_mode);
+                return;
+            }
+            case EmitContext::FcmpActionKind::Default:
+                break;
+            }
+        }
     }
+
+    emit_comi(reg_a, reg_b);
 
     const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
     ctx.reg_alloc.DefineValue(code, inst, nzcv);
 }
 
+void EmitX64::EmitFPCompare32(EmitContext& ctx, IR::Inst* inst) {
+    EmitFPCompareImpl<32>(code, ctx, inst);
+}
+
 void EmitX64::EmitFPCompare64(EmitContext& ctx, IR::Inst* inst) {
-    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
-    const Xbyak::Xmm reg_a = ctx.reg_alloc.UseXmm(code, args[0]);
-    const Xbyak::Xmm reg_b = ctx.reg_alloc.UseXmm(code, args[1]);
-    const bool exc_on_qnan = args[2].GetImmediateU1();
-
-    if (exc_on_qnan) {
-        code.comisd(reg_a, reg_b);
-    } else {
-        code.ucomisd(reg_a, reg_b);
-    }
-
-    const Xbyak::Reg64 nzcv = SetFpscrNzcvFromFlags(code, ctx);
-    ctx.reg_alloc.DefineValue(code, inst, nzcv);
+    EmitFPCompareImpl<64>(code, ctx, inst);
 }
 
 void EmitX64::EmitFPHalfToDouble(EmitContext& ctx, IR::Inst* inst) {

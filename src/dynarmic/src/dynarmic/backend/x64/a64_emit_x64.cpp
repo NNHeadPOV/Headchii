@@ -558,7 +558,7 @@ namespace {
 // not change the guest NZCV or check bit, so what the flags were recorded to hold stays true
 // across them. Anything else may (an immediate 0 is loaded with xor, host calls, memory accesses,
 // arithmetic), and drops the record.
-bool PreservesHostFlags(const IR::Inst& inst, bool flags_opt) {
+bool PreservesHostFlags(const IR::Inst& inst, bool flags_opt, bool fcmp_fuse = false) {
     // An immediate a store takes as mov m, imm32; an immediate that does not fit is nonzero,
     // loaded with mov r, imm (LoadImmediate's xor is for 0 only). Checked anyway.
     const auto plain_store_arg = [&](size_t i) {
@@ -597,7 +597,6 @@ bool PreservesHostFlags(const IR::Inst& inst, bool flags_opt) {
     case IR::Opcode::ZeroExtendHalfToWord:
     case IR::Opcode::ZeroExtendByteToLong:
     case IR::Opcode::ZeroExtendHalfToLong:
-    case IR::Opcode::ZeroExtendWordToLong:
     case IR::Opcode::SignExtendByteToWord:
     case IR::Opcode::SignExtendHalfToWord:
     case IR::Opcode::SignExtendByteToLong:
@@ -609,15 +608,327 @@ bool PreservesHostFlags(const IR::Inst& inst, bool flags_opt) {
     case IR::Opcode::ByteReverseWord:
     case IR::Opcode::ByteReverseDual:
         return flags_opt && !inst.GetArg(0).IsImmediate();
+    case IR::Opcode::ZeroExtendWordToLong:
+        return (flags_opt || fcmp_fuse) && !inst.GetArg(0).IsImmediate();
+    case IR::Opcode::ZeroExtendLongToQuad:
+    case IR::Opcode::VectorGetElement32:
+    case IR::Opcode::VectorGetElement64:
+        return fcmp_fuse && !inst.GetArg(0).IsImmediate();
+    case IR::Opcode::ZeroVector:
+        return fcmp_fuse;
     case IR::Opcode::A64GetS:
     case IR::Opcode::A64GetD:
     case IR::Opcode::A64GetQ:
     case IR::Opcode::A64SetS:
     case IR::Opcode::A64SetD:
     case IR::Opcode::A64SetQ:
-        return flags_opt;
+        return flags_opt || fcmp_fuse;
     default:
         return false;
+    }
+}
+
+bool FcmpFuseEnabled() {
+    static const bool enabled = [] {
+        const bool on = EnvSwitch("HEADCHI_JIT_FCMP_FUSE") != 0;
+        if (on) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_FCMP_FUSE=1: native XMM FCMP+FCSEL and live-EFLAGS FCMP+B.cond/CSET/CSEL fusion");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+bool ScalarFpXmmEnabledForFcmp() {
+    static const bool enabled = [] {
+        return EnvSwitch("HEADCHI_JIT_SCALAR_FP_XMM") != 0;
+    }();
+    return enabled;
+}
+
+constexpr bool FpCondNeedsDirect(IR::Cond cond) noexcept {
+    switch (cond) {
+    case IR::Cond::GE:
+    case IR::Cond::LT:
+    case IR::Cond::GT:
+    case IR::Cond::LE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr bool FpCondNeedsSwapped(IR::Cond cond) noexcept {
+    switch (cond) {
+    case IR::Cond::CS:
+    case IR::Cond::CC:
+    case IR::Cond::MI:
+    case IR::Cond::PL:
+    case IR::Cond::HI:
+    case IR::Cond::LS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr u8 FpCondToVcmpImm(IR::Cond cond, bool exc_on_qnan) noexcept {
+    // Exact AVX VCMPSS / VCMPSD imm8 predicates for all 14 AArch64 condition codes:
+    // exc_on_qnan == false (FCMP):  quiet predicate (raises MXCSR.IE only on SNaN)
+    // exc_on_qnan == true  (FCMPE): signaling predicate (raises MXCSR.IE on both QNaN and SNaN)
+    switch (cond) {
+    case IR::Cond::EQ: return exc_on_qnan ? 0x10 : 0x00;  // EQ_OS   / EQ_OQ
+    case IR::Cond::NE: return exc_on_qnan ? 0x14 : 0x04;  // NEQ_US  / NEQ_UQ
+    case IR::Cond::CS: return exc_on_qnan ? 0x05 : 0x15;  // NLT_US  / NLT_UQ
+    case IR::Cond::CC: return exc_on_qnan ? 0x01 : 0x11;  // LT_OS   / LT_OQ
+    case IR::Cond::MI: return exc_on_qnan ? 0x01 : 0x11;  // LT_OS   / LT_OQ
+    case IR::Cond::PL: return exc_on_qnan ? 0x05 : 0x15;  // NLT_US  / NLT_UQ
+    case IR::Cond::VS: return exc_on_qnan ? 0x13 : 0x03;  // UNORD_S / UNORD_Q
+    case IR::Cond::VC: return exc_on_qnan ? 0x17 : 0x07;  // ORD_S   / ORD_Q
+    case IR::Cond::HI: return exc_on_qnan ? 0x06 : 0x16;  // NLE_US  / NLE_UQ
+    case IR::Cond::LS: return exc_on_qnan ? 0x02 : 0x12;  // LE_OS   / LE_OQ
+    case IR::Cond::GE: return exc_on_qnan ? 0x0D : 0x1D;  // GE_OS   / GE_OQ
+    case IR::Cond::LT: return exc_on_qnan ? 0x09 : 0x19;  // NGE_US  / NGE_UQ
+    case IR::Cond::GT: return exc_on_qnan ? 0x0E : 0x1E;  // GT_OS   / GT_OQ
+    case IR::Cond::LE: return exc_on_qnan ? 0x0A : 0x1A;  // NGT_US  / NGT_UQ
+    default:
+        UNREACHABLE();
+    }
+}
+
+bool IsXmmScalarFpValue(const IR::Value& value) noexcept {
+    if (value.IsEmpty() || value.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* const def = value.GetInst();
+    switch (def->GetOpcode()) {
+    case IR::Opcode::VectorGetElement32:
+    case IR::Opcode::VectorGetElement64:
+        return def->GetArg(1).IsImmediate() && def->GetArg(1).GetU8() == 0;
+    case IR::Opcode::FPAdd32:
+    case IR::Opcode::FPAdd64:
+    case IR::Opcode::FPSub32:
+    case IR::Opcode::FPSub64:
+    case IR::Opcode::FPMul32:
+    case IR::Opcode::FPMul64:
+    case IR::Opcode::FPDiv32:
+    case IR::Opcode::FPDiv64:
+    case IR::Opcode::FPMulAdd32:
+    case IR::Opcode::FPMulAdd64:
+    case IR::Opcode::FPMulSub32:
+    case IR::Opcode::FPMulSub64:
+    case IR::Opcode::FPAbs32:
+    case IR::Opcode::FPAbs64:
+    case IR::Opcode::FPNeg32:
+    case IR::Opcode::FPNeg64:
+    case IR::Opcode::FPSqrt32:
+    case IR::Opcode::FPSqrt64:
+    case IR::Opcode::FPMax32:
+    case IR::Opcode::FPMax64:
+    case IR::Opcode::FPMin32:
+    case IR::Opcode::FPMin64:
+    case IR::Opcode::FPMaxNumeric32:
+    case IR::Opcode::FPMaxNumeric64:
+    case IR::Opcode::FPMinNumeric32:
+    case IR::Opcode::FPMinNumeric64:
+    case IR::Opcode::FPRoundInt32:
+    case IR::Opcode::FPRoundInt64:
+    case IR::Opcode::FPSingleToDouble:
+    case IR::Opcode::FPDoubleToSingle:
+    case IR::Opcode::FPHalfToSingle:
+    case IR::Opcode::FPHalfToDouble:
+    case IR::Opcode::FPFixedU16ToSingle:
+    case IR::Opcode::FPFixedS16ToSingle:
+    case IR::Opcode::FPFixedU16ToDouble:
+    case IR::Opcode::FPFixedS16ToDouble:
+    case IR::Opcode::FPFixedU32ToSingle:
+    case IR::Opcode::FPFixedS32ToSingle:
+    case IR::Opcode::FPFixedU32ToDouble:
+    case IR::Opcode::FPFixedS32ToDouble:
+    case IR::Opcode::FPFixedU64ToSingle:
+    case IR::Opcode::FPFixedS64ToSingle:
+    case IR::Opcode::FPFixedU64ToDouble:
+    case IR::Opcode::FPFixedS64ToDouble:
+    case IR::Opcode::FPRecipEstimate32:
+    case IR::Opcode::FPRecipEstimate64:
+    case IR::Opcode::FPRecipStepFused32:
+    case IR::Opcode::FPRecipStepFused64:
+    case IR::Opcode::FPRSqrtEstimate32:
+    case IR::Opcode::FPRSqrtEstimate64:
+    case IR::Opcode::FPRSqrtStepFused32:
+    case IR::Opcode::FPRSqrtStepFused64:
+    case IR::Opcode::ConditionalSelect32:
+    case IR::Opcode::ConditionalSelect64:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsScalarFpSelect(const IR::Inst& csel) noexcept {
+    const IR::Value a1 = csel.GetArg(1);
+    const IR::Value a2 = csel.GetArg(2);
+    return (IsXmmScalarFpValue(a1) && (IsXmmScalarFpValue(a2) || a2.IsImmediate())) ||
+           (IsXmmScalarFpValue(a2) && a1.IsImmediate());
+}
+
+bool CannotExitBlockEarly(IR::Opcode op, const A64::UserConfig& conf) noexcept {
+    if (IR::IsExclusiveMemoryRead(op) || IR::IsExclusiveMemoryWrite(op) || IR::AltersExclusiveState(op)) {
+        return false;
+    }
+    if (IR::IsMemoryRead(op) || IR::IsMemoryWrite(op)) {
+        return !conf.check_halt_on_memory_access;
+    }
+    if (!IR::MayHaveSideEffects(op)) {
+        return true;
+    }
+    return IR::WritesToCoreRegister(op) || IR::WritesToFPSR(op) || IR::IsSetCheckBitOperation(op) ||
+           op == IR::Opcode::PushRSB || IR::IsBarrier(op);
+}
+
+void AnalyzeFcmpFusion(IR::Block& block, A64EmitContext& ctx, const A64::UserConfig& conf,
+                       bool flags_opt, bool has_avx) {
+    const bool scalar_fp_xmm = has_avx && ScalarFpXmmEnabledForFcmp();
+
+    for (auto it = block.instructions.begin(); it != block.instructions.end(); ++it) {
+        const auto op = it->GetOpcode();
+        if (op != IR::Opcode::FPCompare32 && op != IR::Opcode::FPCompare64) {
+            continue;
+        }
+        const bool is_64bit = (op == IR::Opcode::FPCompare64);
+
+        if (it->UseCount() == 0) {
+            EmitContext::FcmpPlan plan{};
+            plan.cmp_inst = &*it;
+            plan.kind = EmitContext::FcmpActionKind::DeadOnly;
+            plan.is_64bit = is_64bit;
+            ctx.fcmp_plans.push_back(plan);
+            continue;
+        }
+
+        if (it->UseCount() != 1) {
+            continue;
+        }
+
+        auto set_it = std::next(it);
+        while (set_it != block.instructions.end() && set_it->GetOpcode() == IR::Opcode::Void) {
+            ++set_it;
+        }
+        if (set_it == block.instructions.end() ||
+            set_it->GetOpcode() != IR::Opcode::A64SetNZCV ||
+            set_it->GetArg(0).IsImmediate() ||
+            set_it->GetArg(0).GetInst() != &*it) {
+            continue;
+        }
+
+        bool nzcv_overwritten = false;
+        bool early_exit_or_unknown = false;
+        bool non_csel_cpsr_read = false;
+        bool flags_still_live = true;
+        bool all_consumers_live_flags = true;
+        bool any_consumer_live_flags = false;
+        bool need_direct = false;
+        bool need_swapped = false;
+        boost::container::small_vector<IR::Inst*, 4> csel_consumers;
+
+        for (auto scan = std::next(set_it); scan != block.instructions.end(); ++scan) {
+            const auto sop = scan->GetOpcode();
+            if (sop == IR::Opcode::Void) {
+                continue;
+            }
+            if (sop == IR::Opcode::A64SetNZCV || sop == IR::Opcode::A64SetNZCVRaw) {
+                nzcv_overwritten = true;
+                break;
+            }
+            if (IR::ReadsFromCPSR(sop)) {
+                if (sop == IR::Opcode::ConditionalSelect32 || sop == IR::Opcode::ConditionalSelect64) {
+                    const IR::Cond cond = scan->GetArg(0).GetCond();
+                    csel_consumers.push_back(&*scan);
+                    if (flags_still_live) {
+                        any_consumer_live_flags = true;
+                        if (FpCondNeedsDirect(cond)) {
+                            need_direct = true;
+                        }
+                        if (FpCondNeedsSwapped(cond)) {
+                            need_swapped = true;
+                        }
+                    } else {
+                        all_consumers_live_flags = false;
+                    }
+                    // Live FP-flag ConditionalSelect preserves host EFLAGS for subsequent consumers.
+                } else {
+                    non_csel_cpsr_read = true;
+                    all_consumers_live_flags = false;
+                    flags_still_live = false;
+                }
+            } else {
+                if (!CannotExitBlockEarly(sop, conf)) {
+                    early_exit_or_unknown = true;
+                }
+                if (flags_still_live && !PreservesHostFlags(*scan, flags_opt, true)) {
+                    flags_still_live = false;
+                }
+            }
+        }
+
+        if (!nzcv_overwritten && !conf.enable_cycle_counting && flags_still_live) {
+            if (const auto* term_if = std::get_if<IR::Term::If>(&block.terminal)) {
+                if (term_if->if_ != IR::Cond::AL && term_if->if_ != IR::Cond::NV) {
+                    any_consumer_live_flags = true;
+                    if (FpCondNeedsDirect(term_if->if_)) {
+                        need_direct = true;
+                    }
+                    if (FpCondNeedsSwapped(term_if->if_)) {
+                        need_swapped = true;
+                    }
+                }
+            }
+        }
+
+        const bool nzcv_is_dead = nzcv_overwritten && !early_exit_or_unknown && !non_csel_cpsr_read;
+
+        // Mode 1: dead cpsr_nzcv + single XMM FCSEL => AVX vcmpss/vcmpsd + vblendvps/vblendvpd.
+        // Works even across intervening fmul/fdiv/ldr that clobber host EFLAGS!
+        if (nzcv_is_dead && scalar_fp_xmm && csel_consumers.size() == 1) {
+            IR::Inst* const csel = csel_consumers[0];
+            const IR::Cond cond = csel->GetArg(0).GetCond();
+            if (cond != IR::Cond::AL && cond != IR::Cond::NV && IsScalarFpSelect(*csel)) {
+                EmitContext::FcmpPlan plan{};
+                plan.cmp_inst = &*it;
+                plan.set_inst = &*set_it;
+                plan.csel_inst = csel;
+                plan.kind = EmitContext::FcmpActionKind::XmmMask;
+                plan.vcmp_imm = FpCondToVcmpImm(cond, it->GetArg(2).GetU1());
+                plan.is_64bit = is_64bit;
+                ctx.fcmp_plans.push_back(plan);
+                continue;
+            }
+        }
+
+        // Mode 2a: dead cpsr_nzcv + all consumers served by live ucomis*/comis* EFLAGS (0 NZCV pack!).
+        if (nzcv_is_dead && all_consumers_live_flags && !(need_direct && need_swapped)) {
+            EmitContext::FcmpPlan plan{};
+            plan.cmp_inst = &*it;
+            plan.set_inst = &*set_it;
+            plan.kind = EmitContext::FcmpActionKind::LiveFlagsDead;
+            plan.flags_mode = need_swapped ? EmitContext::FpFlagsMode::Swapped : EmitContext::FpFlagsMode::Direct;
+            plan.is_64bit = is_64bit;
+            ctx.fcmp_plans.push_back(plan);
+            continue;
+        }
+
+        // Mode 2b: cpsr_nzcv live (or non-fused reader) + live-EFLAGS consumer => EFLAGS-preserving pack.
+        if (any_consumer_live_flags) {
+            EmitContext::FcmpPlan plan{};
+            plan.cmp_inst = &*it;
+            plan.set_inst = &*set_it;
+            plan.kind = EmitContext::FcmpActionKind::LiveFlagsStore;
+            plan.flags_mode = (need_swapped && !need_direct) ? EmitContext::FpFlagsMode::Swapped
+                                                             : EmitContext::FpFlagsMode::Direct;
+            plan.is_64bit = is_64bit;
+            ctx.fcmp_plans.push_back(plan);
+            continue;
+        }
     }
 }
 
@@ -661,6 +972,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
         flag_branch_mode = 0;
     }
     flags_opt = (conf.very_verbose_debugging_output || pin_stats) ? false : FlagsOptEnabled();
+    fcmp_fuse = (conf.very_verbose_debugging_output || pin_stats) ? false : FcmpFuseEnabled();
     if (indirect_cache_mode != 0) {
         indirect_slots.reset(new FastDispatchEntry[indirect_slot_capacity]);
     }
@@ -770,9 +1082,13 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained) noe
     A64EmitContext ctx{conf, reg_alloc, block, shared_labels};
     // Fritchii: FRITCHII_JIT_FLAG_BRANCH. The block entry's flags are the dispatcher's or the
     // previous block's, never recorded.
-    const bool track_host_flags = flag_branch_mode != 0 || flags_opt;
+    const bool track_host_flags = flag_branch_mode != 0 || flags_opt || fcmp_fuse;
     ctx.track_host_flags = track_host_flags;
     ctx.flags_opt = flags_opt;
+    ctx.fcmp_fuse = fcmp_fuse;
+    if (fcmp_fuse) {
+        AnalyzeFcmpFusion(block, ctx, conf, flags_opt, code.HasHostFeature(HostFeature::AVX));
+    }
     // Headchii (HEADCHI_JIT_FLAGS): fuse a trailing single-use IsZero32/IsZero64/TestBit ->
     // A64SetCheckBit -> Term::CheckBit directly onto host ZF/CF without materializing the byte.
     if (flags_opt && !conf.enable_cycle_counting && std::holds_alternative<IR::Term::CheckBit>(block.terminal)) {
@@ -884,7 +1200,7 @@ finish_this_inst:
         ctx.reg_alloc.EndOfAllocScope();
         // Fritchii (FRITCHII_JIT_FLAG_BRANCH): an instruction that neither recorded the flags it
         // left nor is known to leave them alone ends what the record says.
-        if (track_host_flags && !ctx.host_flags_set_here && !PreservesHostFlags(inst, flags_opt)) {
+        if (track_host_flags && !ctx.host_flags_set_here && !PreservesHostFlags(inst, flags_opt, fcmp_fuse)) {
             ctx.HostFlagsUnknown();
         }
 #ifndef NDEBUG
@@ -906,6 +1222,9 @@ finish_this_inst:
     terminal_check_bit_host_flag = (flag_branch_mode >= 2 || flags_opt) && !conf.enable_cycle_counting
                                        ? ctx.check_bit_host_flag
                                        : EmitContext::CheckBitHostFlag::None;
+    terminal_fp_flags = (fcmp_fuse && !conf.enable_cycle_counting && ctx.guest_fp_in_host_flags)
+                            ? ctx.host_flags_fp_mode
+                            : EmitContext::FpFlagsMode::None;
     current_end_location = block.EndLocation();
     chain_target.reset();
     const auto should_emit_host_call = [](const IR::Term::Terminal& terminal) {
@@ -925,6 +1244,7 @@ finish_this_inst:
         terminal_nzcv_in_host_flags = false;
         terminal_check_bit_in_host_zf = false;
         terminal_check_bit_host_flag = EmitContext::CheckBitHostFlag::None;
+        terminal_fp_flags = EmitContext::FpFlagsMode::None;
         EmitHostCall(*call_return_target);
     }
     call_return_target.reset();
@@ -932,6 +1252,7 @@ finish_this_inst:
     terminal_nzcv_in_host_flags = false;
     terminal_check_bit_in_host_zf = false;
     terminal_check_bit_host_flag = EmitContext::CheckBitHostFlag::None;
+    terminal_fp_flags = EmitContext::FpFlagsMode::None;
     if (chain_target && code.getCurr() != chain_slot_end) {
         chain_target.reset(); // something follows the last slot
     }
@@ -1525,6 +1846,24 @@ void A64EmitX64::EmitA64SetNZCVRaw(A64EmitContext& ctx, IR::Inst* inst) {
 }
 
 void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
+    if (ctx.fcmp_fuse) {
+        if (const auto* plan = ctx.FindFcmpPlanBySet(inst)) {
+            if (plan->kind == EmitContext::FcmpActionKind::XmmMask) {
+                // Dead cpsr_nzcv: skip GetArgumentInfo so cmp_inst's XMM mask stays live in RegAlloc
+                // until the fused ConditionalSelect consumes it via UseDeferredValue.
+                ctx.HostFlagsUnknown();
+                return;
+            }
+            if (plan->kind == EmitContext::FcmpActionKind::LiveFlagsDead) {
+                // Dead cpsr_nzcv: cmp_inst left ucomis*/comis* EFLAGS live and did not define a value.
+                ASSERT(ctx.host_flags_fp == plan->cmp_inst && ctx.host_flags_fp_mode == plan->flags_mode);
+                ctx.guest_nzcv_in_host_flags = false;
+                ctx.guest_fp_in_host_flags = true;
+                ctx.host_flags_set_here = true;
+                return;
+            }
+        }
+    }
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     // Fritchii (FRITCHII_JIT_FLAG_BRANCH): the guest NZCV becomes this value; it is in the host
     // flags when they hold this very value's snapshot.
@@ -1532,6 +1871,10 @@ void A64EmitX64::EmitA64SetNZCV(A64EmitContext& ctx, IR::Inst* inst) {
         const IR::Value value = inst->GetArg(0);
         ctx.guest_nzcv_in_host_flags = !value.IsImmediate() && ctx.host_flags_nzcv != nullptr &&
                                        value.GetInst() == ctx.host_flags_nzcv;
+        if (ctx.fcmp_fuse) {
+            ctx.guest_fp_in_host_flags = !value.IsImmediate() && ctx.host_flags_fp != nullptr &&
+                                         value.GetInst() == ctx.host_flags_fp;
+        }
     }
     const Xbyak::Reg32 to_store = ctx.reg_alloc.UseScratchGpr(code, args[0]).cvt32();
     code.mov(dword[code.ABI_JIT_PTR + offsetof(A64JitState, cpsr_nzcv)], to_store);
@@ -2248,21 +2591,25 @@ bool EmitTerminalImpl(A64EmitX64& e, IR::Term::If terminal, IR::LocationDescript
         e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);
         break;
     default:
-        // Fritchii (FRITCHII_JIT_FLAG_BRANCH): no reload when the host flags hold the NZCV.
+        // Fritchii (FRITCHII_JIT_FLAG_BRANCH) / Headchii (HEADCHI_JIT_FCMP_FUSE): no reload when host flags hold NZCV or ucomis* flags.
+        const auto emit_if_cond = [&](IR::Cond cond) -> Xbyak::Label {
+            if (CanUseLiveFpFlags(cond, e.terminal_fp_flags)) {
+                return e.EmitCondFromFpHostFlags(cond, e.terminal_fp_flags);
+            }
+            return e.terminal_nzcv_in_host_flags ? e.EmitCondFromHostFlags(cond) : e.EmitCond(cond);
+        };
         if (e.chain_successors && !is_single_step && LeafLinksTo(terminal.else_, e.current_end_location) &&
             !LeafLinksTo(terminal.then_, e.current_end_location)) {
             // FRITCHII_JIT_CHAIN=1: the fall-through leaf last, so it can be chained (the
             // inverted condition; the halt checks are inside the leaves, after the jump).
             const IR::Cond inverted = IR::Cond(u32(terminal.if_) ^ 1);
-            Xbyak::Label fail = e.terminal_nzcv_in_host_flags ? e.EmitCondFromHostFlags(inverted)
-                                                              : e.EmitCond(inverted);
+            Xbyak::Label fail = emit_if_cond(inverted);
             e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);
             e.code.L(fail);
             e.EmitLeafTerminal(terminal.else_, initial_location, is_single_step);
             break;
         }
-        Xbyak::Label pass = e.terminal_nzcv_in_host_flags ? e.EmitCondFromHostFlags(terminal.if_)
-                                                          : e.EmitCond(terminal.if_);
+        Xbyak::Label pass = emit_if_cond(terminal.if_);
         e.EmitLeafTerminal(terminal.else_, initial_location, is_single_step);
         e.code.L(pass);
         e.EmitLeafTerminal(terminal.then_, initial_location, is_single_step);

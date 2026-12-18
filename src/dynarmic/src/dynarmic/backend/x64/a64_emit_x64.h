@@ -337,6 +337,7 @@ public:
     Xbyak::Address CheckBitAddress() const;
     int flag_branch_mode = 0;
     bool flags_opt = false;  ///< HEADCHI_JIT_FLAGS=1
+    bool fcmp_fuse = false;  ///< HEADCHI_JIT_FCMP_FUSE=1
     /// FRITCHII_JIT_PIN: host register index per guest register (31 = SP), -1 = in the state block.
     std::array<int, 32> pin_host_index;
     bool pin_verify = false;  ///< FRITCHII_JIT_VERIFY=1 or 2
@@ -353,6 +354,7 @@ public:
     bool terminal_nzcv_in_host_flags = false;
     bool terminal_check_bit_in_host_zf = false;
     EmitContext::CheckBitHostFlag terminal_check_bit_host_flag = EmitContext::CheckBitHostFlag::None;
+    EmitContext::FpFlagsMode terminal_fp_flags = EmitContext::FpFlagsMode::None;
     static constexpr size_t indirect_slot_capacity = size_t{1} << 18; // 4 MiB per JIT
     std::unique_ptr<FastDispatchEntry[]> indirect_slots;
     /// Atomic for FRITCHII_JIT_SHARED, where other cores read it to empty their own slots.
