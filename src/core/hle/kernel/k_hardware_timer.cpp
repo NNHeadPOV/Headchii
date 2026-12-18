@@ -96,6 +96,20 @@ void KHardwareTimer::DoTask() {
 }
 
 void KHardwareTimer::EnableInterrupt(s64 wakeup_time) {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_TIMER_ARM");
+        return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                   ? value[0] - '0'
+                   : 0;
+    }();
+    // A callback may be racing a newer registration. The sentinel is only
+    // a hint. CoreTiming checks the actual queue before changing anything.
+    if (mode && m_wakeup_time == (std::numeric_limits<s64>::max)() &&
+        m_kernel.System().CoreTiming().TryArmHardwareTimer(m_event_type, wakeup_time, mode == 2)) {
+        m_wakeup_time = wakeup_time;
+        return;
+    }
+
     this->DisableInterrupt();
 
     m_wakeup_time = wakeup_time;

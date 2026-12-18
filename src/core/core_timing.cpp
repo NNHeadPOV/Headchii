@@ -572,6 +572,77 @@ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
     Wake();
 }
 
+// Fuse only an empty cancellation with its following absolute insertion.
+// An existing timer must retain the ordinary cancel/unlock/schedule boundary.
+bool CoreTiming::TryArmHardwareTimer(const std::shared_ptr<EventType>& timer, s64 deadline,
+                                    bool check) {
+    bool armed = false;
+    bool bad = false;
+    {
+        std::scoped_lock<std::mutex> lock{basic_lock};
+        const bool pending = std::any_of(event_queue.begin(), event_queue.end(),
+                                         [&](const Event& e) {
+                                             return !e.type.owner_before(timer) &&
+                                                    !timer.owner_before(e.type);
+                                         });
+        const bool audit_fix = check && TimerFixEnabled();
+        const u32 old_seq = audit_fix ? schedule_seq.load(std::memory_order_relaxed) : 0;
+        const s64 old_min = audit_fix ? earliest_after_advance_ns.load(std::memory_order_relaxed) : 0;
+        const auto count = event_queue.size();
+        const auto sequence = timer->sequence_number;
+        const auto fifo = event_fifo_id;
+        auto expected = std::pair{deadline, fifo};
+        if (check) {
+            // Original NoWait pointer match plus an independent linear minimum.
+            bool found = false;
+            for (const Event& e : event_queue) {
+                found |= e.type.lock().get() == timer.get();
+                expected = (std::min)(expected, std::pair{e.time, e.fifo_order});
+            }
+            bad = found != pending;
+        }
+        if (!pending && !bad) {
+            ++timer->sequence_number;
+            auto h = event_queue.emplace(Event{deadline, event_fifo_id++, timer, 0});
+            (*h).handle = h;
+            if (TimerFixEnabled()) {
+                if (deadline < earliest_after_advance_ns.load(std::memory_order_relaxed)) {
+                    earliest_after_advance_ns.store(deadline, std::memory_order_relaxed);
+                }
+                schedule_seq.fetch_add(1, std::memory_order_release);
+            }
+            armed = true;
+            if (check) {
+                const auto& top = event_queue.top();
+                bad = event_queue.size() != count + 1 || timer->sequence_number != sequence + 1 ||
+                      event_fifo_id != fifo + 1 || (*h).time != deadline ||
+                      (*h).fifo_order != fifo || (*h).type.lock().get() != timer.get() ||
+                      (*h).reschedule_time != 0 || (*h).handle != h ||
+                      std::pair{top.time, top.fifo_order} != expected;
+                if (audit_fix) {
+                    bad |= schedule_seq.load(std::memory_order_relaxed) != old_seq + 1 ||
+                           earliest_after_advance_ns.load(std::memory_order_relaxed) !=
+                               (std::min)(deadline, old_min);
+                }
+            }
+        }
+    }
+    if (armed) {
+        Wake();
+    }
+    if (check) {
+        static thread_local u64 checked{}, fused{}, mismatches{};
+        ++checked;
+        fused += armed;
+        mismatches += bad;
+        if (checked == 1 || checked % 16384 == 0 || (bad && mismatches == 1)) {
+            LOG_INFO(Core_Timing, "HEADCHI_TIMER_ARM checked={} fused={} mismatches={}",
+                     checked, fused, mismatches);
+        }
+    }
+    return armed;
+}
+
 // Lichii #3166 and #3239 (Zortos, therealshulgin). Keep the original
 // NoWait unlock, scheduling and Wake boundaries. Do not change Event layout.
 void CoreTiming::UnscheduleHardwareTimer(const std::shared_ptr<EventType>& timer) {

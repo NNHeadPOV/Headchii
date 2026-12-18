@@ -124,6 +124,9 @@ public:
                               const std::shared_ptr<EventType>& event_type,
                               bool absolute_time = false);
 
+    // Called under the hardware timer lock. False leaves the queue untouched.
+    bool TryArmHardwareTimer(const std::shared_ptr<EventType>& timer, s64 deadline, bool check);
+
     // For the private, non-aliased KHardwareTimer event created by CreateEvent only.
     void UnscheduleHardwareTimer(const std::shared_ptr<EventType>& timer);
 
