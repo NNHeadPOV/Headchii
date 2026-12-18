@@ -7,6 +7,7 @@
  */
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -14,6 +15,7 @@
 #include <fmt/ostream.h>
 #include "dynarmic/backend/x64/hostloc.h"
 #include "common/assert.h"
+#include "common/logging.h"
 #include <bit>
 #include "dynarmic/backend/x64/xbyak.h"
 
@@ -23,6 +25,18 @@
 #include "dynarmic/backend/x64/verbose_debugging_output.h"
 
 namespace Dynarmic::Backend::X64 {
+
+bool RegAllocNoSpillEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_REGALLOC_NOSPILL");
+        const bool value = text != nullptr && std::atoi(text) != 0;
+        if (value) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_REGALLOC_NOSPILL=1: evict to empty register before stack spill, non-destructive LEA");
+        }
+        return value;
+    }();
+    return enabled;
+}
 
 static inline bool CanExchange(const HostLoc a, const HostLoc b) noexcept {
     return HostLocIsGPR(a) && HostLocIsGPR(b);
@@ -318,9 +332,22 @@ HostLoc RegAlloc::UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bi
     if (HostLocIsRegister(current_location) && desired_locations.test(size_t(current_location)) && !LocInfo(current_location).IsLocked()) {
         if (LocInfo(current_location).IsLastUse()) {
             LocInfo(current_location).is_set_last_use = true;
-        } else {
-            MoveOutOfTheWay(code, current_location);
+            LocInfo(current_location).WriteLock();
+            MarkDirty(current_location);
+            return current_location;
         }
+        if (RegAllocNoSpillEnabled() && !in_host_call) {
+            std::bitset<32> alt = desired_locations;
+            alt.reset(size_t(current_location));
+            if (const auto dest = FindEmptyRegister(alt)) {
+                CopyToScratch(code, bit_width, *dest, current_location);
+                LocInfo(*dest).WriteLock();
+                MarkDirty(*dest);
+                touched_regs |= u32(1) << size_t(*dest);
+                return *dest;
+            }
+        }
+        MoveOutOfTheWay(code, current_location);
         LocInfo(current_location).WriteLock();
         MarkDirty(current_location);
         return current_location;
@@ -362,6 +389,7 @@ void RegAlloc::HostCall(
         return ret;
     }();
 
+    in_host_call = true;
     ScratchGpr(code, ABI_RETURN);
     if (result_def)
         DefineValueImpl(code, result_def, ABI_RETURN);
@@ -381,6 +409,7 @@ void RegAlloc::HostCall(
             MarkDirty(i);
         }
     }
+    in_host_call = false;
     for (size_t i = 0; i < args.size(); i++) {
         if (args[i] && !args[i]->get().IsVoid()) {
             // LLVM puts the burden of zero-extension of 8 and 16 bit values on the caller instead of the callee
@@ -564,9 +593,45 @@ void RegAlloc::Exchange(BlockOfCode& code, HostLoc a, HostLoc b) noexcept {
     }
 }
 
+std::optional<HostLoc> RegAlloc::FindEmptyRegister(std::bitset<32> desired_locations) const noexcept {
+    for (HostLoc i = HostLoc(0); i < HostLoc(desired_locations.size()); i = HostLoc(size_t(i) + 1)) {
+        if (!desired_locations.test(size_t(i))) {
+            continue;
+        }
+        if (i == HostLoc::RBP || (i >= HostLoc::R13 && i <= HostLoc::R15)) {
+            continue;
+        }
+        const auto& loc_info = LocInfo(i);
+        if (!loc_info.IsLocked() && loc_info.IsEmpty()) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+bool RegAlloc::IsLastUse(const Argument& arg) const noexcept {
+    if (arg.IsImmediate()) {
+        return true;
+    }
+    const auto loc = ValueLocation(arg.value.GetInst());
+    return loc && LocInfo(*loc).IsLastUse();
+}
+
+bool RegAlloc::HasEmptyGpr() const noexcept {
+    return FindEmptyRegister(gpr_order).has_value();
+}
+
 void RegAlloc::MoveOutOfTheWay(BlockOfCode& code, HostLoc reg) noexcept {
     ASSERT(!LocInfo(reg).IsLocked());
     if (!LocInfo(reg).IsEmpty()) {
+        if (RegAllocNoSpillEnabled() && !in_host_call && HostLocIsRegister(reg)) {
+            const std::bitset<32> pool = HostLocIsXMM(reg) ? xmm_order : gpr_order;
+            if (const auto empty = FindEmptyRegister(pool);
+                empty && LocInfo(reg).GetMaxBitWidth() <= HostLocBitWidth(*empty)) {
+                Move(code, *empty, reg);
+                return;
+            }
+        }
         SpillRegister(code, reg);
     }
 }

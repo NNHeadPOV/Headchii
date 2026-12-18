@@ -38,6 +38,10 @@ namespace Dynarmic::Backend::X64 {
 
 class RegAlloc;
 
+/// Headchii: HEADCHI_JIT_REGALLOC_NOSPILL (boot, default 0). Prefer empty host registers over stack
+/// spills in MoveOutOfTheWay / UseScratchImpl and use non-destructive LEA in EmitAdd.
+bool RegAllocNoSpillEnabled() noexcept;
+
 struct HostLocInfo {
 public:
     HostLocInfo() {}
@@ -153,6 +157,8 @@ public:
     inline bool IsValueLive(const IR::Inst* inst) const noexcept {
         return !!ValueLocation(inst);
     }
+    bool IsLastUse(const Argument& arg) const noexcept;
+    bool HasEmptyGpr() const noexcept;
     inline Xbyak::Reg64 UseGpr(BlockOfCode& code, Argument& arg) noexcept {
         ASSERT(!arg.allocated);
         arg.allocated = true;
@@ -243,6 +249,7 @@ private:
     friend struct Argument;
 
     HostLoc SelectARegister(std::bitset<32> desired_locations) const noexcept;
+    std::optional<HostLoc> FindEmptyRegister(std::bitset<32> desired_locations) const noexcept;
     std::optional<HostLoc> ValueLocation(const IR::Inst* value) const noexcept;
     HostLoc UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) noexcept;
     HostLoc UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) noexcept;
@@ -305,6 +312,7 @@ private:
     u64 occupied_lo = 0;
     u64 occupied_hi = 0;
     mutable u32 touched_regs = 0;
+    bool in_host_call = false;
 };
 
 }  // namespace Dynarmic::Backend::X64

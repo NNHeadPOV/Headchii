@@ -928,15 +928,33 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
 
     // Consider using LEA.
     if (!carry_inst && !overflow_inst && !nzcv_inst && carry_in.IsImmediate() && !carry_in.GetImmediateU1()) {
+        const bool non_destructive_lea =
+            RegAllocNoSpillEnabled() && args[0].IsInGpr(ctx.reg_alloc) && !ctx.reg_alloc.IsLastUse(args[0]) &&
+            ctx.reg_alloc.HasEmptyGpr();
         if (args[1].IsImmediate() && args[1].FitsInImmediateS32()) {
-            Xbyak::Reg const result = ctx.reg_alloc.UseScratchGpr(code, args[0]).changeBit(bitsize);
-            code.lea(result, code.ptr[result + args[1].GetImmediateS32()]);
-            ctx.reg_alloc.DefineValue(code, inst, result);
+            if (non_destructive_lea) {
+                Xbyak::Reg const op1 = ctx.reg_alloc.UseGpr(code, args[0]).changeBit(bitsize);
+                Xbyak::Reg const result = ctx.reg_alloc.ScratchGpr(code).changeBit(bitsize);
+                code.lea(result, code.ptr[op1 + args[1].GetImmediateS32()]);
+                ctx.reg_alloc.DefineValue(code, inst, result);
+            } else {
+                Xbyak::Reg const result = ctx.reg_alloc.UseScratchGpr(code, args[0]).changeBit(bitsize);
+                code.lea(result, code.ptr[result + args[1].GetImmediateS32()]);
+                ctx.reg_alloc.DefineValue(code, inst, result);
+            }
         } else {
-            Xbyak::Reg const result = ctx.reg_alloc.UseScratchGpr(code, args[0]).changeBit(bitsize);
-            Xbyak::Reg const op2 = ctx.reg_alloc.UseGpr(code, args[1]).changeBit(bitsize);
-            code.lea(result, code.ptr[result + op2]);
-            ctx.reg_alloc.DefineValue(code, inst, result);
+            if (non_destructive_lea && args[1].IsInGpr(ctx.reg_alloc)) {
+                Xbyak::Reg const op1 = ctx.reg_alloc.UseGpr(code, args[0]).changeBit(bitsize);
+                Xbyak::Reg const op2 = ctx.reg_alloc.UseGpr(code, args[1]).changeBit(bitsize);
+                Xbyak::Reg const result = ctx.reg_alloc.ScratchGpr(code).changeBit(bitsize);
+                code.lea(result, code.ptr[op1 + op2]);
+                ctx.reg_alloc.DefineValue(code, inst, result);
+            } else {
+                Xbyak::Reg const result = ctx.reg_alloc.UseScratchGpr(code, args[0]).changeBit(bitsize);
+                Xbyak::Reg const op2 = ctx.reg_alloc.UseGpr(code, args[1]).changeBit(bitsize);
+                code.lea(result, code.ptr[result + op2]);
+                ctx.reg_alloc.DefineValue(code, inst, result);
+            }
         }
         return;
     }
