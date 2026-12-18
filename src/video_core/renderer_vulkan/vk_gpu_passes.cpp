@@ -2,14 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "core/core.h"
 #include "video_core/renderer_vulkan/vk_gpu_passes.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/surface.h"
@@ -23,7 +29,39 @@ using VideoCore::Surface::PixelFormat;
 
 constexpr u64 Second = 1'000'000'000;
 constexpr u32 MaxRows = 512;
-constexpr u32 RowsLogged = 32;
+constexpr u32 RowsLogged = 48;
+
+/// Recording sites ("file:line"), made once each and kept for the session.
+constexpr u32 MaxSiteIds = 4096;
+std::mutex g_sites_mutex;
+std::deque<std::string> g_site_names;                   // stable addresses
+std::unordered_map<u64, u32> g_site_ids;                // (file pointer, line) -> id
+std::array<std::atomic<const char*>, MaxSiteIds> g_site_of_id{};
+u32 g_site_count{};
+
+u64 SiteKey(const std::source_location& where) noexcept {
+    return reinterpret_cast<u64>(where.file_name()) * 31 + where.line();
+}
+
+u32 InternSite(const std::source_location& where) {
+    const u64 key = SiteKey(where);
+    std::scoped_lock lock{g_sites_mutex};
+    if (const auto it = g_site_ids.find(key); it != g_site_ids.end()) {
+        return it->second;
+    }
+    if (g_site_count + 1 >= MaxSiteIds) {
+        return 0;
+    }
+    std::string_view file{where.file_name()};
+    if (const size_t slash = file.find_last_of("/\\"); slash != std::string_view::npos) {
+        file.remove_prefix(slash + 1);
+    }
+    g_site_names.push_back(fmt::format("{}:{}", file, where.line()));
+    const u32 id = ++g_site_count;
+    g_site_of_id[id].store(g_site_names.back().c_str(), std::memory_order_release);
+    g_site_ids.emplace(key, id);
+    return id;
+}
 
 u64 NowNs() noexcept {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -143,6 +181,7 @@ void GpuPasses::Begin(const Device& device_, vk::CommandBuffer cmdbuf,
     label_open = nullptr;
     next_program = 0;
     next_program_label = nullptr;
+    next_site = nullptr;
     overflowed = false;
     // The submission's start, at the top of the upload command buffer (it runs first).
     WriteStampAt(upload_handle, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, Segment{.kind = Kind::Start});
@@ -249,6 +288,9 @@ void GpuPasses::Open(Kind kind) {
         open.program = next_program;
         open.label = next_program_label;
     }
+    if (kind == Kind::Compute || kind == Kind::Transfer) {
+        open.site = next_site;
+    }
     Absorb(open, barriers_waiting);
     barriers_waiting = Segment{};
 }
@@ -341,8 +383,10 @@ void GpuPasses::OnCommand(VkCommandBuffer cmdbuf, vk::PassEvent event, u64 amoun
         return;
     }
     const Kind kind = KindOutside(event);
-    const bool same_program = kind != Kind::Compute ||
-                              (open.program == next_program && open.label == next_program_label);
+    const bool same_program =
+        (kind != Kind::Compute ||
+         (open.program == next_program && open.label == next_program_label)) &&
+        ((kind != Kind::Compute && kind != Kind::Transfer) || open.site == next_site);
     if (open.kind != kind || !same_program) {
         Open(kind);
     } else {
@@ -366,6 +410,33 @@ void GpuPasses::OnProgram(VkPipelineBindPoint point, u64 hash_a, u64 hash_b,
     (void)hash_b;
     next_program = hash_a;
     next_program_label = label;
+}
+
+u32 GpuPasses::SiteId(const std::source_location& where) {
+    return InternSite(where);
+}
+
+const char* GpuPasses::SiteOfId(u32 id) noexcept {
+    return id != 0 && id < MaxSiteIds ? g_site_of_id[id].load(std::memory_order_acquire)
+                                      : nullptr;
+}
+
+const char* GpuPasses::SiteLabel(const std::source_location& where) {
+    // A cache per recording thread: the shared table is locked once per site and thread.
+    thread_local std::unordered_map<u64, const char*> cache;
+    const u64 key = SiteKey(where);
+    if (const auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    const char* const name = SiteOfId(InternSite(where));
+    cache.emplace(key, name);
+    return name;
+}
+
+void GpuPasses::OnSite(const char* site) noexcept {
+    if (active) {
+        next_site = site;
+    }
 }
 
 void GpuPasses::OnLabel(VkCommandBuffer cmdbuf, const char* label, bool begin) noexcept {
@@ -496,6 +567,10 @@ u64 GpuPasses::RowKey(const Segment& segment) {
     case Kind::Label:
         mix(segment.program);
         mix(reinterpret_cast<u64>(segment.label));
+        mix(reinterpret_cast<u64>(segment.site));
+        break;
+    case Kind::Transfer:
+        mix(reinterpret_cast<u64>(segment.site));
         break;
     default:
         break;
@@ -590,9 +665,15 @@ std::string GpuPasses::Describe(const Row& row) {
     case Kind::Compute:
         text += s.label != nullptr ? fmt::format("compute {}", s.label)
                                    : fmt::format("compute {:016x}", s.program);
+        if (s.site != nullptr) {
+            text += fmt::format(" at {}", s.site);
+        }
         break;
     case Kind::Transfer:
         text += "copies/clears";
+        if (s.site != nullptr) {
+            text += fmt::format(" at {}", s.site);
+        }
         break;
     case Kind::Label:
         text += s.label != nullptr ? s.label : "label";
@@ -606,15 +687,24 @@ std::string GpuPasses::Describe(const Row& row) {
 
 void GpuPasses::Report(u64 now) {
     const double seconds = static_cast<double>(now - window_start_ns) / 1e9;
-    const u32 frames = window_frames_recorded;
+    // A frame is a guest present (Core::g_nx2_present_count, the bench's fps counter), not a
+    // presentation bracket: BlitScreen draws more than one a guest frame (two at the fountain).
+    const u64 guest_presents = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+    const u32 frames = window_guest_presents_valid
+                           ? static_cast<u32>(guest_presents - window_guest_presents)
+                           : 0;
+    window_guest_presents = guest_presents;
+    window_guest_presents_valid = true;
     const double per = frames != 0 ? 1.0 / frames : 1.0;
     const char* unit = frames != 0 ? "frame" : "second (no frame seen)";
     LOG_INFO(Render_Vulkan,
-             "GPU passes {:.2f} s: {} frames, {} submissions read; per {}: card span {:.3f} ms, "
+             "GPU passes {:.2f} s: {} frames ({} presentation brackets), {} submissions read; per "
+             "{}: card span {:.3f} ms, "
              "idle between submissions {:.3f} ms, overlap {:.3f} ms, draws {:.0f}, barriers {:.1f} "
              "(wide {:.1f}), presentation {:.3f} ms; untimed {}, out of stamps {}, unread {}, "
              "rows full {}",
-             seconds, frames, window_submissions, unit, window_span_ms * per, window_gap_ms * per,
+             seconds, frames, window_frames_recorded, window_submissions, unit,
+             window_span_ms * per, window_gap_ms * per,
              window_overlap_ms * per, static_cast<double>(window_draws) * per,
              static_cast<double>(window_barriers) * per,
              static_cast<double>(window_wide_barriers) * per, window_present_ms * per,

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <memory>
+#include <source_location>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,6 +44,14 @@ public:
     /// HEADCHI_GPU_PASSES, read once.
     [[nodiscard]] static bool Enabled();
 
+    /// HEADCHI_GPU_PASSES: "file:line" for a recording site, made once per site and kept for the
+    /// session (any thread). Only called while the timer is on.
+    [[nodiscard]] static const char* SiteLabel(const std::source_location& where);
+    /// The same as a small number (1 and up; 0 when the table is full) for a mem-stage entry,
+    /// and back (null for 0).
+    [[nodiscard]] static u32 SiteId(const std::source_location& where);
+    [[nodiscard]] static const char* SiteOfId(u32 id) noexcept;
+
     /// The worker (and the scheduler's constructor), with each new pair of command buffers:
     /// reads finished submissions back, logs once a second, starts the next submission's stamps.
     void Begin(const Device& device, vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf,
@@ -62,6 +71,7 @@ public:
     void OnProgram(VkPipelineBindPoint point, u64 hash_a, u64 hash_b,
                    const char* label) noexcept override;
     void OnLabel(VkCommandBuffer cmdbuf, const char* label, bool begin) noexcept override;
+    void OnSite(const char* site) noexcept override;
 
 private:
     enum class Kind : u8 {
@@ -82,6 +92,7 @@ private:
         const char* label{};           ///< a Label's name, or an internal compute pass's
         vk::PassTarget target{};       ///< a Pass's targets
         u64 program{};                 ///< the first compute program (Compute)
+        const char* site{};            ///< Compute and Transfer: the Record site ("file:line")
         u32 draws{};
         u32 dispatches{};
         u64 groups{};                  ///< dispatched workgroups
@@ -182,12 +193,15 @@ private:
     vk::PassTarget next_target{};
     u64 next_program{};
     const char* next_program_label{};
+    const char* next_site{}; ///< NoteRecordSite: the site of the commands being recorded
 
     // Read-back and the 1 s window (worker only).
     u64 previous_end{};   ///< the previous read submission's last stamp
     bool have_previous{};
     u64 window_start_ns{};
     u32 window_frames_recorded{}; ///< presentation brackets recorded in stamped submissions
+    u64 window_guest_presents{};  ///< Core::g_nx2_present_count at the window's start
+    bool window_guest_presents_valid{}; ///< false until the first report (no start value yet)
     u32 window_submissions{};
     u32 window_dropped{};   ///< submissions not stamped (ring or pending full)
     u32 window_overflow{};  ///< submissions that ran out of stamps

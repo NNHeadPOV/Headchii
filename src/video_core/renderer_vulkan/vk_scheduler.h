@@ -213,18 +213,35 @@ public:
     /// Send work to a separate thread.
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer, vk::CommandBuffer>
-    void RecordWithUploadBuffer(T&& command) {
+    void RecordWithUploadBuffer(T&& command,
+                                std::source_location where = std::source_location::current()) {
         SeamHook::Watch(SeamHook::Use::Record);
+        if (GpuPasses::Enabled()) [[unlikely]] {
+            RecordSited(std::forward<T>(command), where);
+            return;
+        }
         RecordCommand(std::forward<T>(command));
     }
 
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer>
-    void Record(T&& c) {
+    void Record(T&& c, std::source_location where = std::source_location::current()) {
         SeamHook::Watch(SeamHook::Use::Record);
+        if (GpuPasses::Enabled()) [[unlikely]] {
+            RecordSited([command = std::move(c)](vk::CommandBuffer cmdbuf,
+                                                 vk::CommandBuffer) { command(cmdbuf); },
+                        where);
+            return;
+        }
         RecordCommand([command = std::move(c)](vk::CommandBuffer cmdbuf, vk::CommandBuffer) {
             command(cmdbuf);
         });
+    }
+
+    /// HEADCHI_GPU_PASSES: the site the next Record reports instead of its own (a mem-stage
+    /// copy's buffer cache caller). Recording thread.
+    void SetNextRecordSite(const char* site) noexcept {
+        site_override = site;
     }
 
     template <typename T>
@@ -247,6 +264,21 @@ public:
         }
         DispatchWork();
         (void)AppendCommand(command);
+    }
+
+    /// HEADCHI_GPU_PASSES=1: the command, after it tells the timer where it was recorded, so the
+    /// timer's copy and compute rows are split by site.
+    template <typename T>
+    void RecordSited(T&& command, const std::source_location& where) {
+        const char* site = std::exchange(site_override, nullptr);
+        if (site == nullptr) {
+            site = GpuPasses::SiteLabel(where);
+        }
+        RecordCommand([site, command = std::move(command)](vk::CommandBuffer cmdbuf,
+                                                           vk::CommandBuffer upload_cmdbuf) {
+            vk::NoteRecordSite(site);
+            command(cmdbuf, upload_cmdbuf);
+        });
     }
 
     /// Whether a command was recorded since the last Flush or Finish (EXP61: a flush with nothing
@@ -612,6 +644,7 @@ private:
         bool set{}; ///< false: the framebuffer's own pass (its key's ops)
     };
     PassOps pass_ops_next{};
+    const char* site_override{}; ///< SetNextRecordSite (HEADCHI_GPU_PASSES)
 
     /// HEADCHI_CARD_PASS_END=1 (boot, default 0): a render pass's end
     /// barrier waits for its attachment writes only before the fragment and compute stages of

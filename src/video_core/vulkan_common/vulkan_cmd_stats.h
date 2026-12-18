@@ -153,6 +153,8 @@ public:
                            const char* label) noexcept = 0;
     /// `cmdbuf` null: the main command buffer being recorded.
     virtual void OnLabel(VkCommandBuffer cmdbuf, const char* label, bool begin) noexcept = 0;
+    /// The recording site ("file:line") of the commands that follow (Scheduler::Record).
+    virtual void OnSite(const char* site) noexcept = 0;
 
 protected:
     ~PassHook() = default;
@@ -166,6 +168,13 @@ inline void NotePassCommand(VkCommandBuffer cmdbuf, PassEvent event, u64 amount 
                             u64 extra = 0) noexcept {
     if (PassHook* const hook = t_pass_hook) [[unlikely]] {
         hook->OnCommand(cmdbuf, event, amount, extra);
+    }
+}
+
+/// HEADCHI_GPU_PASSES: the Scheduler::Record call (or buffer cache caller) whose commands follow.
+inline void NoteRecordSite(const char* site) noexcept {
+    if (PassHook* const hook = t_pass_hook) [[unlikely]] {
+        hook->OnSite(site);
     }
 }
 

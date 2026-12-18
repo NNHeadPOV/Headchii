@@ -6,6 +6,7 @@
 #pragma once
 
 #include <limits>
+#include <source_location>
 #include <utility>
 
 #include <boost/container/small_vector.hpp>
@@ -271,9 +272,11 @@ public:
 
     void PreCopyBarrier();
 
+    /// `where`: the caller, for HEADCHI_GPU_PASSES's rows (the copy's site on the card).
     void CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                    bool can_reorder_upload = false);
+                    bool can_reorder_upload = false,
+                    std::source_location where = std::source_location::current());
 
     void PostCopyBarrier();
 

@@ -3895,16 +3895,16 @@ void MemStage::Push(Cmd kind, u8 flags) {
 }
 
 void MemStage::PushCopy(Cmd kind, u8 flags, VkBuffer src, VkBuffer dst,
-                        std::span<const VkBufferCopy> copies) {
+                        std::span<const VkBufferCopy> copies, u32 site) {
     if (!Deferring()) {
-        RunNow(kind, [&] { player.PlayCopy(kind, flags, src, dst, copies); });
+        RunNow(kind, [&] { player.PlayCopy(kind, flags, src, dst, copies, site); });
         return;
     }
     const CopyPayload payload{
         .src = src,
         .dst = dst,
         .count = static_cast<u32>(copies.size()),
-        .reserved = 0,
+        .reserved = site, // HEADCHI_GPU_PASSES's caller id, 0 while off
     };
     PushParts(kind, flags, payload.count, {PartOf(payload), PartOf(copies)});
 }
@@ -5178,7 +5178,7 @@ void MemPlayer::Exec(const MemStage::Entry& entry) {
         const VkBufferCopy* const copies = PayloadAt<VkBufferCopy>(
             entry, HEAD + Align8(static_cast<u32>(sizeof(MemStage::CopyPayload))));
         PlayCopy(entry.kind, entry.flags, payload.src, payload.dst,
-                 std::span<const VkBufferCopy>{copies, payload.count});
+                 std::span<const VkBufferCopy>{copies, payload.count}, payload.reserved);
         return;
     }
     case Cmd::BindIndex:
@@ -5349,7 +5349,7 @@ void MemPlayer::BeginPlay(u8 flags) {
 }
 
 void MemPlayer::PlayCopy(MemStage::Cmd kind, u8 flags, VkBuffer src_buffer, VkBuffer dst_buffer,
-                         std::span<const VkBufferCopy> copies) {
+                         std::span<const VkBufferCopy> copies, u32 site) {
     using Cmd = MemStage::Cmd;
     BeginPlay(flags);
     if (kind == Cmd::UploadBatched) {
@@ -5366,6 +5366,10 @@ void MemPlayer::PlayCopy(MemStage::Cmd kind, u8 flags, VkBuffer src_buffer, VkBu
         return;
     }
     const bool barrier = (flags & MemStage::Barrier) != 0;
+    if (site != 0) [[unlikely]] {
+        // HEADCHI_GPU_PASSES: the timer's row names the buffer cache caller, not this line.
+        scheduler.SetNextRecordSite(GpuPasses::SiteOfId(site));
+    }
     scheduler.Record([src_buffer, dst_buffer, vk_copies, barrier](vk::CommandBuffer cmdbuf) {
         if (barrier) {
             cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,

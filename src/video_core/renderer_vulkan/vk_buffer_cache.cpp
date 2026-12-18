@@ -885,16 +885,18 @@ bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
 
 void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
                                     std::span<const VideoCommon::BufferCopy> copies, bool barrier,
-                                    bool can_reorder_upload) {
+                                    bool can_reorder_upload, std::source_location where) {
     if (dst_buffer == VK_NULL_HANDLE || src_buffer == VK_NULL_HANDLE) {
         return;
     }
+    // HEADCHI_GPU_PASSES: the caller's line goes with the copy to the timer (0 while off).
+    const u32 site = GpuPasses::Enabled() ? GpuPasses::SiteId(where) : 0;
     // Measuring a popular game, this number never exceeds the specified size once data is warmed up
     boost::container::small_vector<VkBufferCopy, 8> vk_copies(copies.size());
     std::ranges::transform(copies, vk_copies.begin(), MakeBufferCopy);
     const std::span<const VkBufferCopy> copy_span{vk_copies.data(), vk_copies.size()};
     if (src_buffer == staging_pool.StreamBuf() && can_reorder_upload) {
-        mem_stage.PushCopy(MemStage::Cmd::UploadAhead, 0, src_buffer, dst_buffer, copy_span);
+        mem_stage.PushCopy(MemStage::Cmd::UploadAhead, 0, src_buffer, dst_buffer, copy_span, site);
         return;
     }
     // EDEN_NX2_EXP62 (live, 0 = off): ported batched uploads. OoT records ~600
@@ -905,12 +907,12 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
         // Only in-order stream uploads share barriers. Dedicated staging buffers retain their
         // normal recording path and tick-based reuse.
         mem_stage.PushCopy(MemStage::Cmd::UploadBatched, MemStage::OutsideRenderPass, src_buffer,
-                           dst_buffer, copy_span);
+                           dst_buffer, copy_span, site);
         return;
     }
     mem_stage.PushCopy(MemStage::Cmd::Copy,
                        MemStage::OutsideRenderPass | (barrier ? MemStage::Barrier : 0),
-                       src_buffer, dst_buffer, copy_span);
+                       src_buffer, dst_buffer, copy_span, site);
 }
 
 void BufferCacheRuntime::PreCopyBarrier() {

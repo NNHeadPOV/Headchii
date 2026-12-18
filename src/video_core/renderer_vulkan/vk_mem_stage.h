@@ -731,8 +731,9 @@ public:
     void TickFrame();
 
     void Push(Cmd kind, u8 flags = 0);
+    /// `site`: HEADCHI_GPU_PASSES's caller id (GpuPasses::SiteId), 0 while off.
     void PushCopy(Cmd kind, u8 flags, VkBuffer src, VkBuffer dst,
-                  std::span<const VkBufferCopy> copies);
+                  std::span<const VkBufferCopy> copies, u32 site = 0);
     void PushClear(VkBuffer dst, u64 offset, u64 size, u32 value);
     void PushQuadLut(VkBuffer src, VkDeviceSize src_offset, VkBuffer dst, VkDeviceSize size);
     void PushNullInit(VkBuffer buffer);
@@ -1311,7 +1312,7 @@ public:
 
     /// The typed plays Exec decodes these kinds to; an entry run as pushed calls them directly.
     void PlayCopy(MemStage::Cmd kind, u8 flags, VkBuffer src_buffer, VkBuffer dst_buffer,
-                  std::span<const VkBufferCopy> copies);
+                  std::span<const VkBufferCopy> copies, u32 site = 0);
     void PlayIndex(MemStage::Cmd kind, u8 flags, VkBuffer vk_buffer, VkDeviceSize vk_offset,
                    VkIndexType vk_index_type);
     void PlayVertex(u8 flags, u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride);
