@@ -307,6 +307,10 @@ struct AsyncSlot {
     u8* packet;
 };
 inline constexpr std::size_t AsyncPayloadBytes = 192;
+/// HEADCHI_ESPLIT_PACK: an async job's payload packed into a record is copied with this size
+/// (CallSegment). Every job kind BeginAsync packs (raster ops, flushes, stores and batch ends,
+/// cache calls and compute entries, binds) static_asserts its payload against it.
+inline constexpr std::size_t PackedPayloadBytes = 48;
 /// E1: an async draw tail can go now (record ready); waits for depth room, builds the record
 /// (taking the engine's buffer flags) and samples the hash. False: hand it over in lockstep.
 [[nodiscard]] bool BeginAsyncDraw(Tegra::Engines::Maxwell3D& engine, bool list_args,

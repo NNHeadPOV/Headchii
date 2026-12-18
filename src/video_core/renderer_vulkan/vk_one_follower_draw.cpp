@@ -591,6 +591,10 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
             if (par.serial != 0 && par_mode >= 3) {
                 par_serial = par.serial;
                 par_count = par.count;
+                // engine-fix1 F3: the slot is PushRingDraw's to publish now (par_cancel guards
+                // it on a throw); the check guard must not cancel it at this block's end, while
+                // it is still Filling (it would be counted done twice).
+                par.serial = 0;
             }
         }
         if (par_serial == 0) {

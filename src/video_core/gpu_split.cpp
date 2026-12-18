@@ -5004,6 +5004,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         const u64* entry;
                         size_t size;
                     } const job{this, entry, size};
+                    static_assert(sizeof(job) <= ESplit::PackedPayloadBytes); // PACK
                     std::memcpy(ESplit::BeginAsync(ESplit::Hand::Async), &job, sizeof(job));
                     ESplit::PostAsync([](void* raw) {
                         CallJob j;
@@ -5043,6 +5044,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         Tegra::Engines::EngineInterface* engine;
                         const u64* entry;
                     } const job{this, back_engine, entry};
+                    static_assert(sizeof(job) <= ESplit::PackedPayloadBytes); // PACK
                     std::memcpy(ESplit::BeginAsync(ESplit::Hand::Async), &job, sizeof(job));
                     ESplit::PostAsync([](void* raw) {
                         EngineJob j;
@@ -5146,6 +5148,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 GpuSplit* self;
                 u64 position;
             } const store{this, position};
+            static_assert(sizeof(store) <= ESplit::PackedPayloadBytes); // PACK
             std::memcpy(payload, &store, sizeof(store));
             ESplit::PostAsync([](void* raw) {
                 Store s;
@@ -5306,6 +5309,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 GpuSplit* self;
                 u64 position;
             } const end_job{this, read_position};
+            static_assert(sizeof(end_job) <= ESplit::PackedPayloadBytes); // PACK
             std::memcpy(ESplit::BeginAsync(ESplit::Hand::Store), &end_job, sizeof(end_job));
             ESplit::PostAsync([](void* raw) {
                 BatchEnd e;

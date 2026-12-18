@@ -204,7 +204,7 @@ static_assert(sizeof(BindSegment) % 8 == 0 && std::is_trivially_copyable_v<BindS
 /// HEADCHI_ESPLIT_PACK: an async job's call in a record, its payload by value. The packed kinds'
 /// payloads (QueueRasterOpImpl's Raster 40 bytes, HandBind's Bind 40, QueueFlushCaching 8,
 /// GpuSplit's CallJob / EngineJob 24, Store / BatchEnd 16) all fit CallPayloadBytes.
-constexpr size_t CallPayloadBytes = 48;
+constexpr size_t CallPayloadBytes = PackedPayloadBytes;
 struct CallSegment {
     u8 kind; ///< SegmentCall
     u8 hand; ///< the Hand it was a job of
@@ -1818,6 +1818,13 @@ void PostAsync(void (*function)(void*)) noexcept {
     if (g_pack_open) {
         g_pack_open = false;
         PackCall(function);
+        // engine-fix1 F1: a store (a batch end's StoreConsumed and fence check, or a store the
+        // front may be waiting for) leaves at once, as its own job did: the open record is posted
+        // and published now, so neither the front nor an idle E2 waits on E1's next post.
+        if (g_pack_hand == Hand::Store) {
+            PostCbWrites();
+            PublishPending();
+        }
         return;
     }
     Job& job = *std::exchange(g_open, nullptr);
@@ -1887,6 +1894,7 @@ void QueueRasterOpImpl(RasterOp op, VideoCore::RasterizerInterface& rasterizer, 
         RasterOp op;
     } const raster{&rasterizer, address, a, b, c, d, op};
     static_assert(sizeof(Raster) <= AsyncPayloadBytes && std::is_trivially_copyable_v<Raster>);
+    static_assert(sizeof(Raster) <= PackedPayloadBytes); // HEADCHI_ESPLIT_PACK
     // The samples mirror: E1's copy follows its queue (the reset clears it on E2 later).
     if (op == RasterOp::ResetCounter &&
         a == static_cast<u32>(VideoCommon::QueryType::ZPassPixelCount64) &&
@@ -1958,6 +1966,7 @@ bool WaitE2IdleOrImpl(bool (*more)(void*), void* argument) noexcept {
 
 void QueueFlushCaching(void* memory) noexcept {
     ++g_queued_flushes;
+    static_assert(sizeof(memory) <= PackedPayloadBytes); // HEADCHI_ESPLIT_PACK
     std::memcpy(BeginAsync(Hand::Flush), &memory, sizeof(memory));
     PostAsync([](void* raw) {
         void* m;
@@ -2371,6 +2380,7 @@ void HandBind(VideoCore::RasterizerInterface& rasterizer, std::size_t stage, u32
         bool enabled;
     } bind{&rasterizer, stage, address, slot, size, enabled};
     static_assert(sizeof(Bind) <= AsyncPayloadBytes);
+    static_assert(sizeof(Bind) <= PackedPayloadBytes); // HEADCHI_ESPLIT_PACK
     constexpr auto run = [](void* raw) {
         Bind b;
         std::memcpy(&b, raw, sizeof(b));
