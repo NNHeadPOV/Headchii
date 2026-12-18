@@ -8,7 +8,7 @@ Changes over Fritchii v6.5:
 - Stability fixes ported from Lichii
 - Own clean-room shader precompile recipe
 - Blue theme
-- Measured about +18% fps on one PC (Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA; not tested on other hardware)
+- Measured about +14% fps on one PC (Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA; not tested on other hardware)
 
 Based on Fritchii v6.5 by Frizti. Shader precompile system by Frizti (Fritchii). Dynamic FPS by Dark.
 

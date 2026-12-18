@@ -1,6 +1,6 @@
 # CHANGES: Headchii v1 changes against Fritchii v6.5
 
-Public release **Headchii v1** (v1 corresponds to our internal build M10).
+Public release **Headchii v1**.
 
 Base: Fritchii tag `fritchii-v6.5`, commit `61fa4fdda878f80337f538ead46ec6289e751a9c` (2026-11-21). License: `GPL-3.0-or-later` (with Fritchii's GPLv3 section 7 additional terms intact in [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt)).
 
@@ -10,7 +10,7 @@ All upstream attributions are kept intact: **"Shader precompile system by Frizti
 
 | Change | What it does | Origin / Credit | Notes |
 |---|---|---|---|
-| Windows SegmentHeap manifest & build fixes | Embeds `dist/yuzu.manifest` as `RT_MANIFEST` ID 1 with `/MANIFEST:NO`, inline DPI/longPathAware settings, and `SegmentHeap` (Windows 10 2004+); adds `_USE_STD_VECTOR_ALGORITHMS=0` for `storage_buffer_addr` under MSVC 14.51+ STL + clang-cl; disables Steam's Fossilize Vulkan layer in `dist/nx2_switches.txt`; adds `frame_history` debug endpoint and test build fixes | Headchii | Manifest verified single `RT_MANIFEST` ID 1 with `SegmentHeap`; `frame_history` unit test passed |
+| Windows SegmentHeap manifest & build fixes | Embeds `dist/yuzu.manifest` as `RT_MANIFEST` ID 1 with `/MANIFEST:NO`, inline DPI/longPathAware settings, and `SegmentHeap` (Windows 10 2004+); adds `_USE_STD_VECTOR_ALGORITHMS=0` for `storage_buffer_addr` under MSVC 14.51+ STL + clang-cl; disables Steam's Fossilize Vulkan layer in `dist/nx2_switches.txt`; adds `frame_history` debug endpoint and unit-test compile fixes | Headchii | Manifest verified single `RT_MANIFEST` ID 1 with `SegmentHeap`; `frame_history` unit test passed |
 | Fencing thread teardown ordering | Synchronizes fencing thread stop under wait guard and stops fencing thread before derived Vulkan `FenceManager` teardown | Lichii `92b5580bea` (Daniel Jesús Martín Flores, *video_core: stop the fencing thread before a fence manager's derived part is gone (#2619)*) & `2f54434916` (Zortos, *video_core: synchronize fence thread stop with its wait (#2609)*) | Prevents close hangs and pure-virtual teardown crashes |
 | Query cache `StableSlots` safety | Replaces `std::deque` with `StableSlots` in query cache (`slot_queries`, `bank_pool`) for concurrent fencing-thread safety | Lichii `cf3f547d8a` (Daniel Jesús Martín Flores, *query_cache: keep queries and banks in place for the fencing thread (#2627)*) | Fixes occlusion query race |
 | Ocarina BGM on sound-gate skipped frames | Runs Ocarina BGM objects on high-refresh sound gate skipped frames (with updated `builtin_patches` unit test) | Lichii `00764b489c` (win, *patch_manager: run Ocarina's BGM objects on the sound gate's skipped frames*, merged in `80f0c401db` by Zortos); Dynamic FPS by Dark | Fixes stuck battle music above 60 fps |
@@ -85,9 +85,7 @@ All upstream attributions are kept intact: **"Shader precompile system by Frizti
 
 *All figures below are from one machine running Ocarina of Time; not tested on other hardware or games.*
 
-- **Stock Fritchii v6.5 vs 16-switch build (pre-PGO retrain, 5 rounds)**: `87.86 fps` / `65.3` 1% low -> `95.21 fps` / `69.1` 1% low (`+7.34 fps`, `+8.4%`; 1% low `+3.8`, `+5.8%`; 5/5 rounds ahead).
-- **Previous Headchii build vs 16-switch build with translator fixes (5 rounds)**: `88.52 fps` / `65.5` 1% low -> `97.50 fps` / `70.4` 1% low (`+8.98 fps`, `+10.1%`; 1% low `+4.9`, `+7.5%`; 5/5 rounds ahead).
-- **Previous Headchii build vs current default build (21 switches + fresh IR PGO, 5 rounds)**: `90.57 fps` / `70.1` 1% low -> **`100.56 fps` / `73.0` 1% low** (**`+9.99 fps`, `+11.0%`**; 1% low `+2.9`, `+4.1%`; 5/5 rounds ahead).
+- **Headchii v1 vs Fritchii v6.5 (Max Resolution on in both builds, 5 paired rounds)**: Headchii v1: **`101.4 fps` / `75.5` 1% low**; Fritchii v6.5: `88.9 fps` / `65.6` 1% low (**`+14.0%` fps, `+15.1%` 1% low**; exact averages `101.37` / `75.51` vs `88.94` / `65.61`).
 
 ## Tested and dropped (not enabled)
 

@@ -45,9 +45,7 @@ Compared to Fritchii v6.5, Headchii adds:
 
 ## Measured performance
 
-- **+11.0% fps** over our previous build at the **Castle Town fountain** on **one PC**:
-  - Hardware & settings: **Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA**, 5 paired rounds (`100.56 fps` / `73.0` 1% low vs `90.57 fps` / `70.1` 1% low; `+9.99 fps`, `+4.1%` 1% low).
-- **Not tested on other hardware or games.** Performance and stability vary by CPU, GPU, driver, and game; no universal frame-rate guarantee is made.
+About +14% fps over Fritchii v6.5 at the Castle Town fountain on one PC (Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA, Max Resolution on in both builds): Headchii v1: 101.4 fps / 75.5 1% low; Fritchii v6.5: 88.9 fps / 65.6 1% low, 5 paired rounds. Not tested on other hardware or games.
 
 ## Switches
 
@@ -99,18 +97,25 @@ The default public Windows x64 build targets a **generic x64 CPU** (SSE4.1 + CMP
 
 ## Shader precompile recipes
 
-A recipe only moves shader building to the first start; it does not change fps in play. Headchii v1 offers two options:
+A recipe is a list of the game's shaders. With one, Headchii builds those shaders once at the first start, instead of building each one the moment it first appears on screen. Without one, the game freezes for a moment (sometimes several seconds) every time something new shows up. The recipe moves shader building earlier to reduce first-visit stalls. We found no clear change in FPS during the three measured fountain rounds.
 
-- **Standard** (included in the release zip at [`dist/recipes/0400486024dec000.nx2recipe`](dist/recipes/0400486024dec000.nx2recipe), `11,266` prepared, `0` pieces of game code): copied to `recipes\0400486024dec000.nx2recipe` beside `headchii.exe` at build time.
-- **None**: how regular Lichii plays (no recipe; delete `recipes\0400486024dec000.nx2recipe` so shaders compile on first sight; switching prepares once again on the next start).
+| Recipe | Pipelines prepared | First start on our test PC | What it covers | Status |
+|---|---:|---|---|---|
+| **Standard** | 11,266 | Driver cache left as-is: 7.3 s assembly + 21.7 s prep; cold empty driver cache: 7.3 s + 143.8 s; subsequent launches reuse prepared shaders | Everything that appeared in our recorded play | **Included in the release zip** |
+| Wide | 39,294 | Cold empty driver cache: 8.5 s assembly + 337.8 s prep | More recorded pipelines plus up to one predicted graphics variant per eligible pipeline | Planned as an optional download |
+| Full | 59,616 | Cold empty driver cache: 17.7 s assembly + about 343 s prep across two attempts (crash and resume at 33,056) | More recorded pipelines plus up to two predicted graphics variants per eligible non-mesh pipeline and up to one for mesh (about half of Fritchii 6.5's ~120,000 prepared pipelines) | Planned as an optional download |
+| None | 0 | No recipe preparation. | Shaders build while you play, like regular Lichii. Expect stutter and freezes the first time through each area | Delete the file in `recipes` |
 
-Larger clean-room recipes (**Wide** and **Full**) are planned as optional downloads later. Fritchii 6.5's own shader precompile recipe is larger (about 120,000 prepared) and is **not included** (all rights reserved under [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)). See [docs/RECIPES.md](docs/RECIPES.md) for clean-room provenance and measured numbers.
+**Why Standard is the one we ship:** In one Castle Town fountain first-launch comparison on Headchii v1, the worst load-in GPU frame was 1.4 s with Standard and 3.4 s without. The recipe run avoided the 2.75 s foliage compute wait seen in the bare run, and Standard prepares in a fraction of the time of the larger ones.
+
+To use none: delete `recipes\0400486024dec000.nx2recipe` next to `headchii.exe`. Changing or removing the recipe prepares shaders again once.
+
+These recipes are Headchii's own, made from shaders recorded in play. They contain no game code and nothing from Fritchii's recipe files, which are not included (see [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)). Details and measurements: [docs/RECIPES.md](docs/RECIPES.md).
 
 ## Credits
 
 - **Frizti (Fritchii)**: base emulator (**Fritchii v6.5**) and **Shader precompile system by Frizti (Fritchii)** (`src/video_core/nx2_precompile.*`, `src/yuzu/fritchii/precompile_gate.h`).
 - **Dark** (Eglantine developer): **Dynamic FPS by Dark**. Thank you to Dark for Dynamic FPS and for allowing forks to use it with credit.
-- **Freshdyno**: pear icon artwork (`dist/fritchii.png`, `dist/fritchii.ico`) originally created for Fritchii.
 - **Lichii project and contributors** for ported fixes and JIT optimizations (cited by commit hash, title, and author on Lichii `nx2`):
   - `92b5580bea` by Daniel Jesús Martín Flores — *video_core: stop the fencing thread before a fence manager's derived part is gone (#2619)* (with `2f54434916` by Zortos — *video_core: synchronize fence thread stop with its wait (#2609)*)
   - `cf3f547d8a` by Daniel Jesús Martín Flores — *query_cache: keep queries and banks in place for the fencing thread (#2627)*
