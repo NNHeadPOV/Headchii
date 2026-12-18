@@ -361,6 +361,23 @@ public:
     bool dma_increment_once = false;
     bool signal_sync = false;
     std::atomic<bool> synced{false};
+
+    // HEADCHI_FRONT_TRACE (headchi_front_trace.h, Maxwell3D::FrontTrace): a 3D draw macro call
+    // was just decoded, so the next header starts a run the front may run compiled.
+    bool trace_run_start = false;
+    // Check mode: the old path runs the words of a run the front compiled into a shadow; at
+    // index trace_check_end of the chunk the front compares, with the pusher's state against
+    // the one the compiled run leaves (trace_check_state, trace_check_once).
+    bool trace_check_pending = false;
+    bool trace_check_once = false;
+    size_t trace_check_end = 0;
+    DmaState trace_check_state{};
+    /// The pusher's state after the loop decodes the whole headers in [first, end) of
+    /// `commands` (no puller method, no other engine, every header's data inside): what
+    /// ProcessCommands' branches leave in dma_state, dma_increment_once and `headers`.
+    void TraceReplayState(std::span<const CommandHeader> commands, size_t first, size_t end,
+                          size_t word_offset, DmaState& state, bool& increment_once,
+                          u64& headers) const;
 };
 
 } // namespace Tegra

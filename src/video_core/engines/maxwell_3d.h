@@ -3299,6 +3299,29 @@ public:
     /// After a chunk: its lane counts (drops; verify: writes checked, drops the old path sent,
     /// which must be 0, and sends the lane would have missed), the profile counters and the line.
     void FrontLaneListDone(u32 dropped, u32 checked, u32 differ, u32 missed);
+    /// HEADCHI_FRONT_TRACE (headchi_front_trace.h): DmaPusher::ProcessCommands hands the front a
+    /// run's words at a header boundary (no method active) while the lane is on for the chunk.
+    struct FrontTraceIn {
+        const u32* words;  ///< the run's first header word
+        size_t available;  ///< words from there to the end of the chunk
+        u32 subchannel;    ///< the 3D engine's subchannel in this channel
+        bool is_last_call; ///< DmaState::is_last_call before the run (an Inline word reads it)
+    };
+    struct FrontTraceOut {
+        size_t used{};        ///< words run compiled, from the first header (0: the old path)
+        size_t check_words{}; ///< check mode: the old path runs these words, then CheckEnd
+        bool draw{};          ///< the words used end with a draw macro call
+    };
+    void FrontTrace(Core::System& system, VideoCommon::GpuSplit& split, const FrontTraceIn& in,
+                    FrontTraceOut& out);
+    /// Check mode: the old path ran the checked run's words (`dma_same`: DmaPusher's state after
+    /// them is the one the compiled run's would be); compares and counts.
+    void FrontTraceCheckEnd(VideoCommon::GpuSplit& split, bool dma_same);
+    /// Check mode: the old path stopped inside the checked run (a pending acquire).
+    void FrontTraceCheckAbandon();
+    /// The old path decodes a macro call header of `method`: whether it calls a draw macro (the
+    /// next header starts a run). Counts the draw.
+    [[nodiscard]] bool FrontTraceIsDraw(u32 method);
     /// List draws (nx2_list_draw.h): the call of macro `method` whose two
     /// parameters are the GPU-written words at `address`. Returns whether the call was sent to
     /// the back without reading them.
@@ -3726,6 +3749,25 @@ private:
     /// (FrontWrite).
     static bool FoldInstancesEnabled();
     void FrontTrackIndexDraws(FrontState& state, u32 method);
+    // HEADCHI_FRONT_TRACE (headchi_front_trace.h, maxwell_3d.cpp)
+    /// The run's preconditions on the front's state and switches (Reason::None: all hold).
+    u8 FrontTraceReady(FrontState& state, VideoCommon::GpuSplit& split);
+    /// The run's shape: walks its headers, finds or compiles its program (nullptr: old path,
+    /// `reason` says why).
+    void* FrontTraceProgram(FrontState& state, const FrontTraceIn& in, u8& reason);
+    /// Runs program `program` on `words`; `live` sends its stream (else it is kept for the check).
+    /// Returns the offset of the header it stopped before (the program's words when it ran
+    /// whole), `reason` why it stopped.
+    size_t FrontTraceExecute(FrontState& state, VideoCommon::GpuSplit& split, void* program,
+                             const u32* words, bool is_last_call, bool live, u8& reason);
+    /// One write of the run, decided as FrontWriteDecide would for the method's kind, its entry
+    /// words appended to the stream (FrontWriteSend's lanes). False: the write needs the old
+    /// FrontWrite (check mode: the run is abandoned).
+    bool FrontTraceWrite(FrontState& state, VideoCommon::GpuSplit& split, u32 method, u32 value,
+                         bool from_macro, bool is_last_call, bool live);
+    /// Sends the stream built so far as one entry, then the notes its writes made.
+    void FrontTraceFlush(FrontState& state, VideoCommon::GpuSplit& split);
+    void FrontTraceReport(FrontState& state);
     bool FrontSkipsIndexFirst(FrontState& state, u32 method, u32 value, bool shadow_kept);
     void FrontReportSameWrites(FrontState& state);
     void FrontNoteMemoryWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method,

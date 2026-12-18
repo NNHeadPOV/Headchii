@@ -40,6 +40,7 @@
 #include "video_core/fritchii_s4_count.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/headchi_front_trace.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/host1x.h"
@@ -1039,6 +1040,7 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     // (Maxwell3D::FrontLaneReady); per word the engine's lane test (FrontLaneDrops).
     Engines::Maxwell3D* lane = nullptr;
     bool lane_verify = false;
+    u32 lane_sub = 0;
     u32 lane_dropped = 0;
     u32 lane_checked = 0;
     u32 lane_differ = 0;
@@ -1058,6 +1060,7 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                     maxwell3d->FrontLaneReady()) {
                     lane = maxwell3d;
                     lane_verify = (lane_mode & 4) != 0;
+                    lane_sub = static_cast<u32>(sub);
                 }
                 break;
             }
@@ -1097,6 +1100,26 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     };
     // FRITCHII_FRONT_SPLIT_COUNT: the headers decoded (2a's chunks), passed on at the returns.
     u64 headers = 0;
+    // HEADCHI_FRONT_TRACE (boot, default 0): with the lane on for the chunk, a run (the headers
+    // after a 3D draw macro call up to the next one) goes to Maxwell3D::FrontTrace first, at its
+    // first header. Off: one load of a static and a branch a chunk.
+    const bool trace = FrontRuns::Mode() != 0 && lane != nullptr && !lane_verify;
+    if (!trace) {
+        trace_run_start = false;
+    }
+    const auto trace_check_end_here = [&] {
+        const DmaState& a = dma_state;
+        const DmaState& b = trace_check_state;
+        const bool same = a.method == b.method && a.subchannel == b.subchannel &&
+                          a.method_count == b.method_count &&
+                          a.length_pending == b.length_pending && a.dma_get == b.dma_get &&
+                          a.dma_word_offset == b.dma_word_offset &&
+                          a.non_incrementing == b.non_incrementing &&
+                          a.is_last_call == b.is_last_call &&
+                          dma_increment_once == trace_check_once;
+        trace_check_pending = false;
+        lane->FrontTraceCheckEnd(VideoCommon::GpuSplit::Get(), same);
+    };
     for (size_t index = 0; index < commands.size();) {
         // Data word of methods command
         if (dma_state.method_count && dma_state.non_incrementing) {
@@ -1147,6 +1170,49 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
             dma_state.method_count--;
             index++;
         } else {
+            if (trace) [[unlikely]] {
+                if (trace_check_pending && index == trace_check_end) {
+                    trace_check_end_here();
+                }
+                if (trace_run_start && !trace_check_pending) {
+                    trace_run_start = false;
+                    const Engines::Maxwell3D::FrontTraceIn in{
+                        &commands[index].argument, commands.size() - index, lane_sub,
+                        dma_state.is_last_call};
+                    Engines::Maxwell3D::FrontTraceOut out;
+                    lane->FrontTrace(system, VideoCommon::GpuSplit::Get(), in, out);
+                    if (out.used != 0) {
+                        // Ran compiled up to `used` (the whole run, or the call before which it
+                        // stopped): the pusher's state as the loop would have left it.
+                        TraceReplayState(commands, index, index + out.used, word_offset,
+                                         dma_state, dma_increment_once, headers);
+                        index += out.used;
+                        trace_run_start = out.draw;
+                        if (puller.HasPendingAcquire()) {
+                            VideoCommon::FrontSplit::NoteParsed(headers, index);
+                            return index;
+                        }
+                        continue;
+                    }
+                    if (out.check_words != 0) {
+                        trace_check_pending = true;
+                        trace_check_end = index + out.check_words;
+                        trace_check_state = dma_state;
+                        trace_check_once = dma_increment_once;
+                        u64 ignored = 0;
+                        TraceReplayState(commands, index, trace_check_end, word_offset,
+                                         trace_check_state, trace_check_once, ignored);
+                    }
+                }
+                // The next header starts a run after a 3D draw macro call with words.
+                const auto& h = commands[index];
+                if (h.subchannel == lane_sub) {
+                    trace_run_start =
+                        h.method >= MacroRegistersStart &&
+                        (h.mode == SubmissionMode::Inline || h.method_count != 0) &&
+                        lane->FrontTraceIsDraw(h.method);
+                }
+            }
             auto const command_header = commands[index]; //can copy
             // No command active - this is the first word of a new one
             ++headers;
@@ -1180,12 +1246,81 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
             index++;
         }
         if (puller.HasPendingAcquire()) {
+            if (trace_check_pending) [[unlikely]] {
+                trace_check_pending = false;
+                lane->FrontTraceCheckAbandon();
+            }
             VideoCommon::FrontSplit::NoteParsed(headers, index);
             return index;
         }
     }
+    if (trace_check_pending) [[unlikely]] {
+        if (trace_check_end == commands.size()) {
+            trace_check_end_here();
+        } else {
+            trace_check_pending = false;
+            lane->FrontTraceCheckAbandon();
+        }
+    }
     VideoCommon::FrontSplit::NoteParsed(headers, commands.size());
     return commands.size();
+}
+
+void DmaPusher::TraceReplayState(std::span<const CommandHeader> commands, size_t first,
+                                 size_t end, size_t word_offset, DmaState& state,
+                                 bool& increment_once, u64& headers) const {
+    // ProcessCommands' branches for these headers and their words (the split is active: no
+    // batching fast path; no puller method: no max_write of 1).
+    for (size_t index = first; index < end;) {
+        const CommandHeader& header = commands[index];
+        ++headers;
+        const u32 count = header.method_count;
+        switch (header.mode) {
+        case SubmissionMode::Increasing:
+        case SubmissionMode::IncreaseOnce:
+            state.method = header.method;
+            state.subchannel = header.subchannel;
+            state.method_count = count;
+            state.non_incrementing = false;
+            increment_once = header.mode == SubmissionMode::IncreaseOnce;
+            ++index;
+            // Each data word: its offset, is_last_call, the method step, the count.
+            for (u32 i = 0; i < count; ++i) {
+                state.dma_word_offset = u64((word_offset + index) * sizeof(u32));
+                state.is_last_call = state.method_count <= 1;
+                state.method += !state.non_incrementing ? 1 : 0;
+                state.non_incrementing |= increment_once;
+                --state.method_count;
+                ++index;
+            }
+            break;
+        case SubmissionMode::NonIncreasing:
+            state.method = header.method;
+            state.subchannel = header.subchannel;
+            state.method_count = count;
+            state.non_incrementing = true;
+            increment_once = false;
+            ++index;
+            if (count != 0) {
+                state.dma_word_offset = u64((word_offset + index) * sizeof(u32));
+                state.method_count = 0;
+                state.is_last_call = true;
+                index += count;
+            }
+            break;
+        case SubmissionMode::Inline:
+            state.method = header.method;
+            state.subchannel = header.subchannel;
+            state.dma_word_offset = u64(-s64(state.dma_get));
+            state.non_incrementing = true;
+            increment_once = false;
+            ++index;
+            break;
+        default:
+            ++index; // FrontTrace never takes one
+            break;
+        }
+    }
 }
 
 // NVN on Switch 2 ends GPFIFO entries in the middle of a method's data and calls another command

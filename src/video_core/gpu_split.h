@@ -635,6 +635,209 @@ public:
         fill(entry + 2);
         Commit(2 + words, effect);
     }
+    // HEADCHI_FRONT_TRACE (Maxwell3D::FrontTrace, headchi_front_trace.h): the front builds the
+    // ring words the entries above would write (Method, Pairs, CbWords, Multi, Call) into a
+    // buffer, word for word as they write them, and sends the buffer as one Call entry whose
+    // thunk runs those words through Execute in order (TraceSend, ExecuteTrace): the back runs
+    // exactly what it would have run, from one entry.
+    [[nodiscard]] static constexpr u64 TraceMethodWord(u32 method, u32 argument, bool is_last,
+                                                       bool direct) noexcept {
+        return static_cast<u64>(Kind::Method) | (is_last ? IsLast : 0) | (direct ? Direct : 0) |
+               (u64{method & 0xffff} << 8) | (u64{argument} << 32);
+    }
+    [[nodiscard]] static constexpr u64 TracePairsHead(u32 count) noexcept {
+        return static_cast<u64>(Kind::Pairs) | (u64{count} << 32);
+    }
+    [[nodiscard]] static constexpr u64 TracePair(u32 method, u32 argument) noexcept {
+        return u64{method & 0xffff} | (u64{argument} << 32);
+    }
+    [[nodiscard]] static constexpr u64 TraceCbWordsHead(u32 count) noexcept {
+        return static_cast<u64>(Kind::CbWords) | (u64{count} << 32);
+    }
+    [[nodiscard]] static constexpr u32 TraceMaxPairs() noexcept {
+        return MaxPairs;
+    }
+    [[nodiscard]] static constexpr u32 TraceMaxCbWords() noexcept {
+        return MaxCbWords;
+    }
+    [[nodiscard]] static constexpr u32 TraceMaxMultiWords() noexcept {
+        return MaxMultiWords;
+    }
+    /// MultiMethod's entry for `amount` (<= MaxMultiWords) words, no segment: appended to `out`.
+    static void TraceMulti(std::vector<u64>& out, u32 method, const u32* words, u32 amount,
+                           u32 methods_pending) {
+        const size_t size = 2 + (size_t{amount} + 1) / 2;
+        const size_t at = out.size();
+        out.resize(at + size);
+        u64* const entry = out.data() + at;
+        entry[0] = static_cast<u64>(Kind::Multi) | (u64{method & 0xffff} << 8) |
+                   (u64{amount} << 32);
+        entry[1] = methods_pending;
+        entry[size - 1] = 0;
+        std::memcpy(entry + 2, words, size_t{amount} * sizeof(u32));
+    }
+    /// Defer's entry for `func` with `flags`: appended to `out`.
+    template <typename Func>
+    static void TraceCall(std::vector<u64>& out, const Func& func, u64 flags) {
+        static_assert(std::is_trivially_copyable_v<Func> && alignof(Func) <= alignof(u64));
+        constexpr size_t payload = (sizeof(Func) + sizeof(u64) - 1) / sizeof(u64);
+        const size_t at = out.size();
+        out.resize(at + 2 + payload);
+        u64* const entry = out.data() + at;
+        entry[0] = static_cast<u64>(Kind::Call) | flags | (u64{payload} << 8);
+        entry[1] = reinterpret_cast<u64>(&CallThunk<Func>);
+        entry[2 + payload - 1] = 0;
+        std::memcpy(entry + 2, &func, sizeof(Func));
+    }
+    /// The words, as one Call entry with `effect`, to `engine` (selected as the entries they hold
+    /// would have selected it).
+    void TraceSend(Tegra::Engines::EngineInterface* engine, const u64* words, size_t count,
+                   Effect effect) {
+        SelectEngine(engine);
+        u64* const entry = Reserve(4 + count);
+        entry[0] = static_cast<u64>(Kind::Call) | (u64{2 + count} << 8);
+        entry[1] = reinterpret_cast<u64>(&ExecuteTraceThunk);
+        entry[2] = reinterpret_cast<u64>(this);
+        entry[3] = count;
+        std::memcpy(entry + 4, words, count * sizeof(u64));
+        Commit(4 + count, effect);
+    }
+    /// Check mode: the open Pairs, StateDelta and CbWords blocks end here, as a publish ends them,
+    /// so the old path's next words start entries of their own.
+    void TraceEndBlocks() {
+        pairs_header = nullptr;
+        delta_header = nullptr;
+        cb_header = nullptr;
+    }
+    /// Check mode: the ring words of the entries committed between positions `from` (an entry's
+    /// start) and `to`, entry by entry (a Wrap skips to the ring's start, as ReserveSlow did).
+    /// Returns false for an entry it can't size.
+    [[nodiscard]] bool TraceRingWords(u64 from, u64 to, std::vector<u64>& out) const {
+        out.clear();
+        for (u64 position = from; position < to;) {
+            const size_t index = position & RingMask;
+            const u64 head = ring[index];
+            size_t size = 0;
+            switch (static_cast<Kind>(head & 0xf)) {
+            case Kind::Wrap:
+                position += RingWords - index;
+                continue;
+            case Kind::Engine:
+                size = 2;
+                break;
+            case Kind::Method:
+                size = (head & HasSegment) != 0 ? 2 : 1;
+                break;
+            case Kind::Multi:
+                size = ((head & HasSegment) != 0 ? 3 : 2) + (static_cast<size_t>(head >> 32) + 1) / 2;
+                break;
+            case Kind::Call:
+                size = 2 + static_cast<size_t>((head >> 8) & 0xffffff);
+                break;
+            case Kind::Pairs:
+            case Kind::StateDelta:
+                size = 1 + static_cast<size_t>(head >> 32);
+                break;
+            case Kind::DrawBatch:
+                size = 1 + static_cast<size_t>((head >> 8) & 0xff);
+                break;
+            case Kind::CbWords:
+                size = ((head & CbVerify) != 0 ? 2 : 1) + static_cast<size_t>(head >> 32);
+                break;
+            default:
+                return false;
+            }
+            if (index + size > RingWords || position + size > to) {
+                return false;
+            }
+            out.insert(out.end(), ring.get() + index, ring.get() + index + size);
+            position += size;
+        }
+        return true;
+    }
+    /// Check mode: `words` as a list that does not depend on where blocks end: items of a word
+    /// `tag | n << 8` and n words. Each Pairs word (tag 1); each Method word, in a CbWords block
+    /// or alone (tag 2, the word and its segment word); each Multi (tag 3: the entry's words),
+    /// Call (tag 4: the head without the size, the thunk, the payload) and Engine entry (tag 5:
+    /// the engine). Returns false for a word it can't read.
+    [[nodiscard]] static bool TraceFlatten(const u64* words, size_t count, std::vector<u64>& out) {
+        out.clear();
+        const auto item = [&out](u64 tag, const u64* data, size_t n) {
+            out.push_back(tag | (u64{n} << 8));
+            out.insert(out.end(), data, data + n);
+        };
+        for (size_t i = 0; i < count;) {
+            const u64 head = words[i];
+            switch (static_cast<Kind>(head & 0xf)) {
+            case Kind::Engine:
+                if (i + 2 > count) {
+                    return false;
+                }
+                item(5, words + i + 1, 1);
+                i += 2;
+                break;
+            case Kind::Method: {
+                const size_t n = (head & HasSegment) != 0 ? 2 : 1;
+                if (i + n > count) {
+                    return false;
+                }
+                item(2, words + i, n);
+                i += n;
+                break;
+            }
+            case Kind::Pairs: {
+                const size_t n = static_cast<size_t>(head >> 32);
+                if (i + 1 + n > count) {
+                    return false;
+                }
+                for (size_t k = 0; k < n; ++k) {
+                    item(1, words + i + 1 + k, 1);
+                }
+                i += 1 + n;
+                break;
+            }
+            case Kind::CbWords: {
+                if ((head & (CbVerify | CbJoined)) != 0) {
+                    return false;
+                }
+                const size_t n = static_cast<size_t>(head >> 32);
+                if (i + 1 + n > count) {
+                    return false;
+                }
+                for (size_t k = 0; k < n; ++k) {
+                    item(2, words + i + 1 + k, 1);
+                }
+                i += 1 + n;
+                break;
+            }
+            case Kind::Multi: {
+                const size_t amount = static_cast<size_t>(head >> 32);
+                const size_t size = ((head & HasSegment) != 0 ? 3 : 2) + (amount + 1) / 2;
+                if (i + size > count) {
+                    return false;
+                }
+                item(3, words + i, size);
+                i += size;
+                break;
+            }
+            case Kind::Call: {
+                const size_t payload = static_cast<size_t>((head >> 8) & 0xffffff);
+                if (i + 2 + payload > count) {
+                    return false;
+                }
+                out.push_back(4 | (u64{2 + payload} << 8));
+                out.push_back(head & ~u64{0xffffff00});
+                out.insert(out.end(), words + i + 1, words + i + 2 + payload);
+                i += 2 + payload;
+                break;
+            }
+            default:
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// Runs `func` on the back and waits for it: for work on back-owned state, such as a buffer
     /// cache download that records into the Vulkan scheduler. A drained back still submits from
     /// its idle hook, so the front never touches that state itself.
@@ -2142,6 +2345,20 @@ private:
     template <typename Func>
     static void CallThunk(const u64* payload) {
         (*reinterpret_cast<const Func*>(payload))();
+    }
+    /// HEADCHI_FRONT_TRACE (TraceSend): payload [split, count, the words]; each entry of the words
+    /// run by Execute in order, as ExecuteCbWords runs its block's words.
+    static void ExecuteTraceThunk(const u64* payload) {
+        auto* const self = reinterpret_cast<GpuSplit*>(payload[0]);
+        const size_t count = static_cast<size_t>(payload[1]);
+        const u64* const words = payload + 2;
+        for (size_t done = 0; done < count;) {
+            const size_t used = self->Execute(words + done, count - done);
+            if (used == 0) [[unlikely]] {
+                break; // a Wrap word, which TraceSend never holds
+            }
+            done += used;
+        }
     }
 
     /// Room for an entry of `words` at the write position (never across the ring's end).
