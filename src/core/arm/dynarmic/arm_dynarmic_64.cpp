@@ -175,6 +175,9 @@ public:
     void SetPC(u64 pc) override {
         m_jit.SetPC(pc);
     }
+    u64 GetSP() const override {
+        return m_jit.GetSP();
+    }
     u32 GetPstate() const override {
         return m_jit.GetPstate();
     }
@@ -252,7 +255,20 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
         const HostRoutines::Sites& sites = HostSites();
         if (sites.last != 0 && pc >= sites.first && pc <= sites.last) {
             JitRegisters regs{*m_parent.m_jit};
-            if (HostRoutines::OnBreakpoint(m_parent.m_system, *m_process, m_memory, regs, pc)) {
+            const HostRoutines::BreakResult breakpoint =
+                HostRoutines::OnBreakpoint(m_parent.m_system, *m_process, m_memory, regs, pc);
+            if (breakpoint == HostRoutines::BreakResult::EpilogueLoad) {
+                // The BRK stands for `ldp x20, x19, [sp, #0x80]`. These are the JIT's own
+                // loads: CheckMemoryAccess runs, and PrefetchAbort does not cut the pair short.
+                const u64 sp = m_parent.m_jit->GetSP();
+                const u64 x20 = MemoryRead(sp + 0x80, sizeof(u64));
+                const u64 x19 = MemoryRead(sp + 0x88, sizeof(u64));
+                m_parent.m_jit->SetRegister(20, x20);
+                m_parent.m_jit->SetRegister(19, x19);
+                m_parent.m_jit->SetPC(pc + 4);
+                return;
+            }
+            if (breakpoint == HostRoutines::BreakResult::Done) {
                 return;
             }
         }

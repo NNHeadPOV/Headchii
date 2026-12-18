@@ -227,6 +227,14 @@ add_executable(profile_migration_tests
 target_link_libraries(profile_migration_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME profile_migration_tests COMMAND profile_migration_tests)
 
+# Host zstd (FRITCHII_HOST_ZSTD): the decode decisions against a model of the game's code.
+add_executable(host_zstd_tests
+    core/host_zstd.cpp
+    ../core/arm/dynarmic/host_zstd_core.cpp)
+target_link_libraries(host_zstd_tests PRIVATE common zstd::zstd
+    ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
+add_test(NAME host_zstd_tests COMMAND host_zstd_tests)
+
 if (WIN32 AND ARCHITECTURE_x86_64)
     add_executable(event_wait_probe ../../tools/nx2/event_wait_probe.cpp)
     target_link_libraries(event_wait_probe PRIVATE common)

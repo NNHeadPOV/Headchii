@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Fritchii
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// Host zstd (FRITCHII_HOST_ZSTD). The safe built-in value is 0. Values are documented in
+// host_routines.h. The decode decisions are in host_zstd_core.cpp; this file is the sites,
+// the switch and the log.
+
 #define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
-#include <zstd_errors.h>
 
 #include <algorithm>
 #include <array>
@@ -14,13 +17,11 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <string_view>
 #include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 #include "common/logging.h"
 #include "core/arm/dynarmic/host_routines.h"
+#include "core/arm/dynarmic/host_zstd_core.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/memory.h"
@@ -41,7 +42,8 @@ enum class Routine : u32 {
     ZstdFrames = 0,      ///< whole-buffer decode (the resource loaders, ARes_Loading threads)
     ZstdStreamEntry = 1, ///< the stream decode wrapper's entry (ParallelDecompThread)
     ZstdStreamLoop = 2,  ///< the same function's decode loop, after its own frame set-up
-    Count = 3,
+    ZstdStreamExit = 3,  ///< the same function's epilogue (verify mode only)
+    Count = 4,
 };
 
 /// One word the hook needs to see in the game's code, relative to the site.
@@ -65,21 +67,22 @@ constexpr std::array<Check, 16> WordsFrom(const std::array<u32, 16>& words) {
     return checks;
 }
 
-constexpr u32 Pacibsp = 0xD503237F;   // a hint: a no-op in the JIT, so a declined entry skips it
-constexpr u32 CmpW23One = 0x710006FF; // cmp w23, #1 (declining the loop site sets its flags)
+constexpr u32 CmpW23One = 0x710006FF;  // cmp w23, #1 (declining the loop site sets its flags)
+constexpr u32 LdpX20X19 = 0xA9484FF4;  // ldp x20, x19, [sp, #0x80] (the exit site loads them)
 
 // The stream function (main+0xF5C80): x0 the stream object, x1/w2 one chunk of input, x3 the
-// game's DDict or 0; returns (w0) the bytes still to come. Its prologue saves x19..x30 and keeps
-// x19 = the object, x20 = the chunk, w23 = its size; a new frame (state 1) runs the game's own
-// set-up (header, the context in the object's workspace, the dictionary, x22 = the DDict) and
-// branches to the loop at +0x50; a frame under way loads x21 = the context at +0x4C and runs into
-// it. The loop's result goes back through the epilogue at +0x404 with w0 set (the game's own
-// error paths branch there too).
+// game's DDict or 0; returns (w0) the bytes still to come. Its prologue (`sub sp, sp, #0x90`
+// after the pacibsp) saves x19..x30 and keeps x19 = the object, x20 = the chunk, w23 = its
+// size; a new frame (state 1) runs the game's own set-up (header, the context in the object's
+// workspace, the dictionary, x22 = the DDict) and branches to the loop at +0x50; a frame under
+// way loads x21 = the context at +0x4C and runs into it. Every way out, the loop's result and
+// the game's own error paths, goes through the epilogue at +0x404 with w0 set.
 constexpr u64 StreamFunction = 0xF5C80;
 constexpr u64 StreamLoop = 0xF5CD0;
 constexpr u64 StreamEpilogue = 0xF6084;
+constexpr u64 StreamFrameBytes = 0x90; // the prologue's `sub sp, sp, #0x90`
 
-constexpr std::array<Site, 3> OotSites{
+constexpr std::array<Site, 4> OotSites{
     // zstd's decompressMultiFrame inlined: x0 the game's context, x1/x2 the output and its room,
     // x3/x4 the frames, x5/x6 a raw dictionary, x7 the game's DDict or 0. Its three callers set
     // up a static context in place right before each call and read only the result.
@@ -99,7 +102,7 @@ constexpr std::array<Site, 3> OotSites{
              {0x518, 0x17FFFEBA}, // b StreamLoop (the end of the game's frame set-up)
              // The epilogue at StreamEpilogue: ldp x20, x19 / x22, x21 / x24, x23 / x26, x25 /
              // x28, x27 / x29, x30 from [sp, #0x80..#0x30]; add sp, sp, #0x90; retab.
-             {0x3B4, 0xA9484FF4},
+             {0x3B4, LdpX20X19},
              {0x3B8, 0xA94757F6},
              {0x3BC, 0xA9465FF8},
              {0x3C0, 0xA94567FA},
@@ -107,6 +110,19 @@ constexpr std::array<Site, 3> OotSites{
              {0x3C8, 0xA9437BFD},
              {0x3CC, 0x910243FF},
              {0x3D0, 0xD65F0FFF},
+         }}},
+    Site{Routine::ZstdStreamExit, StreamEpilogue,
+         {{
+             {0x0, LdpX20X19},
+             {0x4, 0xA94757F6},
+             {0x8, 0xA9465FF8},
+             {0xC, 0xA94567FA},
+             {0x10, 0xA9446FFC},
+             {0x14, 0xA9437BFD},
+             {0x18, 0x910243FF}, // add sp, sp, #0x90
+             {0x1C, 0xD65F0FFF}, // retab
+             {-0x3B4, CmpW23One}, // the loop site of the same function
+             {-0x3B8, 0xF9401A75},
          }}},
 };
 
@@ -117,20 +133,23 @@ constexpr u32 BrkFor(Routine routine) {
     return BrkBase | ((BrkImmBase + static_cast<u32>(routine)) << 5);
 }
 
-/// FRITCHII_HOST_ZSTD (boot): bit 0 = whole-buffer decodes, bit 1 = stream decodes, bit 2 =
-/// stream decodes in verify mode (the host decodes a shadow copy and compares; the game's code
-/// does the real work and writes everything).
+/// FRITCHII_HOST_ZSTD (boot, default 0). Bit 0 is ignored: whole-buffer host writes have no
+/// guest-return comparison, so 1, 3, 5 and 7 do not write whole buffers. Bit 1 answers a stream
+/// frame that one chunk holds whole. Bit 2 shadows those frames and compares at the return.
 u32 ZstdMode() {
     static const u32 mode = [] {
         const char* text = std::getenv("FRITCHII_HOST_ZSTD");
-        const u32 value = text != nullptr ? static_cast<u32>(std::strtoul(text, nullptr, 10)) & 7 : 0;
-        if (value != 0) {
+        const u32 raw = text != nullptr ? static_cast<u32>(std::strtoul(text, nullptr, 10)) & 7 : 0;
+        const u32 value = Zstd::EffectiveHostZstdMode(raw);
+        if (text != nullptr) {
             LOG_INFO(Core_ARM,
-                     "FRITCHII_HOST_ZSTD={}: whole-buffer decodes {}, stream decodes {} (the "
-                     "host's libzstd {})",
-                     value, (value & 1) != 0 ? "on the host" : "as the game's code",
+                     "FRITCHII_HOST_ZSTD={}: whole-buffer decodes {} (bit 0 is ignored until a "
+                     "guest-return comparison exists), stream decodes {} (the host's libzstd {}). "
+                     "0 off; bit 1 (2) stream; bit 2 (4) stream verify. 3 and 5 do not write "
+                     "whole buffers. Any call the host cannot answer exactly runs as the game's code",
+                     raw, "as the game's code",
                      (value & 4) != 0   ? "verified (shadow decode, the game's code writes)"
-                     : (value & 2) != 0 ? "on the host"
+                     : (value & 2) != 0 ? "on the host (frames whole in one chunk)"
                                         : "as the game's code",
                      ZSTD_versionString());
         }
@@ -150,15 +169,49 @@ bool RoutineOn(Routine routine) {
     case Routine::ZstdStreamEntry:
     case Routine::ZstdStreamLoop:
         return (ZstdMode() & 6) != 0;
+    case Routine::ZstdStreamExit:
+        return StreamVerify();
     case Routine::Count:
         break;
     }
     return false;
 }
 
-/// Per process: each site's verdict (checked once, at its first compile).
+bool IsOot(Core::System& system, const Kernel::KProcess& process) {
+    if (process.GetProgramId() != OotProgramId) {
+        return false;
+    }
+    const auto& build_id = system.GetApplicationProcessBuildID();
+    return std::equal(OotBuildId.begin(), OotBuildId.end(), build_id.begin());
+}
+
+// ------------------------------------------------------------------ per-process state
+
+Zstd::DictCache g_dicts;
+
+/// Stream objects whose call is in the game's frame set-up, with that call's stack pointer:
+/// the loop site takes a frame only in the same call (same object, same frame).
+std::mutex g_start_mutex;
+std::unordered_map<u64, u64> g_stream_starts;
+constexpr size_t MaxStarts = 256;
+
+/// Verify mode: what the game's code must leave, by stream object, with the call's stack
+/// pointer; compared at the epilogue of that same call.
+struct Pending {
+    u64 sp = 0;
+    Zstd::StreamExpect expect;
+};
+std::mutex g_pending_mutex;
+std::unordered_map<u64, Pending> g_pending;
+constexpr size_t MaxPending = 64;
+
+void ClearProcessState();
+
+/// Per process: each site's verdict (checked once, at its first compile). Keyed by the process
+/// object and its id: L650 hands process ids out again after a reset.
 struct ProcessSites {
     std::mutex mutex;
+    const Kernel::KProcess* process = nullptr;
     u64 process_id = ~u64{0};
     u64 main_base = 0;
     std::array<int, static_cast<size_t>(Routine::Count)> state{}; ///< 0 unchecked, 1 on, 2 off
@@ -169,12 +222,9 @@ ProcessSites& Verdicts() {
     return sites;
 }
 
-bool IsOot(Core::System& system, const Kernel::KProcess& process) {
-    if (process.GetProgramId() != OotProgramId) {
-        return false;
-    }
-    const auto& build_id = system.GetApplicationProcessBuildID();
-    return std::equal(OotBuildId.begin(), OotBuildId.end(), build_id.begin());
+bool SameProcess(const ProcessSites& sites, const Kernel::KProcess& process, u64 main_base) {
+    return sites.process == &process && sites.process_id == process.GetProcessId() &&
+           sites.main_base == main_base;
 }
 
 // ------------------------------------------------------------------ counters and log line
@@ -187,9 +237,11 @@ struct Stats {
     std::atomic<u64> out_bytes{};
     std::atomic<u64> host_ns{};
     std::atomic<u64> max_ns{};
-    std::atomic<u64> errors{};   ///< answered with the decoder's error (as the game's would)
-    std::atomic<u64> verified{}; ///< verify mode: chunks compared with what the game's code did
-    std::atomic<u64> mismatches{}; ///< of them different (must be 0)
+    std::atomic<u64> host_errors{};  ///< damaged input: declined, the game's decoder answered
+    std::atomic<u64> write_failed{}; ///< a write that did not complete: declined
+    std::atomic<u64> verified{};     ///< verify mode: calls compared with what the game's code did
+    std::atomic<u64> mismatches{};   ///< of them different (must be 0; never reset)
+    std::atomic<u64> unchecked{};    ///< verify mode: shadows never compared (never reset)
 };
 std::array<Stats, static_cast<size_t>(Group::Count)> g_stats;
 std::atomic<s64> g_last_log_ns{};
@@ -229,20 +281,22 @@ void MaybeLog() {
         const u64 bytes = s.out_bytes.exchange(0, std::memory_order_relaxed);
         const u64 ns = s.host_ns.exchange(0, std::memory_order_relaxed);
         const u64 max_ns = s.max_ns.exchange(0, std::memory_order_relaxed);
-        const u64 errors = s.errors.exchange(0, std::memory_order_relaxed);
+        const u64 host_errors = s.host_errors.exchange(0, std::memory_order_relaxed);
+        const u64 write_failed = s.write_failed.exchange(0, std::memory_order_relaxed);
         const u64 verified = s.verified.exchange(0, std::memory_order_relaxed);
         const u64 mismatches = s.mismatches.load(std::memory_order_relaxed);
+        const u64 unchecked = s.unchecked.load(std::memory_order_relaxed);
         if (calls == 0 && declined == 0 && verified == 0) {
             return;
         }
         LOG_INFO(Core_ARM,
                  "Host zstd (FRITCHII_HOST_ZSTD={}) {}: {} calls on the host, {:.1f} MiB out in "
-                 "{:.1f} ms (longest call {:.2f} ms), {} errors as the game's, {} left to the "
-                 "game's code, verify: {} chunks compared, {} mismatches in all (must be 0) "
-                 "(since the last line)",
+                 "{:.1f} ms (longest call {:.2f} ms), {} left to the game's code ({} damaged "
+                 "input, {} unfinished writes), verify: {} calls compared, {} mismatches in all "
+                 "(must be 0), {} never compared in all (since the last line)",
                  ZstdMode(), name, calls, static_cast<double>(bytes) / (1024.0 * 1024.0),
-                 static_cast<double>(ns) / 1e6, static_cast<double>(max_ns) / 1e6, errors,
-                 declined, verified, mismatches);
+                 static_cast<double>(ns) / 1e6, static_cast<double>(max_ns) / 1e6, declined,
+                 host_errors, write_failed, verified, mismatches, unchecked);
     };
     line("whole-buffer", StatsOf(Group::Frames));
     line("stream", StatsOf(Group::Stream));
@@ -252,7 +306,7 @@ void MaybeLog() {
 void NoteDecline(Group group, const char* why) {
     Add(StatsOf(group).declined, 1);
     static std::mutex mutex;
-    static std::array<const char*, 24> seen{};
+    static std::array<const char*, 48> seen{};
     {
         std::scoped_lock lock{mutex};
         for (auto& entry : seen) {
@@ -269,627 +323,208 @@ void NoteDecline(Group group, const char* why) {
              group == Group::Frames ? "whole-buffer" : "stream", why);
 }
 
-// ------------------------------------------------------------------ the game's DDicts
-
-// The game's zstd 1.4 DDict: +8 its content, +16 the size, +0x18..+0x6840 the entropy tables it
-// built, +0x6840 the dictID, +0x6844 whether the tables are present (the code reads both).
-constexpr u64 DictContent = 0x8;
-constexpr u64 DictSize = 0x10;
-constexpr u64 DictTables = 0x18;
-constexpr u64 DictTablesEnd = 0x6840;
-constexpr u64 DictId = 0x6840;
-constexpr u64 DictEntropy = 0x6844;
-constexpr u64 MaxDictBytes = 64ULL << 20;
-constexpr size_t MaxDicts = 32;
-
-struct HostDict {
-    u64 guest = 0;
-    u64 content = 0;
-    u64 size = 0;
-    u32 id = 0;
-    u32 entropy = 0;
-    std::vector<u8> tables; ///< the game's tables when it was made: another DDict built in place
-                            ///< at the same address (same size and ID) has other tables
-    ZSTD_DDict* dd = nullptr;
-
-    HostDict() = default;
-    HostDict(const HostDict&) = delete;
-    HostDict& operator=(const HostDict&) = delete;
-    ~HostDict() {
-        ZSTD_freeDDict(dd);
+void NoteDecision(Group group, const Zstd::Decision& decision) {
+    Stats& stats = StatsOf(group);
+    if (decision.host_error) {
+        Add(stats.host_errors, 1);
     }
-};
-
-std::mutex g_dict_mutex;
-std::vector<std::shared_ptr<HostDict>> g_dicts; ///< newest last
-
-/// The game's DDict at `guest` as a libzstd one (its content copied), or null when libzstd does
-/// not take it as the same dictionary.
-std::shared_ptr<HostDict> DictFor(Core::Memory::Memory& memory, u64 guest) {
-    const u64 content = memory.Read64(guest + DictContent);
-    const u64 size = memory.Read64(guest + DictSize);
-    const u32 id = memory.Read32(guest + DictId);
-    const u32 entropy = memory.Read32(guest + DictEntropy);
-    thread_local std::vector<u8> tables;
-    tables.resize(DictTablesEnd - DictTables);
-    memory.ReadBlock(guest + DictTables, tables.data(), tables.size());
-
-    std::scoped_lock lock{g_dict_mutex};
-    for (auto it = g_dicts.begin(); it != g_dicts.end(); ++it) {
-        HostDict& dict = **it;
-        if (dict.guest != guest) {
-            continue;
-        }
-        if (dict.content == content && dict.size == size && dict.id == id &&
-            dict.entropy == entropy && dict.tables == tables) {
-            return *it;
-        }
-        // The game made another DDict here: streams still using the old one keep it.
-        g_dicts.erase(it);
-        break;
+    if (decision.write_failed) {
+        Add(stats.write_failed, 1);
     }
-    if (size == 0 || size > MaxDictBytes) {
-        return nullptr;
-    }
-    std::vector<u8> bytes(size);
-    memory.ReadBlock(content, bytes.data(), bytes.size());
-    auto dict = std::make_shared<HostDict>();
-    dict->dd = ZSTD_createDDict_advanced(bytes.data(), bytes.size(), ZSTD_dlm_byCopy,
-                                         entropy != 0 ? ZSTD_dct_fullDict : ZSTD_dct_rawContent,
-                                         ZSTD_defaultCMem);
-    if (dict->dd == nullptr || ZSTD_getDictID_fromDDict(dict->dd) != id) {
-        return nullptr;
-    }
-    dict->guest = guest;
-    dict->content = content;
-    dict->size = size;
-    dict->id = id;
-    dict->entropy = entropy;
-    dict->tables = tables;
-    if (g_dicts.size() >= MaxDicts) {
-        g_dicts.erase(g_dicts.begin());
-    }
-    g_dicts.push_back(dict);
-    LOG_INFO(Core_ARM, "Host zstd: the game's dictionary {:#x} (ID {:#x}, {} bytes{}) taken",
-             guest, id, size, entropy != 0 ? ", with entropy tables" : ", raw content");
-    return dict;
-}
-
-// ------------------------------------------------------------------ buffers
-
-/// A per-thread buffer that grows without zero filling; given back when it got very large.
-struct Scratch {
-    std::unique_ptr<u8[]> data;
-    size_t capacity = 0;
-
-    u8* Get(size_t size) {
-        if (size > capacity || data == nullptr) {
-            data = std::make_unique_for_overwrite<u8[]>((std::max)(size, size_t{1}));
-            capacity = (std::max)(size, size_t{1});
-        }
-        return data.get();
-    }
-    void Trim() {
-        if (capacity > (64ULL << 20)) {
-            data.reset();
-            capacity = 0;
-        }
-    }
-};
-
-ZSTD_DCtx* ThreadDctx() {
-    struct Holder {
-        ZSTD_DCtx* z = ZSTD_createDCtx();
-        ~Holder() {
-            ZSTD_freeDCtx(z);
-        }
-    };
-    thread_local Holder holder;
-    return holder.z;
-}
-
-// ------------------------------------------------------------------ whole-buffer decode
-
-constexpr u64 DctxFormat = 0x7110; // the game's context: frame format (0 zstd1, 1 magicless)
-constexpr u64 MaxFrameInput = 256ULL << 20;
-constexpr u64 MaxFrameOutput = 512ULL << 20;
-
-/// main+0xEB380. The three callers set up a static context in place right before the call
-/// (ZSTD_initStaticDCtx inlined), pass no raw dictionary and read only the result: the content
-/// size, or zstd's error code.
-bool ZstdFrames(Core::Memory::Memory& memory, Registers& regs, Stats& stats) {
-    const u64 dctx = regs.Get(0);
-    const u64 dst = regs.Get(1);
-    const u64 room = regs.Get(2);
-    const u64 src = regs.Get(3);
-    const u64 size = regs.Get(4);
-    const u64 ddict = regs.Get(7);
-    if (regs.Get(5) != 0 || regs.Get(6) != 0) {
-        NoteDecline(Group::Frames, "a raw dictionary");
-        return false;
-    }
-    if (memory.Read32(dctx + DctxFormat) != 0) {
-        NoteDecline(Group::Frames, "the context asks for another frame format");
-        return false;
-    }
-    if (size > MaxFrameInput || room > MaxFrameOutput) {
-        NoteDecline(Group::Frames, "over 256 MiB in or 512 MiB out");
-        return false;
-    }
-    std::shared_ptr<HostDict> dict;
-    if (ddict != 0 && (dict = DictFor(memory, ddict)) == nullptr) {
-        NoteDecline(Group::Frames, "a dictionary libzstd does not take as the game's");
-        return false;
-    }
-    ZSTD_DCtx* const z = ThreadDctx();
-    if (z == nullptr) {
-        NoteDecline(Group::Frames, "no libzstd context");
-        return false;
-    }
-    thread_local Scratch in_buffer;
-    thread_local Scratch out_buffer;
-    u8* const in = in_buffer.Get(size);
-    u8* const out = out_buffer.Get(room);
-    memory.ReadBlock(src, in, size);
-    const size_t result =
-        dict != nullptr ? ZSTD_decompress_usingDDict(z, out, room, in, size, dict->dd)
-                        : ZSTD_decompress_usingDict(z, out, room, in, size, nullptr, 0);
-    if (ZSTD_isError(result)) {
-        // The game's decoder has written part of the output by then; its callers only test
-        // the result.
-        Add(stats.errors, 1);
-    } else if (result != 0) {
-        // WriteBlock marks the pages for the GPU caches as the game's stores would.
-        memory.WriteBlock(dst, out, result);
-        Add(stats.out_bytes, result);
-    }
-    in_buffer.Trim();
-    out_buffer.Trim();
-    regs.Set(0, result);
-    return true;
-}
-
-// ------------------------------------------------------------------ stream decode
-
-// The game's stream object: its fields as the game's code reads and writes them.
-constexpr u64 StState = 0;     // u8: 1 start, 2 decoding, 3 failed, 4 done
-constexpr u64 StDst = 8;       // u64: where the next output goes
-constexpr u64 StRoom = 16;     // s32: output room left
-constexpr u64 StLeft = 20;     // u32: content still to come (the result)
-constexpr u64 StStageCap = 40; // s32: the staging buffer's size
-constexpr u64 StStaged = 44;   // s32: bytes in the staging buffer
-constexpr u64 MaxStreamContent = 512ULL << 20;
-constexpr u64 MaxStreamBytes = 1ULL << 30; // all host streams' content buffers together
-constexpr s32 MaxChunk = 64 << 20;
-constexpr size_t MaxStreams = 64;
-
-/// The stream object's fields the loop reads and writes: the game's own (in guest memory), or
-/// a shadow copy of them (verify mode, where the game's code writes the real ones).
-class StreamFields {
-public:
-    /// The game's fields.
-    StreamFields(Core::Memory::Memory& memory, u64 guest) : m_memory{&memory}, m_guest{guest} {}
-    /// A shadow copy of the game's fields as they are now.
-    static StreamFields Shadow(Core::Memory::Memory& memory, u64 guest) {
-        StreamFields fields{memory, guest};
-        fields.m_state = memory.Read8(guest + StState);
-        fields.m_dst = memory.Read64(guest + StDst);
-        fields.m_room = memory.Read32(guest + StRoom);
-        fields.m_left = memory.Read32(guest + StLeft);
-        fields.m_shadow = true;
-        return fields;
-    }
-
-    bool IsShadow() const {
-        return m_shadow;
-    }
-    u8 State() const {
-        return m_shadow ? m_state : m_memory->Read8(m_guest + StState);
-    }
-    void SetState(u8 value) {
-        m_shadow ? void(m_state = value) : m_memory->Write8(m_guest + StState, value);
-    }
-    u64 Dst() const {
-        return m_shadow ? m_dst : m_memory->Read64(m_guest + StDst);
-    }
-    void SetDst(u64 value) {
-        m_shadow ? void(m_dst = value) : m_memory->Write64(m_guest + StDst, value);
-    }
-    u32 Room() const {
-        return m_shadow ? m_room : m_memory->Read32(m_guest + StRoom);
-    }
-    void SetRoom(u32 value) {
-        m_shadow ? void(m_room = value) : m_memory->Write32(m_guest + StRoom, value);
-    }
-    u32 Left() const {
-        return m_shadow ? m_left : m_memory->Read32(m_guest + StLeft);
-    }
-    void SetLeft(u32 value) {
-        m_shadow ? void(m_left = value) : m_memory->Write32(m_guest + StLeft, value);
-    }
-    s32 StageCap() const {
-        return static_cast<s32>(m_memory->Read32(m_guest + StStageCap));
-    }
-    /// Output: the game's memory, or nothing for a shadow.
-    void Output(u64 dst, const u8* data, size_t size) {
-        if (!m_shadow) {
-            m_memory->WriteBlock(dst, data, size);
-        }
-    }
-
-private:
-    Core::Memory::Memory* m_memory;
-    u64 m_guest;
-    bool m_shadow = false;
-    u8 m_state = 0;
-    u64 m_dst = 0;
-    u32 m_room = 0;
-    u32 m_left = 0;
-};
-
-struct HostStream {
-    ZSTD_DCtx* z = nullptr;
-    std::shared_ptr<HostDict> dict;
-    /// The frame's content as decoded so far: the window the next blocks copy from (the game's
-    /// decoder reads it from its output; the bytes are the same).
-    std::unique_ptr<u8[]> content;
-    size_t content_size = 0;
-    size_t produced = 0;
-    /// The start of a piece that goes on in the next chunk (the game keeps it in its staging
-    /// buffer; only this function reads that buffer, so the host keeps it here).
-    std::vector<u8> staged;
-
-    /// Verify mode: what the game's code should have left after the last chunk.
-    bool verify = false;
-    bool check_pending = false;
-    u8 expect_state = 0;
-    u64 expect_dst = 0;
-    u32 expect_room = 0;
-    u32 expect_left = 0;
-    u64 check_dst = 0;      ///< where the chunk's output went
-    size_t check_from = 0;  ///< and where it is in `content`
-    size_t check_size = 0;
-
-    HostStream() = default;
-    HostStream(const HostStream&) = delete;
-    HostStream& operator=(const HostStream&) = delete;
-    ~HostStream() {
-        ZSTD_freeDCtx(z);
-    }
-};
-
-std::mutex g_stream_mutex;
-std::unordered_map<u64, std::unique_ptr<HostStream>> g_streams; ///< by the stream object's address
-std::unordered_set<u64> g_stream_starts; ///< objects whose call is in the game's frame set-up
-u64 g_stream_bytes = 0;
-size_t g_stream_peak = 0;
-
-/// One guest thread drives a stream object at a time (the game's job loop), so an entry is
-/// used without the lock; only that stream's own calls make or free it.
-HostStream* FindStream(u64 guest) {
-    std::scoped_lock lock{g_stream_mutex};
-    const auto it = g_streams.find(guest);
-    return it != g_streams.end() ? it->second.get() : nullptr;
-}
-
-void DropStreamLocked(u64 guest) {
-    const auto it = g_streams.find(guest);
-    if (it != g_streams.end()) {
-        g_stream_bytes -= it->second->content_size;
-        g_streams.erase(it);
-    }
-}
-
-void DropStream(u64 guest) {
-    std::scoped_lock lock{g_stream_mutex};
-    DropStreamLocked(guest);
-}
-
-/// The entry of a call: a new frame (state 1) is marked so the loop site knows the game's
-/// set-up just ran; any host stream of the object ends.
-void NoteStreamEntry(u64 guest, bool new_frame) {
-    std::scoped_lock lock{g_stream_mutex};
-    DropStreamLocked(guest);
-    if (new_frame) {
-        g_stream_starts.insert(guest);
+    if (!decision.answered) {
+        NoteDecline(group, decision.why);
     } else {
-        g_stream_starts.erase(guest);
+        Add(stats.out_bytes, decision.out_bytes);
     }
 }
 
-bool TakeStreamStart(u64 guest) {
-    std::scoped_lock lock{g_stream_mutex};
-    return g_stream_starts.erase(guest) != 0;
-}
-
-/// A new frame on stream object `guest`: its entry, or null (the reason in *why).
-HostStream* StartStream(u64 guest, u64 content_size, std::shared_ptr<HostDict> dict,
-                        const char** why) {
-    std::scoped_lock lock{g_stream_mutex};
-    DropStreamLocked(guest);
-    if (g_streams.size() >= MaxStreams) {
-        *why = "64 host streams in use";
-        return nullptr;
-    }
-    if (g_stream_bytes + content_size > MaxStreamBytes) {
-        *why = "the host streams' buffers would pass 1 GiB";
-        return nullptr;
-    }
-    auto stream = std::make_unique<HostStream>();
-    stream->z = ZSTD_createDCtx();
-    if (stream->z == nullptr) {
-        *why = "no libzstd context";
-        return nullptr;
-    }
-    stream->content =
-        std::make_unique_for_overwrite<u8[]>((std::max)(content_size, u64{1}));
-    stream->content_size = content_size;
-    stream->dict = std::move(dict);
-    HostStream* const result = stream.get();
-    g_streams.emplace(guest, std::move(stream));
-    g_stream_bytes += content_size;
-    if (g_streams.size() > g_stream_peak) {
-        g_stream_peak = g_streams.size();
-        LOG_INFO(Core_ARM, "Host zstd: {} stream(s) decoding on the host at once", g_stream_peak);
-    }
-    return result;
-}
-
-/// One decompressContinue of `size` bytes, its output stored and counted as the game does.
-size_t StreamContinue(StreamFields& fields, HostStream& stream, const u8* src, size_t size,
-                      Stats& stats) {
-    const u64 dst = fields.Dst();
-    const u32 room32 = fields.Room();
-    const size_t room = static_cast<size_t>(static_cast<s64>(static_cast<s32>(room32)));
-    const size_t capacity = (std::min)(room, stream.content_size - stream.produced);
-    u8* const out = stream.content.get() + stream.produced;
-    const size_t result = ZSTD_decompressContinue(stream.z, out, capacity, src, size);
-    if (ZSTD_isError(result)) {
-        return result;
-    }
-    if (result != 0) {
-        fields.Output(dst, out, result);
-        stream.produced += result;
-        if (!fields.IsShadow()) {
-            Add(stats.out_bytes, result);
-        }
-    }
-    fields.SetDst(dst + static_cast<u64>(static_cast<s64>(static_cast<s32>(result))));
-    fields.SetRoom(room32 - static_cast<u32>(result));
-    fields.SetLeft(fields.Left() - static_cast<u32>(result));
-    return result;
-}
-
-/// The game's loop over one chunk of a started stream: its result.
-s32 StreamChunk(StreamFields& fields, HostStream& stream, const u8* src, s32 n, Stats& stats) {
-    const auto fail = [&](size_t result) -> s32 {
-        fields.SetState(3);
-        Add(stats.errors, 1);
-        return ZSTD_getErrorCode(result) == ZSTD_error_dstSize_tooSmall ? -2 : -1;
-    };
-    while (n >= 1) {
-        const size_t want = ZSTD_nextSrcSizeToDecompress(stream.z);
-        if (want == 0) {
-            // Input after the frame's end.
-            fields.SetState(3);
-            Add(stats.errors, 1);
-            return -3;
-        }
-        const s32 w = static_cast<s32>(want);
-        if (!stream.staged.empty()) {
-            // A piece begun in an earlier chunk: filled up to its size.
-            const s32 staged = static_cast<s32>(stream.staged.size());
-            if (w > staged) {
-                const s32 take = (std::min)(w - staged, n);
-                stream.staged.insert(stream.staged.end(), src, src + take);
-                src += take;
-                n -= take;
-            }
-            if (static_cast<s32>(stream.staged.size()) < w) {
-                continue;
-            }
-            const size_t result = StreamContinue(fields, stream, stream.staged.data(), want, stats);
-            if (ZSTD_isError(result)) {
-                return fail(result);
-            }
-            stream.staged.erase(stream.staged.begin(), stream.staged.begin() + want);
-            continue;
-        }
-        if (n < w) {
-            // The piece goes on in the next chunk.
-            if (fields.StageCap() < w) {
-                fields.SetState(3);
-                Add(stats.errors, 1);
-                return -1;
-            }
-            stream.staged.assign(src, src + n);
-            break;
-        }
-        const size_t result = StreamContinue(fields, stream, src, want, stats);
-        if (ZSTD_isError(result)) {
-            return fail(result);
-        }
-        src += want;
-        n -= w;
-    }
-    if (ZSTD_nextSrcSizeToDecompress(stream.z) == 0) {
-        fields.SetState(4);
-    }
-    return static_cast<s32>(fields.Left());
-}
-
-void NoteMismatch(u64 guest, const char* what, u64 game, u64 host) {
+void NoteMismatch(u64 guest, const Zstd::Mismatch& mismatch) {
     Stats& stats = StatsOf(Group::Stream);
     const u64 n = stats.mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16) {
         LOG_WARNING(Core_ARM,
                     "Host zstd verify mismatch #{} (stream object {:#x}): {}: the game's code "
                     "{:#x}, the host {:#x}",
-                    n, guest, what, game, host);
+                    n, guest, mismatch.what, mismatch.game, mismatch.host);
     }
 }
 
-/// Verify mode: the game's code ran the last chunk; compare what it left with the shadow.
-/// `bytes`: compare the output too (only while the frame is under way: once it is done, its
-/// output may already belong to someone else).
-void CheckShadow(Core::Memory::Memory& memory, u64 guest, HostStream& stream, bool bytes) {
-    if (!stream.check_pending) {
-        return;
+// ------------------------------------------------------------------ guest memory
+
+class GuestMemory final : public Zstd::GuestMemory {
+public:
+    explicit GuestMemory(Core::Memory::Memory& memory) : m_memory{memory} {}
+    bool IsMapped(u64 addr, u64 size) override {
+        if (size == 0) {
+            return true;
+        }
+        if (addr + size < addr) {
+            return false;
+        }
+        return m_memory.IsValidVirtualAddressRange(addr, size);
     }
-    stream.check_pending = false;
-    Stats& stats = StatsOf(Group::Stream);
-    Add(stats.verified, 1);
-    const u64 before = stats.mismatches.load(std::memory_order_relaxed);
-    const u8 state = memory.Read8(guest + StState);
-    // A done frame (4) may be set to 1 for the next one before this check.
-    if (state != stream.expect_state && !(stream.expect_state == 4 && state == 1)) {
-        NoteMismatch(guest, "state", state, stream.expect_state);
+    bool Read(u64 addr, void* out, std::size_t size) override {
+        return m_memory.ReadBlock(addr, out, size);
     }
-    if (state == stream.expect_state) {
-        const u64 dst = memory.Read64(guest + StDst);
-        const u32 room = memory.Read32(guest + StRoom);
-        const u32 left = memory.Read32(guest + StLeft);
-        if (dst != stream.expect_dst) {
-            NoteMismatch(guest, "output pointer", dst, stream.expect_dst);
+    u64 Load64(u64 addr, bool aborts, bool* halted) override {
+        if (aborts && !IsMapped(addr, sizeof(u64))) {
+            *halted = true;
         }
-        if (room != stream.expect_room) {
-            NoteMismatch(guest, "output room", room, stream.expect_room);
-        }
-        if (left != stream.expect_left) {
-            NoteMismatch(guest, "bytes still to come", left, stream.expect_left);
-        }
+        return m_memory.Read64(addr);
     }
-    if (bytes && stream.check_size != 0 &&
-        stats.mismatches.load(std::memory_order_relaxed) == before) {
-        thread_local std::vector<u8> game;
-        game.resize(stream.check_size);
-        memory.ReadBlock(stream.check_dst, game.data(), game.size());
-        const u8* const host = stream.content.get() + stream.check_from;
-        if (std::memcmp(game.data(), host, game.size()) != 0) {
-            size_t at = 0;
-            while (at < game.size() && game[at] == host[at]) {
-                ++at;
-            }
-            NoteMismatch(guest, "output byte", stream.check_dst + at, host[at]);
+    bool Commit(const Zstd::GuestMemory::Store* stores, std::size_t nstores,
+                const Zstd::GuestMemory::Protect* protect, std::size_t nprotect) override {
+        Core::Memory::CommitStore out[4]{};
+        Core::Memory::CommitRange keep[8]{};
+        if (nstores > 4 || nprotect > 8) {
+            return false;
         }
+        for (std::size_t i = 0; i < nstores; ++i) {
+            out[i] = {stores[i].addr, stores[i].data, stores[i].size};
+        }
+        for (std::size_t i = 0; i < nprotect; ++i) {
+            keep[i] = {protect[i].addr, protect[i].size};
+        }
+        return m_memory.CommitWrites(out, nstores, keep, nprotect);
+    }
+
+private:
+    Core::Memory::Memory& m_memory;
+};
+
+// ------------------------------------------------------------------ the routines
+
+void ClearProcessState() {
+    g_dicts.Clear();
+    {
+        std::scoped_lock lock{g_start_mutex};
+        g_stream_starts.clear();
+    }
+    std::scoped_lock lock{g_pending_mutex};
+    Add(StatsOf(Group::Stream).unchecked, g_pending.size());
+    g_pending.clear();
+}
+
+/// A shadow of this object that no epilogue compared: counted, dropped.
+void DropPending(u64 guest) {
+    std::scoped_lock lock{g_pending_mutex};
+    if (g_pending.erase(guest) != 0) {
+        Add(StatsOf(Group::Stream).unchecked, 1);
     }
 }
 
-enum class Outcome { Answered, Declined };
-
-/// main+0xF5C80, the entry: always the game's code (its frame set-up included); notes a new
-/// frame for the loop site and ends any host stream of an object that starts or ends a frame.
-Outcome ZstdStreamEntry(Core::Memory::Memory& memory, Registers& regs) {
+/// main+0xF5C80, the entry: always the game's code (its frame set-up included). Notes a new
+/// frame (state 1) with this call's frame for the loop site.
+void ZstdStreamEntry(Core::Memory::Memory& memory, Registers& regs) {
     const u64 guest = regs.Get(0);
-    const u8 state = memory.Read8(guest + StState);
+    const u64 frame_sp = regs.GetSP() - StreamFrameBytes;
     if (StreamVerify()) {
-        if (HostStream* const stream = FindStream(guest); stream != nullptr) {
-            CheckShadow(memory, guest, *stream, state == 2);
+        DropPending(guest);
+    }
+    GuestMemory guest_memory{memory};
+    u8 state = 0;
+    const bool readable = guest_memory.IsMapped(guest, 1) && guest_memory.Read(guest, &state, 1);
+    std::scoped_lock lock{g_start_mutex};
+    if (readable && state == 1) {
+        if (g_stream_starts.size() >= MaxStarts) {
+            g_stream_starts.clear(); // markers of calls that never reached the loop
         }
+        g_stream_starts[guest] = frame_sp;
+    } else {
+        g_stream_starts.erase(guest);
     }
-    if (state == 1 || state == 3 || state == 4) {
-        NoteStreamEntry(guest, state == 1);
+}
+
+/// The loop site is right after the game's frame set-up in the same call.
+bool TakeStreamStart(u64 guest, u64 sp) {
+    std::scoped_lock lock{g_start_mutex};
+    const auto it = g_stream_starts.find(guest);
+    if (it == g_stream_starts.end()) {
+        return false;
     }
-    return Outcome::Declined;
+    const bool same_call = it->second == sp;
+    g_stream_starts.erase(it);
+    return same_call;
 }
 
 /// main+0xF5CD0, the loop: x19 the object, x20 the chunk, w23 its size, x21 the game's context
-/// (set up by the game's code), x22 the DDict right after a frame set-up.
-Outcome ZstdStreamLoop(Core::Memory::Memory& memory, Registers& regs, Stats& stats) {
+/// (set up by the game's code), x22 the DDict right after a frame set-up. True: answered (x0
+/// set). Only a frame the game's set-up just began, whole in this chunk, is answered; every
+/// other chunk is the game's code's, from its own context.
+bool ZstdStreamLoop(Core::Memory::Memory& memory, Registers& regs) {
     const u64 guest = regs.Get(19);
-    const u64 src = regs.Get(20);
-    const s32 n = static_cast<s32>(regs.Get(23));
-    const bool verify = StreamVerify();
-    HostStream* stream = nullptr;
-    if (TakeStreamStart(guest)) {
-        // The game's code just set the frame up: the header read, the context ready, the
-        // content size in the object, state 2. The host takes the frame from its first byte.
-        if (memory.Read8(guest + StState) != 2) {
-            NoteDecline(Group::Stream, "the frame set-up did not leave state 2");
-            return Outcome::Declined;
-        }
-        if (memory.Read32(guest + StStaged) != 0) {
-            // The game would begin this frame with those bytes: only its code does that.
-            NoteDecline(Group::Stream, "staged bytes left from an earlier frame");
-            return Outcome::Declined;
-        }
-        const u64 content = memory.Read32(guest + StLeft);
-        if (content > MaxStreamContent) {
-            NoteDecline(Group::Stream, "content over 512 MiB");
-            return Outcome::Declined;
-        }
-        if (n > MaxChunk) {
-            NoteDecline(Group::Stream, "a chunk over 64 MiB");
-            return Outcome::Declined;
-        }
-        const u64 ddict = regs.Get(22);
-        std::shared_ptr<HostDict> dict;
-        if (ddict != 0 && (dict = DictFor(memory, ddict)) == nullptr) {
-            NoteDecline(Group::Stream, "a dictionary libzstd does not take as the game's");
-            return Outcome::Declined;
-        }
-        const char* why = "";
-        stream = StartStream(guest, content, std::move(dict), &why);
-        if (stream == nullptr) {
-            NoteDecline(Group::Stream, why);
-            return Outcome::Declined;
-        }
-        const size_t begin = ZSTD_decompressBegin_usingDDict(
-            stream->z, stream->dict != nullptr ? stream->dict->dd : nullptr);
-        if (ZSTD_isError(begin)) {
-            DropStream(guest);
-            NoteDecline(Group::Stream, "libzstd refused to begin");
-            return Outcome::Declined;
-        }
-        stream->verify = verify;
-    } else {
-        stream = FindStream(guest);
-        if (stream == nullptr) {
-            return Outcome::Declined; // a frame the game's code runs from its start
-        }
-        if (n > MaxChunk) {
-            // Cannot go back to the game's code in the middle of a frame.
-            DropStream(guest);
-            memory.Write8(guest + StState, 3);
-            regs.Set(0, static_cast<u32>(-1));
-            NoteDecline(Group::Stream, "a chunk over 64 MiB in a host frame (failed)");
-            return Outcome::Answered;
-        }
+    if (!TakeStreamStart(guest, regs.GetSP())) {
+        return false; // a frame under way: the game's code has it from its start
     }
-    thread_local Scratch in_buffer;
-    const u8* in = nullptr;
-    if (n >= 1) {
-        u8* const bytes = in_buffer.Get(static_cast<size_t>(n));
-        memory.ReadBlock(src, bytes, static_cast<size_t>(n));
-        in = bytes;
+    Zstd::StreamCall call;
+    call.object = guest;
+    call.src = regs.Get(20);
+    call.size = static_cast<s32>(regs.Get(23));
+    call.context = regs.Get(21);
+    call.ddict = regs.Get(22);
+    GuestMemory guest_memory{memory};
+    if (StreamVerify()) {
+        Pending pending;
+        pending.sp = regs.GetSP();
+        const Zstd::Decision decision =
+            Zstd::DecodeStreamFrame(guest_memory, call, g_dicts, &pending.expect);
+        if (pending.expect.object != 0) {
+            std::scoped_lock lock{g_pending_mutex};
+            if (g_pending.size() < MaxPending || g_pending.contains(guest)) {
+                if (g_pending.contains(guest)) {
+                    Add(StatsOf(Group::Stream).unchecked, 1);
+                }
+                g_pending[guest] = std::move(pending);
+            } else {
+                Add(StatsOf(Group::Stream).unchecked, 1);
+            }
+        } else {
+            NoteDecision(Group::Stream, decision);
+        }
+        return false;
     }
-    if (stream->verify) {
-        // The host decodes a shadow; the game's code decodes the chunk for real, and the next
-        // entry compares the two.
-        StreamFields fields = StreamFields::Shadow(memory, guest);
-        const u64 dst = fields.Dst();
-        const size_t from = stream->produced;
-        StreamChunk(fields, *stream, in, n, stats);
-        stream->check_pending = true;
-        stream->expect_state = fields.State();
-        stream->expect_dst = fields.Dst();
-        stream->expect_room = fields.Room();
-        stream->expect_left = fields.Left();
-        stream->check_dst = dst;
-        stream->check_from = from;
-        stream->check_size = stream->produced - from;
-        in_buffer.Trim();
-        return Outcome::Declined;
+    const Zstd::Decision decision = Zstd::DecodeStreamFrame(guest_memory, call, g_dicts, nullptr);
+    if (decision.answered) {
+        regs.Set(0, decision.x0);
     }
-    StreamFields fields{memory, guest};
-    const s32 result = StreamChunk(fields, *stream, in, n, stats);
-    const u8 after = memory.Read8(guest + StState);
-    if (after == 3 || after == 4) {
-        DropStream(guest);
+    // An answered call is final: nothing after the guest writes may turn it into a decline.
+    try {
+        NoteDecision(Group::Stream, decision);
+    } catch (...) {
     }
-    in_buffer.Trim();
-    regs.Set(0, static_cast<u32>(result));
-    return Outcome::Answered;
+    return decision.answered;
+}
+
+/// Verify mode, main+0xF6084. Compares a shadow of this call and does not touch registers.
+/// The caller then runs the original `ldp x20, x19, [sp, #0x80]` through the JIT's memory
+/// callback, so an unmapped stack pair requests the same halt as hooks off.
+void ZstdStreamExit(Core::Memory::Memory& memory, Registers& regs) {
+    const u64 guest = regs.Get(19);
+    const u64 sp = regs.GetSP();
+    try {
+        Pending pending;
+        bool found = false;
+        {
+            std::scoped_lock lock{g_pending_mutex};
+            const auto it = g_pending.find(guest);
+            if (it != g_pending.end() && it->second.sp == sp) {
+                pending = std::move(it->second);
+                g_pending.erase(it);
+                found = true;
+            }
+        }
+        if (found) {
+            GuestMemory guest_memory{memory};
+            const auto mismatches = Zstd::CompareStream(
+                guest_memory, static_cast<u32>(regs.Get(0)), pending.expect);
+            Add(StatsOf(Group::Stream).verified, 1);
+            for (const Zstd::Mismatch& mismatch : mismatches) {
+                NoteMismatch(guest, mismatch);
+            }
+        }
+    } catch (...) {
+        Add(StatsOf(Group::Stream).unchecked, 1);
+    }
 }
 
 /// Declining the loop site: the `cmp w23, #1` the BRK stands for, then the next instruction.
@@ -922,6 +557,8 @@ const char* SiteName(Routine routine) {
         return "stream decode entry";
     case Routine::ZstdStreamLoop:
         return "stream decode loop";
+    case Routine::ZstdStreamExit:
+        return "stream decode return (verify)";
     case Routine::Count:
         break;
     }
@@ -929,6 +566,14 @@ const char* SiteName(Routine routine) {
 }
 
 } // Anonymous namespace
+
+bool DecisionReady(Core::System& system, const Kernel::KProcess& process) {
+    if (ZstdMode() == 0 || process.GetProgramId() != OotProgramId) {
+        return true;
+    }
+    const auto& build_id = system.GetApplicationProcessBuildID();
+    return !std::all_of(build_id.begin(), build_id.end(), [](u8 byte) { return byte == 0; });
+}
 
 Sites SitesFor(Core::System& system, const Kernel::KProcess& process) {
     if (ZstdMode() == 0 || !IsOot(system, process)) {
@@ -955,10 +600,13 @@ u32 InstructionFor(Core::System& system, Kernel::KProcess& process, Core::Memory
     }
     ProcessSites& verdicts = Verdicts();
     std::scoped_lock lock{verdicts.mutex};
-    if (verdicts.process_id != process.GetProcessId() || verdicts.main_base != main_base) {
+    if (!SameProcess(verdicts, process, main_base)) {
+        verdicts.process = &process;
         verdicts.process_id = process.GetProcessId();
         verdicts.main_base = main_base;
         verdicts.state.fill(0);
+        // Dictionaries, frame markers and shadows of another process go with it.
+        ClearProcessState();
     }
     int& state = verdicts.state[static_cast<size_t>(site->routine)];
     if (state == 0) {
@@ -978,35 +626,54 @@ u32 InstructionFor(Core::System& system, Kernel::KProcess& process, Core::Memory
     return state == 1 ? BrkFor(site->routine) : instruction;
 }
 
-bool OnBreakpoint([[maybe_unused]] Core::System& system, Kernel::KProcess& process,
-                  Core::Memory::Memory& memory, Registers& regs, u64 pc) {
+BreakResult OnBreakpoint([[maybe_unused]] Core::System& system, Kernel::KProcess& process,
+                         Core::Memory::Memory& memory, Registers& regs, u64 pc) {
     const u64 main_base = GetInteger(process.GetEntryPoint()) + MainOffset;
     const Site* const site = SiteAt(main_base, pc);
     if (site == nullptr) {
-        return false;
+        return BreakResult::NotMine;
     }
     {
         // Only a BRK this file put there (the guest's own word is the checked one).
         ProcessSites& verdicts = Verdicts();
         std::scoped_lock lock{verdicts.mutex};
-        if (verdicts.process_id != process.GetProcessId() ||
+        if (!SameProcess(verdicts, process, main_base) ||
             verdicts.state[static_cast<size_t>(site->routine)] != 1) {
-            return false;
+            return BreakResult::NotMine;
         }
     }
     const s64 start = NowNs();
-    Outcome outcome = Outcome::Declined;
     switch (site->routine) {
     case Routine::ZstdFrames: {
         Stats& stats = StatsOf(Group::Frames);
         const u64 return_address = regs.Get(30);
+        bool answered = false;
         try {
-            outcome = ZstdFrames(memory, regs, stats) ? Outcome::Answered : Outcome::Declined;
-        } catch (const std::bad_alloc&) {
-            // Before anything was written: the game's code does the call.
-            NoteDecline(Group::Frames, "host memory ran out");
+            Zstd::FramesCall call;
+            call.dctx = regs.Get(0);
+            call.dst = regs.Get(1);
+            call.room = regs.Get(2);
+            call.src = regs.Get(3);
+            call.size = regs.Get(4);
+            call.raw_dict = regs.Get(5);
+            call.raw_dict_size = regs.Get(6);
+            call.ddict = regs.Get(7);
+            GuestMemory guest_memory{memory};
+            const Zstd::Decision decision = Zstd::DecodeFrames(guest_memory, call, g_dicts);
+            // Answered: the output is all written and x0 is the only register changed.
+            if (decision.answered) {
+                regs.Set(0, decision.x0);
+                answered = true;
+            }
+            NoteDecision(Group::Frames, decision);
+        } catch (...) {
+            // Before the output write (nothing after it allocates): the game's code does the
+            // call, from guest memory as it was.
+            if (!answered) {
+                Add(stats.declined, 1);
+            }
         }
-        if (outcome == Outcome::Answered) {
+        if (answered) {
             regs.SetPC(return_address);
             Add(stats.calls, 1);
             NoteTime(stats, static_cast<u64>(NowNs() - start));
@@ -1017,26 +684,26 @@ bool OnBreakpoint([[maybe_unused]] Core::System& system, Kernel::KProcess& proce
         break;
     }
     case Routine::ZstdStreamEntry:
-        ZstdStreamEntry(memory, regs);
+        try {
+            ZstdStreamEntry(memory, regs);
+        } catch (...) {
+            // No marker: the loop leaves this call to the game's code.
+            std::scoped_lock lock{g_start_mutex};
+            g_stream_starts.erase(regs.Get(0));
+        }
         regs.SetPC(pc + 4); // (the pacibsp)
         break;
     case Routine::ZstdStreamLoop: {
         Stats& stats = StatsOf(Group::Stream);
+        bool answered = false;
         try {
-            outcome = ZstdStreamLoop(memory, regs, stats);
-        } catch (const std::bad_alloc&) {
-            // A frame the host took cannot go back to the game's code: it fails as a broken
-            // frame would. Otherwise nothing was written and the game's code goes on.
-            const u64 guest = regs.Get(19);
-            if (FindStream(guest) != nullptr) {
-                DropStream(guest);
-                memory.Write8(guest + StState, 3);
-                regs.Set(0, static_cast<u32>(-1));
-                outcome = Outcome::Answered;
-            }
-            NoteDecline(Group::Stream, "host memory ran out");
+            answered = ZstdStreamLoop(memory, regs);
+        } catch (...) {
+            // Nothing was written before the output, and nothing after it throws: the game's
+            // code runs this chunk.
+            Add(stats.declined, 1);
         }
-        if (outcome == Outcome::Answered) {
+        if (answered) {
             // The function's own epilogue: restores x19..x30 and the stack, returns w0.
             regs.SetPC(main_base + StreamEpilogue);
             Add(stats.calls, 1);
@@ -1046,11 +713,21 @@ bool OnBreakpoint([[maybe_unused]] Core::System& system, Kernel::KProcess& proce
         }
         break;
     }
+    case Routine::ZstdStreamExit:
+        ZstdStreamExit(memory, regs);
+        try {
+            MaybeLog();
+        } catch (...) {
+        }
+        return BreakResult::EpilogueLoad;
     case Routine::Count:
-        return false;
+        return BreakResult::NotMine;
     }
-    MaybeLog();
-    return true;
+    try {
+        MaybeLog();
+    } catch (...) {
+    }
+    return BreakResult::Done;
 }
 
 u64 StreamVerifyMismatches() {

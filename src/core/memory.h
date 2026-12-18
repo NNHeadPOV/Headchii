@@ -59,6 +59,18 @@ enum : u64 {
     DEFAULT_STACK_SIZE = 0x100000,
 };
 
+/// One store for Memory::CommitWrites. `data` is host memory.
+struct CommitStore {
+    u64 addr;
+    const void* data;
+    std::size_t size;
+};
+/// Host backing that must not alias a store, unless the store's own virtual range covers it.
+struct CommitRange {
+    u64 addr;
+    u64 size;
+};
+
 /// Central class that handles all memory operations and state.
 class Memory {
 public:
@@ -419,6 +431,18 @@ public:
      */
     bool WriteBlockUnsafe(Common::ProcessAddress dest_addr, const void* src_buffer,
                           std::size_t size);
+
+    /**
+     * Stores every range, or nothing.
+     *
+     * Each page is sampled twice. The copies use the host pointers from those samples, so a
+     * remap of the virtual address cannot receive the bytes, and an unmapped page cannot leave
+     * the mapped ones written. Rasterizer-cached pages are marked the way WriteBlock marks them,
+     * after the samples agree and before the bytes are stored. A backing alias with `protect`
+     * (other than a store writing its own virtual range) declines with nothing stored.
+     */
+    bool CommitWrites(const CommitStore* stores, std::size_t nstores, const CommitRange* protect,
+                      std::size_t nprotect);
 
     /// Bytes stored in place through a span (GuestMemoryScoped), after they landed: with the bank
     /// marks on (FRITCHII_BANK_FLAGGED, FRITCHII_BANK_CENSUS) noted as an unsafe write's are (the

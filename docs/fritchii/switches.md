@@ -917,12 +917,13 @@ with FRITCHII_JIT_INDIRECT_CACHE=2/3 (the slot array, then the slot's offset in 
 
 ### FRITCHII_HOST_ZSTD
 
-Boot, built in at 3 since 6.2 (helper FH, 2026-11-19; 0 turns it off). OoT's zstd decodes run on the host's libzstd
-instead of the game's own zstd 1.4 translated by the JIT. Bit 0 (1) = the resource loaders'
-whole-buffer decode (zstd's decompressMultiFrame inlined at main+0xEB380, the ARes_Loading
-threads); bit 1 (2) = the stream decode (the game's buffer-less stream wrapper at main+0xF5C80,
-ParallelDecompThread); bit 2 (4) = the stream decode in verify mode (see below); 3 = both on the
-host. Meant for area loads and streaming (loading screens, load hitches); idle in steady play.
+Boot, built in at 0 (was 3 in 6.2–6.5). Bit 0 does not answer whole-buffer decodes: those
+results are not compared at the guest's return, so 1, 3, 5 and 7 do not write them. Bit 1 (2)
+= the stream decode (main+0xF5C80 / main+0xF5CD0) for a frame one chunk holds whole; bit 2 (4)
+= that stream in verify mode (the game's code writes, the epilogue compares, then the original
+ldp runs). Start at 0. 4 is the first value to turn on. Meant for area loads and streaming
+(loading screens, load hitches); idle in steady play. The whole-buffer site is main+0xEB380
+(ARes_Loading) and stays on the game's code.
 - How: the JIT compiles a `brk #0xF7A0+n` in place of one word of the game's code (MemoryReadCode,
   also for warm and block-list compiles; guest memory unchanged). The breakpoint calls
   core/arm/dynarmic/host_routines.cpp inside the block, which answers the call or declines it

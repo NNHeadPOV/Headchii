@@ -385,6 +385,191 @@ struct Memory::Impl {
         return GetContiguousSpan(addr, size);
     }
 
+    /// Samples one page twice. Null, unmapped, or a sample that moved means the caller declines.
+    bool SamplePage(std::size_t page_index, std::size_t page_offset, u64 vaddr, bool lazy, u8*& out,
+                    Common::PageType& type_out) {
+        const auto read = [&](std::size_t index) {
+            return lazy ? std::as_const(current_page_table->entries)[index].PointerTypeBlock()
+                        : current_page_table->entries.GetUnchecked(index).PointerTypeBlock();
+        };
+        const auto resolve = [&](Common::PageType type, uintptr_t pointer) -> u8* {
+            switch (type) {
+            case Common::PageType::Memory:
+                return pointer == 0 ? nullptr
+                                    : reinterpret_cast<u8*>(pointer + page_offset +
+                                                            (page_index << YUZU_PAGEBITS));
+            case Common::PageType::DebugMemory:
+                return GetPointerFromDebugMemory(vaddr);
+            case Common::PageType::RasterizerCachedMemory:
+                return GetPointerFromRasterizerCachedMemory(vaddr);
+            default:
+                return nullptr;
+            }
+        };
+        const auto [p1, t1, b1] = read(page_index);
+        const auto [p2, t2, b2] = read(page_index);
+        if (t1 != t2 || p1 != p2 || b1 != b2) {
+            return false;
+        }
+        u8* const first = resolve(t1, p1);
+        u8* const second = resolve(t2, p2);
+        if (first == nullptr || first != second) {
+            return false;
+        }
+        out = first;
+        type_out = t1;
+        return true;
+    }
+
+    bool CommitWritesImpl(const CommitStore* stores, std::size_t nstores, const CommitRange* protect,
+                          std::size_t nprotect) {
+        struct Piece {
+            u8* ptr;
+            const u8* src;
+            std::size_t n;
+            u64 vaddr;
+            Common::PageType type;
+            u64 store_addr;
+            u64 store_size;
+        };
+        struct Kept {
+            u8* ptr;
+            std::size_t n;
+            u64 range_addr;
+            u64 range_size;
+        };
+        const auto virt_overlap = [](u64 a, u64 a_size, u64 b, u64 b_size) {
+            if (a_size == 0 || b_size == 0) {
+                return false;
+            }
+            const u64 a_last = a + a_size - 1 < a ? ~u64{0} : a + a_size - 1;
+            const u64 b_last = b + b_size - 1 < b ? ~u64{0} : b + b_size - 1;
+            return a <= b_last && b <= a_last;
+        };
+        const auto host_overlap = [](const u8* a, std::size_t a_n, const u8* b, std::size_t b_n) {
+            return a_n != 0 && b_n != 0 && a < b + b_n && b < a + a_n;
+        };
+        const auto collect = [&](const auto* ranges, std::size_t count, auto&& on_piece) -> bool {
+            const bool lazy = Common::RamTableLazy();
+            for (std::size_t i = 0; i < count; ++i) {
+                const u64 addr = ranges[i].addr;
+                const std::size_t size = ranges[i].size;
+                if (size == 0) {
+                    continue;
+                }
+                if (addr + size < addr || !AddressSpaceContains(*current_page_table, addr, size)) {
+                    return false;
+                }
+                if (!lazy) {
+                    const std::size_t page_index = static_cast<std::size_t>(addr >> YUZU_PAGEBITS);
+                    current_page_table->entries.CommitRegion(
+                        page_index, page_index + (size >> YUZU_PAGEBITS) + 1, "commit");
+                }
+                std::size_t offset = 0;
+                std::size_t remaining = size;
+                std::size_t page_index = static_cast<std::size_t>(addr >> YUZU_PAGEBITS);
+                std::size_t page_offset = static_cast<std::size_t>(addr & YUZU_PAGEMASK);
+                while (remaining != 0) {
+                    const std::size_t copy_amount =
+                        (std::min)(std::size_t(YUZU_PAGESIZE) - page_offset, remaining);
+                    const u64 vaddr = (static_cast<u64>(page_index) << YUZU_PAGEBITS) + page_offset;
+                    u8* ptr = nullptr;
+                    Common::PageType type = Common::PageType::Unmapped;
+                    if (!SamplePage(page_index, page_offset, vaddr, lazy, ptr, type)) {
+                        return false;
+                    }
+                    if (!on_piece(ptr, offset, copy_amount, vaddr, type, addr, static_cast<u64>(size), i)) {
+                        return false;
+                    }
+                    ++page_index;
+                    page_offset = 0;
+                    offset += copy_amount;
+                    remaining -= copy_amount;
+                }
+            }
+            return true;
+        };
+
+        if (nstores != 0 && stores == nullptr) {
+            return false;
+        }
+        std::vector<Piece> first;
+        std::vector<Piece> second;
+        if (!collect(stores, nstores,
+                     [&](u8* ptr, std::size_t offset, std::size_t n, u64 vaddr, Common::PageType type,
+                         u64 store_addr, u64 store_size, std::size_t index) {
+                         if (stores[index].data == nullptr) {
+                             return false;
+                         }
+                         const u8* const src = static_cast<const u8*>(stores[index].data) + offset;
+                         first.push_back(Piece{ptr, src, n, vaddr, type, store_addr, store_size});
+                         return true;
+                     })) {
+            return false;
+        }
+        if (first.empty()) {
+            return true;
+        }
+        for (const Piece& piece : first) {
+            if (piece.src == nullptr) {
+                return false;
+            }
+        }
+        std::vector<Kept> kept;
+        if (nprotect != 0 && protect == nullptr) {
+            return false;
+        }
+        if (!collect(protect, nprotect,
+                     [&](u8* ptr, std::size_t, std::size_t n, u64, Common::PageType, u64 range_addr,
+                         u64 range_size, std::size_t) {
+                         kept.push_back(Kept{ptr, n, range_addr, range_size});
+                         return true;
+                     })) {
+            return false;
+        }
+        for (const Piece& piece : first) {
+            for (const Kept& keep : kept) {
+                if (virt_overlap(piece.store_addr, piece.store_size, keep.range_addr, keep.range_size)) {
+                    continue;
+                }
+                if (host_overlap(piece.ptr, piece.n, keep.ptr, keep.n)) {
+                    return false;
+                }
+            }
+        }
+        if (!collect(stores, nstores,
+                     [&](u8* ptr, std::size_t, std::size_t n, u64 vaddr, Common::PageType type, u64,
+                         u64, std::size_t) {
+                         second.push_back(Piece{ptr, nullptr, n, vaddr, type, 0, 0});
+                         return true;
+                     })) {
+            return false;
+        }
+        if (second.size() != first.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < first.size(); ++i) {
+            if (second[i].ptr != first[i].ptr || second[i].n != first[i].n ||
+                second[i].vaddr != first[i].vaddr || second[i].type != first[i].type) {
+                return false;
+            }
+        }
+        // Samples agreed. Copies cannot skip a hole: every pointer is already in hand.
+        for (const Piece& piece : first) {
+            if (piece.type == Common::PageType::RasterizerCachedMemory) {
+                const u64 generation = TrackedGeneration();
+                HandleRasterizerWrite(piece.vaddr, piece.n, piece.ptr);
+                std::memcpy(piece.ptr, piece.src, piece.n);
+                NoteStoredWrite(piece.vaddr, piece.n, generation);
+                VideoCommon::WriteTrack::CloseIfArmed();
+                Common::UniformKeepPages::AfterGuestStore();
+            } else {
+                std::memcpy(piece.ptr, piece.src, piece.n);
+            }
+        }
+        return true;
+    }
+
     bool WriteBlockImpl(const Common::ProcessAddress addr, const void* buffer, const std::size_t size, bool unsafe) {
         return WalkBlock(addr, size,
         [addr, size](const std::size_t offset, const std::size_t copy_amount, const Common::ProcessAddress current_vaddr) {
@@ -1601,6 +1786,11 @@ bool Memory::WriteBlock(const Common::ProcessAddress dest_addr, const void* src_
 bool Memory::WriteBlockUnsafe(const Common::ProcessAddress dest_addr, const void* src_buffer,
                               const std::size_t size) {
     return impl->WriteBlockImpl(dest_addr, src_buffer, size, true);
+}
+
+bool Memory::CommitWrites(const CommitStore* stores, std::size_t nstores, const CommitRange* protect,
+                          std::size_t nprotect) {
+    return impl->CommitWritesImpl(stores, nstores, protect, nprotect);
 }
 
 void Memory::NoteHostStoreSlow(u64 dest_addr, std::size_t size) {

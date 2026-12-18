@@ -309,9 +309,10 @@ constexpr std::pair<const char*, const char*> BuiltinSwitches[] = {
     {"FRITCHII_DEPTH_POOL_BIG", "1"},     {"FRITCHII_RAM_GPU_ENTRIES", "1"},
     {"FRITCHII_SMALL_CARD", "2"},         {"FRITCHII_READ_SIDE_COPY", "3"},
     {"FRITCHII_GPU_SIBLINGS_FREE", "1"},  {"FRITCHII_PACE_FIX", "3"},
-    // OoT's zstd decodes (area loads, streamed files) on the host's libzstd; verify mode compared
-    // 995 stream chunks with 0 mismatches (2026-11-19). 0 turns it off.
-    {"FRITCHII_HOST_ZSTD", "3"},
+    // OoT's zstd decodes stay on the game's code. Whole-buffer host writes (bit 0) are not
+    // answered: nothing compares them at the guest's return. 4 is stream verify; 2 answers a
+    // frame that one chunk holds whole, after that verify is clean.
+    {"FRITCHII_HOST_ZSTD", "0"},
     // FRITCHII_OCCL_FLAG is not here: the graphics setting "OoT occlusion speed-up" gives its
     // value when no switch sets it (Standard, the default, is the core: 3).
     // One follower (E/R GPU threads)
