@@ -424,6 +424,15 @@ enum AsyncKindBit : u32 {
 };
 /// E1 writes it at a batch's start, E2 drained.
 inline u32 g_async_kinds{};
+
+/// HEADCHI_ESPLIT_ENTRY_KINDS=1 (boot, read in StartE2; default 0): E2 times every queued entry
+/// (bit 0's cache calls, bit 2's compute engine entries) and the window line names the top 12 by
+/// E2 time: a cache call by its function, a compute entry by its method. Off: one load and a
+/// branch per queued entry.
+inline bool g_entry_kinds{};
+/// E2: one queued entry ran for `ticks` (Nx2Profile ticks). `engine` 1 compute, 3 a cache call;
+/// `method_or_kind` the compute method or the cache call kind; `function` the call's.
+void NoteQueuedEntry(u32 engine, u32 method_or_kind, const void* function, u64 ticks) noexcept;
 [[nodiscard]] inline bool QueueKind(u32 bit) noexcept {
     return g_async && (g_async_kinds & bit) != 0 && t_role == 1 && t_join == 0;
 }

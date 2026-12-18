@@ -37,6 +37,59 @@
 #include "video_core/back_read_audit.h"
 #include "video_core/buffer_churn_stats.h"
 #include "video_core/fritchii_fill_cuts.h"
+#include "video_core/nx2_profile.h"
+
+/// HEADCHI_GEOM_SAME (boot, default 0): the geometry update's switched-off vertex streams. A
+/// switched-off stream's dirty bit is never cleared (BindHostVertexBuffers clears enabled ones
+/// only), so UpdateVertexBuffers re-stores NULL_BINDING into the channel's binding and the slot
+/// for every such stream at every pass (most of the ~20 slot updates a draw). When both already
+/// hold NULL_BINDING and the slot's bit is clear in the enabled mask, those stores change nothing
+/// (UpdateVertexBufferSlot: same address and size, no serial bump; the forget mask gains
+/// enabled & bit = 0; the enabled mask loses a clear bit). 1 = skipped. 2 = the old stores run and
+/// the serial, both masks and both bindings are compared after (HeadchiGeomSame, must be 0).
+/// 3 = dry: counted only. The line comes every Nx2Profile window from the cache's holder.
+namespace VideoCommon::HeadchiGeomSame {
+[[nodiscard]] inline int Mode() noexcept {
+    static const int mode = [] {
+        const char* const value = std::getenv("HEADCHI_GEOM_SAME");
+        return value != nullptr ? std::clamp(std::atoi(value), 0, 3) : 0;
+    }();
+    return mode;
+}
+/// One writer at a time (the buffer cache's holder): plain loads and stores.
+inline std::atomic<u64> g_passes{};
+inline std::atomic<u64> g_slots{};
+inline std::atomic<u64> g_same{};
+inline std::atomic<u64> g_differs{};
+inline std::atomic<u64> g_differs_total{};
+inline u64 g_last_ns{};
+inline void Add(std::atomic<u64>& counter, u64 amount = 1) noexcept {
+    counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+}
+inline void MaybeReport() {
+    const u64 now = Nx2Profile::Now();
+    if (g_last_ns == 0) {
+        g_last_ns = now;
+        return;
+    }
+    if (now - g_last_ns < Nx2Profile::WindowNs()) {
+        return;
+    }
+    const double window = static_cast<double>(now - g_last_ns) / 1e9;
+    g_last_ns = now;
+    const auto rate = [window](std::atomic<u64>& counter) {
+        return static_cast<double>(counter.exchange(0, std::memory_order_relaxed)) / window;
+    };
+    LOG_INFO(HW_GPU,
+             "Headchii geometry same (HEADCHI_GEOM_SAME={}): passes {:.0f}/s, slot updates "
+             "{:.0f}/s, of which switched-off and already empty {:.0f}/s ({}); HeadchiGeomSame "
+             "{} (must be 0; {} since boot)",
+             Mode(), rate(g_passes), rate(g_slots), rate(g_same),
+             Mode() == 1 ? "skipped" : Mode() == 2 ? "run and compared" : "counted only",
+             g_differs.exchange(0, std::memory_order_relaxed),
+             g_differs_total.load(std::memory_order_relaxed));
+}
+} // namespace VideoCommon::HeadchiGeomSame
 #include "video_core/fritchii_e_split_thread.h"
 #include "video_core/churn_counters.h"
 #include "video_core/fritchii_s4_count.h"
@@ -7344,13 +7397,60 @@ void BufferCache<P>::UpdateVertexBuffers() {
     // resolved each to NULL_BINDING: they take that binding directly now, with the same two
     // stores, and the flags are still tested live per stream (a mark raised mid-loop is seen).
     const CacheInputs inputs = Inputs();
+    namespace GeomSame = VideoCommon::HeadchiGeomSame;
+    const int geom_same = GeomSame::Mode(); // HEADCHI_GEOM_SAME
+    if (geom_same != 0) [[unlikely]] {
+        GeomSame::Add(GeomSame::g_passes);
+        GeomSame::MaybeReport();
+    }
+    const auto is_null = [](const Binding& binding) {
+        return binding.device_addr == NULL_BINDING.device_addr &&
+               binding.size == NULL_BINDING.size && binding.buffer_id == NULL_BINDING.buffer_id;
+    };
     for (u32 index = 0; index < NUM_VERTEX_BUFFERS; ++index) {
         if (!flags[Dirty::VertexBuffer0 + index]) {
             continue;
         }
+        if (geom_same != 0) [[unlikely]] {
+            GeomSame::Add(GeomSame::g_slots);
+        }
         if (update_keep == 0 && inputs.VertexStream(index).enable == 0) [[likely]] {
             if (BindAddrMemo()) {
                 ++bind_addr_disabled_skips;
+            }
+            if (geom_same != 0) [[unlikely]] {
+                const bool same = is_null(channel_state->vertex_buffers[index]) &&
+                                  is_null(VertexBufferSlot(index)) &&
+                                  (enabled_vertex_buffers_mask & (1u << index)) == 0;
+                if (same) {
+                    GeomSame::Add(GeomSame::g_same);
+                    if (geom_same == 1) {
+                        continue; // the stores below would change nothing
+                    }
+                    if (geom_same == 2) {
+                        const u64 serial = vertex_buffers_serial;
+                        const u32 enabled = enabled_vertex_buffers_mask;
+                        const u32 forget = forget_vertex_buffers_mask;
+                        channel_state->vertex_buffers[index] = NULL_BINDING;
+                        UpdateVertexBufferSlot(index, NULL_BINDING);
+                        if (serial != vertex_buffers_serial ||
+                            enabled != enabled_vertex_buffers_mask ||
+                            forget != forget_vertex_buffers_mask) [[unlikely]] {
+                            GeomSame::Add(GeomSame::g_differs);
+                            GeomSame::Add(GeomSame::g_differs_total);
+                            if (GeomSame::g_differs_total.load(std::memory_order_relaxed) <= 8) {
+                                LOG_ERROR(HW_GPU,
+                                          "HeadchiGeomSame: vertex slot {} changed state although "
+                                          "1 would skip it (serial {} -> {}, enabled {:#x} -> "
+                                          "{:#x}, forget {:#x} -> {:#x})",
+                                          index, serial, vertex_buffers_serial, enabled,
+                                          enabled_vertex_buffers_mask, forget,
+                                          forget_vertex_buffers_mask);
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
             channel_state->vertex_buffers[index] = NULL_BINDING;
             UpdateVertexBufferSlot(index, NULL_BINDING);

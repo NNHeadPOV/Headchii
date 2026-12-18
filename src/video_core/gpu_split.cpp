@@ -5008,6 +5008,17 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     ESplit::PostAsync([](void* raw) {
                         CallJob j;
                         std::memcpy(&j, raw, sizeof(j));
+                        // HEADCHI_ESPLIT_ENTRY_KINDS: timed by its function (read before the
+                        // call; the entry stays in ring A until `consumed` passes it).
+                        if (ESplit::g_entry_kinds) [[unlikely]] {
+                            const u64 header = j.entry[0];
+                            const void* const function = reinterpret_cast<const void*>(j.entry[1]);
+                            const u64 start = Nx2Profile::Ticks();
+                            (void)j.self->Execute(j.entry, j.size);
+                            ESplit::NoteQueuedEntry(3, static_cast<u32>(StageCacheCallOf(header)),
+                                                    function, Nx2Profile::Ticks() - start);
+                            return;
+                        }
                         (void)j.self->Execute(j.entry, j.size);
                     });
                     return size;
@@ -5036,6 +5047,15 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     ESplit::PostAsync([](void* raw) {
                         EngineJob j;
                         std::memcpy(&j, raw, sizeof(j));
+                        // HEADCHI_ESPLIT_ENTRY_KINDS: timed by its compute method.
+                        if (ESplit::g_entry_kinds) [[unlikely]] {
+                            const u32 method = static_cast<u32>((j.entry[0] >> 8) & 0xffff);
+                            const u64 start = Nx2Profile::Ticks();
+                            (void)j.self->ExecuteOnEngine(j.engine, j.entry);
+                            ESplit::NoteQueuedEntry(1, method, nullptr,
+                                                    Nx2Profile::Ticks() - start);
+                            return;
+                        }
                         (void)j.self->ExecuteOnEngine(j.engine, j.entry);
                     });
                     return size;

@@ -251,6 +251,19 @@ struct JoinKindSlot {
 constexpr size_t JoinKindSlots = 256;
 std::array<JoinKindSlot, JoinKindSlots> g_join_kinds{};
 u64 g_join_kinds_lost{};
+/// HEADCHI_ESPLIT_ENTRY_KINDS: E2's queued entries by kind. E2 alone inserts keys and adds; E1's
+/// report takes the counts with exchanges (relaxed atomics: a count may land in either window).
+struct EntryKindSlot {
+    std::atomic<u64> key{}; ///< 0: empty
+    std::atomic<u64> count{};
+    std::atomic<u64> ticks{};
+    std::atomic<const void*> function{};
+    std::atomic<u32> engine{};
+    std::atomic<u32> method_or_kind{};
+};
+constexpr size_t EntryKindSlots = 256;
+std::array<EntryKindSlot, EntryKindSlots> g_entry_table{};
+std::atomic<u64> g_entry_lost{};
 constexpr std::array<const char*, 4> EngineNames{"3D", "compute", "other engine", "no engine"};
 
 struct Job {
@@ -1439,6 +1452,49 @@ void Report(u64 now) {
                                                       std::exchange(g_join_kinds_lost, 0))
                                         : std::string{});
     }
+    // HEADCHI_ESPLIT_ENTRY_KINDS: the queued entries E2 ran, by kind (top 12 by E2 time).
+    if (g_entry_kinds) {
+        struct Row {
+            u64 count, ticks;
+            const void* function;
+            u32 engine, method_or_kind;
+        };
+        std::array<Row, EntryKindSlots> rows{};
+        u64 all_count = 0;
+        u64 all_ticks = 0;
+        for (size_t i = 0; i < EntryKindSlots; ++i) {
+            EntryKindSlot& slot = g_entry_table[i];
+            rows[i] = Row{slot.count.exchange(0, std::memory_order_relaxed),
+                          slot.ticks.exchange(0, std::memory_order_relaxed),
+                          slot.function.load(std::memory_order_relaxed),
+                          slot.engine.load(std::memory_order_relaxed),
+                          slot.method_or_kind.load(std::memory_order_relaxed)};
+            all_count += rows[i].count;
+            all_ticks += rows[i].ticks;
+        }
+        std::sort(rows.begin(), rows.end(),
+                  [](const Row& a, const Row& b) { return a.ticks > b.ticks; });
+        std::string text;
+        for (size_t i = 0; i < 12 && rows[i].count != 0; ++i) {
+            const Row& row = rows[i];
+            const std::string what =
+                row.engine == 1 ? fmt::format("compute method {:#x}", row.method_or_kind)
+                                : fmt::format("cache call kind {} {}", row.method_or_kind,
+                                              Site(row.function));
+            text += fmt::format("{}{} {:.0f}/s {:.1f} ms/s {:.2f} us", i == 0 ? "" : "; ", what,
+                                rate(row.count), ms(row.ticks),
+                                ms(row.ticks) * 1000.0 * window /
+                                    static_cast<double>(row.count));
+        }
+        LOG_INFO(HW_GPU,
+                 "E split thread: HEADCHI_ESPLIT_ENTRY_KINDS=1: queued entries on E2 {:.0f}/s "
+                 "{:.1f} ms/s (body only); top kinds by E2 time: {}{}",
+                 rate(all_count), ms(all_ticks), text.empty() ? std::string{"none"} : text,
+                 g_entry_lost.load(std::memory_order_relaxed) != 0
+                     ? fmt::format(" ({} uncounted: table full)",
+                                   g_entry_lost.exchange(0, std::memory_order_relaxed))
+                     : std::string{});
+    }
     // S3: each thread's CPU time against its busy time (a spinning wait shows as CPU time).
     const u64 e1_cpu = Common::CurrentThreadCpuTimeNs().value_or(0);
     const u64 e2_cpu = g.e2_cpu_ns.load(std::memory_order_relaxed);
@@ -1480,6 +1536,8 @@ void StartE2(Core::System& system, void (*adopt)(void*), void* adopt_argument) {
         g_slot_mask = g_slots - 1;
         const char* const pack = std::getenv("HEADCHI_ESPLIT_PACK");
         g_pack = pack != nullptr ? std::clamp(std::atoi(pack), 0, 2) : 0;
+        const char* const kinds = std::getenv("HEADCHI_ESPLIT_ENTRY_KINDS");
+        g_entry_kinds = kinds != nullptr && kinds[0] == '1';
         const char* const draws = std::getenv("HEADCHI_ESPLIT_PUBLISH_DRAWS");
         g_publish_draws =
             draws != nullptr ? std::clamp<u64>(std::strtoull(draws, nullptr, 10), 1, 64) : 8;
@@ -1963,6 +2021,30 @@ void CheckLateFlush(const void* memory) noexcept {
                       t_e2_position, logged);
         }
     }
+}
+
+void NoteQueuedEntry(u32 engine, u32 method_or_kind, const void* function, u64 ticks) noexcept {
+    const u64 key = (function != nullptr ? reinterpret_cast<u64>(function) : 0) ^
+                    (u64{engine} << 60) ^ (u64{method_or_kind} << 32) ^ 1;
+    size_t index = static_cast<size_t>((key * 0x9E3779B97F4A7C15ULL) >> 56) % EntryKindSlots;
+    for (size_t probe = 0; probe < EntryKindSlots; ++probe) {
+        EntryKindSlot& slot = g_entry_table[index];
+        const u64 seen = slot.key.load(std::memory_order_relaxed);
+        if (seen == 0) {
+            // E2 is the only inserter: the details first, then the key.
+            slot.function.store(function, std::memory_order_relaxed);
+            slot.engine.store(engine, std::memory_order_relaxed);
+            slot.method_or_kind.store(method_or_kind, std::memory_order_relaxed);
+            slot.key.store(key, std::memory_order_release);
+        }
+        if (seen == 0 || seen == key) {
+            slot.count.fetch_add(1, std::memory_order_relaxed);
+            slot.ticks.fetch_add(ticks, std::memory_order_relaxed);
+            return;
+        }
+        index = (index + 1) % EntryKindSlots;
+    }
+    g_entry_lost.fetch_add(1, std::memory_order_relaxed);
 }
 
 void NoteJoinEntry(u32 kind, u32 engine, u32 method_or_tag, const void* function) noexcept {
