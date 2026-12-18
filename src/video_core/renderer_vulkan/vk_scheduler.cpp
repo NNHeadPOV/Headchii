@@ -199,6 +199,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf,
     auto command = first;
     while (command != nullptr) {
         auto next = command->GetNext();
+        ++vk::t_card_command_index; // HEADCHI_CARD_DISPATCH: command numbers on the worker
         command->Execute(cmdbuf, upload_cmdbuf);
         command->~Command();
         command = next;
@@ -559,10 +560,82 @@ void Scheduler::NoteDispatchWake(bool notified, bool spinning) {
     s = WakeStats{.since = now};
 }
 
+int Scheduler::CardCopies() {
+    static const int mode = [] {
+        const char* const value = std::getenv("HEADCHI_CARD_COPIES");
+        const int parsed = value != nullptr ? std::atoi(value) : 0;
+        const int result = parsed >= 1 && parsed <= 3 ? parsed : 0;
+        if (result != 0) {
+            LOG_INFO(Render_Vulkan,
+                     "HEADCHI_CARD_COPIES={}: in-order buffer copies with their own barriers {}",
+                     result,
+                     result == 1   ? "are recorded as today; the batches they would make are counted"
+                     : result == 2 ? "share one barrier before and one after each batch"
+                                   : "are batched but keep their own barriers (check)");
+        }
+        return result;
+    }();
+    return mode;
+}
+
+void Scheduler::CardCopiesLog() {
+    const auto now = std::chrono::steady_clock::now();
+    if (card_copy_logged == std::chrono::steady_clock::time_point{}) {
+        card_copy_logged = now;
+        return;
+    }
+    if (now - card_copy_logged < std::chrono::seconds{10}) {
+        return;
+    }
+    card_copy_logged = now;
+    const int mode = CardCopies();
+    const u64 saved = card_copy_calls > card_copy_batches ? 2 * (card_copy_calls - card_copy_batches)
+                                                          : 0;
+    LOG_INFO(Render_Vulkan,
+             "HEADCHI_CARD_COPIES={} 10 s: {} copies with their own barriers, {} regions, in {} "
+             "batches: {} barriers {}; hazards inside batches this session {} (must be 0)",
+             mode, card_copy_calls, card_copy_regions, card_copy_batches, saved,
+             mode == 2 ? "saved" : "would be saved", card_copy_hazards);
+    card_copy_calls = 0;
+    card_copy_regions = 0;
+    card_copy_batches = 0;
+}
+
+void Scheduler::CardCopiesDryNote(VkBuffer src, VkBuffer dst,
+                                  std::span<const VkBufferCopy> copies, u64 serial_before) {
+    if (!card_dry_batch) {
+        card_dry_batch = std::make_unique<UploadBatch>();
+    }
+    // Nothing else recorded since the last dry copy: RecordUpload would have kept the batch.
+    bool adjacent = serial_before == card_dry_serial;
+    card_dry_serial = record_serial;
+    ++card_copy_calls;
+    for (const VkBufferCopy& copy : copies) {
+        const std::span<const VkBufferCopy> region{&copy, 1};
+        if (!adjacent || card_dry_batch->Empty() || !card_dry_batch->CanAdd(src, dst, region)) {
+            if (!card_dry_batch->Empty()) {
+                card_copy_hazards +=
+                    UploadBatch::CountHazards(card_dry_batch->copies, card_dry_batch->groups);
+            }
+            card_dry_batch->copies.clear();
+            card_dry_batch->groups.clear();
+            ++card_copy_batches;
+            adjacent = true;
+        }
+        card_dry_batch->Add(src, dst, region);
+        ++card_copy_regions;
+    }
+    CardCopiesLog();
+}
+
 void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
     SeamHook::Watch(SeamHook::Use::RecordUpload);
     if (VideoCommon::GpuSplit::check_owner) {
         VideoCommon::GpuSplit::CheckOwner("Scheduler::RecordUpload");
+    }
+    if (CardCopies() >= 2) [[unlikely]] {
+        ++card_copy_calls;
+        card_copy_regions += copies.size();
     }
     // Check each region so even a single upload larger than the capacity stays bounded, and
     // overlapping regions within that upload cannot enter the same batch.
@@ -577,9 +650,31 @@ void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBuffe
 }
 
 void Scheduler::FlushUploads() {
+    const int card_copies = CardCopies();
+    if (card_copies >= 2) [[unlikely]] {
+        // HEADCHI_CARD_COPIES: every batch checked byte by byte before it is recorded.
+        ++card_copy_batches;
+        const u32 hazards = UploadBatch::CountHazards(upload_batch->copies, upload_batch->groups);
+        if (hazards != 0) [[unlikely]] {
+            card_copy_hazards += hazards;
+            if (card_copy_hazards - hazards < 8) {
+                LOG_ERROR(Render_Vulkan,
+                          "HEADCHI_CARD_COPIES: a batch of {} copies holds {} pairs a barrier "
+                          "would have ordered (must be 0)",
+                          upload_batch->copies.size(), hazards);
+            }
+        }
+        CardCopiesLog();
+    }
     // Copy the vectors so the recording thread retains their capacity while the worker uses them.
-    auto command = [copies = upload_batch->copies, groups = upload_batch->groups](
-                       vk::CommandBuffer cmdbuf) { UploadBatch::Record(cmdbuf, copies, groups); };
+    auto command = [copies = upload_batch->copies, groups = upload_batch->groups,
+                    each = card_copies == 3](vk::CommandBuffer cmdbuf) {
+        if (each) [[unlikely]] {
+            UploadBatch::RecordEach(cmdbuf, copies, groups);
+        } else {
+            UploadBatch::Record(cmdbuf, copies, groups);
+        }
+    };
     upload_batch->copies.clear();
     upload_batch->groups.clear();
     uploads_pending = false;
@@ -1046,6 +1141,9 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 }
 
 void Scheduler::AllocateWorkerCommandBuffer() {
+    // HEADCHI_CARD_DISPATCH: no copy barrier pair carries over into a new command buffer.
+    vk::t_card_covered_index = 0;
+    vk::t_card_dispatch_index = 0;
     current_cmdbuf = vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader());
     current_cmdbuf.Begin({
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,

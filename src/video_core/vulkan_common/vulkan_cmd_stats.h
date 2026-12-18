@@ -164,6 +164,21 @@ protected:
 /// thread_local load and a branch a wrapped command).
 inline thread_local PassHook* t_pass_hook{};
 
+/// HEADCHI_CARD_DISPATCH (vk_rasterizer.cpp): the scheduler worker numbers the recorded commands
+/// it runs (Scheduler::CommandChunk::ExecuteAll; never reset, so 0 means none). A command
+/// that ends with an in-order copy's barrier pair (all earlier work -> transfer, the copies,
+/// transfer -> all later work) stores its number; a dispatch in the very next command needs no
+/// barrier of its own. Both are cleared with each new command buffer (commands recorded
+/// directly at a submission's edges are not numbered). Worker thread only.
+inline thread_local u64 t_card_command_index{};
+inline thread_local u64 t_card_covered_index{};
+inline thread_local u64 t_card_dispatch_index{};
+
+/// The command being run ends with a full copy barrier pair (see t_card_command_index).
+inline void NoteCopyBarrierPairEnd() noexcept {
+    t_card_covered_index = t_card_command_index;
+}
+
 inline void NotePassCommand(VkCommandBuffer cmdbuf, PassEvent event, u64 amount = 1,
                             u64 extra = 0) noexcept {
     if (PassHook* const hook = t_pass_hook) [[unlikely]] {

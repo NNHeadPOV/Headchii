@@ -421,6 +421,64 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
                            0, READ_BARRIER);
 }
 
+/// HEADCHI_CARD_DISPATCH (boot, default 0): 1 dry count, 2 on. A
+/// dispatch whose command comes right after one that ended with an in-order copy's barrier pair
+/// (vk::NoteCopyBarrierPairEnd) records no barrier of its own: that pair already waits for all
+/// earlier work (graphics, compute, transfer) and makes all earlier writes visible to every
+/// graphics, compute and transfer read after it, the draw-indirect stage included (see NOTES).
+int CardDispatch() {
+    static const int mode = [] {
+        const char* const value = std::getenv("HEADCHI_CARD_DISPATCH");
+        const int parsed = value != nullptr ? std::atoi(value) : 0;
+        const int result = parsed == 1 || parsed == 2 ? parsed : 0;
+        if (result != 0) {
+            LOG_INFO(Render_Vulkan,
+                     "HEADCHI_CARD_DISPATCH={}: a dispatch right after a copy barrier pair {}",
+                     result, result == 2 ? "records no barrier of its own" : "is counted only");
+        }
+        return result;
+    }();
+    return mode;
+}
+
+/// RecordDispatchBarrier, or nothing where HEADCHI_CARD_DISPATCH=2 finds it covered. Worker.
+void RecordDispatchBarrierCard(vk::CommandBuffer cmdbuf) {
+    const int mode = CardDispatch();
+    if (mode != 0) [[unlikely]] {
+        struct Counts {
+            u64 dispatches{};
+            u64 covered{};
+            u64 after_dispatch{};
+            std::chrono::steady_clock::time_point logged{};
+        };
+        thread_local Counts counts;
+        const u64 index = vk::t_card_command_index;
+        const bool covered = vk::t_card_covered_index != 0 && vk::t_card_covered_index + 1 == index;
+        const bool after_dispatch =
+            vk::t_card_dispatch_index != 0 && vk::t_card_dispatch_index + 1 == index;
+        vk::t_card_dispatch_index = index;
+        ++counts.dispatches;
+        counts.covered += covered ? 1 : 0;
+        counts.after_dispatch += after_dispatch ? 1 : 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (counts.logged == std::chrono::steady_clock::time_point{}) {
+            counts.logged = now;
+        } else if (now - counts.logged >= std::chrono::seconds{10}) {
+            LOG_INFO(Render_Vulkan,
+                     "HEADCHI_CARD_DISPATCH={} 10 s: {} dispatch barriers, {} right after a copy "
+                     "barrier pair ({}), {} right after another dispatch (kept; range tracking "
+                     "would be needed)",
+                     mode, counts.dispatches, counts.covered,
+                     mode == 2 ? "not recorded" : "would not be recorded", counts.after_dispatch);
+            counts = Counts{.logged = now};
+        }
+        if (covered && mode == 2) {
+            return;
+        }
+    }
+    RecordDispatchBarrier(cmdbuf);
+}
+
 /// EDEN_NX2_MEM_OWNERS (on by default, =0 off): the "Memory owners" line every 10 s.
 bool MemoryOwnersEnabled() {
     static const bool enabled = [] {
@@ -6368,7 +6426,7 @@ void RasterizerVulkan::DispatchCompute() {
     // the barrier goes first.
     const bool barrier_first = can_replace || marking_effects;
     if (barrier_first) {
-        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrier(cmdbuf); });
+        scheduler.Record([](vk::CommandBuffer cmdbuf) { RecordDispatchBarrierCard(cmdbuf); });
     }
     if (marking_effects) {
         const auto written = pipeline->WrittenImages();
@@ -6423,7 +6481,7 @@ void RasterizerVulkan::DispatchCompute() {
     scheduler.Record([this, pipeline, dim, byte_addressed_shadow, bind = std::move(deferred_bind),
                       barrier_recorded = barrier_first, replacement](vk::CommandBuffer cmdbuf) {
         if (!barrier_recorded) {
-            RecordDispatchBarrier(cmdbuf);
+            RecordDispatchBarrierCard(cmdbuf);
         }
         if (replacement && !replacement->EvaluationFailed()) {
             return;

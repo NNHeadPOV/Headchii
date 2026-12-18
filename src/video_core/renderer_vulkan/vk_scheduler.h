@@ -210,6 +210,21 @@ public:
     /// a source depends on a pending copy, or the batch is full. Call outside a render pass.
     void RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies);
 
+    /// HEADCHI_CARD_COPIES (boot, default 0): in-order buffer copies
+    /// that each bring a barrier before and after them (any source, not only EXP62's stream
+    /// uploads) go through RecordUpload's batch. 1 dry: recorded as today, the batches they
+    /// would make are counted. 2 on: one barrier before and one after each batch. 3 check:
+    /// batched as 2, but each copy keeps its own two barriers. 2 and 3 check every batch byte by
+    /// byte (UploadBatch::CountHazards, must be 0). Read once.
+    [[nodiscard]] static int CardCopies();
+    /// HEADCHI_CARD_COPIES=1: an in-order copy with its own barriers was just recorded;
+    /// `serial_before` is RecordSerial() before its Record. Recording thread.
+    void CardCopiesDryNote(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies,
+                           u64 serial_before);
+    [[nodiscard]] u64 RecordSerial() const noexcept {
+        return record_serial;
+    }
+
     /// Send work to a separate thread.
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer, vk::CommandBuffer>
@@ -578,6 +593,16 @@ private:
 
     std::unique_ptr<UploadBatch> upload_batch;
     bool uploads_pending{};
+    /// HEADCHI_CARD_COPIES: the dry batch (mode 1), the record serial after the last dry copy,
+    /// and the counts for the 10 s line.
+    std::unique_ptr<UploadBatch> card_dry_batch;
+    u64 card_dry_serial{~u64{0}};
+    u64 card_copy_calls{};     ///< copies that had their own barrier pair today (calls)
+    u64 card_copy_batches{};   ///< batches they made (recorded, or counted while dry)
+    u64 card_copy_hazards{};   ///< CountHazards over every batch (must be 0)
+    u64 card_copy_regions{};   ///< copy regions in those batches
+    std::chrono::steady_clock::time_point card_copy_logged{};
+    void CardCopiesLog();
     /// Records pending uploads before another command, worker handoff, or submission tick.
     void FlushUploads();
 

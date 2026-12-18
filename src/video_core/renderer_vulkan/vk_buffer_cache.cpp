@@ -902,8 +902,15 @@ void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
     // EDEN_NX2_EXP62 (live, 0 = off): ported batched uploads. OoT records ~600
     // inline uploads a frame, each with two barriers; in-order ones share one command and one
     // pair of barriers (the original test: 55.9 -> 57.8 fps, GPU 8.2 -> 7.55 ms a frame).
-    if (barrier && VideoCore::Nx2Debug::Experiment(62) != 0 && src_buffer == staging_pool.StreamBuf() &&
-        !vk_copies.empty()) {
+    // HEADCHI_CARD_COPIES (2, 3): every in-order copy with its own barriers, any source (stream
+    // or dedicated staging, downloads, guest DMA copies, buffer joins), goes into the same
+    // batch: it is recorded before any other command, the worker handoff and the submission,
+    // so the copies keep their order against all other work and stay in the same submission
+    // (their staging regions' ticks); only copy-to-copy order inside a batch is dropped, and
+    // UploadBatch::CanAdd keeps out every pair that needs it (Scheduler::CardCopies).
+    if (barrier && !vk_copies.empty() &&
+        ((VideoCore::Nx2Debug::Experiment(62) != 0 && src_buffer == staging_pool.StreamBuf()) ||
+         Scheduler::CardCopies() >= 2)) {
         // Only in-order stream uploads share barriers. Dedicated staging buffers retain their
         // normal recording path and tick-based reuse.
         mem_stage.PushCopy(MemStage::Cmd::UploadBatched, MemStage::OutsideRenderPass, src_buffer,

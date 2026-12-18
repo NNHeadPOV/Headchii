@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <array>
 #include <span>
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/vulkan_common/vulkan_cmd_stats.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -90,6 +92,52 @@ public:
         }
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, WRITE_BARRIER);
+        vk::NoteCopyBarrierPairEnd(); // HEADCHI_CARD_DISPATCH
+    }
+
+    /// HEADCHI_CARD_COPIES=3: the batch with each copy's own barriers, as the in-order copies
+    /// had them before (MemPlayer::PlayCopy: the barrier before, the copy, the barrier after;
+    /// the same masks as Record's). Only the batching is tested, the card sees today's barriers.
+    static void RecordEach(vk::CommandBuffer cmdbuf, std::span<const VkBufferCopy> batch_copies,
+                           std::span<const Group> batch_groups) {
+        for (const Group& group : batch_groups) {
+            for (u32 index = group.first; index < group.first + group.count; ++index) {
+                Record(cmdbuf, batch_copies.subspan(index, 1),
+                       std::array{Group{group.src, group.dst, 0, 1}});
+            }
+        }
+    }
+
+    /// HEADCHI_CARD_COPIES (2 and 3): an independent check of a batch, byte by byte. Counts the
+    /// pairs of its copies that a barrier between them would have ordered: the same bytes
+    /// written twice (write after write), bytes one copy writes and a later one reads (read
+    /// after write) or bytes one reads and a later one writes (write after read). Must be 0:
+    /// CanAdd keeps every such pair in different batches.
+    [[nodiscard]] static u32 CountHazards(std::span<const VkBufferCopy> batch_copies,
+                                          std::span<const Group> batch_groups) {
+        const auto overlap = [](VkDeviceSize a, VkDeviceSize a_size, VkDeviceSize b,
+                                VkDeviceSize b_size) { return a < b + b_size && b < a + a_size; };
+        u32 hazards = 0;
+        for (size_t gi = 0; gi < batch_groups.size(); ++gi) {
+            const Group& g = batch_groups[gi];
+            for (u32 i = g.first; i < g.first + g.count; ++i) {
+                const VkBufferCopy& a = batch_copies[i];
+                for (size_t gj = gi; gj < batch_groups.size(); ++gj) {
+                    const Group& h = batch_groups[gj];
+                    for (u32 j = gj == gi ? i + 1 : h.first; j < h.first + h.count; ++j) {
+                        const VkBufferCopy& b = batch_copies[j];
+                        const bool waw = g.dst == h.dst &&
+                                         overlap(a.dstOffset, a.size, b.dstOffset, b.size);
+                        const bool raw = g.dst == h.src &&
+                                         overlap(a.dstOffset, a.size, b.srcOffset, b.size);
+                        const bool war = g.src == h.dst &&
+                                         overlap(a.srcOffset, a.size, b.dstOffset, b.size);
+                        hazards += (waw || raw || war) ? 1 : 0;
+                    }
+                }
+            }
+        }
+        return hazards;
     }
 
     void Add(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> new_copies) {

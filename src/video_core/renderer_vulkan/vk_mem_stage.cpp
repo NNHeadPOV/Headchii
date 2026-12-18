@@ -5244,6 +5244,7 @@ void MemPlayer::Exec(const MemStage::Entry& entry) {
             cmdbuf.FillBuffer(dest_buffer, offset, size, value);
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, COPY_WRITE_BARRIER);
+            vk::NoteCopyBarrierPairEnd(); // HEADCHI_CARD_DISPATCH
         });
         break;
     }
@@ -5370,6 +5371,9 @@ void MemPlayer::PlayCopy(MemStage::Cmd kind, u8 flags, VkBuffer src_buffer, VkBu
         // HEADCHI_GPU_PASSES: the timer's row names the buffer cache caller, not this line.
         scheduler.SetNextRecordSite(GpuPasses::SiteOfId(site));
     }
+    // HEADCHI_CARD_COPIES=1 (dry): what RecordUpload's batch would make of this copy.
+    const bool card_dry = barrier && Scheduler::CardCopies() == 1;
+    const u64 serial_before = card_dry ? scheduler.RecordSerial() : 0;
     scheduler.Record([src_buffer, dst_buffer, vk_copies, barrier](vk::CommandBuffer cmdbuf) {
         if (barrier) {
             cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
@@ -5383,8 +5387,12 @@ void MemPlayer::PlayCopy(MemStage::Cmd kind, u8 flags, VkBuffer src_buffer, VkBu
             cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0,
                                    COPY_WRITE_BARRIER);
+            vk::NoteCopyBarrierPairEnd(); // HEADCHI_CARD_DISPATCH
         }
     });
+    if (card_dry) [[unlikely]] {
+        scheduler.CardCopiesDryNote(src_buffer, dst_buffer, copies, serial_before);
+    }
 }
 
 void MemPlayer::PlayIndex(MemStage::Cmd kind, u8 flags, VkBuffer vk_buffer, VkDeviceSize vk_offset,
