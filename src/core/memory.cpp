@@ -31,6 +31,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/swap.h"
+#include "core/commit_piece.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/device_memory.h"
@@ -554,18 +555,38 @@ struct Memory::Impl {
                 return false;
             }
         }
-        // Samples agreed. Copies cannot skip a hole: every pointer is already in hand.
+        // Samples agreed. Copies use those host pointers. A page the GPU marks cached after
+        // the sample (Memory, then RasterizerCachedMemory) would otherwise skip
+        // HandleRasterizerWrite: guest bytes would be new and the GPU cache would keep the
+        // old ones. CommitPieceWrite re-reads the type before the copy and again after it.
+        const bool lazy = Common::RamTableLazy();
+        const auto cached_now = [&](u64 vaddr) {
+            const std::size_t page_index = static_cast<std::size_t>(vaddr >> YUZU_PAGEBITS);
+            const auto type_at = [&] {
+                return lazy ? std::as_const(current_page_table->entries)[page_index].Type()
+                            : current_page_table->entries.GetUnchecked(page_index).Type();
+            };
+            // Two reads: a mark that lands between them is still seen.
+            const Common::PageType first_type = type_at();
+            const Common::PageType second_type = type_at();
+            return first_type == Common::PageType::RasterizerCachedMemory ||
+                   second_type == Common::PageType::RasterizerCachedMemory;
+        };
         for (const Piece& piece : first) {
-            if (piece.type == Common::PageType::RasterizerCachedMemory) {
-                const u64 generation = TrackedGeneration();
+            u64 generation = 0;
+            const auto begin_mark = [&] {
+                generation = TrackedGeneration();
                 HandleRasterizerWrite(piece.vaddr, piece.n, piece.ptr);
-                std::memcpy(piece.ptr, piece.src, piece.n);
+            };
+            const auto copy_bytes = [&] { std::memcpy(piece.ptr, piece.src, piece.n); };
+            const auto end_mark = [&] {
                 NoteStoredWrite(piece.vaddr, piece.n, generation);
                 VideoCommon::WriteTrack::CloseIfArmed();
                 Common::UniformKeepPages::AfterGuestStore();
-            } else {
-                std::memcpy(piece.ptr, piece.src, piece.n);
-            }
+            };
+            CommitPieceWrite(piece.type == Common::PageType::RasterizerCachedMemory,
+                             [&] { return cached_now(piece.vaddr); }, begin_mark, copy_bytes,
+                             end_mark);
         }
         return true;
     }

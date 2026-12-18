@@ -14,14 +14,19 @@
 // verify at the return), not that zstd 1.4 and the host's libzstd agree on a valid frame.
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include <immintrin.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -31,6 +36,7 @@
 #include <zstd_errors.h>
 
 #include "core/arm/dynarmic/host_zstd_core.h"
+#include "core/commit_piece.h"
 
 namespace {
 
@@ -59,6 +65,8 @@ public:
         for (u32 i = 0; i < backing.size(); ++i) {
             backing[i] = i;
         }
+        gpu_cached.assign(mapped.size(), false);
+        gpu_stale.assign(mapped.size(), false);
     }
 
     bool IsMapped(u64 addr, u64 size) override {
@@ -104,12 +112,42 @@ public:
             mapped[(unmap_on_commit - Base) / PageSize] = false;
             unmap_on_commit = 0;
         }
-        auto probe = [&](std::vector<std::pair<u8*, std::size_t>>& out_dest,
+        // One stored page, as Memory::CommitWrites samples it. `cached` is the GPU type at
+        // the probe. The copy below is CommitPieceWrite, the same order as that function.
+        struct Dest {
+            u8* ptr;
+            const u8* src;
+            std::size_t n;
+            u64 vaddr;
+            bool cached;
+        };
+        auto append_store = [&](const Store& store, std::vector<Dest>& out) -> bool {
+            if (store.size == 0) {
+                return true;
+            }
+            if (store.data == nullptr || !IsMapped(store.addr, store.size)) {
+                return false;
+            }
+            const auto* src = static_cast<const u8*>(store.data);
+            std::size_t done = 0;
+            while (done < store.size) {
+                const u64 a = store.addr + done;
+                const std::size_t page_off = static_cast<std::size_t>((a - Base) % PageSize);
+                const std::size_t n =
+                    (std::min)(store.size - done, static_cast<std::size_t>(PageSize) - page_off);
+                const u64 page = (a - Base) / PageSize;
+                out.push_back(Dest{HostPtr(a), src + done, n, a,
+                                   static_cast<bool>(gpu_cached[page])});
+                done += n;
+            }
+            return true;
+        };
+        auto probe = [&](std::vector<Dest>& out_dest,
                          std::vector<std::tuple<u8*, std::size_t, u64, u64>>& out_keep) {
             out_dest.clear();
             out_keep.clear();
             for (std::size_t i = 0; i < nstores; ++i) {
-                if (!Append(stores[i].addr, stores[i].size, out_dest)) {
+                if (!append_store(stores[i], out_dest)) {
                     return false;
                 }
             }
@@ -127,8 +165,8 @@ public:
             }
             return true;
         };
-        std::vector<std::pair<u8*, std::size_t>> first;
-        std::vector<std::pair<u8*, std::size_t>> second;
+        std::vector<Dest> first;
+        std::vector<Dest> second;
         std::vector<std::tuple<u8*, std::size_t, u64, u64>> keep;
         std::vector<std::tuple<u8*, std::size_t, u64, u64>> keep2;
         if (!probe(first, keep)) {
@@ -146,7 +184,9 @@ public:
             return false;
         }
         for (std::size_t i = 0; i < first.size(); ++i) {
-            if (first[i].first != second[i].first || first[i].second != second[i].second) {
+            if (first[i].ptr != second[i].ptr || first[i].n != second[i].n ||
+                first[i].vaddr != second[i].vaddr || first[i].cached != second[i].cached ||
+                first[i].src != second[i].src) {
                 return false;
             }
         }
@@ -161,18 +201,48 @@ public:
                 }
             }
         }
-        for (std::size_t s = 0; s < nstores; ++s) {
-            if (stores[s].size == 0) {
-                continue;
+        auto snapshot = [&](u64 page) {
+            const u8* p = HostPtr(Base + page * PageSize);
+            gpu_image[page].assign(p, p + PageSize);
+        };
+        const auto in_arena = [](u64 addr) { return addr >= Base && addr < Base + ArenaBytes; };
+        if (in_arena(cache_before_copy)) {
+            const u64 page = (cache_before_copy - Base) / PageSize;
+            if (!gpu_cached[page]) {
+                snapshot(page);
+                gpu_cached[page] = true;
+                gpu_stale[page] = true;
             }
-            std::size_t done = 0;
-            while (done < stores[s].size) {
-                const u64 a = stores[s].addr + done;
-                const std::size_t page_off = static_cast<std::size_t>((a - Base) % PageSize);
-                const std::size_t n = (std::min)(stores[s].size - done, PageSize - page_off);
-                std::memcpy(HostPtr(a), static_cast<const u8*>(stores[s].data) + done, n);
-                done += n;
-            }
+            cache_before_copy = 0;
+        }
+        raced_old.clear();
+        for (const Dest& piece : first) {
+            const u64 page = (piece.vaddr - Base) / PageSize;
+            bool copied = false;
+            Core::CommitPieceWrite(
+                piece.cached, [&] { return static_cast<bool>(gpu_cached[page]); },
+                [&] {
+                    marks.push_back(RasterMark{piece.vaddr, piece.n, copied, piece.ptr[0]});
+                },
+                [&] {
+                    if (in_arena(cache_during_copy) &&
+                        (cache_during_copy - Base) / PageSize == page && !gpu_cached[page]) {
+                        const u8* oldp = HostPtr(Base + page * PageSize);
+                        raced_old.assign(oldp, oldp + PageSize);
+                        snapshot(page);
+                        gpu_cached[page] = true;
+                        gpu_stale[page] = true;
+                        cache_during_copy = 0;
+                    }
+                    std::memcpy(piece.ptr, piece.src, piece.n);
+                    copied = true;
+                },
+                [&] {
+                    if (gpu_cached[page]) {
+                        snapshot(page);
+                        gpu_stale[page] = false;
+                    }
+                });
         }
         if (!first.empty()) {
             ++writes;
@@ -254,11 +324,48 @@ public:
         std::memcpy(Ptr(addr), data.data(), data.size());
     }
 
+    /// A GPU mark recorded for one stored piece. `after_copy` is set when the page was not
+    /// cached until the copy itself (the mark runs after the bytes). `byte_at_mark` is the
+    /// first stored byte at the moment the mark begins.
+    struct RasterMark {
+        u64 vaddr;
+        std::size_t n;
+        bool after_copy;
+        u8 byte_at_mark;
+    };
+
+    void HoldGpuCache(u64 addr) {
+        const u64 page = (addr - Base) / PageSize;
+        const u8* p = HostPtr(Base + page * PageSize);
+        gpu_image[page].assign(p, p + PageSize);
+        gpu_cached[page] = true;
+        gpu_stale[page] = true;
+    }
+    bool GpuCached(u64 addr) const {
+        return gpu_cached[(addr - Base) / PageSize];
+    }
+    bool GpuStale(u64 addr) const {
+        return gpu_stale[(addr - Base) / PageSize];
+    }
+    std::vector<u8> GpuImage(u64 addr) const {
+        const auto found = gpu_image.find((addr - Base) / PageSize);
+        return found == gpu_image.end() ? std::vector<u8>{} : found->second;
+    }
+
     std::vector<u8> bytes;
     std::vector<bool> mapped;
     std::vector<u32> backing;
+    std::vector<bool> gpu_cached;
+    std::vector<bool> gpu_stale;
+    std::map<u64, std::vector<u8>> gpu_image;
+    std::vector<RasterMark> marks;
+    std::vector<u8> raced_old;
     u64 unmap_on_commit = 0;
     u64 remap_after_probe = 0;
+    /// After both probes agree, the GPU caches this page (old bytes) before the copy.
+    u64 cache_before_copy = 0;
+    /// During the copy of this page, before its bytes move, the GPU caches the old bytes.
+    u64 cache_during_copy = 0;
     int writes = 0;
 };
 
@@ -1333,4 +1440,222 @@ TEST_CASE("HostZstd: whole-buffer host writes stay off", "[host_zstd]") {
     CHECK(EffectiveHostZstdMode(5) == 4);
     CHECK(EffectiveHostZstdMode(6) == 6);
     CHECK(EffectiveHostZstdMode(7) == 6);
+}
+
+namespace {
+
+const FakeMemory::RasterMark* MarkFor(const FakeMemory& memory, u64 addr) {
+    for (const auto& mark : memory.marks) {
+        if (addr >= mark.vaddr && addr < mark.vaddr + mark.n) {
+            return &mark;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("HostZstd: CommitPieceWrite marks a page the GPU caches during the copy", "[host_zstd]") {
+    auto trace_of = [](bool sampled, bool cached_before, bool cache_in_copy) {
+        bool cached = cached_before;
+        std::string trace;
+        Core::CommitPieceWrite(
+            sampled, [&] { return cached; }, [&] { trace += "mark "; },
+            [&] {
+                trace += "copy ";
+                if (cache_in_copy) {
+                    cached = true;
+                }
+            },
+            [&] { trace += "end "; });
+        return trace;
+    };
+    // Already cached at the probe: mark, then store, then the after-store point.
+    CHECK(trace_of(true, false, false) == "mark copy end ");
+    // Cached after the probe and before this page's copy.
+    CHECK(trace_of(false, true, false) == "mark copy end ");
+    // Cached during the copy: the bytes land, then the same mark.
+    CHECK(trace_of(false, false, true) == "copy mark end ");
+    // Never cached: a plain store, no mark.
+    CHECK(trace_of(false, false, false) == "copy ");
+}
+
+TEST_CASE("HostZstd: a commit marks GPU-cached pages the way a guest write does", "[host_zstd]") {
+    constexpr u64 Pages = 4;
+    const std::vector<u8> src(Pages * PageSize, 0xAB);
+    const std::vector<u8> old_page(PageSize, 0xCD);
+    const std::vector<u8> new_page(PageSize, 0xAB);
+    auto store_at = [&](FakeMemory& memory) {
+        GuestMemory::Store store{DstAddr, src.data(), src.size()};
+        return memory.Commit(&store, 1, nullptr, 0);
+    };
+
+    SECTION("cached before the copy, during the copy, and not at all") {
+        FakeMemory memory;
+        memory.HoldGpuCache(DstAddr);
+        memory.cache_before_copy = DstAddr + PageSize;
+        memory.cache_during_copy = DstAddr + 2 * PageSize;
+        REQUIRE(store_at(memory));
+        CHECK(std::memcmp(memory.Ptr(DstAddr), src.data(), src.size()) == 0);
+
+        const auto* sampled = MarkFor(memory, DstAddr);
+        REQUIRE(sampled != nullptr);
+        CHECK_FALSE(sampled->after_copy);
+        CHECK(sampled->byte_at_mark == 0xCD);
+        CHECK_FALSE(memory.GpuStale(DstAddr));
+        CHECK(memory.GpuImage(DstAddr) == new_page);
+
+        const auto* between = MarkFor(memory, DstAddr + PageSize);
+        REQUIRE(between != nullptr);
+        CHECK_FALSE(between->after_copy);
+        CHECK(between->byte_at_mark == 0xCD);
+        CHECK_FALSE(memory.GpuStale(DstAddr + PageSize));
+        CHECK(memory.GpuImage(DstAddr + PageSize) == new_page);
+
+        const auto* during = MarkFor(memory, DstAddr + 2 * PageSize);
+        REQUIRE(during != nullptr);
+        CHECK(during->after_copy);
+        CHECK(during->byte_at_mark == 0xAB);
+        CHECK(memory.raced_old == old_page);
+        CHECK_FALSE(memory.GpuStale(DstAddr + 2 * PageSize));
+        CHECK(memory.GpuImage(DstAddr + 2 * PageSize) == new_page);
+
+        CHECK(MarkFor(memory, DstAddr + 3 * PageSize) == nullptr);
+        CHECK_FALSE(memory.GpuCached(DstAddr + 3 * PageSize));
+        CHECK(memory.marks.size() == 3);
+    }
+    SECTION("an unmap before the probes stores nothing and marks nothing") {
+        FakeMemory memory;
+        memory.HoldGpuCache(DstAddr);
+        const auto image = memory.GpuImage(DstAddr);
+        memory.unmap_on_commit = DstAddr;
+        memory.cache_before_copy = DstAddr + PageSize;
+        memory.cache_during_copy = DstAddr + PageSize;
+        CHECK_FALSE(store_at(memory));
+        CHECK(memory.marks.empty());
+        CHECK(memory.GpuStale(DstAddr));
+        CHECK(memory.GpuImage(DstAddr) == image);
+        CHECK(memory.Ptr(DstAddr)[0] == 0xCD);
+        CHECK_FALSE(memory.GpuCached(DstAddr + PageSize));
+    }
+    SECTION("a remap between the probes stores nothing and marks nothing") {
+        FakeMemory memory;
+        memory.remap_after_probe = DstAddr;
+        memory.cache_before_copy = DstAddr;
+        memory.cache_during_copy = DstAddr;
+        CHECK_FALSE(store_at(memory));
+        CHECK(memory.marks.empty());
+        CHECK_FALSE(memory.GpuCached(DstAddr));
+        CHECK(memory.Ptr(DstAddr)[0] == 0xCD);
+    }
+}
+
+TEST_CASE("HostZstd: a stream answer marks a page the GPU caches during the write", "[host_zstd]") {
+    DictCache cache;
+    const auto data = Data(3 * PageSize, 9);
+    const auto frame = Compress(data);
+    FakeMemory memory = StreamMemory(static_cast<s32>(data.size()));
+    memory.Put<u8>(StreamObj + StState, 2);
+    memory.Put<u32>(StreamObj + StLeft, static_cast<u32>(data.size()));
+    memory.PutBytes(SrcAddr, frame);
+    memory.HoldGpuCache(DstAddr);
+    memory.cache_during_copy = DstAddr + PageSize;
+    StreamCall call{StreamObj, SrcAddr, static_cast<s32>(frame.size()), CtxAddr, 0};
+    const Decision decision = DecodeStreamFrame(memory, call, cache, nullptr);
+    INFO(decision.why);
+    REQUIRE(decision.answered);
+    CHECK(decision.x0 == 0);
+    CHECK(memory.Get<u8>(StreamObj + StState) == 4);
+    CHECK(std::memcmp(memory.Ptr(DstAddr), data.data(), data.size()) == 0);
+
+    const auto* first = MarkFor(memory, DstAddr);
+    REQUIRE(first != nullptr);
+    CHECK_FALSE(first->after_copy);
+    CHECK(first->byte_at_mark == 0xCD);
+    CHECK_FALSE(memory.GpuStale(DstAddr));
+    CHECK(memory.GpuImage(DstAddr) == std::vector<u8>(data.begin(), data.begin() + PageSize));
+
+    const auto* during = MarkFor(memory, DstAddr + PageSize);
+    REQUIRE(during != nullptr);
+    CHECK(during->after_copy);
+    CHECK(during->byte_at_mark == data[PageSize]);
+    CHECK(memory.raced_old == std::vector<u8>(PageSize, 0xCD));
+    CHECK_FALSE(memory.GpuStale(DstAddr + PageSize));
+    CHECK(memory.GpuImage(DstAddr + PageSize) ==
+          std::vector<u8>(data.begin() + PageSize, data.begin() + 2 * PageSize));
+
+    CHECK(MarkFor(memory, DstAddr + 2 * PageSize) == nullptr);
+    for (const auto& mark : memory.marks) {
+        CHECK(mark.vaddr >= DstAddr);
+        CHECK(mark.vaddr < DstAddr + data.size());
+    }
+}
+
+/// The GPU side of the race: mark the page, a seq_cst bump, a fence, then read the bytes.
+/// CommitPieceWrite is the writer. A miss is a round where the writer stored new bytes, made
+/// no mark, and this thread read the old bytes.
+long FenceRaceMisses(std::size_t n, int rounds) {
+    alignas(4096) static unsigned char page[4096];
+    alignas(64) static unsigned char src[4096];
+    alignas(64) static std::atomic<std::uint64_t> type{0};
+    alignas(64) static std::atomic<std::uint64_t> gen{0};
+    alignas(64) static std::atomic<int> go_g{0};
+    alignas(64) static std::atomic<int> done_g{0};
+    static bool marked = false;
+    static std::uint64_t seen = 0;
+    go_g.store(0, std::memory_order_relaxed);
+    done_g.store(0, std::memory_order_relaxed);
+    long missed = 0;
+    const std::size_t off = 4096 - n;
+    std::thread gpu([&] {
+        for (int r = 1; r <= rounds; ++r) {
+            while (go_g.load(std::memory_order_acquire) != r) {
+            }
+            for (int i = 0; i < (r % 64); ++i) {
+                _mm_pause();
+            }
+            type.fetch_or(7);
+            gen.fetch_add(1, std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            std::uint64_t value = 0;
+            std::memcpy(&value, page + 4088, sizeof(value));
+            seen = value;
+            done_g.store(r, std::memory_order_release);
+        }
+    });
+    for (int r = 1; r <= rounds; ++r) {
+        std::memset(page, 0, 4096);
+        std::memset(src, 0xAB, 4096);
+        type.store(0);
+        marked = false;
+        go_g.store(r, std::memory_order_release);
+        for (int i = 0; i < ((r / 64) % 64); ++i) {
+            _mm_pause();
+        }
+        Core::CommitPieceWrite(
+            false,
+            [&] {
+                const auto first = type.load(std::memory_order_relaxed);
+                const auto second = type.load(std::memory_order_relaxed);
+                return first == 7 || second == 7;
+            },
+            [&] { marked = true; }, [&] { std::memcpy(page + off, src, n); }, [&] {});
+        while (done_g.load(std::memory_order_acquire) != r) {
+        }
+        if (!marked && seen != 0xABABABABABABABABULL) {
+            ++missed;
+        }
+    }
+    gpu.join();
+    return missed;
+}
+
+TEST_CASE("HostZstd: the copy is visible before the page type is read again", "[host_zstd]") {
+    constexpr int rounds = 8000000;
+    const long missed_16 = FenceRaceMisses(16, rounds);
+    const long missed_4096 = FenceRaceMisses(4096, rounds);
+    INFO("16-byte copies missed " << missed_16 << " of " << rounds);
+    INFO("4096-byte copies missed " << missed_4096 << " of " << rounds);
+    CHECK(missed_16 == 0);
+    CHECK(missed_4096 == 0);
 }
