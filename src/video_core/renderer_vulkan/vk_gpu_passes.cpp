@@ -183,11 +183,17 @@ void GpuPasses::Begin(const Device& device_, vk::CommandBuffer cmdbuf,
     next_program_label = nullptr;
     next_site = nullptr;
     overflowed = false;
-    // The submission's start, at the top of the upload command buffer (it runs first).
-    WriteStampAt(upload_handle, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, Segment{.kind = Kind::Start});
+    // The submission's start, at the top of the first command buffer that runs (upload_cmdbuf
+    // when active, else main_cmdbuf under HEADCHI_SUBMIT_LEAN=1).
+    WriteStampAt(upload_handle != VK_NULL_HANDLE ? upload_handle : main_cmdbuf,
+                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, Segment{.kind = Kind::Start});
     // The uploads' end: its slot is taken now, so the stamps run in slot order on the card.
-    uploads_slot = stamp_next++;
-    ++current.count;
+    if (upload_handle != VK_NULL_HANDLE) {
+        uploads_slot = stamp_next++;
+        ++current.count;
+    } else {
+        uploads_slot = ~u64{0};
+    }
     active = true;
 }
 
@@ -218,9 +224,15 @@ void GpuPasses::End(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf, u
     }
     open = Segment{};
     // The uploads' end (bottom of the upload command buffer, after its last barrier).
-    segments[uploads_slot % Slots] = uploads;
-    dld->vkCmdWriteTimestamp(*upload_cmdbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *pool,
-                             static_cast<u32>(uploads_slot % Slots));
+    if (uploads_slot != ~u64{0} && *upload_cmdbuf != VK_NULL_HANDLE) {
+        segments[uploads_slot % Slots] = uploads;
+        dld->vkCmdWriteTimestamp(*upload_cmdbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *pool,
+                                 static_cast<u32>(uploads_slot % Slots));
+    } else if (uploads_slot == ~u64{0} && *upload_cmdbuf != VK_NULL_HANDLE) {
+        // HEADCHI_SUBMIT_LEAN: upload_cmdbuf was created on a later chunk after Start went on
+        // main_cmdbuf, so its copies ran before Start and are outside this submission's span.
+        ++window_late_uploads;
+    }
     current.tick = tick;
     last_tick = tick;
     pending[(pending_head + pending_count) % MaxPending] = current;
@@ -709,6 +721,12 @@ void GpuPasses::Report(u64 now) {
              static_cast<double>(window_barriers) * per,
              static_cast<double>(window_wide_barriers) * per, window_present_ms * per,
              window_dropped, window_overflow, window_unread, window_rows_full);
+    if (window_late_uploads != 0) [[unlikely]] {
+        LOG_INFO(Render_Vulkan,
+                 "GPU passes: {} submission(s) had a late upload command buffer "
+                 "(HEADCHI_SUBMIT_LEAN; ran before the start stamp and not in card span)",
+                 window_late_uploads);
+    }
     static constexpr std::array<const char*, 9> KindNames{
         "none", "start", "uploads", "passes", "compute", "copies/clears", "barriers", "labelled",
         "other"};
@@ -761,6 +779,7 @@ void GpuPasses::Report(u64 now) {
     window_overflow = 0;
     window_unread = 0;
     window_rows_full = 0;
+    window_late_uploads = 0;
     window_span_ms = 0;
     window_gap_ms = 0;
     window_overlap_ms = 0;

@@ -34,6 +34,7 @@
 #include "common/nx2_hitch.h"
 #include "common/nx2_timeline.h"
 #include "common/thread.h"
+#include "video_core/renderer_vulkan/vk_submit_lean.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fastdraw_count.h"
@@ -216,6 +217,7 @@ void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf,
         command = next;
     }
     submit = false;
+    has_upload = false;
     command_offset = 0;
     first = nullptr;
     last = nullptr;
@@ -491,6 +493,9 @@ void Scheduler::DispatchWork() {
     bool spinning;
     {
         std::scoped_lock ql{queue_mutex};
+        if (handoff->HasSubmit()) {
+            ++queued_submit_chunks;
+        }
         work_queue.push(std::move(handoff));
         // Only written under queue_mutex: a plain increment, no locked add.
         dispatch_serial.store(dispatch_serial.load(std::memory_order_relaxed) + 1,
@@ -1042,11 +1047,16 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
     const auto TryPopQueue{[this](auto& work) -> bool {
         if (work_queue.empty()) {
+            worker_has_more_submits = false;
             return false;
         }
 
         work = std::move(work_queue.front());
         work_queue.pop();
+        if (work->HasSubmit() && queued_submit_chunks != 0) {
+            --queued_submit_chunks;
+        }
+        worker_has_more_submits = queued_submit_chunks != 0;
         event_cv.notify_all();
         return true;
     }};
@@ -1092,6 +1102,11 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
             // If we've been asked to stop, we're done.
             if (stop_token.stop_requested()) {
+                if (!pending_batch.empty()) {
+                    lk.unlock();
+                    std::scoped_lock el{execution_mutex};
+                    FlushPendingBatch();
+                }
                 return;
             }
 
@@ -1114,6 +1129,34 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // recording (and submit) and the command buffer reallocation ("Price Vulkan worker").
             namespace Price = VideoCommon::FritchiiPrice;
             const u64 price_start = Price::On() ? Price::Ticks() : 0;
+            // HEADCHI_SUBMIT_LEAN=2: before recording a chunk, flush any held batch if no submit
+            // chunk remains queued behind a non-submit chunk, if a reader waits on a tick, or if
+            // the batch hold cap (150 us) was reached.
+            if (!pending_batch.empty()) [[unlikely]] {
+                const bool hold_expired =
+                    !pending_batch_hold_ns.empty() && pending_batch_hold_ns[0] != 0 &&
+                    (SubmitLean::NowNs() - pending_batch_hold_ns[0]) >= 150'000ULL;
+                if ((!has_submit && !worker_has_more_submits) ||
+                    master_semaphore->HasBatchWaiter() || hold_expired) {
+                    FlushPendingBatch();
+                }
+            }
+            // HEADCHI_SUBMIT_LEAN>=1: allocate upload_cmdbuf lazily only when a chunk actually
+            // uses it, and start submission timers on the first chunk so GpuPasses/SlowGpu/etc.
+            // stamp upload_cmdbuf when active or current_cmdbuf otherwise.
+            if (SubmitLean::Enabled()) [[unlikely]] {
+                if (work->HasUpload() && !upload_cmdbuf_active) {
+                    if (submission_timers_begun) {
+                        SubmitLean::Get().OnLateUpload();
+                    }
+                    EnsureUploadCommandBuffer();
+                }
+                if (!submission_timers_begun) {
+                    BeginSubmissionTimers(
+                        upload_cmdbuf_active ? current_upload_cmdbuf : current_cmdbuf,
+                        upload_cmdbuf_active ? current_upload_cmdbuf : vk::CommandBuffer{});
+                }
+            }
             // FRITCHII_SLOW_GPU: the command buffer wrappers count this submission's commands
             // (null while off; the submission's SlowGpu::End clears it).
             vk::t_cmd_stats = slow_gpu.Counting();
@@ -1127,6 +1170,12 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // If the chunk was a submission, reallocate the command buffer.
             if (has_submit) {
                 AllocateWorkerCommandBuffer();
+            }
+            // HEADCHI_SUBMIT_LEAN=2: never leave batched submits held once no submit chunk is
+            // queued behind this chunk (or if a reader is waiting).
+            if (!pending_batch.empty() &&
+                (!worker_has_more_submits || master_semaphore->HasBatchWaiter())) [[unlikely]] {
+                FlushPendingBatch();
             }
             Common::LowEndSim::CpuWorkEnd();
             if (price_start != 0) [[unlikely]] {
@@ -1165,6 +1214,22 @@ void Scheduler::AllocateWorkerCommandBuffer() {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr,
     });
+    // Reset for BOTH lean and non-lean paths so every submission commits a fresh upload buffer
+    // when HEADCHI_SUBMIT_LEAN=0 (and starts clean when HEADCHI_SUBMIT_LEAN>=1).
+    current_upload_cmdbuf = vk::CommandBuffer{};
+    upload_cmdbuf_active = false;
+    submission_timers_begun = false;
+    if (SubmitLean::Enabled()) [[unlikely]] {
+        return;
+    }
+    EnsureUploadCommandBuffer();
+    BeginSubmissionTimers(current_upload_cmdbuf, current_upload_cmdbuf);
+}
+
+void Scheduler::EnsureUploadCommandBuffer() {
+    if (upload_cmdbuf_active) {
+        return;
+    }
     current_upload_cmdbuf = vk::CommandBuffer(command_pool->Commit(), device.GetDispatchLoader());
     current_upload_cmdbuf.Begin({
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1172,32 +1237,97 @@ void Scheduler::AllocateWorkerCommandBuffer() {
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
         .pInheritanceInfo = nullptr,
     });
+    upload_cmdbuf_active = true;
+}
+
+void Scheduler::BeginSubmissionTimers(vk::CommandBuffer start_cmdbuf,
+                                      vk::CommandBuffer upload_cmdbuf) {
+    submission_timers_begun = true;
     if (trace_query_pool && !trace_gpu_failed) {
-        TraceGpuSubmission();
+        TraceGpuSubmission(start_cmdbuf);
     }
     // FRITCHII_SUBMIT_TIMES (diagnostic): the next submission's start stamp. Off: one load.
     if (SubmitTimes::Enabled()) [[unlikely]] {
-        submit_times.Begin(device, current_upload_cmdbuf);
+        submit_times.Begin(device, start_cmdbuf);
     }
     // Performance overlay time rows (common/frame_budget.h); off: one relaxed load.
     if ((budget_pending != 0 || Common::FrameBudget::Wanted()) && !budget_failed) [[unlikely]] {
-        BudgetGpuSubmission();
+        BudgetGpuSubmission(start_cmdbuf);
     }
     // FRITCHII_SLOW_GPU (live, default 1): reads finished submissions back, stamps this one's
     // start, counts its commands from the next chunk on. Last, so the stamps above go uncounted.
-    slow_gpu.Begin(device, current_upload_cmdbuf, *master_semaphore);
+    slow_gpu.Begin(device, start_cmdbuf, *master_semaphore);
     // FRITCHII_SIM_GPU_SLOW (test): reads finished submissions back, stamps this one's start.
     if (sim_gpu_slow.Wanted()) [[unlikely]] {
-        sim_gpu_slow.Begin(device, current_upload_cmdbuf, *master_semaphore);
+        sim_gpu_slow.Begin(device, start_cmdbuf, *master_semaphore);
     }
     // HEADCHI_GPU_PASSES (boot, default 0): reads finished submissions back, logs once a
     // second, stamps this submission's start. Off: one static load.
     if (GpuPasses::Enabled()) [[unlikely]] {
-        gpu_passes.Begin(device, current_cmdbuf, current_upload_cmdbuf, *master_semaphore);
+        gpu_passes.Begin(device, current_cmdbuf, upload_cmdbuf, *master_semaphore);
     }
 }
 
-void Scheduler::BudgetGpuSubmission() {
+void Scheduler::FlushPendingBatch() {
+    if (pending_batch.empty()) {
+        return;
+    }
+    u32 skipped_uploads = 0;
+    for (const auto& entry : pending_batch) {
+        if (entry.upload_cmdbuf == VK_NULL_HANDLE) {
+            ++skipped_uploads;
+        }
+    }
+    u32 held_count = 0;
+    u64 held_ns_sum = 0;
+    u64 held_ns_max = 0;
+    const u64 flush_now_ns = SubmitLean::NowNs();
+    for (const u64 hold_start : pending_batch_hold_ns) {
+        if (hold_start != 0) {
+            const u64 dt = flush_now_ns > hold_start ? flush_now_ns - hold_start : 0;
+            ++held_count;
+            held_ns_sum += dt;
+            if (dt > held_ns_max) {
+                held_ns_max = dt;
+            }
+        }
+    }
+    const auto lock_stall = Common::Nx2Hitch::StallEnter("worker: wait for the submit lock");
+    std::scoped_lock lock{submit_mutex};
+    Common::Nx2Hitch::StallLeave(lock_stall);
+    if (Common::Nx2Timeline::Active()) {
+        Common::Nx2Timeline::Instant("vkQueueSubmit", {"tick", pending_batch.back().host_tick});
+    }
+    const Common::Nx2Hitch::StallScope submit_stall{"worker: vkQueueSubmit"};
+    const u64 slow_call_ns = SlowGpu::NowNs();
+    const VkResult result = master_semaphore->SubmitQueueBatch(pending_batch);
+    switch (result) {
+    case VK_SUCCESS:
+        for (const auto& entry : pending_batch) {
+            slow_gpu.Submitted(entry.host_tick, slow_call_ns);
+        }
+        SubmitLean::Get().OnWorkerSubmit(static_cast<u32>(pending_batch.size()), skipped_uploads,
+                                         held_count, held_ns_sum, held_ns_max);
+        if (VideoCore::Nx2Debug::g_test_device_loss.load(std::memory_order_relaxed) != 0)
+            [[unlikely]] {
+            device.ReportLoss();
+        }
+        if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
+            GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit2", "", VK_SUCCESS);
+        }
+        break;
+    case VK_ERROR_DEVICE_LOST:
+        device.ReportLoss();
+        [[fallthrough]];
+    default:
+        vk::Check(result);
+        break;
+    }
+    pending_batch.clear();
+    pending_batch_hold_ns.clear();
+}
+
+void Scheduler::BudgetGpuSubmission(vk::CommandBuffer start_cmdbuf) {
     if (!budget_pool) {
         const auto physical = device.GetPhysical();
         budget_timestamp_bits =
@@ -1234,9 +1364,8 @@ void Scheduler::BudgetGpuSubmission() {
     // The slot's previous use has been read. Queries can't be reset inside a render pass, so the
     // reset goes in the upload buffer, which runs first in the same submission.
     const u32 slot = budget_next_slot % BudgetSlots;
-    current_upload_cmdbuf.ResetQueryPool(*budget_pool, slot * 2, 2);
-    current_upload_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *budget_pool,
-                                         slot * 2);
+    start_cmdbuf.ResetQueryPool(*budget_pool, slot * 2, 2);
+    start_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *budget_pool, slot * 2);
     budget_recording = true;
 }
 
@@ -1420,7 +1549,7 @@ void Scheduler::ReportWorkTimes() {
              trace_sample_frame, count, total_ms, slowest);
 }
 
-void Scheduler::TraceGpuSubmission() {
+void Scheduler::TraceGpuSubmission(vk::CommandBuffer start_cmdbuf) {
     if (trace_gpu_pending) {
         master_semaphore->Refresh();
         if (!master_semaphore->IsFree(trace_gpu_tick)) {
@@ -1498,13 +1627,13 @@ void Scheduler::TraceGpuSubmission() {
     if (!trace_gpu_sampling || trace_gpu_count == TraceMaxSubmissions) {
         return;
     }
-    current_upload_cmdbuf.ResetQueryPool(*trace_query_pool, trace_gpu_count * 2, 2);
+    start_cmdbuf.ResetQueryPool(*trace_query_pool, trace_gpu_count * 2, 2);
     if (trace_gpu_count == 0 && trace_work_pool) {
         // Draws are timed inside render passes, where queries cannot be reset.
-        current_upload_cmdbuf.ResetQueryPool(*trace_work_pool, 0, TraceMaxWork * 2);
+        start_cmdbuf.ResetQueryPool(*trace_work_pool, 0, TraceMaxWork * 2);
     }
-    current_upload_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *trace_query_pool,
-                                        trace_gpu_count * 2);
+    start_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *trace_query_pool,
+                                trace_gpu_count * 2);
     trace_gpu_recording = true;
 }
 
@@ -1545,18 +1674,26 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     };
     submit_site = {};
     submit_is_finish = false;
-    RecordWithUploadBuffer([signal_semaphore, wait_semaphore, signal_value, origin,
-                            this](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
-        static constexpr VkMemoryBarrier WRITE_BARRIER{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-        };
-        upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+    auto submit_command = [signal_semaphore, wait_semaphore, signal_value, origin,
+                           this](vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf) {
+        const bool lean = SubmitLean::Enabled();
+        const bool has_upload = !lean || upload_cmdbuf_active;
+        vk::CommandBuffer effective_upload = has_upload ? upload_cmdbuf : vk::CommandBuffer{};
+        if (has_upload) {
+            static constexpr VkMemoryBarrier WRITE_BARRIER{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            upload_cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, WRITE_BARRIER);
+        }
         // HEADCHI_GPU_PASSES: the last segment's and the uploads' end stamps; stops the hook.
-        gpu_passes.End(cmdbuf, upload_cmdbuf, signal_value);
-        upload_cmdbuf.End();
+        gpu_passes.End(cmdbuf, effective_upload, signal_value);
+        if (has_upload) {
+            upload_cmdbuf.End();
+        }
         // FRITCHII_SLOW_GPU: the diagnostic stamps below are not the submission's work.
         vk::t_cmd_stats = nullptr;
         // FRITCHII_SIM_GPU_SLOW: the added load, before the stamps below, so the overlay's GPU
@@ -1589,6 +1726,82 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         submit_times.End(cmdbuf, signal_value); // FRITCHII_SUBMIT_TIMES; nothing when off
         // FRITCHII_SLOW_GPU: the end stamp, the contents kept; stops the counting.
         slow_gpu.End(cmdbuf, signal_value, origin);
+
+        if (lean) [[unlikely]] {
+            cmdbuf.End();
+            if (on_submit) {
+                on_submit();
+            }
+            if (SubmitLean::BatchEnabled() && master_semaphore->CanBatchSubmit()) {
+                const bool hold_expired =
+                    !pending_batch_hold_ns.empty() && pending_batch_hold_ns[0] != 0 &&
+                    (SubmitLean::NowNs() - pending_batch_hold_ns[0]) >= 150'000ULL;
+                const bool must_flush = !worker_has_more_submits ||
+                                        master_semaphore->HasBatchWaiter() || hold_expired ||
+                                        signal_semaphore != VK_NULL_HANDLE ||
+                                        wait_semaphore != VK_NULL_HANDLE || origin.finish ||
+                                        trace_frame_end != 0 ||
+                                        pending_batch.size() + 1 >= MasterSemaphore::MaxBatchSubmits;
+                pending_batch.push_back(MasterSemaphore::BatchSubmit{
+                    .cmdbuf = *cmdbuf,
+                    .upload_cmdbuf = *effective_upload,
+                    .signal_semaphore = signal_semaphore,
+                    .wait_semaphore = wait_semaphore,
+                    .host_tick = signal_value,
+                });
+                pending_batch_hold_ns.push_back(must_flush ? 0 : SubmitLean::NowNs());
+                if (must_flush) {
+                    FlushPendingBatch();
+                }
+            } else {
+                const auto lock_stall =
+                    Common::Nx2Hitch::StallEnter("worker: wait for the submit lock");
+                std::scoped_lock lock{submit_mutex};
+                Common::Nx2Hitch::StallLeave(lock_stall);
+                if (Common::Nx2Timeline::Active()) {
+                    Common::Nx2Timeline::Instant("vkQueueSubmit", {"tick", signal_value});
+                }
+                const Common::Nx2Hitch::StallScope submit_stall{"worker: vkQueueSubmit"};
+                const u64 slow_call_ns = SlowGpu::NowNs();
+                switch (const VkResult result = master_semaphore->SubmitQueue(
+                            cmdbuf, effective_upload, signal_semaphore, wait_semaphore,
+                            signal_value)) {
+                case VK_SUCCESS:
+                    slow_gpu.Submitted(signal_value, slow_call_ns);
+                    SubmitLean::Get().OnWorkerSubmit(1, has_upload ? 0U : 1U);
+                    if (VideoCore::Nx2Debug::g_test_device_loss.load(std::memory_order_relaxed) !=
+                        0) [[unlikely]] {
+                        device.ReportLoss();
+                    }
+                    if (GPU::Logging::IsActive() &&
+                        Settings::values.gpu_log_vulkan_calls.GetValue()) {
+                        GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit", "",
+                                                                             VK_SUCCESS);
+                    }
+                    break;
+                case VK_ERROR_DEVICE_LOST:
+                    device.ReportLoss();
+                    [[fallthrough]];
+                default:
+                    vk::Check(result);
+                    break;
+                }
+            }
+            if (trace_frame_end != 0) {
+                if (trace_gpu_sampling) {
+                    trace_gpu_pending = true;
+                    trace_gpu_sampling = false;
+                }
+                if (trace_query_pool && !trace_gpu_failed && !trace_gpu_pending &&
+                    trace_gpu_rate.Ready(std::chrono::steady_clock::now())) {
+                    trace_sample_frame = trace_frame_end + 1;
+                    trace_gpu_sampling = true;
+                }
+                trace_frame_end = 0;
+            }
+            return;
+        }
+
         const auto end_start = std::chrono::steady_clock::now();
         cmdbuf.End();
         const auto end_done = std::chrono::steady_clock::now();
@@ -1672,7 +1885,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             }
             trace_frame_end = 0;
         }
-    });
+    };
+    if (SubmitLean::Enabled()) [[unlikely]] {
+        RecordCommand(std::move(submit_command), false);
+    } else {
+        RecordWithUploadBuffer(std::move(submit_command));
+    }
     {
         std::scoped_lock lock{chunk_mutex};
         if (chunk) {

@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <span>
 #include <vector>
 #include <thread>
 #include <queue>
@@ -62,6 +63,26 @@ public:
     /// Submits the device graphics queue, updating the tick as necessary
     VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
                          VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 host_tick);
+
+    /// HEADCHI_SUBMITS=2: one entry in a multi-submit vkQueueSubmit2 batch (timeline + sync2).
+    struct BatchSubmit {
+        VkCommandBuffer cmdbuf{};
+        VkCommandBuffer upload_cmdbuf{}; ///< VK_NULL_HANDLE when no upload commands were recorded
+        VkSemaphore signal_semaphore{};
+        VkSemaphore wait_semaphore{};
+        u64 host_tick{};
+    };
+    static constexpr size_t MaxBatchSubmits = 8;
+
+    /// HEADCHI_SUBMIT_LEAN=2: submits several command buffers in one vkQueueSubmit2 call.
+    [[nodiscard]] bool CanBatchSubmit() const noexcept;
+    VkResult SubmitQueueBatch(std::span<const BatchSubmit> entries);
+
+    /// HEADCHI_SUBMIT_LEAN=2: true while any thread is blocked in Wait() for a tick not yet on
+    /// the Vulkan queue, so the worker ends any pending batch hold immediately.
+    [[nodiscard]] bool HasBatchWaiter() const noexcept {
+        return batch_waiters.load(std::memory_order_acquire) != 0;
+    }
 
     /// The newest tick vkQueueSubmit took (not only handed to the worker: IsSubmitted's sense).
     [[nodiscard]] u64 QueueSubmittedTick() const noexcept {
@@ -130,6 +151,7 @@ private:
     u64 side_submitted{0};            ///< the newest side value submitted (`side_mutex`)
     std::atomic<u64> side_main_waits{0};
     std::atomic<u64> queue_submitted_tick{0};
+    std::atomic<u32> batch_waiters{0};
     std::atomic<u64> side_unsubmitted{0};
     u64 side_reported{0};
     /// The side value submission `host_tick` waits for (0: none); the worker's, per submit.

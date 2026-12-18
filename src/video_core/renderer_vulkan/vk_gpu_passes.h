@@ -207,6 +207,7 @@ private:
     u32 window_overflow{};  ///< submissions that ran out of stamps
     u32 window_unread{};    ///< submissions whose stamps could not be read
     u32 window_rows_full{}; ///< segments past MaxRows rows (not in the rows)
+    u32 window_late_uploads{}; ///< HEADCHI_SUBMIT_LEAN: upload_cmdbuf created after Start stamp
     double window_span_ms{};    ///< each submission's first stamp to its last, summed
     double window_gap_ms{};     ///< idle between one submission's end and the next one's start
     double window_overlap_ms{}; ///< a submission starting before the previous one's last stamp

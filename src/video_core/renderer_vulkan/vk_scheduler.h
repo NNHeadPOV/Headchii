@@ -32,6 +32,7 @@
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_wait_site.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
+#include "video_core/renderer_vulkan/vk_submit_lean.h"
 #include "video_core/renderer_vulkan/vk_gpu_passes.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_mem_stage_hook.h"
@@ -233,10 +234,10 @@ public:
                                 std::source_location where = std::source_location::current()) {
         SeamHook::Watch(SeamHook::Use::Record);
         if (GpuPasses::Enabled()) [[unlikely]] {
-            RecordSited(std::forward<T>(command), where);
+            RecordSited(std::forward<T>(command), where, true);
             return;
         }
-        RecordCommand(std::forward<T>(command));
+        RecordCommand(std::forward<T>(command), true);
     }
 
     template <typename T>
@@ -246,12 +247,12 @@ public:
         if (GpuPasses::Enabled()) [[unlikely]] {
             RecordSited([command = std::move(c)](vk::CommandBuffer cmdbuf,
                                                  vk::CommandBuffer) { command(cmdbuf); },
-                        where);
+                        where, false);
             return;
         }
         RecordCommand([command = std::move(c)](vk::CommandBuffer cmdbuf, vk::CommandBuffer) {
             command(cmdbuf);
-        });
+        }, false);
     }
 
     /// HEADCHI_GPU_PASSES: the site the next Record reports instead of its own (a mem-stage
@@ -262,7 +263,7 @@ public:
 
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer, vk::CommandBuffer>
-    void RecordCommand(T&& command) {
+    void RecordCommand(T&& command, bool uses_upload = false) {
         // fable_stage_levelpoints 19.4 (GPU profile on, the back): this call's time (the lambda's
         // capture, the chunk append, a full chunk's hand-off), sampled ("Price Vulkan worker").
         // Off: the profile's test and a branch.
@@ -275,17 +276,17 @@ public:
             FlushUploads();
         }
         ++record_serial;
-        if (AppendCommand(command)) {
+        if (AppendCommand(command, uses_upload)) {
             return;
         }
         DispatchWork();
-        (void)AppendCommand(command);
+        (void)AppendCommand(command, uses_upload);
     }
 
     /// HEADCHI_GPU_PASSES=1: the command, after it tells the timer where it was recorded, so the
     /// timer's copy and compute rows are split by site.
     template <typename T>
-    void RecordSited(T&& command, const std::source_location& where) {
+    void RecordSited(T&& command, const std::source_location& where, bool uses_upload = false) {
         const char* site = std::exchange(site_override, nullptr);
         if (site == nullptr) {
             site = GpuPasses::SiteLabel(where);
@@ -294,7 +295,7 @@ public:
                                                            vk::CommandBuffer upload_cmdbuf) {
             vk::NoteRecordSite(site);
             command(cmdbuf, upload_cmdbuf);
-        });
+        }, uses_upload);
     }
 
     /// Whether a command was recorded since the last Flush or Finish (EXP61: a flush with nothing
@@ -528,6 +529,10 @@ private:
             submit = true;
         }
 
+        void MarkUpload() noexcept {
+            has_upload = true;
+        }
+
         bool Empty() const {
             return command_offset == 0;
         }
@@ -536,12 +541,17 @@ private:
             return submit;
         }
 
+        bool HasUpload() const noexcept {
+            return has_upload;
+        }
+
     private:
         Command* first = nullptr;
         Command* last = nullptr;
 
         size_t command_offset = 0;
         bool submit = false;
+        bool has_upload = false;
         alignas(std::max_align_t) std::array<u8, 0x8000> data{};
     };
 
@@ -579,8 +589,11 @@ private:
     void WorkerThread(std::stop_token stop_token);
 
     void AllocateWorkerCommandBuffer();
+    void EnsureUploadCommandBuffer();
+    void BeginSubmissionTimers(vk::CommandBuffer start_cmdbuf, vk::CommandBuffer upload_cmdbuf);
+    void FlushPendingBatch();
 
-    void TraceGpuSubmission();
+    void TraceGpuSubmission(vk::CommandBuffer start_cmdbuf);
     void ReportWorkTimes();
     void TraceShader(u64 hash, u32 stage);
 
@@ -595,12 +608,18 @@ private:
     // Append under chunk_mutex. DispatchWork on GPUBack moves chunk out while GPURender
     // is in here; the mutex is held across the replacement so chunk is never observed null.
     template <typename T>
-    bool AppendCommand(T& command) {
+    bool AppendCommand(T& command, bool uses_upload = false) {
         std::scoped_lock lock{chunk_mutex};
         if (!chunk) {
             AcquireNewChunk();
         }
-        return chunk->Record(command);
+        if (!chunk->Record(command)) {
+            return false;
+        }
+        if (uses_upload) {
+            chunk->MarkUpload();
+        }
+        return true;
     }
 
     void AcquireNewChunk();
@@ -672,7 +691,7 @@ private:
     /// The performance overlay's GPU time (common/frame_budget.h), while it shows its time rows:
     /// one timestamp pair per submission in a ring, read back once the tick is done, never waited
     /// for. Worker thread only.
-    void BudgetGpuSubmission();
+    void BudgetGpuSubmission(vk::CommandBuffer start_cmdbuf);
     void ReadBudgetResults();
     /// FRITCHII_SUBMIT_TIMES: the worker's per-submission GPU timestamps (GetSubmitTimes).
     SubmitTimes submit_times;
@@ -739,6 +758,12 @@ private:
 
     vk::CommandBuffer current_cmdbuf;
     vk::CommandBuffer current_upload_cmdbuf;
+    bool upload_cmdbuf_active{};
+    bool submission_timers_begun{};
+    u32 queued_submit_chunks{};    ///< Submit chunks currently in work_queue (guarded by queue_mutex)
+    bool worker_has_more_submits{}; ///< Worker-owned snapshot of queued_submit_chunks > 0 at pop
+    std::vector<MasterSemaphore::BatchSubmit> pending_batch;
+    std::vector<u64> pending_batch_hold_ns; ///< NowNs() when held (0 if flushed immediately)
 
     DeferredClear deferred_clear;
 
