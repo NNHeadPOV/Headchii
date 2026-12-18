@@ -1154,6 +1154,7 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         std::unique_lock lock{mutex};
         // The newest one over the range: those before it are written first.
         std::optional<u64> tick;
+        const bool finished_only = VideoCore::AsyncReadback::t_finished_reads_only;
         bool side_eligible = false;
         u64 side_tick = 0;
         u64 side_value = 0;
@@ -1162,6 +1163,9 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         u32 downloads_over = 0;
         for (const ReadDownload& download : read_downloads) {
             if (download.write_ranges.Intersects(device_addr, size)) {
+                if (finished_only && !runtime.IsFree(download.tick)) {
+                    continue;
+                }
                 tick = download.tick;
                 side_eligible = download.side_eligible;
                 side_tick = download.side_tick;

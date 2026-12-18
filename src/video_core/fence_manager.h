@@ -36,6 +36,7 @@
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_stage_link.h"
 #include "video_core/nx2.h"
+#include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/rasterizer_interface.h"
 
@@ -661,6 +662,7 @@ private:
                 }
                 held_ns += Stats::NsSince(held_since);
             };
+            VideoCore::AsyncReadback::t_finished_reads_only = true;
             if (texture_pops != 0) {
                 if (stats) [[unlikely]] {
                     pop_all_stats(
@@ -703,6 +705,7 @@ private:
                     }
                 }
             }
+            VideoCore::AsyncReadback::t_finished_reads_only = false;
             // Queries and operations keep their per-fence order.
             for (Released& released : batch) {
                 FenceReleaseStats::Clock::time_point stats_mark{};
