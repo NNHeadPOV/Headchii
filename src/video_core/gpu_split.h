@@ -321,6 +321,12 @@ public:
         wake.notify_one();
     }
 
+    /// Run `func` on the back thread and wait. A thread that is already the back (E, or R,
+    /// which MarkRenderThread marks as the back) runs it here, and so does a caller once the
+    /// back has stopped. Anyone else, including the video decode thread, waits: the back runs
+    /// it between command batches, where Composite drains R before recording.
+    void CallOnBack(std::function<void()> func);
+
     /// Starts the back thread once the split is wanted (EDEN_NX2_SPLIT=1, a Switch 2 title,
     /// commands read without cache flushes). Called by the front between commands.
     void MaybeStart(Core::System& system);
@@ -2908,6 +2914,8 @@ private:
     void* fence_quiet_argument{};
     /// Back: runs fence_quiet_check at `position` (everything published executed).
     void CheckFencesQuiet(u64 position);
+    /// Back: runs calls queued by CallOnBack.
+    void RunBackCalls();
     /// Back: forgets the last check (the idle hook submits, which may change the caches).
     void ForgetFencesQuiet() {
         fence_quiet_position.store(~u64{0}, std::memory_order_relaxed);

@@ -5,6 +5,10 @@
 #include <array>
 #include <bit>
 #include <cstdlib>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 #ifdef _MSC_VER
@@ -4522,6 +4526,69 @@ void GpuSplit::StoreConsumed(u64 position) {
     NotifyFront();
 }
 
+
+namespace {
+
+struct BackCall {
+    std::function<void()> func;
+    std::atomic<bool> done{false};
+};
+
+std::mutex back_call_mutex;
+std::deque<std::shared_ptr<BackCall>> back_calls;
+std::atomic<int> back_calls_pending{0};
+
+} // namespace
+
+void GpuSplit::CallOnBack(std::function<void()> func) {
+    // E, E2 and R (MarkRenderThread) are already the back. The decode thread is not.
+    if (on_back_thread) {
+        func();
+        return;
+    }
+    std::shared_ptr<BackCall> call;
+    {
+        std::scoped_lock lock{back_call_mutex};
+        if (!back_running.load(std::memory_order_relaxed)) {
+            call = nullptr;
+        } else {
+            call = std::make_shared<BackCall>();
+            call->func = std::move(func);
+            back_calls.push_back(call);
+            back_calls_pending.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (!call) {
+        func();
+        return;
+    }
+    RequestIdleHook();
+    call->done.wait(false, std::memory_order_acquire);
+}
+
+void GpuSplit::RunBackCalls() {
+    for (;;) {
+        std::shared_ptr<BackCall> call;
+        {
+            std::scoped_lock lock{back_call_mutex};
+            if (back_calls.empty()) {
+                return;
+            }
+            call = std::move(back_calls.front());
+            back_calls.pop_front();
+            back_calls_pending.fetch_sub(1, std::memory_order_relaxed);
+        }
+        struct Notify {
+            std::atomic<bool>& done;
+            ~Notify() {
+                done.store(true, std::memory_order_release);
+                done.notify_one();
+            }
+        } notify{call->done};
+        call->func();
+    }
+}
+
 void GpuSplit::BackLoop(std::stop_token stop_token) {
     const Common::DkbCpuTrace::Registration cpu_trace{Common::DkbCpuTrace::Role::GpuBack};
     Common::SetCurrentThreadName("GPUBack");
@@ -4552,6 +4619,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     // back; the back's limit is the stage's `staged`, and each entry is lent or served.
     MemoryStageLink& link = MemoryStageLink::Get();
     while (!stop_token.stop_requested()) {
+        // One load per command batch, not per draw. A third thread's Composite
+        // (nx2:vdec) waits here so it runs on E, which drains R before recording.
+        if (back_calls_pending.load(std::memory_order_acquire) != 0) [[unlikely]] {
+            RunBackCalls();
+        }
         Nx2Profile::Report("GPU back thread");
         // FRITCHII_SIM_CPU_SLOW: one stretch of work per batch of entries.
         Common::LowEndSim::CpuWorkEnd();
@@ -5217,7 +5289,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             link.NoteConsumed(read_position);
         }
     }
-    back_running.store(false, std::memory_order_seq_cst);
+    {
+        std::scoped_lock lock{back_call_mutex};
+        back_running.store(false, std::memory_order_seq_cst);
+    }
+    RunBackCalls();
     front_wake.fetch_add(1, std::memory_order_seq_cst);
     front_wake.notify_all();
 }

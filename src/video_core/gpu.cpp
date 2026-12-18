@@ -48,6 +48,7 @@
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_runahead.h"
+#include "video_core/gpu_split.h"
 #include "video_core/one_follower.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
@@ -608,7 +609,11 @@ struct GPU::Impl {
                         }
                         free_swap_counters.push_back(current_request_counter);
                     }
-                    renderer->Composite(composite_layers);
+                    // The action runs on whichever thread incremented the guest syncpoint.
+                    // For a movie frame that thread is nx2:vdec (DecodeLoop), not R and not E.
+                    // Composite on E drains R before it records; running it here does not.
+                    VideoCommon::GpuSplit::Get().CallOnBack(
+                        [this, composite_layers] { renderer->Composite(composite_layers); });
                 };
                 for (size_t i = 0; i < num_fences; i++) {
                     syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
