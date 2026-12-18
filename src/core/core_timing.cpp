@@ -21,6 +21,10 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
+#if defined(ARCHITECTURE_x86_64)
+#include <immintrin.h>
+#include "common/x64/rdtsc.h"
+#endif
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
@@ -86,6 +90,88 @@ bool IsSelfRearm(const CoreTiming* timing, const EventType* type) {
     }
     return true;
 }
+
+// Only the HostTiming thread uses this switch. Keep TimerFix's ordinary
+// spin for the final microsecond and whenever hardware waits are unavailable.
+int TimerWaitMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_TIMER_WAITPKG");
+        if (!value || (value[0] != '1' && value[0] != '2') || value[1] != '\0') {
+            return 0;
+        }
+#if defined(ARCHITECTURE_x86_64)
+        if (TimerFixEnabled() && Common::g_cpu_caps.waitpkg && Common::g_wall_clock.IsNative()) {
+            LOG_INFO(Core_Timing, "HEADCHI_TIMER_WAITPKG={} (1 live, 2 shadow)", value[0]);
+            return value[0] - '0';
+        }
+#endif
+        LOG_INFO(Core_Timing, "HEADCHI_TIMER_WAITPKG inactive (TimerFix, WAITPKG and native TSC required)");
+        return 0;
+    }();
+    return mode;
+}
+
+#if defined(ARCHITECTURE_x86_64)
+#if defined(__clang__)
+__attribute__((target("waitpkg")))
+#endif
+void WaitBeforeTimerSpin(int mode, s64 due, std::atomic<u32>& sequence, u32 expected_seq,
+                         const std::atomic<u32>& wake, u32 expected_wake,
+                         const std::atomic<bool>& paused, const std::stop_token& stop) {
+    constexpr s64 tail = 1'000;
+    constexpr s64 quantum = 4'000;
+    while (true) {
+        // Sample the TSC first so setup cost cannot extend the requested wait.
+        const u64 start = Common::X64::FencedRDTSC();
+        const s64 now = Common::g_wall_clock.GetTimeNS().count();
+        if (now >= due || due - now <= tail) {
+            return;
+        }
+        const s64 slice = (std::min)(quantum, due - now - tail);
+        const u64 ticks = Common::g_wall_clock.NsToTicks(std::chrono::nanoseconds{slice});
+        const u64 until = start + ticks;
+        if (!ticks || until < start) {
+            return;
+        }
+        if (mode == 2) {
+            // Independent integer division, not WallClock's fractional multiply-high.
+            // Truncating the fixed-point factor can lose one tick on an exact boundary.
+            const u64 hz = Common::g_cpu_caps.tsc_frequency;
+            const u64 by_division = static_cast<u64>(slice) * hz / 1'000'000'000;
+            const bool bad = ticks > by_division || by_division - ticks > 1 ||
+                             slice > 4'000 || due - now - slice < 1'000;
+            static thread_local u64 checked{}, mismatches{}, planned_ns{};
+            ++checked;
+            mismatches += bad;
+            planned_ns += static_cast<u64>(slice);
+            if (checked == 1 || checked % 65536 == 0 || (bad && mismatches == 1)) {
+                LOG_INFO(Core_Timing,
+                         "HEADCHI_TIMER_WAITPKG checked={} planned_ns={} mismatches={}",
+                         checked, planned_ns, mismatches);
+            }
+            return;
+        }
+        // All insertions publish sequence under basic_lock before Wake(). Monitor
+        // that word directly, then close the publication-before-monitor gap.
+        _umonitor(std::addressof(sequence));
+        if (sequence.load(std::memory_order_acquire) != expected_seq ||
+            wake.load(std::memory_order_acquire) != expected_wake ||
+            paused.load(std::memory_order_acquire) || stop.stop_requested()) {
+            return;
+        }
+        if (Common::X64::FencedRDTSC() < until) {
+            _umwait(1, until);
+        }
+        // A wake-only notification may be on another cache line. Recheck
+        // everything after at most one bounded requested interval.
+        if (sequence.load(std::memory_order_acquire) != expected_seq ||
+            wake.load(std::memory_order_acquire) != expected_wake ||
+            paused.load(std::memory_order_acquire) || stop.stop_requested()) {
+            return;
+        }
+    }
+}
+#endif
 
 void SpinPause() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -411,6 +497,9 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
             } else if (mode) {
                 LOG_INFO(Core_Timing, "HEADCHI_TIMER_SELF_WAKE inactive without HEADCHI_TIMER_FIX");
             }
+#if defined(ARCHITECTURE_x86_64)
+            const int timer_wait_mode = TimerWaitMode();
+#endif
             has_started = true;
 
             // FRITCHII_HOSTTIMING_SPIN_BUDGET: what is left to spin, and when it last grew.
@@ -466,6 +555,13 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                                         ++t_timer_stats.timer_fix_rechecks;
                                         continue;
                                     }
+#if defined(ARCHITECTURE_x86_64)
+                                    if (timer_wait_mode && wait_time > 1'000) {
+                                        WaitBeforeTimerSpin(timer_wait_mode, *next_time, schedule_seq,
+                                                            advance_schedule_seq, wake_count,
+                                                            advance_wake_count, paused, stop_token);
+                                    }
+#endif
                                     s64 spun_until = now_ns;
                                     while ((spun_until = GetGlobalTimeNs().count()) < *next_time &&
                                            schedule_seq.load(std::memory_order_acquire) ==
