@@ -46,7 +46,7 @@ QLineEdit, QComboBox, QPlainTextEdit, QTextEdit {
 QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus, QTextEdit:focus { border-color: #5b9bff; }
 QComboBox:hover, QLineEdit:hover { border-color: #3a3a42; }
 QComboBox::drop-down { border: none; width: 26px; }
-QComboBox::down-arrow { image: url(:/fritchii/icons/chevron-down.svg); width: 12px; height: 12px; }
+QComboBox::down-arrow { image: url(:/fritchii/icons/chevron-down.png); width: 12px; height: 12px; }
 QComboBox QAbstractItemView {
     background: #1b1b1f;
     border: 1px solid #2a2a30;
@@ -68,7 +68,7 @@ QCheckBox::indicator:hover { border-color: #5b9bff; }
 QCheckBox::indicator:checked {
     background: #5b9bff;
     border-color: #5b9bff;
-    image: url(:/fritchii/icons/check.svg);
+    image: url(:/fritchii/icons/check.png);
 }
 QCheckBox::indicator:disabled { background: #141416; border-color: #26262c; }
 

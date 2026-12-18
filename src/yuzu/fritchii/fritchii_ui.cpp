@@ -18,6 +18,7 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QImage>
 #include <QImageReader>
 #include <QLocale>
 #include <QMainWindow>
@@ -25,6 +26,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProcess>
+#include <QPainter>
 #include <QPalette>
 #include <QPixmap>
 #include <QProxyStyle>
@@ -105,14 +107,41 @@ public:
     }
 };
 
-QPixmap RenderSvg(QByteArray svg, const QColor& color, int px) {
+// Headchii builds link the bundled static Qt (CMakeLists.txt, AddQt), which has no Qt Svg module and
+// so no "svg" image reader: every icon came out empty. Each icon also ships as a PNG rendered from
+// its SVG (white where the SVG says currentColor); PNG is read by Qt Gui itself. The PNG is scaled
+// to the size asked for and filled with the colour, keeping its edges. When the SVG can be read (a
+// shared Qt with its svg plugin, like the official release) the SVG is used as before.
+QPixmap RenderMask(const QString& name, const QColor& color, int px) {
+    const QImage mask(QStringLiteral(":/fritchii/icons/%1.png").arg(name));
+    if (mask.isNull()) {
+        return {};
+    }
+    const qreal ratio = qApp->devicePixelRatio();
+    QImage image = mask.convertToFormat(QImage::Format_ARGB32_Premultiplied)
+                       .scaled(QSize(px, px) * ratio, Qt::IgnoreAspectRatio,
+                               Qt::SmoothTransformation);
+    QPainter painter(&image);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(image.rect(), color);
+    painter.end();
+    QPixmap pixmap = QPixmap::fromImage(image);
+    pixmap.setDevicePixelRatio(ratio);
+    return pixmap;
+}
+
+QPixmap RenderSvg(QByteArray svg, const QColor& color, int px, const QString& name) {
     svg.replace("currentColor", color.name().toLatin1());
     QBuffer buffer(&svg);
     buffer.open(QIODevice::ReadOnly);
     QImageReader reader(&buffer, "svg");
     const qreal ratio = qApp->devicePixelRatio();
     reader.setScaledSize(QSize(px, px) * ratio);
-    QPixmap pixmap = QPixmap::fromImage(reader.read());
+    const QImage image = reader.read();
+    if (image.isNull()) {
+        return RenderMask(name, color, px);
+    }
+    QPixmap pixmap = QPixmap::fromImage(image);
     pixmap.setDevicePixelRatio(ratio);
     return pixmap;
 }
@@ -165,7 +194,7 @@ QIcon IconTinted(const QString& name, const QColor& color, int px) {
     if (!file.open(QFile::ReadOnly)) {
         return {};
     }
-    return QIcon(RenderSvg(file.readAll(), color, px));
+    return QIcon(RenderSvg(file.readAll(), color, px, name));
 }
 
 QIcon Icon(const QString& name, int px) {
@@ -175,9 +204,9 @@ QIcon Icon(const QString& name, int px) {
     }
     const QByteArray svg = file.readAll();
     QIcon icon;
-    const QPixmap idle = RenderSvg(svg, IconIdle, px);
-    const QPixmap hover = RenderSvg(svg, Text, px);
-    const QPixmap on = RenderSvg(svg, Accent, px);
+    const QPixmap idle = RenderSvg(svg, IconIdle, px, name);
+    const QPixmap hover = RenderSvg(svg, Text, px, name);
+    const QPixmap on = RenderSvg(svg, Accent, px, name);
     icon.addPixmap(idle, QIcon::Normal, QIcon::Off);
     icon.addPixmap(hover, QIcon::Active, QIcon::Off);
     icon.addPixmap(on, QIcon::Normal, QIcon::On);
@@ -190,7 +219,7 @@ QIcon Glyph(const QString& name, unsigned rgb, int px) {
     if (!file.open(QFile::ReadOnly)) {
         return {};
     }
-    return QIcon(RenderSvg(file.readAll(), QColor::fromRgb(rgb), px));
+    return QIcon(RenderSvg(file.readAll(), QColor::fromRgb(rgb), px, name));
 }
 
 void RestructureMenus(Ui::MainWindow& ui, QMainWindow& window, const MenuHooks& hooks) {

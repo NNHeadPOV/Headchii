@@ -21,5 +21,22 @@
         <file>icons/community.svg</file>
         <file>icons/heart.svg</file>
         <file>icons/coffee.svg</file>
+        <file>icons/library.png</file>
+        <file>icons/settings.png</file>
+        <file>icons/help.png</file>
+        <file>icons/menu.png</file>
+        <file>icons/play.png</file>
+        <file>icons/plus.png</file>
+        <file>icons/list.png</file>
+        <file>icons/check.png</file>
+        <file>icons/chevron-down.png</file>
+        <file>icons/pause.png</file>
+        <file>icons/stop.png</file>
+        <file>icons/restart.png</file>
+        <file>icons/fullscreen.png</file>
+        <file>icons/fullscreen-exit.png</file>
+        <file>icons/community.png</file>
+        <file>icons/heart.png</file>
+        <file>icons/coffee.png</file>
     </qresource>
 </RCC>
