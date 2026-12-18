@@ -13,6 +13,7 @@
 #include <thread>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <limits>
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <mutex>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include <fmt/format.h>
@@ -4958,7 +4960,24 @@ struct OneFollowerDispatchView {
     std::array<u64, MaxImageRecords> image_device;      ///< the recorded device range
     std::array<u64, MaxImageRecords> image_size;        ///< its size, 0: not one device range
 };
+static_assert(std::is_standard_layout_v<OneFollowerDispatchView>);
+static_assert(std::is_trivially_copyable_v<OneFollowerDispatchView>);
 static_assert(sizeof(OneFollowerDispatchView) % 8 == 0);
+// The image counts stay in the view prefix. The image records are only read for image writers.
+constexpr auto CompactDispatchViewBytes = offsetof(OneFollowerDispatchView, image_tic);
+static_assert(CompactDispatchViewBytes > 0 &&
+              CompactDispatchViewBytes < sizeof(OneFollowerDispatchView) &&
+              CompactDispatchViewBytes % 8 == 0);
+
+int CompactDispatchViewMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_COMPUTE_VIEW");
+        return value != nullptr && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                   ? value[0] - '0'
+                   : 0;
+    }();
+    return mode;
+}
 
 /// FRITCHII_ONEF_DISPATCH_RANGES (fable_b 27.9), E: the guest range of the image a written image
 /// handle names, as the texture cache resolves a compute image view (VisitImageView,
@@ -5018,6 +5037,18 @@ std::optional<WrittenImageRange> DescribeWrittenImage(Tegra::MemoryManager& memo
 static_assert(sizeof(Tegra::Engines::KeplerCompute::LaunchParams) ==
               sizeof(OneFollowerDispatchView::launch));
 } // Anonymous namespace
+
+// Check-only snapshot of E's inputs. The op copies this by value, separately from ring B.
+struct RasterizerVulkan::OneFollowerDispatchViewCheck {
+    u64 launch_hash;
+    std::array<u32, 3> tsc;
+    std::array<u32, 3> tic;
+    std::array<u32, 2> code_loc;
+    u64 indirect;
+    u32 tex_cb_index;
+    u32 native;
+    u32 has_indirect;
+};
 
 bool RasterizerVulkan::OneFollowerPostDispatch() {
     namespace OneF = VideoCommon::OneFollower;
@@ -5132,9 +5163,31 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
     const bool null_pointer_handles = VideoCore::Nx2Debug::Experiment(21) != 0;
     pipeline->MakeHandleValues(engine, *gpu_memory, null_pointer_handles,
                                onef_dispatch_values);
-    OneFollowerDispatchView view{};
-    std::memcpy(view.launch.data(), &qmd, sizeof(view.launch));
+    const int view_mode = CompactDispatchViewMode();
+    const bool compact_view = view_mode != 0 && !writes_images;
+    const bool check_view = view_mode == 2 && compact_view;
     const auto& regs = engine.regs;
+    OneFollowerDispatchViewCheck expected_view;
+    if (check_view) [[unlikely]] {
+        expected_view = {
+            .launch_hash = Common::CityHash64(reinterpret_cast<const char*>(&qmd), sizeof(qmd)),
+            .tsc = {regs.tsc.address_high, regs.tsc.address_low, regs.tsc.limit},
+            .tic = {regs.tic.address_high, regs.tic.address_low, regs.tic.limit},
+            .code_loc = {regs.code_loc.address_high, regs.code_loc.address_low},
+            .indirect = indirect_address.value_or(0),
+            .tex_cb_index = regs.tex_cb_index,
+            .native = engine.IsNativeMode() ? 1U : 0U,
+            .has_indirect = indirect_address ? 1U : 0U,
+        };
+    }
+    OneFollowerDispatchView view;
+    if (compact_view) {
+        view.image_count = 0;
+        view.image_ranged = 0;
+    } else {
+        view = OneFollowerDispatchView{};
+    }
+    std::memcpy(view.launch.data(), &qmd, sizeof(view.launch));
     view.tsc = {regs.tsc.address_high, regs.tsc.address_low, regs.tsc.limit};
     view.tic = {regs.tic.address_high, regs.tic.address_low, regs.tic.limit};
     view.code_loc = {regs.code_loc.address_high, regs.code_loc.address_low};
@@ -5184,8 +5237,9 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
         };
         // As DispatchCompute: writes to command list pages are noted while the binds mark.
         buffer_cache.Nx2CollectListCopies(true);
+        const auto view_bytes = static_cast<u32>(compact_view ? CompactDispatchViewBytes : sizeof(view));
         number = mem_stage.FillRingDispatch(buffer_cache, facts, position, onef_dispatch_values,
-                                            null_pointer_handles, &view, sizeof(view),
+                                            null_pointer_handles, &view, view_bytes,
                                             indirect_address);
         if (number != 0) {
             list_copies = buffer_cache.Nx2HasListCopyRequests();
@@ -5242,14 +5296,33 @@ bool RasterizerVulkan::OneFollowerPostDispatch() {
         u64 number;
     } const op{this, pipeline, number};
     OneF::SetLendSite("DispatchCompute (posted)");
-    OneF::PushOp(
-        OneF::LentOp::Dispatch,
-        [](void* raw) {
+    if (check_view) [[unlikely]] {
+        struct CheckedOp {
+            Op op;
+            OneFollowerDispatchViewCheck expected;
+        } const checked{op, expected_view};
+        static_assert(sizeof(CheckedOp) <= OneF::MaxOpPayloadBytes);
+        static_assert(std::is_trivially_copyable_v<CheckedOp>);
+        OneF::PushOp(
+            OneF::LentOp::Dispatch,
+            [](void* raw) {
+                CheckedOp a;
+                std::memcpy(&a, raw, sizeof(a));
+                a.op.self->OneFollowerPlayDispatch(a.op.pipeline, a.op.number, true, &a.expected);
+            },
+            &checked, sizeof(checked));
+    } else {
+        const auto play = compact_view ? +[](void* raw) {
+            Op a;
+            std::memcpy(&a, raw, sizeof(a));
+            a.self->OneFollowerPlayDispatch(a.pipeline, a.number, true);
+        } : +[](void* raw) {
             Op a;
             std::memcpy(&a, raw, sizeof(a));
             a.self->OneFollowerPlayDispatch(a.pipeline, a.number);
-        },
-        &op, sizeof(op));
+        };
+        OneF::PushOp(OneF::LentOp::Dispatch, play, &op, sizeof(op));
+    }
     OneF::CountDispatch(Count::Posted);
     if (writes_images) {
         OneF::CountDispatch(Count::PostedImage);
@@ -5409,10 +5482,13 @@ void RasterizerVulkan::OneFollowerCheckPlayedImages(const ComputePipeline& pipel
     }
 }
 
-void RasterizerVulkan::OneFollowerPlayDispatch(ComputePipeline* pipeline, u64 number) {
+void RasterizerVulkan::OneFollowerPlayDispatch(ComputePipeline* pipeline, u64 number,
+                                               bool compact_view,
+                                               const OneFollowerDispatchViewCheck* expected_view) {
     namespace OneF = VideoCommon::OneFollower;
     OneFollowerDispatchView view;
-    if (mem_stage.TakeRingDispatch(number, &view, sizeof(view)) == nullptr) {
+    const auto view_bytes = static_cast<u32>(compact_view ? CompactDispatchViewBytes : sizeof(view));
+    if (mem_stage.TakeRingDispatch(number, &view, view_bytes) == nullptr) {
         // "ring B pairing" counted: the two sides disagree on the stream. Nothing is held.
         OneF::StopPostDispatch("a dispatch op found another packet at ring B's head");
         return;
@@ -5420,6 +5496,34 @@ void RasterizerVulkan::OneFollowerPlayDispatch(ComputePipeline* pipeline, u64 nu
     // However this ends, the packet is played whole: the cache believes its uploads recorded.
     const MemStage::RestAtEnd rest{mem_stage};
     async_compute_skip.PlayedWrites(number); // FRITCHII_ASYNC_COMPUTE_SKIP's streaks (E's fill)
+    if (compact_view && (view.writes_images != 0 || view.image_count != 0 ||
+                         view.image_ranged != 0)) [[unlikely]] {
+        OneF::Note(OneF::Check::PlayedDispatch, "a compact dispatch named image writes");
+        OneF::StopPostDispatch("a compact dispatch named image writes");
+        return;
+    }
+    if (expected_view != nullptr) [[unlikely]] {
+        const u64 launch_hash = Common::CityHash64(
+            reinterpret_cast<const char*>(view.launch.data()), sizeof(view.launch));
+        const auto& expected = *expected_view;
+        if (launch_hash != expected.launch_hash || view.tsc != expected.tsc ||
+            view.tic != expected.tic || view.code_loc != expected.code_loc ||
+            view.indirect != expected.indirect || view.tex_cb_index != expected.tex_cb_index ||
+            view.native != expected.native || view.has_indirect != expected.has_indirect) {
+            LOG_ERROR(HW_GPU, "HEADCHI_COMPUTE_VIEW=2: compact view mismatch at dispatch {}", number);
+            OneF::Note(OneF::Check::PlayedDispatch, "a compact dispatch differs from E's inputs");
+            OneF::StopPostDispatch("a compact dispatch differs from E's inputs");
+            return;
+        }
+        static std::atomic<u64> direct_checked{};
+        static std::atomic<u64> indirect_checked{};
+        auto& checked = expected.has_indirect != 0 ? indirect_checked : direct_checked;
+        if (std::has_single_bit(checked.fetch_add(1, std::memory_order_relaxed) + 1)) {
+            LOG_INFO(HW_GPU, "HEADCHI_COMPUTE_VIEW=2: compact views checked direct={} indirect={}",
+                     direct_checked.load(std::memory_order_relaxed),
+                     indirect_checked.load(std::memory_order_relaxed));
+        }
+    }
     if (channel_state == nullptr || gpu_memory == nullptr) [[unlikely]] {
         OneF::Note(OneF::Check::PlayedDispatch, "a played dispatch with no channel bound");
         OneF::StopPostDispatch("a played dispatch with no channel bound");

@@ -358,9 +358,11 @@ private:
     /// will be; false when one is not bounded (G4). Buffer cache's lock held.
     [[nodiscard]] bool CollectComputeWrites(
         boost::container::small_vector<AsyncComputeSkip::Range, 8>& ranges);
+    struct OneFollowerDispatchViewCheck;
     /// R, the dispatch op: takes ring B's packet `number` and records the dispatch with
     /// `pipeline` (E's lookup) on R's view of the compute engine.
-    void OneFollowerPlayDispatch(ComputePipeline* pipeline, u64 number);
+    void OneFollowerPlayDispatch(ComputePipeline* pipeline, u64 number, bool compact_view = false,
+                                 const OneFollowerDispatchViewCheck* expected_view = nullptr);
     /// R, after a played image-writing dispatch (fable_b 27.9): counts its images on pages the
     /// front reads, and with FRITCHII_ONEF_DISPATCH_RANGES compares the descriptors and ranges E
     /// recorded (`view`: the packet's OneFollowerDispatchView) with what R bound
