@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <functional>
 #include <span>
 #include <utility>
 
@@ -14,24 +15,45 @@ namespace Common::ThreadPinning {
 
 namespace {
 
-// The first two cores that do not hold logical processor 0 go to the GPU threads.
-Plan Assign(std::span<const Core> cores) {
+// The first two cores that do not hold logical processor 0 go to the GPU threads. With
+// `prefer_favored` and cores of different scheduling classes, the highest-ranked core goes to the
+// back (the busiest GPU thread) and the next to the front; equal ranks keep enumeration order.
+Plan Assign(std::span<const Core> cores, bool prefer_favored) {
     Plan plan;
-    std::vector<u64> gpu;
+    std::vector<Core> candidates;
     u64 all = 0;
     for (const Core& core : cores) {
         all |= core.mask;
-        if ((core.mask & 1) == 0 && gpu.size() < 2) {
-            gpu.push_back(core.mask);
+        if ((core.mask & 1) == 0) {
+            candidates.push_back(core);
         }
     }
-    if (gpu.size() < 2) {
+    if (candidates.size() < 2) {
         return plan;
     }
-    plan.front = gpu[0];
-    plan.back = gpu[1];
+    bool favored = false;
+    if (prefer_favored) {
+        u8 lowest = candidates.front().scheduling_class;
+        u8 highest = lowest;
+        for (const Core& core : candidates) {
+            lowest = (std::min)(lowest, core.scheduling_class);
+            highest = (std::max)(highest, core.scheduling_class);
+        }
+        if (highest > lowest) {
+            std::ranges::stable_sort(candidates, std::ranges::greater{}, &Core::scheduling_class);
+            favored = true;
+        }
+    }
+    if (favored) {
+        plan.back = candidates[0].mask;
+        plan.front = candidates[1].mask;
+    } else {
+        plan.front = candidates[0].mask;
+        plan.back = candidates[1].mask;
+    }
     plan.guest = all & ~(plan.front | plan.back);
     plan.chosen_cores = cores.size();
+    plan.favored = favored;
     return plan;
 }
 
@@ -108,12 +130,12 @@ Plan MakePlan(const Topology& topology, Mode mode) {
                 best = &group;
             }
         }
-        if (Plan plan = Assign(best->cores); Qualifies(plan, mode)) {
+        if (Plan plan = Assign(best->cores, topology.prefer_favored); Qualifies(plan, mode)) {
             return finish(plan, best->size);
         }
         // No single L3 has enough cores (Zen 2 CCXs): span them as before.
     }
-    if (Plan plan = Assign(performance); Qualifies(plan, mode)) {
+    if (Plan plan = Assign(performance, topology.prefer_favored); Qualifies(plan, mode)) {
         return finish(plan, groups.size() == 1 ? groups.front().size : 0);
     }
     return none;
@@ -144,8 +166,13 @@ std::string Describe(const Plan& plan, const Topology& topology, Mode mode) {
             ? (plan.l3_size != 0 ? fmt::format(" in one {} MiB L3", plan.l3_size >> 20)
                                  : std::string{" across L3 caches"})
             : std::string{};
-    return fmt::format("GPU front {:#x}, GPU back {:#x}, guest cores {:#x} (on {} cores{}); {}",
-                       plan.front, plan.back, plan.guest, plan.chosen_cores, where, cpu);
+    const char* const favored =
+        plan.favored ? ", back and front on the favoured cores (FRITCHII_PIN_FAVORED=1)"
+        : topology.prefer_favored ? ", FRITCHII_PIN_FAVORED=1 found no favoured cores"
+                                  : "";
+    return fmt::format("GPU front {:#x}, GPU back {:#x}, guest cores {:#x} (on {} cores{}{}); {}",
+                       plan.front, plan.back, plan.guest, plan.chosen_cores, where, favored,
+                       cpu);
 }
 
 } // namespace Common::ThreadPinning

@@ -910,6 +910,46 @@ Common::ThreadPinning::Topology ReadPinningTopology() {
         }
         offset += entry->Size;
     }
+    // FRITCHII_PIN_FAVORED=1 (boot, default 0): the cores' scheduling classes, so MakePlan gives
+    // the GPU back and front the host's favoured cores (on an hybrid Intel CPU the two Turbo Boost Max
+    // 3.0 cores rank 2, the other P-cores 1). Off: nothing is read, the plan is unchanged.
+    if (const char* const favored = std::getenv("FRITCHII_PIN_FAVORED");
+        favored != nullptr && favored[0] == '1') {
+        topology.prefer_favored = true;
+        using PFN_GetSystemCpuSetInformation = BOOL(WINAPI*)(PSYSTEM_CPU_SET_INFORMATION, ULONG,
+                                                             PULONG, HANDLE, ULONG);
+        const HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        const auto get = reinterpret_cast<PFN_GetSystemCpuSetInformation>(
+            reinterpret_cast<void*>(GetProcAddress(kernel32, "GetSystemCpuSetInformation")));
+        ULONG set_length = 0;
+        if (get != nullptr) {
+            get(nullptr, 0, &set_length, GetCurrentProcess(), 0);
+        }
+        std::vector<u8> sets(set_length);
+        if (set_length != 0 &&
+            get(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(sets.data()), set_length,
+                &set_length, GetCurrentProcess(), 0)) {
+            for (ULONG offset = 0; offset + sizeof(SYSTEM_CPU_SET_INFORMATION) <= set_length;) {
+                const auto* info =
+                    reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(sets.data() + offset);
+                if (info->Size == 0) {
+                    break;
+                }
+                if (info->Type == CpuSetInformation && info->CpuSet.Group == 0 &&
+                    info->CpuSet.LogicalProcessorIndex < 64) {
+                    const u64 bit = u64{1} << info->CpuSet.LogicalProcessorIndex;
+                    for (Common::ThreadPinning::Core& core : topology.cores) {
+                        if ((core.mask & bit) != 0) {
+                            core.scheduling_class = (std::max)(
+                                core.scheduling_class,
+                                static_cast<u8>(info->CpuSet.SchedulingClass));
+                        }
+                    }
+                }
+                offset += info->Size;
+            }
+        }
+    }
     // FRITCHII_SIM_CPU: the plan sees the simulated CPU, as it would on a PC with those cores.
     if (const u64 allowed = Common::LowEndSim::CpuMask(); allowed != 0) {
         std::erase_if(topology.cores, [allowed](auto& core) {

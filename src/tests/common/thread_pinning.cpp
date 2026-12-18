@@ -224,6 +224,50 @@ TEST_CASE("Thread pinning: L3 caches too small to hold the plan are spanned",
     CHECK(plan.l3_size == 0);
 }
 
+// An i9-14900K as Windows reports it: 8 P-cores with SMT (scheduling class 1, the two Turbo
+// Boost Max 3.0 cores on logical processors 8-11 class 2), then 16 E-cores, one L3.
+Topology Raptor14900K(bool prefer_favored) {
+    Builder builder;
+    const u64 p_cores = builder.AddCores(8, 2, 1);
+    const u64 e_cores = builder.AddCores(16, 1, 0);
+    builder.AddL3(p_cores | e_cores, 36 * MiB);
+    for (Core& core : builder.topology.cores) {
+        if (core.efficiency_class == 1) {
+            core.scheduling_class = (core.mask & 0xf00) != 0 ? 2 : 1;
+        }
+    }
+    builder.topology.prefer_favored = prefer_favored;
+    return builder.topology;
+}
+
+TEST_CASE("Thread pinning: FRITCHII_PIN_FAVORED puts back and front on the favoured cores",
+          "[common][thread_pinning]") {
+    const Plan off = MakePlan(Raptor14900K(false), Mode::Auto);
+    CHECK(off.front == 0xc);
+    CHECK(off.back == 0x30);
+    CHECK(off.guest == 0xffc3);
+    CHECK_FALSE(off.favored);
+
+    const Plan on = MakePlan(Raptor14900K(true), Mode::Auto);
+    CHECK(on.back == 0x300);
+    CHECK(on.front == 0xc00);
+    CHECK(on.guest == 0xf0ff);
+    CHECK(on.favored);
+    CHECK(on.chosen_cores == 8);
+}
+
+TEST_CASE("Thread pinning: FRITCHII_PIN_FAVORED with equal ranks changes nothing",
+          "[common][thread_pinning]") {
+    Topology topology = Raptor14900K(true);
+    for (Core& core : topology.cores) {
+        core.scheduling_class = 0;
+    }
+    const Plan plan = MakePlan(topology, Mode::Auto);
+    CHECK(plan.front == 0xc);
+    CHECK(plan.back == 0x30);
+    CHECK_FALSE(plan.favored);
+}
+
 TEST_CASE("Thread pinning: nothing reported", "[common][thread_pinning]") {
     CheckNotPinned(MakePlan(Topology{}, Mode::Auto));
     CheckNotPinned(MakePlan(Topology{}, Mode::Force));

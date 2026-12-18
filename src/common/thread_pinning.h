@@ -17,6 +17,9 @@ struct Core {
     u64 mask;
     /// Higher is faster. Equal on every core of a CPU that is not hybrid.
     u8 efficiency_class;
+    /// The host's preference among cores of one efficiency class (the CPU set's SchedulingClass:
+    /// Intel Turbo Boost Max 3.0 ranks its favoured cores higher). 0 when not read.
+    u8 scheduling_class{};
 };
 
 /// An L3 cache of processor group 0.
@@ -31,6 +34,9 @@ struct Topology {
     std::vector<Cache> l3;
     /// In every processor group; only group 0 is pinned.
     u32 logical_processors{};
+    /// FRITCHII_PIN_FAVORED=1 (boot, default 0): the GPU back, then the front, take the cores
+    /// with the highest scheduling_class instead of the first two in enumeration order.
+    bool prefer_favored{};
 };
 
 /// EDEN_NX2_PIN_THREADS: 0 is Off, 1 is Force, anything else (or unset) is Auto.
@@ -57,6 +63,8 @@ struct Plan {
     /// L3 caches holding performance cores, and the size of the chosen one (0 if they span).
     std::size_t l3_caches{};
     u64 l3_size{};
+    /// FRITCHII_PIN_FAVORED: the back and front went to the highest-ranked cores.
+    bool favored{};
 
     [[nodiscard]] bool Enabled() const {
         return front != 0;
