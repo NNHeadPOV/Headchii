@@ -406,6 +406,47 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
         if (supervisor_call) {
             // Perform call.
             Svc::Call(system, interface->GetSvcNumber());
+            // Lichii #3206 (Zortos), adapted for both interrupt paths. An SVC can
+            // suspend this fiber. Resolve the current core before reading its flag.
+            static const int mode = [] {
+                const char* value = std::getenv("HEADCHI_SVC_RETURN");
+                return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                           ? value[0] - '0'
+                           : 0;
+            }();
+            if (mode && !m_is_single_core && !Common::LowEndSim::CpuSlowOn() &&
+                &kernel.CurrentPhysicalCore() == this && !IsInterrupted()) {
+                if (mode == 2) {
+                    // Independently resolve what the caller would run after the SVC.
+                    auto* current = GetCurrentThreadPointer(kernel);
+                    const auto index = kernel.CurrentPhysicalCoreIndex();
+                    const bool bad = !current || current != thread || index != m_core_index ||
+                                     current->GetOwnerProcess() != process ||
+                                     current->GetOwnerProcess()->GetArmInterface(index) != interface;
+                    static thread_local u64 checked{}, mismatches{};
+                    ++checked;
+                    mismatches += bad;
+                    if (checked == 1 || checked % 65536 == 0 || (bad && mismatches == 1)) {
+                        LOG_INFO(Core_ARM, "HEADCHI_SVC_RETURN core={} checked={} mismatches={}",
+                                 m_core_index, checked, mismatches);
+                    }
+                    if (bad) {
+                        return;
+                    }
+                }
+                // A pending DPC, debugger step or late interrupt takes the caller
+                // path. Do not carry a borrowed interface across a suspension.
+                if (thread->HasDpc() || thread->GetStepState() != StepState::NotStepping ||
+                    IsInterrupted()) {
+                    return;
+                }
+                process = thread->GetOwnerProcess();
+                interface = process->GetArmInterface(m_core_index);
+                interface->Initialize();
+                // CpuSlowOn() above is the disabled CpuWorkEnd check.
+                Common::LowEndSim::CpuWorkBegin(Common::LowEndSim::CpuClass::Game);
+                continue;
+            }
             return;
         }
 
