@@ -45,6 +45,7 @@
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/renderer_vulkan/vk_r3_audit.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -1165,7 +1166,13 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             vk::t_pass_hook = gpu_passes.Hook();
             // FRITCHII_SIM_CPU_SLOW: recording and submitting this chunk.
             Common::LowEndSim::CpuWorkBegin(Common::LowEndSim::CpuClass::Worker);
-            work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+            if (VideoCommon::HeadchiR::LeanStateCheck()) [[unlikely]] {
+                work->ExecuteAll(R3Audit::Observe(current_cmdbuf, device.GetDispatchLoader()),
+                                 current_upload_cmdbuf);
+                if (has_submit) R3Audit::Get().Submit();
+            } else {
+                work->ExecuteAll(current_cmdbuf, current_upload_cmdbuf);
+            }
 
             // If the chunk was a submission, reallocate the command buffer.
             if (has_submit) {
