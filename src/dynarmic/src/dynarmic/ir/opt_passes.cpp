@@ -8,10 +8,15 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <map>
 #include <bit>
+#include <optional>
+#include <utility>
 
 #include "common/container/unordered_map.h"
+#include "common/logging.h"
 #include "boost/container/small_vector.hpp"
 #include "dynarmic/frontend/A32/a32_ir_emitter.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
@@ -23,6 +28,7 @@
 #include "dynarmic/interface/A64/config.h"
 #include "dynarmic/interface/optimization_flags.h"
 #include "dynarmic/common/safe_ops.h"
+#include "dynarmic/ir/acc_type.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/microinstruction.h"
 #include "dynarmic/ir/opcodes.h"
@@ -1465,6 +1471,168 @@ void Optimize(IR::Block& block, const A32::UserConfig& conf, const Optimization:
     }
 }
 
+// Headchii (HEADCHI_JIT_FOLD_DISP, boot, default 0): fold dead Add64(base, s32) / Sub64(base, s32)
+// address arithmetic into non-ordered A64ReadMemory*Disp / A64WriteMemory*Disp so the x64 fastmem
+// backend emits [r13 + base + disp32] in a single instruction.
+static bool FoldDispEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_FOLD_DISP");
+        const bool on = text != nullptr && std::atoi(text) != 0;
+        if (on) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_FOLD_DISP=1: folding memory displacements into [r13 + base + disp32]");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+static std::optional<std::pair<IR::Inst*, s64>> GetFoldableAddrOffset(IR::Inst* inst) {
+    if (inst->HasAssociatedPseudoOperation()) {
+        return std::nullopt;
+    }
+    const auto op = inst->GetOpcode();
+    if (op == IR::Opcode::Add64) {
+        const IR::Value carry = inst->GetArg(2);
+        if (!carry.IsImmediate() || carry.GetU1()) {
+            return std::nullopt;
+        }
+        const IR::Value a = inst->GetArg(0);
+        const IR::Value b = inst->GetArg(1);
+        if (!a.IsImmediate() && b.IsImmediate()) {
+            const s64 disp = static_cast<s64>(b.GetU64());
+            if (std::in_range<s32>(disp)) {
+                return std::make_pair(a.GetInst(), disp);
+            }
+        } else if (a.IsImmediate() && !b.IsImmediate()) {
+            const s64 disp = static_cast<s64>(a.GetU64());
+            if (std::in_range<s32>(disp)) {
+                return std::make_pair(b.GetInst(), disp);
+            }
+        }
+    } else if (op == IR::Opcode::Sub64) {
+        const IR::Value carry = inst->GetArg(2);
+        if (!carry.IsImmediate() || !carry.GetU1()) {
+            return std::nullopt;
+        }
+        const IR::Value a = inst->GetArg(0);
+        const IR::Value b = inst->GetArg(1);
+        if (!a.IsImmediate() && b.IsImmediate()) {
+            const s64 imm = static_cast<s64>(b.GetU64());
+            if (imm != std::numeric_limits<s64>::min() && std::in_range<s32>(-imm)) {
+                return std::make_pair(a.GetInst(), -imm);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+static bool IsUnorderedAccType(IR::AccType acctype) {
+    return acctype == IR::AccType::NORMAL || acctype == IR::AccType::VEC ||
+           acctype == IR::AccType::STREAM || acctype == IR::AccType::VECSTREAM;
+}
+
+static std::optional<std::pair<IR::Opcode, size_t>> GetDispOpcode(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::A64ReadMemory8:
+        return IsUnorderedAccType(inst.GetArg(2).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64ReadMemory8Disp, size_t{2})) : std::nullopt;
+    case IR::Opcode::A64ReadMemory16:
+        return IsUnorderedAccType(inst.GetArg(2).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64ReadMemory16Disp, size_t{2})) : std::nullopt;
+    case IR::Opcode::A64ReadMemory32:
+        return IsUnorderedAccType(inst.GetArg(2).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64ReadMemory32Disp, size_t{2})) : std::nullopt;
+    case IR::Opcode::A64ReadMemory64:
+        return IsUnorderedAccType(inst.GetArg(2).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64ReadMemory64Disp, size_t{2})) : std::nullopt;
+    case IR::Opcode::A64ReadMemory128:
+        return IsUnorderedAccType(inst.GetArg(2).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64ReadMemory128Disp, size_t{2})) : std::nullopt;
+    case IR::Opcode::A64WriteMemory8:
+        return IsUnorderedAccType(inst.GetArg(3).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64WriteMemory8Disp, size_t{3})) : std::nullopt;
+    case IR::Opcode::A64WriteMemory16:
+        return IsUnorderedAccType(inst.GetArg(3).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64WriteMemory16Disp, size_t{3})) : std::nullopt;
+    case IR::Opcode::A64WriteMemory32:
+        return IsUnorderedAccType(inst.GetArg(3).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64WriteMemory32Disp, size_t{3})) : std::nullopt;
+    case IR::Opcode::A64WriteMemory64:
+        return IsUnorderedAccType(inst.GetArg(3).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64WriteMemory64Disp, size_t{3})) : std::nullopt;
+    case IR::Opcode::A64WriteMemory128:
+        return IsUnorderedAccType(inst.GetArg(3).GetAccType()) ? std::make_optional(std::make_pair(IR::Opcode::A64WriteMemory128Disp, size_t{3})) : std::nullopt;
+    default:
+        return std::nullopt;
+    }
+}
+
+static void A64FoldMemoryDisp(IR::Block& block) {
+    // Pass 1 (backward): find Add64/Sub64 address chains whose entire use set is foldable memory
+    // ops (or dead chained address offsets), so folding eliminates them instead of keeping both
+    // base and offset live.
+    std::map<IR::Inst*, size_t> foldable_uses;
+    std::map<IR::Inst*, std::pair<IR::Inst*, s64>> resolved;
+
+    for (auto it = block.instructions.rbegin(); it != block.instructions.rend(); ++it) {
+        IR::Inst& inst = *it;
+        if (GetDispOpcode(inst).has_value()) {
+            const IR::Value vaddr = inst.GetArg(1);
+            if (!vaddr.IsImmediate()) {
+                IR::Inst* const addr_inst = vaddr.GetInst();
+                if (GetFoldableAddrOffset(addr_inst).has_value()) {
+                    foldable_uses[addr_inst]++;
+                }
+            }
+            continue;
+        }
+        const auto use_it = foldable_uses.find(&inst);
+        if (use_it == foldable_uses.end() || use_it->second != inst.UseCount()) {
+            continue;
+        }
+        const auto step = GetFoldableAddrOffset(&inst);
+        if (!step) {
+            continue;
+        }
+        resolved[&inst] = *step;
+        if (const auto parent_step = GetFoldableAddrOffset(step->first); parent_step) {
+            const s64 combined = step->second + parent_step->second;
+            if (std::in_range<s32>(combined)) {
+                foldable_uses[step->first]++;
+            }
+        }
+    }
+
+    if (resolved.empty()) {
+        return;
+    }
+
+    // Pass 2 (forward): rewrite eligible memory ops in-place, preserving inst.GetName().
+    for (auto& inst : block.instructions) {
+        const auto disp_info = GetDispOpcode(inst);
+        if (!disp_info) {
+            continue;
+        }
+        const IR::Value vaddr = inst.GetArg(1);
+        if (vaddr.IsImmediate()) {
+            continue;
+        }
+        IR::Inst* cur = vaddr.GetInst();
+        auto res_it = resolved.find(cur);
+        if (res_it == resolved.end()) {
+            continue;
+        }
+        IR::Inst* base = res_it->second.first;
+        s64 total_disp = res_it->second.second;
+        for (auto next_it = resolved.find(base); next_it != resolved.end(); next_it = resolved.find(base)) {
+            const s64 next_disp = total_disp + next_it->second.second;
+            if (!std::in_range<s32>(next_disp)) {
+                break;
+            }
+            total_disp = next_disp;
+            base = next_it->second.first;
+        }
+        if (total_disp == 0) {
+            inst.SetArg(1, IR::Value{base});
+            continue;
+        }
+        inst.SetArg(1, IR::Value{base});
+        inst.op = disp_info->first;
+        inst.SetArg(disp_info->second, IR::Value{static_cast<u32>(static_cast<s32>(total_disp))});
+    }
+}
+
 void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization::PolyfillOptions& polyfill_options) {
     Optimization::PolyfillPass(block, polyfill_options);
     Optimization::A64CallbackConfigPass(block, conf);
@@ -1478,6 +1646,10 @@ void Optimize(IR::Block& block, const A64::UserConfig& conf, const Optimization:
         Optimization::DeadCodeElimination(block);
     }
     Optimization::IdentityRemovalPass(block);
+    if (FoldDispEnabled() && conf.fastmem_pointer && conf.fastmem_address_space_bits == 64) {
+        Optimization::A64FoldMemoryDisp(block);
+        Optimization::DeadCodeElimination(block);
+    }
     if (!conf.HasOptimization(OptimizationFlag::DisableVerification)) {
         Optimization::VerificationPass(block);
     }

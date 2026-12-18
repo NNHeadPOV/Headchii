@@ -1076,6 +1076,222 @@ void A64EmitX64::EmitA64AtomicBitOp64(A64EmitContext& ctx, IR::Inst* inst) {
     EmitAtomicBitOp<64, &A64::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
 }
 
+template<std::size_t bitsize, auto callback>
+void A64EmitX64::EmitMemoryReadDisp(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const s32 disp = static_cast<s32>(args[2].GetImmediateU32());
+    const auto fastmem_marker = conf.fastmem_address_space_bits == 64 ? ShouldFastmem(ctx, inst) : std::nullopt;
+
+    if (!conf.page_table && !fastmem_marker) {
+        if constexpr (bitsize == 128) {
+            ctx.reg_alloc.HostCall(code, nullptr, {}, args[1]);
+            code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
+            code.CallFunction(memory_read_128);
+            ctx.reg_alloc.DefineValue(code, inst, xmm1);
+        } else {
+            ctx.reg_alloc.HostCall(code, inst, {}, args[1]);
+            code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
+            code.mov(code.ABI_PARAM3.cvt32(), bitsize / CHAR_BIT);
+            Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            code.ZeroExtendFrom(bitsize, code.ABI_RETURN);
+        }
+        EmitCheckMemoryAbort(ctx, inst);
+        return;
+    }
+
+    SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+
+    if (fastmem_marker) {
+        const Xbyak::Reg64 base = ctx.reg_alloc.UseGpr(code, args[1]);
+        const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm(code).getIdx() : ctx.reg_alloc.ScratchGpr(code).getIdx();
+        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, r13 + base + disp, false);
+
+        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+            const auto fallback_stub = code.getCurr<void (*)()>();
+            if constexpr (bitsize == 128) {
+                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
+                code.lea(code.ABI_PARAM2, ptr[base + disp]);
+                code.call(memory_read_128);
+                if (value_idx != 1) {
+                    code.movaps(Xbyak::Xmm{value_idx}, xmm1);
+                }
+                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocXmmIdx(value_idx));
+            } else {
+                ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
+                code.lea(code.ABI_PARAM2, ptr[base + disp]);
+                code.mov(code.ABI_PARAM3.cvt32(), bitsize / CHAR_BIT);
+                Devirtualize<callback>(conf.callbacks).EmitCall(code);
+                if (value_idx != code.ABI_RETURN.getIdx()) {
+                    code.mov(Xbyak::Reg64{value_idx}, code.ABI_RETURN);
+                }
+                ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(value_idx));
+                code.ZeroExtendFrom(bitsize, Xbyak::Reg64{value_idx});
+            }
+            code.ret();
+
+            code.L(*abort);
+            code.call(fallback_stub);
+            AddFastmemPatch(location, code.getCurr(), fallback_stub, *fastmem_marker, conf.recompile_on_fastmem_failure);
+            EmitCheckMemoryAbort(ctx, inst, end);
+            code.jmp(*end, code.T_NEAR);
+        });
+
+        code.L(*end);
+        if constexpr (bitsize == 128) {
+            ctx.reg_alloc.DefineValue(code, inst, Xbyak::Xmm{value_idx});
+        } else {
+            ctx.reg_alloc.DefineValue(code, inst, Xbyak::Reg64{value_idx});
+        }
+        return;
+    }
+
+    ASSERT(conf.page_table);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(code, args[1]);
+    const int value_idx = bitsize == 128 ? ctx.reg_alloc.ScratchXmm(code).getIdx() : ctx.reg_alloc.ScratchGpr(code).getIdx();
+    code.lea(vaddr, ptr[vaddr + disp]);
+    const auto wrapped_fn = read_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), value_idx)];
+    const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+    EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, false);
+
+    ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        code.L(*abort);
+        code.call(wrapped_fn);
+        EmitCheckMemoryAbort(ctx, inst, end);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    code.L(*end);
+    if constexpr (bitsize == 128) {
+        ctx.reg_alloc.DefineValue(code, inst, Xbyak::Xmm{value_idx});
+    } else {
+        ctx.reg_alloc.DefineValue(code, inst, Xbyak::Reg64{value_idx});
+    }
+}
+
+template<std::size_t bitsize, auto callback>
+void A64EmitX64::EmitMemoryWriteDisp(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const s32 disp = static_cast<s32>(args[3].GetImmediateU32());
+    const auto fastmem_marker = conf.fastmem_address_space_bits == 64 ? ShouldFastmem(ctx, inst) : std::nullopt;
+
+    if (!conf.page_table && !fastmem_marker) {
+        if constexpr (bitsize == 128) {
+            ctx.reg_alloc.Use(code, args[1], ABI_PARAM2);
+            ctx.reg_alloc.Use(code, args[2], HostLoc::XMM1);
+            ctx.reg_alloc.EndOfAllocScope();
+            ctx.reg_alloc.HostCall(code, nullptr);
+            code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
+            code.CallFunction(memory_write_128);
+        } else {
+            ctx.reg_alloc.HostCall(code, nullptr, {}, args[1], args[2]);
+            code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
+            code.mov(code.ABI_PARAM4.cvt32(), bitsize / CHAR_BIT);
+            Devirtualize<callback>(conf.callbacks).EmitCall(code);
+        }
+        EmitCheckMemoryAbort(ctx, inst);
+        return;
+    }
+
+    SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+
+    if (fastmem_marker) {
+        const Xbyak::Reg64 base = ctx.reg_alloc.UseGpr(code, args[1]);
+        const int value_idx = bitsize == 128 ? ctx.reg_alloc.UseXmm(code, args[2]).getIdx() : ctx.reg_alloc.UseGpr(code, args[2]).getIdx();
+        const auto location = EmitWriteMemoryMov<bitsize>(code, r13 + base + disp, value_idx, false);
+
+        ctx.deferred_emits.emplace_back([=, this, &ctx] {
+            const auto fallback_stub = code.getCurr<void (*)()>();
+            ABI_PushCallerSaveRegistersAndAdjustStack(code);
+            if constexpr (bitsize == 128) {
+                code.lea(code.ABI_PARAM2, ptr[base + disp]);
+                if (value_idx != 1) {
+                    code.movaps(xmm1, Xbyak::Xmm{value_idx});
+                }
+                code.call(memory_write_128);
+            } else {
+                code.sub(rsp, 16);
+                code.mov(qword[rsp + 0], base);
+                code.mov(qword[rsp + 8], Xbyak::Reg64{value_idx});
+                code.mov(code.ABI_PARAM2, qword[rsp + 0]);
+                code.lea(code.ABI_PARAM2, ptr[code.ABI_PARAM2 + disp]);
+                code.mov(code.ABI_PARAM3, qword[rsp + 8]);
+                code.add(rsp, 16);
+                code.ZeroExtendFrom(bitsize, code.ABI_PARAM3);
+                code.mov(code.ABI_PARAM4.cvt32(), bitsize / CHAR_BIT);
+                Devirtualize<callback>(conf.callbacks).EmitCall(code);
+            }
+            ABI_PopCallerSaveRegistersAndAdjustStack(code);
+            code.ret();
+
+            code.L(*abort);
+            code.call(fallback_stub);
+            AddFastmemPatch(location, code.getCurr(), fallback_stub, *fastmem_marker, conf.recompile_on_fastmem_failure);
+            EmitCheckMemoryAbort(ctx, inst, end);
+            code.jmp(*end, code.T_NEAR);
+        });
+
+        code.L(*end);
+        return;
+    }
+
+    ASSERT(conf.page_table);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseScratchGpr(code, args[1]);
+    const int value_idx = bitsize == 128 ? ctx.reg_alloc.UseXmm(code, args[2]).getIdx() : ctx.reg_alloc.UseGpr(code, args[2]).getIdx();
+    code.lea(vaddr, ptr[vaddr + disp]);
+    const auto wrapped_fn = write_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), value_idx)];
+    const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+    EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, false);
+
+    ctx.deferred_emits.emplace_back([=, this, &ctx] {
+        code.L(*abort);
+        code.call(wrapped_fn);
+        EmitCheckMemoryAbort(ctx, inst, end);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    code.L(*end);
+}
+
+void A64EmitX64::EmitA64ReadMemory8Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryReadDisp<8, &A64::UserCallbacks::MemoryRead>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64ReadMemory16Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryReadDisp<16, &A64::UserCallbacks::MemoryRead>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64ReadMemory32Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryReadDisp<32, &A64::UserCallbacks::MemoryRead>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64ReadMemory64Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryReadDisp<64, &A64::UserCallbacks::MemoryRead>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64ReadMemory128Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryReadDisp<128, &A64::UserCallbacks::MemoryRead128>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64WriteMemory8Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryWriteDisp<8, &A64::UserCallbacks::MemoryWrite>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64WriteMemory16Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryWriteDisp<16, &A64::UserCallbacks::MemoryWrite>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64WriteMemory32Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryWriteDisp<32, &A64::UserCallbacks::MemoryWrite>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64WriteMemory64Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryWriteDisp<64, &A64::UserCallbacks::MemoryWrite>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64WriteMemory128Disp(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitMemoryWriteDisp<128, &A64::UserCallbacks::MemoryWrite128>(ctx, inst);
+}
+
 void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {
     if (!conf.check_halt_on_memory_access) {
         return;

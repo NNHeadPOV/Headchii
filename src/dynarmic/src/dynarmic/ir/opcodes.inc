@@ -736,6 +736,16 @@ A64OPC(AtomicBitOp8,                                        U8,             U64,
 A64OPC(AtomicBitOp16,                                       U16,            U64,            U64,            U16,            U8              )
 A64OPC(AtomicBitOp32,                                       U32,            U64,            U64,            U32,            U8              )
 A64OPC(AtomicBitOp64,                                       U64,            U64,            U64,            U64,            U8              )
+A64OPC(ReadMemory8Disp,                                     U8,             U64,            U64,            U32                             )
+A64OPC(ReadMemory16Disp,                                    U16,            U64,            U64,            U32                             )
+A64OPC(ReadMemory32Disp,                                    U32,            U64,            U64,            U32                             )
+A64OPC(ReadMemory64Disp,                                    U64,            U64,            U64,            U32                             )
+A64OPC(ReadMemory128Disp,                                   U128,           U64,            U64,            U32                             )
+A64OPC(WriteMemory8Disp,                                    Void,           U64,            U64,            U8,             U32             )
+A64OPC(WriteMemory16Disp,                                   Void,           U64,            U64,            U16,            U32             )
+A64OPC(WriteMemory32Disp,                                   Void,           U64,            U64,            U32,            U32             )
+A64OPC(WriteMemory64Disp,                                   Void,           U64,            U64,            U64,            U32             )
+A64OPC(WriteMemory128Disp,                                  Void,           U64,            U64,            U128,           U32             )
 
 // Remember to update:
 // - a32_emit_x64.cpp

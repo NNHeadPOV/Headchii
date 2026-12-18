@@ -111,6 +111,10 @@ public:
     template<std::size_t bitsize, auto callback>
     void EmitMemoryWrite(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
+    void EmitMemoryReadDisp(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize, auto callback>
+    void EmitMemoryWriteDisp(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize, auto callback>
     void EmitExclusiveReadMemory(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
     void EmitExclusiveWriteMemory(A64EmitContext& ctx, IR::Inst* inst);
