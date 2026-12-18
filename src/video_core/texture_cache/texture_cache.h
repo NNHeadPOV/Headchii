@@ -3394,6 +3394,10 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                     if (!VideoCommon::HeadchiR::LeanViewsCheck()) {
                         for (size_t i = 0; i < n; ++i) {
                             views[i].id = e.ids[i];
+                            // A guest frame boundary can fall inside one LRU tick.
+                            if (render_clock_live) {
+                                TouchTextureMemoView(e.ids[i]);
+                            }
                         }
                         return;
                     }
@@ -3477,7 +3481,8 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
             // Populate cache if every view is clean (no CpuModified, no aliases, no lost_contents)
             // and every in-limit TIC descriptor has a direct host pointer (never cache unmapped
             // in-limit VAs that could later map without bumping bindings_epoch).
-            bool cacheable = tombstone_born.empty();
+            bool cacheable = tombstone_born.empty() &&
+                             gpu_memory->HostPointerSerial() == lean_host_serial;
             for (size_t i = 0; cacheable && i < n; ++i) {
                 const ImageViewId vid = views[i].id;
                 if (!TextureMemoViewClean(vid)) {
@@ -3501,7 +3506,7 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                     next.bindings_epoch = bindings_epoch;
                     next.memo_epoch = texture_memo_epoch;
                     next.scale_epoch = scale_epoch;
-                    next.host_ptr_serial = gpu_memory->HostPointerSerial();
+                    next.host_ptr_serial = lean_host_serial;
                     next.tic_pool = lean_tic_pool;
                     next.channel_id = current_channel_id;
                     next.tic_limit = lean_tic_limit;
@@ -3520,12 +3525,18 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                                 Core::Memory::YUZU_PAGESIZE;
                             const u8* const ptr =
                                 one_page ? gpu_memory->GetPointerForDescriptor(tic_addr) : nullptr;
-                            if (ptr == nullptr) {
+                            // Match TakeTextureMemoEntry. The original read resolved the ID.
+                            // A later guest write must never pair new bytes with that old ID.
+                            if (ptr == nullptr || table.invalidated ||
+                                idx / 64 >= table.read_descriptors.size() ||
+                                idx >= table.descriptors.size() || idx >= table.bound_ids.size() ||
+                                (table.read_descriptors[idx / 64] & (1ULL << (idx % 64))) == 0 ||
+                                table.bound_ids[idx] != views[i].id) {
                                 cacheable = false;
                                 break;
                             }
                             next.tic_ptrs[i] = ptr;
-                            std::memcpy(&next.tics[i], ptr, sizeof(TICEntry));
+                            next.tics[i] = table.descriptors[idx];
                         } else {
                             next.tic_ptrs[i] = nullptr;
                         }
