@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <cstdlib>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -37,6 +38,14 @@ namespace Dynarmic::Backend::X64 {
 using namespace Xbyak::util;
 
 namespace {
+
+bool ScalarFpXmmEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_SCALAR_FP_XMM");
+        return text != nullptr && std::atoi(text) != 0;
+    }();
+    return enabled;
+}
 
 const Xbyak::Reg64 INVALID_REG = Xbyak::Reg64(-1);
 
@@ -152,6 +161,17 @@ SharedLabel ProcessNaN(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm a) {
 
 template<size_t fsize>
 void PostProcessNaN(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm tmp) {
+    if (ScalarFpXmmEnabled()) {
+        if (code.HasHostFeature(HostFeature::AVX)) {
+            FCODE(vcmpunords)(tmp, result, result);
+        } else {
+            code.movaps(tmp, result);
+            FCODE(cmpunords)(tmp, tmp);
+        }
+        ICODE(psll)(tmp, int(fsize - 1));
+        code.xorps(result, tmp);
+        return;
+    }
     code.movaps(tmp, result);
     FCODE(cmpunordp)(tmp, tmp);
     ICODE(psll)(tmp, int(fsize - 1));
@@ -1527,8 +1547,13 @@ void EmitX64::EmitFPSingleToHalf(EmitContext& ctx, IR::Inst* inst) {
     const auto round_imm = ConvertRoundingModeToX64Immediate(rounding_mode);
 
     if (code.HasHostFeature(HostFeature::F16C) && !ctx.FPCR().AHP() && !ctx.FPCR().FZ16()) {
+        const bool may_have_dirty_upper = ScalarFpXmmEnabled() && !args[0].IsInGpr(ctx.reg_alloc) && !args[0].IsImmediate();
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
+        if (may_have_dirty_upper) {
+            // vcvtps2ph converts all 4 lanes; clear dirty upper lanes [127:32] from XMM aliasing/spill.
+            code.vinsertps(result, result, result, 0x0E);
+        }
         if (ctx.FPCR().DN()) {
             ForceToDefaultNaN<32>(code, result);
         }

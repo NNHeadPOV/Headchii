@@ -7,6 +7,7 @@
  */
 
 #include <cstddef>
+#include <cstdlib>
 #include <type_traits>
 
 #include "common/assert.h"
@@ -21,6 +22,18 @@
 namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
+
+namespace {
+
+bool ScalarFpXmmEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_SCALAR_FP_XMM");
+        return text != nullptr && std::atoi(text) != 0;
+    }();
+    return enabled;
+}
+
+}  // namespace
 
 void EmitX64::EmitPack2x32To1x64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
@@ -1685,6 +1698,13 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    if (ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX) && args[0].IsInXmm(ctx.reg_alloc)) {
+        const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        code.vinsertps(result, src, src, 0x0E);  // keep lane 0, zero bits [127:32]
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     if (ctx.zext_opt && !args[0].IsImmediate() && args[0].IsInGpr(ctx.reg_alloc) && IsZeroExtended32(inst->GetArg(0).GetInst())) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
@@ -1701,6 +1721,11 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
         code.movq(result, source);
         ctx.reg_alloc.DefineValue(code, inst, result);
+    } else if (ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX) && args[0].IsInXmm(ctx.reg_alloc) &&
+               !args[0].IsImmediate() &&
+               inst->GetArg(0).GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong) {
+        // ZeroExtendWordToLong in XMM already zeroed bits [127:32] (incl. [127:64]).
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
         code.movq(result, result);

@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "common/assert.h"
+#include "common/logging.h"
 #include "dynarmic/mcl/bit.hpp"
 #include "common/common_types.h"
 #include "dynarmic/mcl/function_info.hpp"
@@ -31,6 +32,25 @@
 namespace Dynarmic::Backend::X64 {
 
 using namespace Xbyak::util;
+
+namespace {
+
+// Headchii: HEADCHI_JIT_SCALAR_FP_XMM (boot, default 0). Keep scalar FP lane-0 reads
+// (VectorGetElement32/64 idx=0), scalar zero-extensions, and VectorSetElement32/64 in XMM
+// registers instead of round-tripping through GPRs.
+bool ScalarFpXmmEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_SCALAR_FP_XMM");
+        const bool value = text != nullptr && std::atoi(text) != 0;
+        if (value) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_SCALAR_FP_XMM=1: scalar FP lane-0 get/set/zext stay in XMM");
+        }
+        return value;
+    }();
+    return enabled;
+}
+
+}  // namespace
 
 #define ICODE(NAME) [&](auto... args) { if (esize == 32) code.NAME##d(args...); else code.NAME##q(args...); }
 
@@ -217,7 +237,10 @@ void EmitX64::EmitVectorGetElement32(EmitContext& ctx, IR::Inst* inst) {
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
 
-    // TODO: DefineValue directly on Argument for index == 0
+    if (index == 0 && ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
 
     const Xbyak::Reg32 dest = ctx.reg_alloc.ScratchGpr(code).cvt32();
 
@@ -239,7 +262,10 @@ void EmitX64::EmitVectorGetElement64(EmitContext& ctx, IR::Inst* inst) {
     const u8 index = args[1].GetImmediateU8();
 
     if (index == 0) {
-        // TODO: DefineValue directly on Argument for index == 0
+        if (ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX)) {
+            ctx.reg_alloc.DefineValue(code, inst, args[0]);
+            return;
+        }
         const Xbyak::Reg64 dest = ctx.reg_alloc.ScratchGpr(code).cvt64();
         auto const source = ctx.reg_alloc.UseXmm(code, args[0]);
         code.movq(dest, source);
@@ -310,6 +336,14 @@ void EmitX64::EmitVectorSetElement32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+    if (ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX) && args[2].IsInXmm(ctx.reg_alloc)) {
+        auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        code.vinsertps(result, vec, elem, u8(index << 4));
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -333,6 +367,18 @@ void EmitX64::EmitVectorSetElement64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     ASSERT(args[1].IsImmediate());
     const u8 index = args[1].GetImmediateU8();
+    if (ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX) && args[2].IsInXmm(ctx.reg_alloc)) {
+        auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);
+        auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);
+        auto const result = ctx.reg_alloc.ScratchXmm(code);
+        if (index == 0) {
+            code.vmovsd(result, vec, elem);
+        } else {
+            code.vpunpcklqdq(result, vec, elem);
+        }
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     if (code.HasHostFeature(HostFeature::SSE41)) {
@@ -656,9 +702,14 @@ void EmitX64::EmitVectorBroadcastLower16(EmitContext& ctx, IR::Inst* inst) {
 
 void EmitX64::EmitVectorBroadcastLower32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const bool may_have_dirty_upper = ScalarFpXmmEnabled() && !args[0].IsInGpr(ctx.reg_alloc) && !args[0].IsImmediate();
     auto const a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
 
     code.pshuflw(a, a, 0b01000100);
+    if (may_have_dirty_upper) {
+        // Upper 64 bits may be non-zero when args[0] came from VectorGetElement32(v, 0) in XMM or via spill/reload.
+        code.movq(a, a);
+    }
 
     ctx.reg_alloc.DefineValue(code, inst, a);
 }
