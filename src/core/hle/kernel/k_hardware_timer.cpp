@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cstdlib>
+#include "common/logging.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_hardware_timer.h"
@@ -12,11 +15,47 @@ namespace Kernel {
 
 void KHardwareTimer::Initialize() {
     // Create the timing callback to register with CoreTiming.
-    m_event_type = Core::Timing::CreateEvent("KHardwareTimer::Callback",
-                                             [this](s64, std::chrono::nanoseconds) {
-                                                 this->DoTask();
-                                                 return std::nullopt;
-                                             });
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_TIMER_STATS");
+        return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                   ? value[0] - '0'
+                   : 0;
+    }();
+    if (mode) {
+        m_event_type = Core::Timing::CreateEvent(
+            "KHardwareTimer::Callback", [this](s64 due, std::chrono::nanoseconds late) {
+                const s64 entry = mode == 2 ? GetTick() : 0;
+                DoTask();
+                // Advance supplies its own pre-callback timestamp delta. Check
+                // against a separate clock read taken at callback entry.
+                const s64 ns = late.count();
+                const bool bad = mode == 2 && (ns < 0 || entry < due || entry - due < ns);
+                static thread_local u64 calls{}, over_1us{}, over_3us{}, over_10us{}, mismatches{};
+                static thread_local u64 sum_ns{};
+                static thread_local s64 max_ns{};
+                ++calls;
+                sum_ns += static_cast<u64>((std::max)(ns, s64{0}));
+                max_ns = (std::max)(max_ns, ns);
+                over_1us += ns > 1000;
+                over_3us += ns > 3000;
+                over_10us += ns > 10000;
+                mismatches += bad;
+                if (calls == 1 || calls % 16384 == 0 || (bad && mismatches == 1)) {
+                    LOG_INFO(Core_Timing,
+                             "HEADCHI_TIMER_STATS calls={} sum_ns={} max_ns={} over_1us={} "
+                             "over_3us={} over_10us={} checked={} mismatches={}",
+                             calls, sum_ns, max_ns, over_1us, over_3us, over_10us,
+                             mode == 2 ? calls : u64{0}, mismatches);
+                }
+                return std::nullopt;
+            });
+    } else {
+        m_event_type = Core::Timing::CreateEvent("KHardwareTimer::Callback",
+                                                 [this](s64, std::chrono::nanoseconds) {
+                                                     this->DoTask();
+                                                     return std::nullopt;
+                                                 });
+    }
     // Guest sleeps and timeouts: on time to the microsecond with EXP75, not on the OS tick.
     m_event_type->precise = true;
 }
