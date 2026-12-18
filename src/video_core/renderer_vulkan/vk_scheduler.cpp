@@ -22,6 +22,7 @@
 #endif
 
 #include "video_core/renderer_vulkan/vk_query_cache.h"
+#include "video_core/renderer_vulkan/vk_submit_telemetry.h"
 
 #include "common/logging.h"
 #include "video_core/headchi_r_lean.h"
@@ -386,6 +387,9 @@ bool Scheduler::WaitSubmitted(u64 tick) {
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds{50});
         }
+    }
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        SubmitTelemetry::Get().OnExternalWaiter(tick, SubmitTelemetry::NowNs());
     }
     return true;
 }
@@ -1521,6 +1525,11 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     // publishes which packet numbers it covers (vk_mem_stage.cpp, "Packet ticks").
     SeamHook::TickEnd(master_semaphore->CurrentTick());
     const u64 signal_value = master_semaphore->NextTick();
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        const auto cls = SubmitTelemetry::ClassifySite(submit_site, submit_is_finish,
+                                                       signal_semaphore != VK_NULL_HANDLE);
+        SubmitTelemetry::Get().OnSubmit(signal_value, cls, SubmitTelemetry::NowNs());
+    }
     // The recording thread's hand-off of this tick to the worker (and the GPU).
     if (Common::Nx2Timeline::Active()) {
         Common::Nx2Timeline::Instant("submit", {"tick", signal_value});

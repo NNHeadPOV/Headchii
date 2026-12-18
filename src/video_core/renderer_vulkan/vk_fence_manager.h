@@ -4,6 +4,7 @@
 
 #include <memory>
 
+#include "video_core/renderer_vulkan/vk_submit_telemetry.h"
 #include "video_core/fence_manager.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
@@ -26,6 +27,10 @@ class InnerFence : public VideoCommon::FenceBase {
 public:
     explicit InnerFence(Scheduler& scheduler_, bool is_stubbed_);
     ~InnerFence();
+
+    [[nodiscard]] u64 TelemetryTick() const noexcept {
+        return wait_tick;
+    }
 
     void Queue();
 
@@ -58,6 +63,7 @@ public:
     ~FenceManager() override;
 
 protected:
+    void NoteFenceTelemetry(u8 committed_flushes, bool should_flush, bool delay_fence) override;
     Fence CreateFence(bool is_stubbed) override;
     void QueueFence(Fence& fence) override;
     bool IsFenceSignaled(Fence& fence) const override;

@@ -22,6 +22,7 @@
 #include "common/bit_util.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
+#include "video_core/renderer_vulkan/vk_submit_telemetry.h"
 
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/early_compute.h"
@@ -690,6 +691,9 @@ void BufferCacheRuntime::WaitSubmittedTick(u64 stamp, u64 writer) {
 }
 
 void BufferCacheRuntime::WaitSubmittedTickImpl(u64 tick) {
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        SubmitTelemetry::Get().OnExternalWaiter(tick, SubmitTelemetry::NowNs());
+    }
     auto& master = scheduler.GetMasterSemaphore();
     if (master.IsFree(tick)) {
         return;
@@ -747,8 +751,20 @@ void BufferCacheRuntime::WaitForHostRead(u64 stamp) {
     }
     const u64 submitted = AsyncReadback::Now();
     AsyncReadback::Add(AsyncReadback::g_counters.to_submitted_ns, submitted - start);
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        SubmitTelemetry::Get().OnExternalWaiter(tick, SubmitTelemetry::NowNs(), true);
+    }
     master.Wait(tick);
     AsyncReadback::Add(AsyncReadback::g_counters.on_card_ns, AsyncReadback::Now() - submitted);
+}
+
+void BufferCacheRuntime::NoteTelemetryFenceWait() const {
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        const u64 current = scheduler.CurrentTick();
+        if (current > 1) {
+            SubmitTelemetry::Get().OnExternalWaiter(current - 1, SubmitTelemetry::NowNs(), true);
+        }
+    }
 }
 
 BufferCacheRuntime::ReadTicks BufferCacheRuntime::ReadWriterTicks(u64 stamp) {

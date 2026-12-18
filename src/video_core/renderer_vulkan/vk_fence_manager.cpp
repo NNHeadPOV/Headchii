@@ -3,6 +3,7 @@
 #include <memory>
 
 #include "common/logging.h"
+#include "video_core/renderer_vulkan/vk_submit_telemetry.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
@@ -65,6 +66,24 @@ Fence FenceManager::CreateFence(bool is_stubbed) {
     return std::make_shared<InnerFence>(scheduler, is_stubbed);
 }
 
+void FenceManager::NoteFenceTelemetry(u8 committed_flushes, bool should_flush, bool delay_fence) {
+    if (!SubmitTelemetry::Enabled()) {
+        return;
+    }
+    using SC = SubmitTelemetry::SubmitClass;
+    SC cls = SC::Other;
+    if (delay_fence) {
+        cls = SC::DelayedFence;
+    } else if ((committed_flushes & 2U) != 0) { // FenceManager::BufferFlushes
+        cls = SC::BufDl;
+    } else if ((committed_flushes & 1U) != 0) { // FenceManager::TextureFlushes
+        cls = SC::TexDl;
+    } else if (should_flush) {
+        cls = SC::QueryUnsynced;
+    }
+    SubmitTelemetry::SetPendingFenceClass(cls);
+}
+
 void FenceManager::QueueFence(Fence& fence) {
     fence->Queue();
 }
@@ -74,7 +93,14 @@ bool FenceManager::IsFenceSignaled(Fence& fence) const {
 }
 
 void FenceManager::WaitFence(Fence& fence) {
+    const bool telemetry = SubmitTelemetry::Enabled() && !fence->IsStubbed();
+    if (telemetry) [[unlikely]] {
+        SubmitTelemetry::Get().OnFenceWaiter(fence->TelemetryTick(), SubmitTelemetry::NowNs());
+    }
     fence->Wait();
+    if (telemetry) [[unlikely]] {
+        SubmitTelemetry::Get().OnFenceReleased(fence->TelemetryTick());
+    }
 }
 
 void FenceManager::SubmitDeferredWork() {

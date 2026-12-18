@@ -94,6 +94,7 @@
 #include "video_core/texture_cache/util.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#include "video_core/renderer_vulkan/vk_submit_telemetry.h"
 #include "video_core/memory_manager.h"
 #include "video_core/buffer_churn_stats.h"
 #include "video_core/fritchii_delta_path.h"
@@ -8931,6 +8932,12 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
     // still has words in it, and its slot is the one before the read's.
     const DAddr wait_begin = addr >= 12 ? addr - 12 : DAddr{0};
     const u64 wait_bytes = addr + size - wait_begin;
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        const u64 current = scheduler.CurrentTick();
+        if (current > 1) {
+            SubmitTelemetry::Get().OnExternalWaiter(current - 1, SubmitTelemetry::NowNs());
+        }
+    }
     // Below High GPU accuracy a fence runs its own callback at once, so wait for an operation
     // queued behind the pending report writes instead. On the split's back the fence's
     // submission may be deferred, and the fencing thread would wait for this thread to submit it.

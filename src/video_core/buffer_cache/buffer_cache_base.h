@@ -1718,6 +1718,9 @@ public:
     /// a submitted fence download waits for that download to land instead of a new copy queued
     /// behind everything since (11-17 fences at the night market). No cache lock held.
     bool WaitFenceDownload(u64 sequence, std::chrono::milliseconds timeout) {
+        if constexpr (requires { runtime.NoteTelemetryFenceWait(); }) {
+            runtime.NoteTelemetryFenceWait();
+        }
         const auto start = std::chrono::steady_clock::now();
         // FRITCHII_READ_RUNS=2: first the writer's submission alone (counter only).
         const u64 writer_ns =

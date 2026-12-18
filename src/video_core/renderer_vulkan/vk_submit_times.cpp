@@ -14,6 +14,7 @@
 #include "video_core/early_compute.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/renderer_vulkan/vk_submit_telemetry.h"
 #include "video_core/renderer_vulkan/vk_submit_times.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
@@ -478,6 +479,11 @@ void SlowGpu::Process(const Entry& entry, u64 start_raw, u64 end_raw, u64 sequen
     const double gap_ms = follows ? (start_ns - previous_end_ns) / 1e6 : 0.0;
     previous_end_ns = end_ns;
     previous_sequence = sequence;
+
+    if (SubmitTelemetry::Enabled()) [[unlikely]] {
+        SubmitTelemetry::Get().OnGpuTiming(entry.tick, gpu_ms * 1e6, gap_ms * 1e6, follows,
+                                           entry.stats, entry.submit_call_us);
+    }
 
     ++window_timed;
     window_busy_ms += gpu_ms;

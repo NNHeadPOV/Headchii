@@ -249,6 +249,9 @@ public:
     };
     [[nodiscard]] SideQueueStats TakeSideQueueStats();
 
+    /// HEADCHI_SUBMITS=1: dry telemetry hook for WaitFenceDownload external waits.
+    void NoteTelemetryFenceWait() const;
+
     u64 GetDeviceLocalMemory() const;
 
     u64 GetDeviceMemoryUsage() const;

@@ -249,6 +249,7 @@ public:
             guard.lock();
             stats_timer.Mark(BackFence::Guard);
         }
+        NoteFenceTelemetry(committed_flushes, should_flush, delay_fence);
         {
             std::scoped_lock lock{uncommitted_guard};
             if (delay_fence) {
@@ -428,6 +429,9 @@ protected:
             fence_thread.join();
         }
     }
+
+    /// HEADCHI_SUBMITS=1: dry telemetry hook describing the fence about to be queued.
+    virtual void NoteFenceTelemetry(u8, bool, bool) {}
 
     /// Creates a Fence Interface, does not create a backend fence if 'is_stubbed' is
     /// true
