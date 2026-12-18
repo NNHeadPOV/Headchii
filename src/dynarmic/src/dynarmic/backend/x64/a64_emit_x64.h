@@ -19,6 +19,7 @@
 
 #include "dynarmic/backend/block_range_information.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
+#include "dynarmic/backend/x64/a64_sdk_native.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/emit_x64.h"
 #include "dynarmic/backend/x64/reg_alloc.h"
@@ -89,8 +90,10 @@ public:
     void ClearFastDispatchTable();
     void GenMemory128Accessors();
     void GenFastmemFallbacks();
+    void GenSdkFaultRetStub();
     void GenCntpctFallback();
     void GenTerminalHandlers();
+    u32 EmitSdkNativeFastPath(A64EmitContext& ctx, SdkNativeKind kind);
 
     // Microinstruction emitters
     void EmitPushRSB(EmitContext& ctx, IR::Inst* inst);
@@ -395,6 +398,10 @@ public:
     void (*memory_read_128)() = nullptr;
     void (*memory_write_128)() = nullptr;
     void (*memory_exclusive_write_128)() = nullptr;
+    /// Headchii (HEADCHI_JIT_SDK_NATIVE): SEH fault redirect stub (vzeroupper + ret) and
+    /// pending recognized SDK function for the next Emit() call.
+    void (*sdk_fault_ret_stub)() = nullptr;
+    SdkNativeKind pending_sdk_native = SdkNativeKind::None;
 };
 
 }  // namespace Dynarmic::Backend::X64

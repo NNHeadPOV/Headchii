@@ -30,6 +30,7 @@
 
 #include "dynarmic/backend/x64/a64_emit_x64.h"
 #include "dynarmic/backend/x64/a64_jitstate.h"
+#include "dynarmic/backend/x64/a64_sdk_native.h"
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/devirtualize.h"
 #include "dynarmic/backend/x64/jitstate_info.h"
@@ -600,6 +601,9 @@ public:
         if (shared != nullptr && (++runs_since_shared_look & 0x3ff) == 0) [[unlikely]] {
             LogSharedCode();
         }
+        if (SdkNativeMode() != 0 && (++runs_since_sdk_log & 0x3ff) == 0) [[unlikely]] {
+            MaybeLogSdkNativeStats();
+        }
         return hr;
     }
 
@@ -885,6 +889,9 @@ private:
         if (shared != nullptr) {
             shared->compiled.fetch_add(1, std::memory_order_relaxed);
         }
+        emitter.pending_sdk_native = (!arch_descriptor.SingleStepping() && !conf.enable_cycle_counting)
+                                         ? MatchSdkNative(arch_descriptor.PC(), get_code)
+                                         : SdkNativeKind::None;
         const auto bdesc = emitter.Emit(ir_block);
         if (code_dump.Active()) [[unlikely]] {
             code_dump.Record(ir_block, bdesc.entrypoint, bdesc.size, emitter.last_far_entry,
@@ -930,6 +937,9 @@ private:
             if (shared != nullptr) {
                 shared->compiled.fetch_add(1, std::memory_order_relaxed);
             }
+            emitter.pending_sdk_native = (!next_descriptor.SingleStepping() && !conf.enable_cycle_counting)
+                                             ? MatchSdkNative(next_descriptor.PC(), get_code)
+                                             : SdkNativeKind::None;
             const auto bdesc = emitter.Emit(ir_block, true);
             if (code_dump.Active()) [[unlikely]] {
                 code_dump.Record(ir_block, bdesc.entrypoint, bdesc.size, emitter.last_far_entry,
@@ -1473,6 +1483,7 @@ private:
     bool is_executing = false;
     u32 runs_since_counter_look = 0;
     u32 runs_since_pin_look = 0;
+    u32 runs_since_sdk_log = 0;
     /// Fritchii (FRITCHII_JIT_VERIFY=2): bit i = guest register i (31 = SP) is pinned and
     /// poisoned while generated code runs; 0 in every other mode.
     u64 pin_poison_mask = 0;

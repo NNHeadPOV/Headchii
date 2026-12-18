@@ -678,6 +678,7 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     code.SetPinCallHook(true);
     GenMemory128Accessors();
     GenFastmemFallbacks();
+    GenSdkFaultRetStub();
     GenCntpctFallback();
     GenTerminalHandlers();
     // Fritchii (FRITCHII_JIT_FAR_CODE): 5/8 of the space for blocks, 3/8 for their slow paths.
@@ -799,6 +800,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, bool chained) noe
         code.mov(code.qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer)], rbp);
         code.lea(rbp, code.ptr[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer) - 8]);
     }
+    const SdkNativeKind sdk_native = pending_sdk_native;
+    pending_sdk_native = SdkNativeKind::None;
+    const u32 sdk_native_bytes = sdk_native != SdkNativeKind::None ? EmitSdkNativeFastPath(ctx, sdk_native) : 0u;
 
     DEBUG_ASSERT(block.GetCondition() == IR::Cond::AL);
     typedef void (EmitX64::*EmitHandlerFn)(EmitContext& context, IR::Inst* inst);
@@ -904,7 +908,14 @@ finish_this_inst:
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
 
-    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
+    u64 range_end = end_location.PC() - 1;
+    if (sdk_native_bytes != 0) {
+        const u64 sdk_end = descriptor.PC() + u64(sdk_native_bytes) - 1;
+        if (sdk_end >= descriptor.PC() && (end_location.PC() <= descriptor.PC() || sdk_end > range_end)) {
+            range_end = sdk_end;
+        }
+    }
+    const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), range_end);
     block_ranges.AddRange(range, descriptor);
 
     auto bdesc = RegisterBlock(descriptor, entrypoint, size);
