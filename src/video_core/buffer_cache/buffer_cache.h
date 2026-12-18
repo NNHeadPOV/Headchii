@@ -9654,7 +9654,7 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
 #ifdef YUZU_LEGACY
     if (!do_not_mark || !immediately_free)
 #endif
-        delayed_destruction_ring.Push(std::move(slot_buffers[buffer_id]), [this] {
+        delayed_destruction_ring.Push(std::move(slot_buffers[buffer_id]), [&] {
             if constexpr (IS_OPENGL) {
                 return u64{0};
             } else {

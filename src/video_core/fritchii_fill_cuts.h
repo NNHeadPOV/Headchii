@@ -254,7 +254,7 @@ NX2_PROFILE_NOINLINE inline void Detail::Report() noexcept {
     const double ns_per_tick =
         static_cast<double>(now_ns - r.since_ns) /
         static_cast<double>((std::max)(now_ticks - r.since_ticks, u64{1}));
-    const auto delta = [&r](const Counter& counter) {
+    const auto delta = [](const Counter& counter) {
         const u64 value = counter.load(std::memory_order_relaxed);
         u64& last = r.last[&counter];
         const u64 moved = value - last;

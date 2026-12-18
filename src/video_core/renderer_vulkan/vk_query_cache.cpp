@@ -953,7 +953,7 @@ private:
         std::memset(map, 0, size);
         // The device slots start at 0: filled ahead of the submission's work (upload buffer).
         scheduler.RecordWithUploadBuffer(
-            [buffer = flag_buffer, size](vk::CommandBuffer, vk::CommandBuffer upload) {
+            [buffer = flag_buffer](vk::CommandBuffer, vk::CommandBuffer upload) {
                 upload.FillBuffer(buffer, 0, size, 0);
             });
         LOG_INFO(Render_Vulkan,

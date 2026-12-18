@@ -379,7 +379,7 @@ inline void MaybeLog() {
              census, g.colour_lean_pipelines.exchange(0, std::memory_order_relaxed),
              take(g.sg_vote), take(g.sg_mask), take(g.sg_shuffle), take(g.sg_invocation_id),
              take(g.sg_helper),
-             [&g, &take] {
+             [&take] {
                  std::string reasons;
                  for (size_t i = 0; i < 16; ++i) {
                      const double v = take(g.cpp_reason[i]);
@@ -390,7 +390,7 @@ inline void MaybeLog() {
                  }
                  return reasons.empty() ? std::string{"none"} : reasons;
              }(),
-             [&g, &take] {
+             [&take] {
                  std::string classes;
                  for (size_t i = 0; i < 32; ++i) {
                      const double v = take(g.off_other_class[i]);

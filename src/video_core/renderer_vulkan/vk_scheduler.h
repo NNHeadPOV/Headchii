@@ -562,13 +562,17 @@ private:
     };
 
     class CommandChunk final {
+        // MSVC x64 max_align_t is 8, but some recorded commands require 16.
+        static constexpr size_t DataAlignment =
+            alignof(std::max_align_t) < 16 ? 16 : alignof(std::max_align_t);
+
     public:
         void ExecuteAll(vk::CommandBuffer cmdbuf, vk::CommandBuffer upload_cmdbuf);
 
         template <typename T>
         bool Record(T& command) {
             using FuncType = TypedCommand<T>;
-            static_assert(alignof(FuncType) <= alignof(std::max_align_t));
+            static_assert(alignof(FuncType) <= DataAlignment);
             static_assert(sizeof(FuncType) < sizeof(data), "Lambda is too large");
 
             command_offset = Common::AlignUp(command_offset, alignof(FuncType));
@@ -622,7 +626,7 @@ private:
         size_t command_offset = 0;
         bool submit = false;
         bool has_upload = false;
-        alignas(std::max_align_t) std::array<u8, 0x8000> data{};
+        alignas(DataAlignment) std::array<u8, 0x8000> data{};
     };
 
     struct State {
