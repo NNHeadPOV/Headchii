@@ -33,6 +33,9 @@ public:
         if (new_address_end < 0) {
             new_address_end = 0;
         }
+        if (new_address_end <= new_address) {
+            return;
+        }
         InternalMap(new_address, new_address_end, value);
     }
 

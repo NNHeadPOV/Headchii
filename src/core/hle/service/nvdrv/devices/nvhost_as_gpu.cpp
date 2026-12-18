@@ -14,6 +14,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/bit_util.h"
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "core/core.h"
@@ -31,6 +32,7 @@
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
+#include "video_core/nx2.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Service::Nvidia::Devices {
@@ -516,7 +518,12 @@ NvResult nvhost_as_gpu::AllocAsEx(IoctlAllocAsEx& params) {
         }
     }
 
-    const u64 max_big_page_bits = Common::Log2Ceil(vm.va_range_end);
+    // NVN allocates from the range nx2:gpu reports, which extends past NvRm's va_range_end.
+    // Size the page tables for the wider range, or a map such as 0x2109ec0000 (Nintendo
+    // GameCube - Nintendo Classics) indexes off the end of entries[].
+    const u64 covered_end =
+        g_nx2_driver ? (std::max)(vm.va_range_end, Tegra::Nx2GpuVaEnd) : vm.va_range_end;
+    const u64 max_big_page_bits = Common::Log2Ceil(covered_end);
 
     const auto start_pages{static_cast<u32>(vm.va_range_start >> VM::PAGE_SIZE_BITS)};
     const auto end_pages{static_cast<u32>(vm.va_range_split >> VM::PAGE_SIZE_BITS)};
@@ -593,21 +600,22 @@ NvResult nvhost_as_gpu::AllocateSpace(IoctlAllocSpace& params) {
 bool nvhost_as_gpu::FreeMappingLocked(u64 offset) noexcept {
     if (auto const it = mapping_map.find(offset); it != mapping_map.end()) {
         auto const mapping = it->second;
+        u64 mapped_size = mapping.size;
         if (!mapping.fixed) {
             auto& allocator{mapping.big_page ? *vm.big_page_allocator : *vm.small_page_allocator};
-            u32 page_size_bits{mapping.big_page ? vm.big_page_size_bits : VM::PAGE_SIZE_BITS};
-            u32 page_size{mapping.big_page ? vm.big_page_size : VM::YUZU_PAGESIZE};
-            u64 aligned_size{Common::AlignUp(mapping.size, page_size)};
-            allocator.Free(u32(mapping.offset >> page_size_bits), u32(aligned_size >> page_size_bits));
+            const u32 page_size_bits{mapping.big_page ? vm.big_page_size_bits : VM::PAGE_SIZE_BITS};
+            const u32 page_size{mapping.big_page ? vm.big_page_size : VM::YUZU_PAGESIZE};
+            mapped_size = Common::AlignUp(mapping.size, page_size);
+            allocator.Free(u32(mapping.offset >> page_size_bits), u32(mapped_size >> page_size_bits));
         }
-        nvmap.UnpinHandle(mapping.handle);
         // Sparse mappings shouldn't be fully unmapped, just returned to their sparse state
         // Only FreeSpace can unmap them fully
         if (mapping.sparse_alloc) {
             gmmu->MapSparse(offset, mapping.size, mapping.big_page);
         } else {
-            gmmu->Unmap(offset, mapping.size);
+            gmmu->Unmap(offset, mapped_size);
         }
+        nvmap.UnpinHandle(mapping.handle);
         mapping_map.erase(offset);
         return true;
     }
@@ -625,9 +633,9 @@ NvResult nvhost_as_gpu::FreeSpace(IoctlFreeSpace& params) {
         if (allocation.page_size != params.page_size || allocation.size != (u64(params.pages) * params.page_size))
             return NvResult::BadValue;
 
-        for (const auto mapping_offset : allocation.mappings)
-            if (!FreeMappingLocked(mapping_offset))
-                return NvResult::BadValue;
+        for (const auto mapping_offset : allocation.mappings) {
+            void(FreeMappingLocked(mapping_offset));
+        }
 
         // Unset sparse flag if required
         if (allocation.sparse)
@@ -706,13 +714,17 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
     if ((params.flags & MappingFlags::Remap) != MappingFlags::None) {
         if (auto const it = mapping_map.find(params.offset); it != mapping_map.end()) {
             auto const mapping = it->second;
-            if (mapping.size < params.mapping_size) {
-                LOG_WARNING(Service_NVDRV, "Cannot remap a partially mapped GPU address space region: {:#x}", params.offset);
+            const s64 buffer_offset = params.buffer_offset;
+            const u64 remap_size = params.mapping_size;
+            if (buffer_offset < 0 ||
+                !Nx2RangeInside(static_cast<u64>(buffer_offset), remap_size, 0, mapping.size)) {
+                LOG_WARNING(Service_NVDRV,
+                            "Cannot remap outside the logical GPU buffer at {:#x}", params.offset);
                 return NvResult::BadValue;
             }
-            u64 gpu_address = u64(params.offset + params.buffer_offset);
-            VAddr device_address{mapping.ptr + params.buffer_offset};
-            gmmu->Map(gpu_address, device_address, params.mapping_size, Tegra::PTEKind(params.kind), mapping.big_page);
+            const u64 offset = static_cast<u64>(buffer_offset);
+            gmmu->Map(mapping.offset + offset, mapping.ptr + offset, remap_size,
+                      Tegra::PTEKind(params.kind), mapping.big_page);
             return NvResult::Success;
         } else {
             LOG_WARNING(Service_NVDRV, "Cannot remap an unmapped GPU address space region: {:#x}", params.offset);
@@ -758,48 +770,35 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         u32 page_size{big_page ? vm.big_page_size : VM::YUZU_PAGESIZE};
         u32 page_size_bits{big_page ? vm.big_page_size_bits : VM::PAGE_SIZE_BITS};
 
-        params.offset = u64(allocator.Allocate(u32(Common::AlignUp(size, page_size) >> page_size_bits))) << page_size_bits;
+        const u64 aligned_size{Common::AlignUp(size, page_size)};
+        params.offset = u64(allocator.Allocate(u32(aligned_size >> page_size_bits))) << page_size_bits;
         if (!params.offset) {
+            u64 buffers{};
+            u64 buffer_bytes{};
+            for (const auto& [offset, mapping] : mapping_map) {
+                if (!mapping.fixed && mapping.big_page == big_page) {
+                    ++buffers;
+                    buffer_bytes += Common::AlignUp(mapping.size, page_size);
+                }
+            }
+            LOG_ERROR(Service_NVDRV,
+                      "No free {} page range of {:#x} bytes; {} buffers hold {} MiB of it",
+                      big_page ? "big" : "small", aligned_size, buffers, buffer_bytes >> 20);
             ASSERT_MSG(false, "Failed to allocate free space in the GPU AS!");
             return NvResult::InsufficientMemory;
         }
-        gmmu->Map(params.offset, device_address, Common::AlignUp(size, page_size), Tegra::PTEKind(params.kind), big_page);
-        mapping_map.insert_or_assign(params.offset, Mapping(params.handle, device_address, params.offset, size, false, big_page, false));
+        gmmu->Map(params.offset, device_address, aligned_size, Tegra::PTEKind(params.kind), big_page);
+        mapping_map.insert_or_assign(
+            params.offset, Mapping(params.handle, device_address, params.offset, size, false, big_page, false));
     }
-
-    map_buffer_offsets.insert(params.offset);
 
     return NvResult::Success;
 }
 
 NvResult nvhost_as_gpu::UnmapBuffer(IoctlUnmapBuffer& params) {
+    LOG_DEBUG(Service_NVDRV, "called, offset={:#x}", params.offset);
     std::scoped_lock lock(mutex);
-    if (auto const offset_it = map_buffer_offsets.find(params.offset); offset_it != map_buffer_offsets.end()) {
-        LOG_DEBUG(Service_NVDRV, "called, offset={:#x}", params.offset);
-        if (!vm.initialised) {
-            return NvResult::BadValue;
-        }
-
-        auto const it = mapping_map.find(params.offset);
-        auto const mapping = it->second;
-        if (!mapping.fixed) {
-            auto& allocator{mapping.big_page ? *vm.big_page_allocator : *vm.small_page_allocator};
-            u32 page_size_bits{mapping.big_page ? vm.big_page_size_bits : VM::PAGE_SIZE_BITS};
-            allocator.Free(u32(mapping.offset >> page_size_bits), u32(mapping.size >> page_size_bits));
-        }
-
-        // Sparse mappings shouldn't be fully unmapped, just returned to their sparse state
-        // Only FreeSpace can unmap them fully
-        if (mapping.sparse_alloc) {
-            gmmu->MapSparse(params.offset, mapping.size, mapping.big_page);
-        } else {
-            gmmu->Unmap(params.offset, mapping.size);
-        }
-
-        nvmap.UnpinHandle(mapping.handle);
-        mapping_map.erase(params.offset);
-        map_buffer_offsets.erase(params.offset);
-    }
+    void(FreeMappingLocked(params.offset));
     return NvResult::Success;
 }
 
