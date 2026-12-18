@@ -44,6 +44,23 @@ using namespace Xbyak::util;
 
 namespace {
 
+// Headchii: HEADCHI_JIT_VEC_FP_AVX2 (boot, default 0).
+// 1) Three-op vector FP (add/sub/mul/div/min/max) with !DN uses 3-operand VEX, xmm0 for
+//    nan_mask, and an inline AVX2 NaN fixup in far code instead of calling C++ NaNHandler.
+// 2) Vector FP comparisons under FZ=1 skip redundant software DenormalsAreZero (guest_MXCSR
+//    already has DAZ=1) and use non-destructive 3-operand VEX compares.
+bool VecFpAvx2Enabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_VEC_FP_AVX2");
+        const bool value = text != nullptr && std::atoi(text) != 0;
+        if (value) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_VEC_FP_AVX2=1: inline AVX2 vector NaN fixup, 3-op VEX, no-DAZ vector FP cmp");
+        }
+        return value;
+    }();
+    return enabled;
+}
+
 template<typename Lambda>
 void MaybeStandardFPSCRValue(BlockOfCode& code, EmitContext& ctx, bool fpcr_controlled, Lambda lambda) {
     const bool switch_mxcsr = ctx.FPCR(fpcr_controlled) != ctx.FPCR();
@@ -170,6 +187,73 @@ template<size_t fsize, bool sign, int exponent, mcl::unsigned_integer_of_size<fs
 Xbyak::Address GetVectorOf(BlockOfCode& code) {
     using FPT = mcl::unsigned_integer_of_size<fsize>;
     return GetVectorOf<fsize, FP::FPValue<FPT, sign, exponent, value>()>(code);
+}
+
+template<size_t fsize, bool is_minmax>
+void EmitInlineVectorNaNFixup(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm xmm_a, Xbyak::Xmm xmm_b) {
+    using FPT = mcl::unsigned_integer_of_size<fsize>;
+    // Pick two scratch XMM registers from xmm1..xmm5 distinct from result, xmm_a, xmm_b (and xmm0).
+    int temp_idx[2]{1, 2};
+    size_t found = 0;
+    for (int idx = 1; idx <= 5 && found < 2; ++idx) {
+        if (idx != result.getIdx() && idx != xmm_a.getIdx() && idx != xmm_b.getIdx()) {
+            temp_idx[found++] = idx;
+        }
+    }
+    const Xbyak::Xmm t1{temp_idx[0]};
+    const Xbyak::Xmm t2{temp_idx[1]};
+
+    code.lea(rsp, ptr[rsp - 32]);
+    code.vmovups(xword[rsp], t1);
+    code.vmovups(xword[rsp + 16], t2);
+
+    if constexpr (is_minmax) {
+        // Non-NaN lanes of result are already exact; overwrite NaN lanes with ARM ProcessNaNs(a, b):
+        // SNaN(a) > SNaN(b) > QNaN(a) > QNaN(b), quieting any SNaN.
+        FCODE(vcmpunordp)(t1, xmm_b, xmm_b);
+        FCODE(vorp)(t2, xmm_b, GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code));
+        FCODE(vblendvp)(result, result, t2, t1);
+
+        FCODE(vcmpunordp)(xmm0, xmm_a, xmm_a);
+        FCODE(vorp)(t2, xmm_a, GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code));
+        FCODE(vblendvp)(result, result, t2, xmm0);
+
+        FCODE(vandp)(t1, t1, xmm0);       // both_nan
+        FCODE(vandnp)(xmm0, xmm_b, xmm_a); // a & ~b (mantissa_msb = 1 iff a=QNaN and b=SNaN)
+        FCODE(vandp)(t1, t1, xmm0);
+        if constexpr (fsize == 32) {
+            code.vpslld(t1, t1, 9);
+        } else {
+            code.vpsllq(t1, t1, 12);
+        }
+        FCODE(vorp)(t2, xmm_b, GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code));
+        FCODE(vblendvp)(result, result, t2, t1);
+    } else {
+        // On entry, xmm0 holds vcmpunordp(result, result).
+        // 1) Generated indeterminate NaN (neither a nor b is NaN): x86 -QNaN -> ARM +DefaultNaN.
+        FCODE(vcmpunordp)(t1, xmm_a, xmm_b);
+        FCODE(vandnp)(t2, t1, xmm0);
+        FCODE(vandp)(t2, t2, GetNegativeZeroVector<fsize>(code));
+        FCODE(vxorp)(result, result, t2);
+
+        // 2) Only propagation difference from x86: a == QNaN && b == SNaN -> quiet(b).
+        FCODE(vcmpunordp)(t1, xmm_a, xmm_a);
+        FCODE(vcmpunordp)(t2, xmm_b, xmm_b);
+        FCODE(vandp)(t1, t1, t2);
+        FCODE(vandnp)(t2, xmm_b, xmm_a);
+        FCODE(vandp)(t1, t1, t2);
+        if constexpr (fsize == 32) {
+            code.vpslld(t1, t1, 9);
+        } else {
+            code.vpsllq(t1, t1, 12);
+        }
+        FCODE(vorp)(t2, xmm_b, GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code));
+        FCODE(vblendvp)(result, result, t2, t1);
+    }
+
+    code.vmovups(t2, xword[rsp + 16]);
+    code.vmovups(t1, xword[rsp]);
+    code.lea(rsp, ptr[rsp + 32]);
 }
 
 template<size_t fsize>
@@ -580,20 +664,54 @@ void EmitX64::EmitFPVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
     FPVectorAbs<64>(code, ctx, inst);
 }
 
+template<size_t fsize, typename VexFn, typename SseFn>
+void EmitThreeOpVectorArith(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, VexFn vex_fn, SseFn sse_fn) {
+    const bool fpcr_controlled = inst->GetArg(2).GetU1();
+
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) &&
+        !ctx.FPCR(fpcr_controlled).DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            vex_fn(code, result, xmm_a, xmm_b);
+        });
+        FCODE(vcmpunordp)(xmm0, result, result);
+        code.vptest(xmm0, xmm0);
+
+        SharedLabel end = ctx.GenSharedLabel(), nan = ctx.GenSharedLabel();
+        code.jnz(*nan, code.T_NEAR);
+        code.L(*end);
+
+        ctx.deferred_emits.emplace_back([=, &code] {
+            code.L(*nan);
+            EmitInlineVectorNaNFixup<fsize, false>(code, result, xmm_a, xmm_b);
+            code.jmp(*end, code.T_NEAR);
+        });
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
+
+    EmitThreeOpVectorOperation<fsize, DefaultIndexer>(code, ctx, inst, sse_fn);
+}
+
 void EmitX64::EmitFPVectorAdd32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addps);
+    EmitThreeOpVectorArith<32>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vaddps(d, a, b); }, &Xbyak::CodeGenerator::addps);
 }
 
 void EmitX64::EmitFPVectorAdd64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::addpd);
+    EmitThreeOpVectorArith<64>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vaddpd(d, a, b); }, &Xbyak::CodeGenerator::addpd);
 }
 
 void EmitX64::EmitFPVectorDiv32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divps);
+    EmitThreeOpVectorArith<32>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vdivps(d, a, b); }, &Xbyak::CodeGenerator::divps);
 }
 
 void EmitX64::EmitFPVectorDiv64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::divpd);
+    EmitThreeOpVectorArith<64>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vdivpd(d, a, b); }, &Xbyak::CodeGenerator::divpd);
 }
 
 void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
@@ -607,6 +725,16 @@ void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitFPVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) && ctx.FPCR(fpcr_controlled).FZ()) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            code.vcmpeqps(result, a, b);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const Xbyak::Xmm b = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1]) : ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -621,6 +749,16 @@ void EmitX64::EmitFPVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitFPVectorEqual64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) && ctx.FPCR(fpcr_controlled).FZ()) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            code.vcmpeqpd(result, a, b);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
     const Xbyak::Xmm b = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[1]) : ctx.reg_alloc.UseXmm(code, args[1]);
 
@@ -864,6 +1002,16 @@ void EmitX64::EmitFPVectorFromUnsignedFixed64(EmitContext& ctx, IR::Inst* inst) 
 void EmitX64::EmitFPVectorGreater32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) && ctx.FPCR(fpcr_controlled).FZ()) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            code.vcmpltps(result, b, a);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
     const Xbyak::Xmm b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -878,6 +1026,16 @@ void EmitX64::EmitFPVectorGreater32(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitFPVectorGreater64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) && ctx.FPCR(fpcr_controlled).FZ()) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            code.vcmpltpd(result, b, a);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
     const Xbyak::Xmm b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -892,6 +1050,16 @@ void EmitX64::EmitFPVectorGreater64(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitFPVectorGreaterEqual32(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) && ctx.FPCR(fpcr_controlled).FZ()) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            code.vcmpleps(result, b, a);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
     const Xbyak::Xmm b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -906,6 +1074,16 @@ void EmitX64::EmitFPVectorGreaterEqual32(EmitContext& ctx, IR::Inst* inst) {
 void EmitX64::EmitFPVectorGreaterEqual64(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) && ctx.FPCR(fpcr_controlled).FZ()) {
+        const Xbyak::Xmm a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            code.vcmplepd(result, b, a);
+        });
+        ctx.reg_alloc.DefineValue(code, inst, result);
+        return;
+    }
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
     const Xbyak::Xmm b = ctx.reg_alloc.UseScratchXmm(code, args[1]);
 
@@ -977,6 +1155,57 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
 
         ctx.reg_alloc.DefineValue(code, inst, result);
 
+        return;
+    }
+
+    if (VecFpAvx2Enabled() && code.HasHostFeature(HostFeature::AVX) &&
+        !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+        const Xbyak::Xmm xmm_a = ctx.reg_alloc.UseXmm(code, args[0]);
+        const Xbyak::Xmm xmm_b = ctx.reg_alloc.UseXmm(code, args[1]);
+        const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
+        const Xbyak::Xmm eq = ctx.reg_alloc.ScratchXmm(code);
+        const bool fz = ctx.FPCR(fpcr_controlled).FZ();
+        const Xbyak::Xmm daz_b = fz ? ctx.reg_alloc.ScratchXmm(code) : xmm_b;
+
+        MaybeStandardFPSCRValue(code, ctx, fpcr_controlled, [&] {
+            if (fz) {
+                if (ctx.FPCR(fpcr_controlled).RMode() != FP::RoundingMode::TowardsMinusInfinity) {
+                    code.vmovaps(xmm0, GetNegativeZeroVector<fsize>(code));
+                } else {
+                    code.vxorps(xmm0, xmm0, xmm0);
+                }
+                FCODE(vaddp)(result, xmm_a, xmm0);
+                FCODE(vaddp)(daz_b, xmm_b, xmm0);
+            } else {
+                code.vmovaps(result, xmm_a);
+            }
+
+            FCODE(vcmpeqp)(xmm0, result, daz_b);
+            if constexpr (is_max) {
+                FCODE(vandp)(eq, result, daz_b);
+                FCODE(vmaxp)(result, result, daz_b);
+            } else {
+                FCODE(vorp)(eq, result, daz_b);
+                FCODE(vminp)(result, result, daz_b);
+            }
+            FCODE(vblendvp)(result, result, eq, xmm0);
+
+            FCODE(vcmpunordp)(xmm0, xmm_a, xmm_b);
+        });
+        code.vptest(xmm0, xmm0);
+
+        SharedLabel end = ctx.GenSharedLabel(), nan = ctx.GenSharedLabel();
+        code.jnz(*nan, code.T_NEAR);
+        code.L(*end);
+
+        ctx.deferred_emits.emplace_back([=, &code] {
+            code.L(*nan);
+            EmitInlineVectorNaNFixup<fsize, true>(code, result, xmm_a, xmm_b);
+            code.jmp(*end, code.T_NEAR);
+        });
+
+        ctx.reg_alloc.DefineValue(code, inst, result);
         return;
     }
 
@@ -1247,11 +1476,11 @@ void EmitX64::EmitFPVectorMinNumeric64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorMul32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulps);
+    EmitThreeOpVectorArith<32>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vmulps(d, a, b); }, &Xbyak::CodeGenerator::mulps);
 }
 
 void EmitX64::EmitFPVectorMul64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::mulpd);
+    EmitThreeOpVectorArith<64>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vmulpd(d, a, b); }, &Xbyak::CodeGenerator::mulpd);
 }
 
 template<typename FPT, bool needs_rounding_correction, bool needs_nan_correction>
@@ -2087,11 +2316,11 @@ void EmitX64::EmitFPVectorSqrt64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorSub32(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<32, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subps);
+    EmitThreeOpVectorArith<32>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vsubps(d, a, b); }, &Xbyak::CodeGenerator::subps);
 }
 
 void EmitX64::EmitFPVectorSub64(EmitContext& ctx, IR::Inst* inst) {
-    EmitThreeOpVectorOperation<64, DefaultIndexer>(code, ctx, inst, &Xbyak::CodeGenerator::subpd);
+    EmitThreeOpVectorArith<64>(code, ctx, inst, [](BlockOfCode& c, Xbyak::Xmm d, Xbyak::Xmm a, Xbyak::Xmm b) { c.vsubpd(d, a, b); }, &Xbyak::CodeGenerator::subpd);
 }
 
 template<FP::RoundingMode rounding_mode>
