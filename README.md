@@ -19,7 +19,7 @@ Headchii is an independent fork and is **not affiliated with or endorsed by Frit
 
 ## Download
 
-Prebuilt Windows x64 releases are available on the [Headchii Releases](https://github.com/nnheadpov/Headchii/releases) page. Unzip the entire archive into a folder and run `headchii.exe` (keep `nx2_switches.txt` beside it). Games, keys, firmware, and shader caches are not included.
+Prebuilt Windows x64 releases are available on the [Headchii Releases](https://github.com/nnheadpov/Headchii/releases) page. Unzip the entire archive into a folder and run `headchii.exe` (keep `nx2_switches.txt` and `recipes/` beside it). Games, keys, firmware, and shader caches are not included.
 
 Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.com/nnheadpov/Headchii/issues) (please do not report Headchii issues to Fritchii or Lichii).
 
@@ -97,7 +97,7 @@ The default public Windows x64 build targets a **generic x64 CPU** (SSE4.1 + CMP
 
 ## Shader precompile recipes
 
-No `*.nx2recipe` files are shipped in this repository. See [docs/RECIPES.md](docs/RECIPES.md) for clean-room recipe analysis notes and [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt) for terms governing Frizti's recipe files.
+One independent clean-room *Ocarina of Time* recipe (`core-used-v3`, [`dist/recipes/0400486024dec000.nx2recipe`](dist/recipes/0400486024dec000.nx2recipe), `11,266` pipelines, `0` pieces of game code) is included in this repository and copied to `recipes/` beside `headchii.exe` at build time. Frizti's shader precompile recipe files (`*.nx2recipe`, all rights reserved under [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)) are **not included**. See [docs/RECIPES.md](docs/RECIPES.md) for clean-room provenance and measured recipe benchmarks.
 
 ## Credits
 

@@ -290,6 +290,15 @@ add_custom_command(TARGET yuzu POST_BUILD
         "${PROJECT_SOURCE_DIR}/dist/nx2_switches.txt" "$<TARGET_FILE_DIR:yuzu>/nx2_switches.txt"
     VERBATIM)
 
+# Clean-room shader precompile recipes shipped next to the executable (RecipesDir in
+# nx2_precompile.cpp). Built without Frizti's recipes; 0 pieces of game code.
+add_custom_command(TARGET yuzu POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:yuzu>/recipes"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PROJECT_SOURCE_DIR}/dist/recipes/0400486024dec000.nx2recipe"
+        "$<TARGET_FILE_DIR:yuzu>/recipes/0400486024dec000.nx2recipe"
+    VERBATIM)
+
 if (YUZU_CRASH_DUMPS)
     target_sources(yuzu PRIVATE
         breakpad.cpp
