@@ -146,7 +146,7 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release,
         ui->version->setText(
             FritchiiUi::Enabled()
                 ? tr("%1 is ready").arg(QString::fromStdString(release.title))
-                : tr("%1 is available. You have Fritchii v%2.")
+                : tr("%1 is available. You have Headchii (Fritchii v%2 base).")
                       .arg(QString::fromStdString(release.title),
                            QString::fromStdString(RunningVersionText())));
         auto* install = ui->buttonBox->button(QDialogButtonBox::Yes);
@@ -162,7 +162,7 @@ UpdateDialog::UpdateDialog(const Common::Net::Release& release,
         }
         install->setText(tr("Install"));
         ui->label_2->setText(Updater::CanInstallInPlace()
-                                 ? tr("Fritchii will download the update, install it and restart. "
+                                 ? tr("Headchii will download the update, install it and restart. "
                                       "Your settings, saves and keys are not changed.")
                                  : tr("Would you like to download this update?"));
         connect(this, &QDialog::accepted, this, &UpdateDialog::Download);
@@ -223,9 +223,9 @@ void UpdateDialog::Download() {
         LOG_WARNING(Frontend, "Cannot write to {}, downloading the update instead",
                     PathText(InstallDir()));
         Notify(parentWidget(), QMessageBox::Information, tr("Update Needs to Be Installed by Hand"),
-               tr("Fritchii can't write to its folder (%1), so it can't update itself there. The "
+               tr("Headchii can't write to its folder (%1), so it can't update itself there. The "
                   "update will be downloaded instead: unzip it and copy its contents over your "
-                  "Fritchii folder, or move Fritchii to a folder you can write to, such as "
+                  "Headchii folder, or move Headchii to a folder you can write to, such as "
                   "Documents.")
                    .arg(QDir::toNativeSeparators(QString::fromStdWString(InstallDir().wstring()))));
     }
@@ -266,12 +266,12 @@ void UpdateDialog::InstallInPlace() {
     const UpdateInstaller::Lock lock{install_dir / UpdateInstaller::LockName};
     if (!lock.Held()) {
         Notify(parentWidget(), QMessageBox::Critical, tr("Failed to install the update"),
-               tr("Another Fritchii window is already updating this folder."));
+               tr("Another Headchii window is already updating this folder."));
         return;
     }
     if (fs::exists(install_dir / UpdateInstaller::JournalName)) {
         Notify(parentWidget(), QMessageBox::Critical, tr("Failed to install the update"),
-               tr("An earlier update is unfinished. Start Fritchii again to "
+               tr("An earlier update is unfinished. Start Headchii again to "
                   "finish it first."));
         return;
     }
@@ -328,7 +328,7 @@ void UpdateDialog::InstallInPlace() {
         fail(in_archive
                  ? tr("Your antivirus probably removed fritchii.exe from the update right after it "
                       "was unpacked.\n\nAllow it in your antivirus and try again, or download %1 "
-                      "from the release page and unzip it over your Fritchii folder. Your saves "
+                      "from the release page and unzip it over your Headchii folder. Your saves "
                       "and settings are kept either way.")
                        .arg(QString::fromStdString(m_asset.filename.empty() ? m_asset.name : m_asset.filename))
                  : tr("The downloaded update does not contain fritchii.exe."));
@@ -347,16 +347,16 @@ void UpdateDialog::InstallInPlace() {
         return;
     case UpdateInstaller::Outcome::Unchanged:
         LOG_ERROR(Frontend, "Could not install {}: {}", m_release.tag, ec.message());
-        fail(tr("Could not replace the files of this version (%1). Fritchii was not changed.")
+        fail(tr("Could not replace the files of this version (%1). Headchii was not changed.")
                  .arg(ErrorText(ec)));
         return;
     case UpdateInstaller::Outcome::Interrupted:
         LOG_CRITICAL(Frontend, "Installing {} failed and could not be undone: {}", m_release.tag,
                      ec.message());
         Notify(parentWidget(), QMessageBox::Critical, tr("Failed to install the update"),
-               tr("The update failed (%1) and some files could not be put back. Close Fritchii and "
+               tr("The update failed (%1) and some files could not be put back. Close Headchii and "
                   "start it again to restore the previous version. If it does not start, download "
-                  "the release again and unzip it over your Fritchii folder; your user data is not "
+                  "the release again and unzip it over your Headchii folder; your user data is not "
                   "affected.")
                    .arg(ErrorText(ec)));
         return;
@@ -573,9 +573,9 @@ bool FinishPendingSwap(QWidget* window) {
             QCoreApplication::translate("Updater", "Interrupted Update"),
             QCoreApplication::translate(
                 "Updater",
-                "An update was interrupted and could not be undone (%1). Close every Fritchii "
-                "window and start Fritchii again. If it keeps failing, download the release again "
-                "and unzip it over your Fritchii folder; your user data is not affected.")
+                "An update was interrupted and could not be undone (%1). Close every Headchii "
+                "window and start Headchii again. If it keeps failing, download the release again "
+                "and unzip it over your Headchii folder; your user data is not affected.")
                 .arg(ErrorText(ec)));
         return false;
     }
@@ -599,14 +599,14 @@ void RollBack(QWidget* window) {
     const auto install_dir = InstallDir();
     if (!UpdateInstaller::IsWritable(install_dir)) {
         Notify(window, QMessageBox::Critical, title,
-               QCoreApplication::translate("Updater", "Fritchii can't write to its folder (%1).")
+               QCoreApplication::translate("Updater", "Headchii can't write to its folder (%1).")
                    .arg(QDir::toNativeSeparators(QString::fromStdWString(InstallDir().wstring()))));
         return;
     }
     const auto answer =
         Notify(window, QMessageBox::Question, title,
                QCoreApplication::translate(
-                   "Updater", "Go back to %1? Fritchii will restart. Your settings, saves "
+                   "Updater", "Go back to %1? Headchii will restart. Your settings, saves "
                               "and keys are not changed, and you can switch back to this "
                               "version the same way.")
                    .arg(FritchiiName(*version)),
@@ -618,7 +618,7 @@ void RollBack(QWidget* window) {
     const UpdateInstaller::Lock lock{install_dir / UpdateInstaller::LockName};
     if (!lock.Held()) {
         Notify(window, QMessageBox::Critical, title,
-               QCoreApplication::translate("Updater", "Another Fritchii window is already "
+               QCoreApplication::translate("Updater", "Another Headchii window is already "
                                                       "updating this folder."));
         return;
     }
@@ -638,7 +638,7 @@ void RollBack(QWidget* window) {
         UpdateInstaller::CleanStaging(install_dir);
         Notify(window, QMessageBox::Critical, title,
                QCoreApplication::translate("Updater",
-                                           "Could not roll back (%1). Fritchii was not changed.")
+                                           "Could not roll back (%1). Headchii was not changed.")
                    .arg(ErrorText(ec)));
         return;
     case UpdateInstaller::Outcome::Interrupted:
@@ -646,7 +646,7 @@ void RollBack(QWidget* window) {
         Notify(window, QMessageBox::Critical, title,
                QCoreApplication::translate(
                    "Updater", "Rolling back failed (%1) and some files could not be put "
-                              "back. Close Fritchii and start it again to restore this version.")
+                              "back. Close Headchii and start it again to restore this version.")
                    .arg(ErrorText(ec)));
         return;
     }
@@ -661,7 +661,7 @@ bool Restart(QWidget* window, const QString& note) {
         LOG_CRITICAL(Frontend, "Not restarting {}: it is not the installed version", PathText(exe));
         Notify(window, QMessageBox::Critical,
                QCoreApplication::translate("Updater", "Failed to restart"),
-               QCoreApplication::translate("Updater", "Please start Fritchii again yourself."));
+               QCoreApplication::translate("Updater", "Please start Headchii again yourself."));
         return false;
     }
     std::vector<std::string> arguments;
@@ -691,7 +691,7 @@ bool Restart(QWidget* window, const QString& note) {
         LOG_ERROR(Frontend, "Could not start {}", program.toStdString());
         Notify(window, QMessageBox::Critical,
                QCoreApplication::translate("Updater", "Failed to restart"),
-               QCoreApplication::translate("Updater", "Please start Fritchii again yourself."));
+               QCoreApplication::translate("Updater", "Please start Headchii again yourself."));
         return false;
     }
     LOG_INFO(Frontend, "Restarting {}", PathText(exe));

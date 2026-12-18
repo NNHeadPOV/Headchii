@@ -820,11 +820,11 @@ bool AskUseRecommendedSettings() {
     const QString title = MainWindow::tr("Use the recommended settings?");
     const QString lead =
         (!version.isEmpty() && version.front().isDigit()
-             ? MainWindow::tr("Fritchii %1 comes with settings tuned for OoT.").arg(version)
-             : MainWindow::tr("Fritchii comes with settings tuned for OoT.")) +
+             ? MainWindow::tr("Headchii (Fritchii %1 base) comes with settings tuned for OoT.").arg(version)
+             : MainWindow::tr("Headchii comes with settings tuned for OoT.")) +
         QLatin1Char(' ') + MainWindow::tr("Your own changes would be replaced.");
     if (!FritchiiUi::ApplyTheme()) {
-        QMessageBox box(QMessageBox::Question, QStringLiteral("Fritchii"), title,
+        QMessageBox box(QMessageBox::Question, QStringLiteral("Headchii"), title,
                         QMessageBox::NoButton);
         box.setInformativeText(lead);
         QPushButton* const use =
@@ -836,7 +836,7 @@ bool AskUseRecommendedSettings() {
     }
     QDialog dialog;
     dialog.setObjectName(QStringLiteral("FritchiiSettingsPrompt"));
-    dialog.setWindowTitle(QStringLiteral("Fritchii"));
+    dialog.setWindowTitle(QStringLiteral("Headchii"));
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(40, 34, 40, 30);
     layout->setSpacing(14);
@@ -2618,7 +2618,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                    "Vulkan, 1x resolution, GPU Fast, asynchronous shaders, BC3, conservative VRAM, "
                    "reactive flushing off, FIFO Relaxed VSync, handheld mode, ScaleForce, and "
                    "FXAA.\n\n"
-                   "They apply to Mario Kart World until Fritchii is closed. Your saved settings "
+                   "They apply to Mario Kart World until Headchii is closed. Your saved settings "
                    "are not changed."),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
         LOG_INFO(Config, "MKW recommended settings accepted: {}", use_recommended_mkw_settings);
@@ -4356,7 +4356,7 @@ void MainWindow::OnConfigure() {
 
         if (!restore.isEmpty() && !FritchiiUi::RestoreSettingsFiles(restore)) {
             QMessageBox::warning(this, tr("Restore Settings"),
-                                 tr("Some settings could not be restored. Fritchii's defaults "
+                                 tr("Some settings could not be restored. Headchii's defaults "
                                     "fill the gaps."));
         }
         config = std::make_unique<QtConfig>();
@@ -4776,8 +4776,8 @@ void MainWindow::SetUpProfilingMode() {
         if (on == ProfilingMode::Active()) {
             return;
         }
-        QString text = on ? tr("Restart Fritchii to turn profiling mode on.")
-                          : tr("Restart Fritchii to turn profiling mode off.");
+        QString text = on ? tr("Restart Headchii to turn profiling mode on.")
+                          : tr("Restart Headchii to turn profiling mode off.");
         if (emulation_running || boot_in_progress) {
             text += QStringLiteral("\n\n") + tr("Save your game first.");
         }
@@ -5619,7 +5619,7 @@ void MainWindow::OnEmulatorUpdateAvailable() {
         QString text;
         switch (result.failure) {
         case UpdateChecker::Failure::RateLimited:
-            text = tr("Could not check for updates: GitHub rate limit reached. Fritchii will try "
+            text = tr("Could not check for updates: GitHub rate limit reached. Headchii will try "
                       "again at the next start.");
             break;
         case UpdateChecker::Failure::Http:
@@ -5641,9 +5641,8 @@ void MainWindow::OnEmulatorUpdateAvailable() {
     if (!result.update) {
         if (manual) {
             QMessageBox::information(this, tr("Check for Updates"),
-                                     tr("You have the latest version (%1 %2).")
-                                         .arg(QString::fromLatin1(Common::g_build_name),
-                                              QString::fromLatin1(Common::g_build_label)));
+                                     tr("You have the latest version (Headchii, Fritchii %1 base).")
+                                         .arg(QString::fromLatin1(Common::g_build_label)));
         }
         return;
     }
@@ -5686,7 +5685,7 @@ void MainWindow::ShowRestartNote() {
         QTimer::singleShot(1000, this, &MainWindow::ShowRestartNote);
         return;
     }
-    QMessageBox::information(this, tr("Fritchii"), restart_note);
+    QMessageBox::information(this, tr("Headchii"), restart_note);
 }
 
 void MainWindow::ShowUpdate(const UpdateChecker::CheckResult& result) {
@@ -5744,29 +5743,15 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
 
 void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view title_version,
                                    std::string_view gpu_vendor) {
-    static const std::string build_id = std::string{Common::g_build_id};
-    static const std::string yuzu_title =
-        fmt::format("{} | {} | {}", std::string{Common::g_build_name},
-                    Common::BuildLabelWithTag(), std::string{Common::g_compiler_id});
-
-    const auto override_title =
-        fmt::format(fmt::runtime(std::string(Common::g_title_bar_format_idle)), build_id);
+    // Headchii: the window title says only "Headchii", idle and in a game. The build
+    // identifier (TITLEBARFORMATIDLE) is shown in Help > About.
+    (void)title_name;
+    (void)title_version;
+    (void)gpu_vendor;
     // Profiling mode: the title says so too (taskbar, window list).
-    const auto window_title = fmt::format("{}{}", ProfilingMode::Active() ? "[PROFILING] " : "",
-                                          override_title.empty() ? yuzu_title : override_title);
-
-    if (title_name.empty()) {
-        setWindowTitle(QString::fromStdString(window_title));
-    } else {
-        const auto run_title = [window_title, title_name, title_version, gpu_vendor]() {
-            if (title_version.empty()) {
-                return fmt::format("{} | {} | {}", window_title, title_name, gpu_vendor);
-            }
-            return fmt::format("{} | {} | {} | {}", window_title, title_name, title_version,
-                               gpu_vendor);
-        }();
-        setWindowTitle(QString::fromStdString(run_title));
-    }
+    const auto window_title =
+        fmt::format("{}Headchii v1", ProfilingMode::Active() ? "[PROFILING] " : "");
+    setWindowTitle(QString::fromStdString(window_title));
 }
 
 std::string MainWindow::CreateTASFramesString(
@@ -6262,7 +6247,7 @@ void MainWindow::OnCheckGraphicsBackend() {
         UISettings::values.gui_force_x11.SetValue(true);
         GraphicsBackend::SetForceX11(true);
         QMessageBox::information(this, tr("Restart Required"),
-                                 tr("Restart Fritchii to apply the X11 backend."));
+                                 tr("Restart Headchii to apply the X11 backend."));
     }
 }
 #endif
@@ -6387,8 +6372,8 @@ bool MainWindow::ConfirmClose() {
         UISettings::values.confirm_before_stopping.GetValue() == ConfirmStop::Ask_Based_On_Game)
         return true;
 
-    const auto text = tr("Are you sure you want to close Fritchii?");
-    return question(this, tr("Fritchii"), text);
+    const auto text = tr("Are you sure you want to close Headchii?");
+    return question(this, tr("Headchii"), text);
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
@@ -6502,7 +6487,7 @@ bool MainWindow::ConfirmChangeGame() {
 
     // Use custom question to link controller navigation
     return question(
-        this, tr("Fritchii"),
+        this, tr("Headchii"),
         tr("Are you sure you want to stop the emulation? Any unsaved progress will be lost."),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
 }
@@ -6511,10 +6496,10 @@ bool MainWindow::ConfirmForceLockedExit() {
     if (QtCommon::emu_thread == nullptr)
         return true;
 
-    const auto text = tr("The currently running application has requested Fritchii to not exit.\n\n"
+    const auto text = tr("The currently running application has requested Headchii to not exit.\n\n"
                          "Would you like to bypass this and exit anyway?");
 
-    return question(this, tr("Fritchii"), text);
+    return question(this, tr("Headchii"), text);
 }
 
 void MainWindow::RequestGameExit() {

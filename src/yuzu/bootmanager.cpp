@@ -122,8 +122,7 @@ GRenderWindow::GRenderWindow(MainWindow* parent,
     : QWidget(parent), input_subsystem{std::move(input_subsystem_)} {
     if (std::string_view{Common::g_build_name} == "Fritchii") {
         // Headchii: its own name (Fritchii's terms grant no use of "Fritchii" for another build).
-        setWindowTitle(QStringLiteral("Headchii F65 %1 (Fritchii v6.5 base)")
-                           .arg(QString::fromStdString(Common::BuildLabelWithTag())));
+        setWindowTitle(QStringLiteral("Headchii"));
     } else {
         setWindowTitle(QStringLiteral("Fritchii %1 | %2-%3")
                            .arg(QString::fromUtf8(Common::g_build_name),
@@ -874,7 +873,7 @@ bool GRenderWindow::InitializeOpenGL() {
     return true;
 #else
     QMessageBox::warning(this, tr("OpenGL not available!"),
-                         tr("Fritchii has not been compiled with OpenGL support."));
+                         tr("Headchii has not been compiled with OpenGL support."));
     return false;
 #endif
 }

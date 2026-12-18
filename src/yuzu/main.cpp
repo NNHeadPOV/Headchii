@@ -674,7 +674,7 @@ int main(int argc, char* argv[]) {
         main_window.ShutdownIfRunning();
         return result;
     } catch (const std::exception& exception) {
-        QMessageBox::critical(nullptr, QObject::tr("Fritchii startup stopped"),
+        QMessageBox::critical(nullptr, QObject::tr("Headchii startup stopped"),
                               QString::fromUtf8(exception.what()));
         return EXIT_FAILURE;
     }

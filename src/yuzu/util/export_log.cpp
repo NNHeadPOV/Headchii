@@ -176,10 +176,10 @@ int GameGpuIndex(const QString& game_ini_path, QString* game_name) {
 QString SystemSummary(const std::vector<VkDeviceInfo::Record>& vk_device_records,
                       const QStringList& included, const QStringList& logs) {
     QString text;
-    text += QStringLiteral("Fritchii log export, made %1\n\n")
+    text += QStringLiteral("Headchii log export, made %1\n\n")
                 .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm")));
 
-    text += QStringLiteral("== Fritchii ==\n");
+    text += QStringLiteral("== Headchii ==\n");
     text += Line(QStringLiteral("Version"), QString::fromStdString(QtCommon::BuildVersionString()));
     text += Line(QStringLiteral("Build"), QStringLiteral("%1, %2, %3")
                                               .arg(QString::fromUtf8(Common::g_build_fullname),
@@ -407,7 +407,7 @@ void ShowInExplorer(const QString& path) {
 void Export(QWidget* parent, const std::vector<VkDeviceInfo::Record>& vk_device_records) {
     const QString desktop = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
     const QString default_name =
-        QStringLiteral("Fritchii-log-%1.zip")
+        QStringLiteral("Headchii-log-%1.zip")
             .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd-HHmm")));
     QString path = QFileDialog::getSaveFileName(
         parent, QObject::tr("Export Log"), QDir(desktop).filePath(default_name),
@@ -455,10 +455,10 @@ void Export(QWidget* parent, const std::vector<VkDeviceInfo::Record>& vk_device_
             QObject::tr("the log of this session"));
     if (usual_locked) {
         add_log(usual_path, QStringLiteral("log-stuck-process.txt"),
-                QObject::tr("the log of a Fritchii that was still running when this one started"));
+                QObject::tr("the log of a Headchii that was still running when this one started"));
         included << QStringLiteral(
-            "WARNING: another Fritchii was still running when this session started. End it in "
-            "Task Manager (or restart the PC), then start Fritchii again.");
+            "WARNING: another Headchii was still running when this session started. End it in "
+            "Task Manager (or restart the PC), then start Headchii again.");
     } else {
         add_log(previous_path, QStringLiteral("log-previous-session.txt"),
                 QObject::tr("the log of the session before"));
@@ -501,7 +501,7 @@ void Export(QWidget* parent, const std::vector<VkDeviceInfo::Record>& vk_device_
         "<br><br>What's inside:"
         "<ul style='margin-left:-20px'>"
         "<li>Your log from this session and the one before</li>"
-        "<li>Your Fritchii version and the settings that matter for support</li>"
+        "<li>Your Headchii version and the settings that matter for support</li>"
         "<li>A short summary of your PC: Windows version, CPU, graphics card and driver, RAM "
         "and screen</li>"
         "</ul>"

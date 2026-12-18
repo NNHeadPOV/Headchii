@@ -270,7 +270,7 @@ bool AskToClear(QWidget* parent, std::uintmax_t bytes) {
         QObject::tr("Frees %1 and can help performance a lot. Shaders are prepared again once.")
             .arg(SizeText(bytes));
     if (!FritchiiUi::Enabled()) {
-        QMessageBox box(QMessageBox::Question, QStringLiteral("Fritchii"), title,
+        QMessageBox box(QMessageBox::Question, QStringLiteral("Headchii"), title,
                         QMessageBox::NoButton, parent);
         box.setInformativeText(lead);
         QPushButton* const clear = box.addButton(QObject::tr("Clear"), QMessageBox::AcceptRole);
@@ -281,7 +281,7 @@ bool AskToClear(QWidget* parent, std::uintmax_t bytes) {
     }
     QDialog dialog(parent);
     dialog.setObjectName(QStringLiteral("FritchiiCachePrompt"));
-    dialog.setWindowTitle(QStringLiteral("Fritchii"));
+    dialog.setWindowTitle(QStringLiteral("Headchii"));
     auto* layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(40, 34, 40, 30);
     layout->setSpacing(14);
@@ -319,7 +319,7 @@ Result RemoveFiles(QWidget* parent, const Plan& plan) {
     std::atomic<size_t> done{0};
     Result result;
     QProgressDialog progress(parent);
-    progress.setWindowTitle(QStringLiteral("Fritchii"));
+    progress.setWindowTitle(QStringLiteral("Headchii"));
     progress.setLabelText(QObject::tr("Clearing shader caches..."));
     progress.setRange(0, static_cast<int>(plan.remove.size()));
     progress.setCancelButton(nullptr);
