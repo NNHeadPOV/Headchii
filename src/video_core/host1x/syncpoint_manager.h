@@ -125,6 +125,10 @@ private:
         std::chrono::steady_clock::time_point since;
     };
     std::vector<BlockedWait> blocked_waits;
+    size_t guest_waiter_count{};                ///< Under guard, only in modes 1 and 2
+    std::array<u64, 2> guest_notify_checks{};    ///< Under guard, indexed by waiter presence
+    /// Under guard, at the original notification site after any due actions have run.
+    void NotifyWaiters(std::condition_variable& wait_cv);
 
     std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_guest{};
     std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_host{};

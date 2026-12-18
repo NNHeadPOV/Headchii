@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -147,4 +150,45 @@ TEST_CASE("The guest mirror sees each increment before it is published and its a
     manager.IncrementGuest(3);
     REQUIRE(mirrored.size() == 3);
     REQUIRE(manager.GetGuestSyncpointValue(3) == 4);
+}
+
+TEST_CASE("Enrolled guest waits wake with and without a due action",
+          "[video_core][syncpoint_actions]") {
+    using namespace std::chrono_literals;
+    SyncpointManager manager;
+    manager.IncrementGuest(0); // Idle notification site before either wait can enroll.
+    unsigned actions = 0;
+    manager.RegisterGuestAction(2, 1, [&] { ++actions; });
+    std::atomic<unsigned> wakes{};
+    std::jthread first{[&] {
+        manager.WaitGuest(1, 1);
+        ++wakes;
+    }};
+    std::jthread second{[&] {
+        manager.WaitGuest(2, 1);
+        ++wakes;
+    }};
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    bool enrolled = false;
+    do {
+        const auto blocked = manager.DescribeWaits();
+        enrolled = blocked.find("syncpoint 1 ") != std::string::npos &&
+                   blocked.find("syncpoint 2 ") != std::string::npos &&
+                   blocked.find("blocked in WaitGuest", blocked.find("syncpoint 2 ")) !=
+                       std::string::npos;
+        if (enrolled) {
+            break;
+        }
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    manager.IncrementGuest(1);
+    // Check the no-action wake before a due batch could also notify the first waiter.
+    // Run under a process watchdog so a lost notification fails the test run.
+    first.join();
+    manager.IncrementGuest(2);
+    second.join();
+    REQUIRE(enrolled);
+    REQUIRE(wakes.load() == 2);
+    REQUIRE(actions == 1);
+    REQUIRE(manager.DescribeWaits() == "none");
 }

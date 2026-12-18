@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <bit>
 #include <thread>
 
 #include <fmt/format.h>
@@ -28,7 +29,47 @@ bool ActionsUnlocked() {
     }();
     return unlocked;
 }
+
+// HEADCHI_SYNCPT_FAST: 1 skips idle guest notifications, 2 checks guest waiter enrollment.
+int GuestNotifyMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_SYNCPT_FAST");
+        if (value && std::strcmp(value, "1") == 0) {
+            return 1;
+        }
+        return value && std::strcmp(value, "2") == 0 ? 2 : 0;
+    }();
+    return mode;
+}
 } // namespace
+
+void SyncpointManager::NotifyWaiters(std::condition_variable& wait_cv) {
+    // The host CV also serves stop-aware waits, so host notifications always run.
+    if (&wait_cv != &wait_guest_cv || GuestNotifyMode() == 0) {
+        wait_cv.notify_all();
+        return;
+    }
+    if (GuestNotifyMode() == 2) {
+        // Both counts are sampled while guard is held. DescribeWaits has its own enrollment
+        // records, populated even in mode 0.
+        const auto listed = static_cast<size_t>(std::ranges::count_if(
+            blocked_waits, [](const BlockedWait& wait) { return wait.guest; }));
+        if (listed != guest_waiter_count) {
+            LOG_ERROR(HW_GPU, "Guest syncpoint notify mismatch: tracked={} listed={}",
+                      guest_waiter_count, listed);
+            wait_cv.notify_all();
+            return;
+        }
+        const auto checks = ++guest_notify_checks[listed != 0];
+        if (std::has_single_bit(checks)) {
+            LOG_INFO(HW_GPU, "Guest syncpoint notify checks: idle={} waiting={}",
+                     guest_notify_checks[0], guest_notify_checks[1]);
+        }
+    }
+    if (guest_waiter_count != 0) {
+        wait_cv.notify_all();
+    }
+}
 
 void SyncpointManager::RunDueBatches(std::unique_lock<std::mutex>& lk) {
     // However the loop ends (an action may throw), the runner's state is cleared under the lock
@@ -59,7 +100,7 @@ void SyncpointManager::RunDueBatches(std::unique_lock<std::mutex>& lk) {
         }
         lk.lock();
         running_ids.clear();
-        batch.wait_cv->notify_all();
+        NotifyWaiters(*batch.wait_cv);
         running_cv.notify_all();
     }
 }
@@ -211,7 +252,7 @@ void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_var
             ++end;
         }
         if (end == action_storage.begin()) {
-            wait_cv.notify_all(); // nothing due: no action to run first
+            NotifyWaiters(wait_cv); // nothing due: no action to run first
             return;
         }
         DueBatch& batch = due_batches.emplace_back();
@@ -233,7 +274,7 @@ void SyncpointManager::Increment(std::atomic<u32>& syncpoint, std::condition_var
         it->action();
         it = action_storage.erase(it);
     }
-    wait_cv.notify_all();
+    NotifyWaiters(wait_cv);
 }
 
 void SyncpointManager::Wait(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,
@@ -251,7 +292,16 @@ void SyncpointManager::Wait(std::atomic<u32>& syncpoint, std::condition_variable
     const int token = 0;
     blocked_waits.push_back(
         {&token, syncpoint_id, expected_value, guest, std::chrono::steady_clock::now()});
+    // Enrollment and the first atomic unlock-and-sleep are both ordered by guard against
+    // NotifyWaiters. Keep the enrollment until wait returns with guard reacquired.
+    const bool track_guest = guest && GuestNotifyMode() != 0;
+    if (track_guest) {
+        ++guest_waiter_count;
+    }
     wait_cv.wait(lk, pred);
+    if (track_guest) {
+        --guest_waiter_count;
+    }
     std::erase_if(blocked_waits, [&token](const BlockedWait& wait) { return wait.token == &token; });
 }
 
