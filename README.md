@@ -99,7 +99,12 @@ The default public Windows x64 build targets a **generic x64 CPU** (SSE4.1 + CMP
 
 ## Shader precompile recipes
 
-One independent clean-room *Ocarina of Time* recipe (`core-used-v3`, [`dist/recipes/0400486024dec000.nx2recipe`](dist/recipes/0400486024dec000.nx2recipe), `11,266` pipelines, `0` pieces of game code) is included in this repository and copied to `recipes/` beside `headchii.exe` at build time. Frizti's shader precompile recipe files (`*.nx2recipe`, all rights reserved under [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)) are **not included**. See [docs/RECIPES.md](docs/RECIPES.md) for clean-room provenance and measured recipe benchmarks.
+A recipe only moves shader building to the first start; it does not change fps in play. Headchii v1 offers two options:
+
+- **Standard** (included in the release zip at [`dist/recipes/0400486024dec000.nx2recipe`](dist/recipes/0400486024dec000.nx2recipe), `11,266` prepared, `0` pieces of game code): copied to `recipes\0400486024dec000.nx2recipe` beside `headchii.exe` at build time.
+- **None**: how regular Lichii plays (no recipe; delete `recipes\0400486024dec000.nx2recipe` so shaders compile on first sight; switching prepares once again on the next start).
+
+Larger clean-room recipes (**Wide** and **Full**) are planned as optional downloads later. Fritchii 6.5's own shader precompile recipe is larger (about 120,000 prepared) and is **not included** (all rights reserved under [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)). See [docs/RECIPES.md](docs/RECIPES.md) for clean-room provenance and measured numbers.
 
 ## Credits
 
