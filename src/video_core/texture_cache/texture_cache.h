@@ -3915,19 +3915,34 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
         // EDEN_NX2_EXP31 (RT_FAST): bit 1 = skip the loop below while it
         // would change nothing, bit 2 = run it anyway and check that it changed nothing.
         const int rt_fast = VideoCore::Nx2Debug::Experiment(31);
+        const bool lean_rt = rt_fast == 0 && VideoCommon::HeadchiR::LeanStateOn();
         bool verify = false;
-        if (rt_fast != 0 && !is_clear) {
-            ++rt_fast_clean_paths;
-            if ((rt_fast & 1) != 0 && RenderTargetsStillPrepared()) {
-                if ((rt_fast & 2) == 0) {
-                    ++rt_fast_skips;
+        if ((rt_fast != 0 || lean_rt) && !is_clear) {
+            if (rt_fast != 0) {
+                ++rt_fast_clean_paths;
+            }
+            if (((rt_fast & 1) != 0 || lean_rt) && RenderTargetsStillPrepared()) {
+                if (lean_rt ? !VideoCommon::HeadchiR::LeanStateCheck() : (rt_fast & 2) == 0) {
+                    if (rt_fast != 0) {
+                        ++rt_fast_skips;
+                    } else {
+                        VideoCommon::HeadchiR::Add(
+                            VideoCommon::HeadchiR::StateStats().rt_fast_skips);
+                    }
                     return;
                 }
                 verify = true;
             }
         }
         if (verify) {
+            if (lean_rt) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().rt_fast_checked);
+            }
             if (!VerifyRenderTargetsPrepared()) {
+                if (lean_rt) {
+                    VideoCommon::HeadchiR::Add(
+                        VideoCommon::HeadchiR::StateStats().rt_fast_mismatches);
+                }
                 rt_prepared.valid = false;
                 return;
             }
@@ -3943,7 +3958,7 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
         if (is_clear) {
             NoteFullClears();
             rt_prepared.valid = false;
-        } else if ((rt_fast & 1) != 0) {
+        } else if ((rt_fast & 1) != 0 || lean_rt) {
             NoteRenderTargetsPrepared();
         }
         return;

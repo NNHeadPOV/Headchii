@@ -147,4 +147,125 @@ inline void MaybeLogLeanCmd() {
              LeanCmdMode(), vx_mis, vx_mis_t, vx_chk_t, gv_mis, gv_mis_t, gv_chk_t);
 }
 
+/// Boot switch HEADCHI_R_LEAN_STATE (default 0 = off):
+///   0 = exact stock Fritchii v6.5 path
+///   1 = clean render target fast skip + 4x64 dirty-bit dynamic state fast skip + merged &
+///       value-deduplicated EDS1/EDS2 dynamic state fused into Draw + EXP83 vertex-input skip
+///   2 = check mode: runs old and new paths and compares post-state & values (must-be-0 line)
+[[nodiscard]] inline int LeanStateMode() noexcept {
+    static const int mode = [] {
+        const char* const v = std::getenv("HEADCHI_R_LEAN_STATE");
+        if (v == nullptr || v[0] == '\0') {
+            return 0;
+        }
+        const int parsed = std::atoi(v);
+        if (parsed != 0) {
+            LOG_INFO(Render_Vulkan, "HEADCHI_R_LEAN_STATE={}: {}", parsed,
+                     parsed == 2 ? "check mode (old vs new compare, must-be-0 line)"
+                                 : "clean-RT skip & merged/fused dynamic state on");
+        }
+        return parsed;
+    }();
+    return mode;
+}
+
+[[nodiscard]] inline bool LeanStateOn() noexcept {
+    return LeanStateMode() != 0;
+}
+
+[[nodiscard]] inline bool LeanStateCheck() noexcept {
+    return LeanStateMode() == 2;
+}
+
+struct LeanStateStats {
+    std::atomic<u64> rt_fast_skips{};
+    std::atomic<u64> dyn_clean_skips{};
+    std::atomic<u64> dyn_merged_cmds{};
+    std::atomic<u64> dyn_subcmds_saved{};
+    std::atomic<u64> dyn_val_deduped{};
+    std::atomic<u64> dyn_fused_with_draw{};
+
+    std::atomic<u64> rt_fast_checked{};
+    std::atomic<u64> rt_fast_mismatches{};
+    std::atomic<u64> dyn_state_checked{};
+    std::atomic<u64> dyn_state_mismatches{};
+
+    u64 prev_rt_fast_skips{};
+    u64 prev_dyn_clean_skips{};
+    u64 prev_dyn_merged_cmds{};
+    u64 prev_dyn_subcmds_saved{};
+    u64 prev_dyn_val_deduped{};
+    u64 prev_dyn_fused_with_draw{};
+
+    u64 prev_rt_fast_checked{};
+    u64 prev_rt_fast_mismatches{};
+    u64 prev_dyn_state_checked{};
+    u64 prev_dyn_state_mismatches{};
+
+    std::chrono::steady_clock::time_point window_start{};
+};
+
+inline LeanStateStats& StateStats() noexcept {
+    static LeanStateStats stats;
+    return stats;
+}
+
+inline void MaybeLogLeanState() {
+    if (!LeanStateOn()) {
+        return;
+    }
+    auto& s = StateStats();
+    const auto now = std::chrono::steady_clock::now();
+    if (s.window_start == std::chrono::steady_clock::time_point{}) {
+        s.window_start = now;
+        return;
+    }
+    const double seconds = std::chrono::duration<double>(now - s.window_start).count();
+    if (seconds < 10.0) {
+        return;
+    }
+    s.window_start = now;
+
+    const auto take = [](const std::atomic<u64>& cur, u64& prev) -> std::pair<u64, u64> {
+        const u64 total = cur.load(std::memory_order_relaxed);
+        const u64 delta = total - prev;
+        prev = total;
+        return {delta, total};
+    };
+
+    const auto [rt_sk, rt_sk_t] = take(s.rt_fast_skips, s.prev_rt_fast_skips);
+    const auto [dc_sk, dc_sk_t] = take(s.dyn_clean_skips, s.prev_dyn_clean_skips);
+    const auto [dm_cmd, dm_cmd_t] = take(s.dyn_merged_cmds, s.prev_dyn_merged_cmds);
+    const auto [ds_sav, ds_sav_t] = take(s.dyn_subcmds_saved, s.prev_dyn_subcmds_saved);
+    const auto [dv_ded, dv_ded_t] = take(s.dyn_val_deduped, s.prev_dyn_val_deduped);
+    const auto [df_drw, df_drw_t] = take(s.dyn_fused_with_draw, s.prev_dyn_fused_with_draw);
+    (void)rt_sk_t;
+    (void)dc_sk_t;
+    (void)dm_cmd_t;
+    (void)ds_sav_t;
+    (void)dv_ded_t;
+    (void)df_drw_t;
+
+    LOG_INFO(Render_Vulkan,
+             "Headchii lean render state (HEADCHI_R_LEAN_STATE={}) {:.1f} s: rt_skips {:.0f}/s, "
+             "dyn_clean {:.0f}/s, dyn_merged {:.0f}/s (saved {:.0f}/s cmds, {:.0f}/s val-dedup, "
+             "{:.0f}/s draw-fused)",
+             LeanStateMode(), seconds, static_cast<double>(rt_sk) / seconds,
+             static_cast<double>(dc_sk) / seconds, static_cast<double>(dm_cmd) / seconds,
+             static_cast<double>(ds_sav) / seconds, static_cast<double>(dv_ded) / seconds,
+             static_cast<double>(df_drw) / seconds);
+
+    const auto [rt_chk, rt_chk_t] = take(s.rt_fast_checked, s.prev_rt_fast_checked);
+    const auto [rt_mis, rt_mis_t] = take(s.rt_fast_mismatches, s.prev_rt_fast_mismatches);
+    const auto [dy_chk, dy_chk_t] = take(s.dyn_state_checked, s.prev_dyn_state_checked);
+    const auto [dy_mis, dy_mis_t] = take(s.dyn_state_mismatches, s.prev_dyn_state_mismatches);
+    (void)rt_chk;
+    (void)dy_chk;
+
+    LOG_INFO(Render_Vulkan,
+             "Headchii lean render state checks (HEADCHI_R_LEAN_STATE={}, must be 0; window / session): "
+             "rt_fast {} / {} (checked {}), dyn_state {} / {} (checked {})",
+             LeanStateMode(), rt_mis, rt_mis_t, rt_chk_t, dy_mis, dy_mis_t, dy_chk_t);
+}
+
 } // namespace VideoCommon::HeadchiR

@@ -341,6 +341,51 @@ public:
         return current_host_topology;
     }
 
+    /// HEADCHI_R_LEAN_STATE=2: save/restore tracker state around old-vs-new dynamic-state compare.
+    struct Snapshot {
+        Maxwell::PrimitiveTopology current_topology;
+        VkPrimitiveTopology current_host_topology;
+        bool two_sided_stencil;
+        u32 front_ref;
+        u32 front_write_mask;
+        u32 front_compare_mask;
+        u32 back_ref;
+        u32 back_write_mask;
+        u32 back_compare_mask;
+        bool stencil_reset;
+        u64 vertex_input_generation;
+    };
+
+    [[nodiscard]] Snapshot SaveSnapshot() const noexcept {
+        return Snapshot{
+            .current_topology = current_topology,
+            .current_host_topology = current_host_topology,
+            .two_sided_stencil = two_sided_stencil,
+            .front_ref = front.ref,
+            .front_write_mask = front.write_mask,
+            .front_compare_mask = front.compare_mask,
+            .back_ref = back.ref,
+            .back_write_mask = back.write_mask,
+            .back_compare_mask = back.compare_mask,
+            .stencil_reset = stencil_reset,
+            .vertex_input_generation = vertex_input_generation,
+        };
+    }
+
+    void RestoreSnapshot(const Snapshot& s) noexcept {
+        current_topology = s.current_topology;
+        current_host_topology = s.current_host_topology;
+        two_sided_stencil = s.two_sided_stencil;
+        front.ref = s.front_ref;
+        front.write_mask = s.front_write_mask;
+        front.compare_mask = s.front_compare_mask;
+        back.ref = s.back_ref;
+        back.write_mask = s.back_write_mask;
+        back.compare_mask = s.back_compare_mask;
+        stencil_reset = s.stencil_reset;
+        vertex_input_generation = s.vertex_input_generation;
+    }
+
 private:
     static constexpr auto INVALID_TOPOLOGY = static_cast<Maxwell::PrimitiveTopology>(~0u);
 

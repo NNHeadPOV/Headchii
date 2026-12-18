@@ -3094,6 +3094,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     }
 
     after_scope.reset();
+    SCOPE_EXIT {
+        FlushPendingLeanDyn();
+    };
     {
         Profile::Scope scope{Profile::Zone::DynamicState};
         UpdateOcarinaJitter();
@@ -3114,7 +3117,74 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                                   state_tracker.CurrentTopology() == topo &&
                                   state_tracker.CurrentHostTopology() == host_topo;
         }
-        UpdateDynamicStates(pipeline);
+        const bool lean_dyn_eligible =
+            VideoCommon::HeadchiR::LeanStateOn() &&
+            !device.IsExtExtendedDynamicState3EnablesSupported() &&
+            !device.IsExtExtendedDynamicState3BlendingSupported();
+        if (!lean_dyn_eligible) {
+            UpdateDynamicStates(pipeline);
+        } else if (VideoCommon::HeadchiR::LeanStateCheck()) {
+            const auto flags_before = maxwell3d->dirty.flags;
+            const auto tracker_before = state_tracker.SaveSnapshot();
+            const VkPrimitiveTopology host_topo_before = dynamic_host_topology;
+            const bool vtx_memo_before = vertex_input_memo_valid;
+
+            MergedDynState lean_cmd{};
+            UpdateDynamicStatesLean(pipeline, true, lean_cmd);
+
+            const auto flags_lean = maxwell3d->dirty.flags;
+            const auto tracker_lean = state_tracker.SaveSnapshot();
+            const VkPrimitiveTopology host_topo_lean = dynamic_host_topology;
+            const bool vtx_memo_lean = vertex_input_memo_valid;
+
+            maxwell3d->dirty.flags = flags_before;
+            state_tracker.RestoreSnapshot(tracker_before);
+            dynamic_host_topology = host_topo_before;
+            vertex_input_memo_valid = vtx_memo_before;
+
+            UpdateDynamicStates(pipeline);
+
+            const auto tracker_old = state_tracker.SaveSnapshot();
+            bool mismatch = flags_lean != maxwell3d->dirty.flags ||
+                            host_topo_lean != dynamic_host_topology ||
+                            vtx_memo_lean != vertex_input_memo_valid ||
+                            tracker_lean.current_topology != tracker_old.current_topology ||
+                            tracker_lean.current_host_topology != tracker_old.current_host_topology ||
+                            tracker_lean.two_sided_stencil != tracker_old.two_sided_stencil ||
+                            tracker_lean.front_ref != tracker_old.front_ref ||
+                            tracker_lean.front_write_mask != tracker_old.front_write_mask ||
+                            tracker_lean.front_compare_mask != tracker_old.front_compare_mask ||
+                            tracker_lean.back_ref != tracker_old.back_ref ||
+                            tracker_lean.back_write_mask != tracker_old.back_write_mask ||
+                            tracker_lean.back_compare_mask != tracker_old.back_compare_mask ||
+                            tracker_lean.stencil_reset != tracker_old.stencil_reset ||
+                            tracker_lean.vertex_input_generation !=
+                                tracker_old.vertex_input_generation;
+            if (!VerifyLeanDynState(pipeline, flags_before, tracker_before, lean_cmd)) {
+                mismatch = true;
+            }
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_state_checked);
+            if (mismatch) [[unlikely]] {
+                VideoCommon::HeadchiR::Add(
+                    VideoCommon::HeadchiR::StateStats().dyn_state_mismatches);
+                static u32 logged{};
+                if (logged++ < 16) {
+                    LOG_ERROR(Render_Vulkan,
+                              "HEADCHI_R_LEAN_STATE=2 dyn_state mismatch: flags_eq={} "
+                              "host_topo={}/{} vtx_memo={}/{} mask={:#x}",
+                              flags_lean == maxwell3d->dirty.flags,
+                              static_cast<u32>(host_topo_lean),
+                              static_cast<u32>(dynamic_host_topology), vtx_memo_lean,
+                              vertex_input_memo_valid, lean_cmd.mask);
+                }
+            }
+        } else {
+            pending_lean_dyn.mask = 0;
+            UpdateDynamicStatesLean(pipeline, false, pending_lean_dyn);
+            if (pending_lean_dyn.mask != 0) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_merged_cmds);
+            }
+        }
         if (dry_on) [[unlikely]] {
             const auto views_snap = texture_cache.LastGraphicsViewsDry();
             const bool sampled = views_snap.call_serial != dry_views_serial_before;
@@ -3181,6 +3251,9 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
         Profile::Scope scope{Profile::Zone::DrawRecord};
         // FRITCHII_SPLIT_BIND_FIX: Configure (or anything after it) submitted: bind again.
         if (scheduler.CurrentTick() != configure_tick) [[unlikely]] {
+            pending_lean_dyn.mask = 0;
+            lean_dyn_cache.valid_mask = 0;
+            old_dyn_shadow.valid_mask = 0;
             const u64 split_hash = pipeline->ShaderHashes()[5] != 0 ? pipeline->ShaderHashes()[5]
                                                                     : pipeline->ShaderHashes()[1];
             NoteSplitBind(false, split_hash);
@@ -3236,6 +3309,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             }
         }
         if (direct_by_parent) [[unlikely]] {
+            FlushPendingLeanDyn();
             GraphicsPipeline& parent = *pipeline->occl_flag_parent;
             if (parent.ConfigureAfterOcclPrepass(*pipeline)) [[likely]] {
                 trace_draw_hashes = {parent.ShaderHashes()[1], parent.ShaderHashes()[5]};
@@ -3249,6 +3323,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             }
         } else
         if ((pipeline->IsOcclDiscardPrepass() && !discard_direct) || colour_prepass) [[unlikely]] {
+            FlushPendingLeanDyn();
             // FRITCHII_OCCL_FLAG pre-pass: the variant draws first with depth writes off (and,
             // for a colour pre-pass, colour writes off) and
             // stores the flag; a host query open in this slot (verify, or a window that opened
@@ -3285,6 +3360,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                                      vk::CommandBuffer cmdbuf) {
                     cmdbuf.SetDepthWriteEnableEXT(enable);
                 });
+                lean_dyn_cache.valid_mask &= ~MergedDynState::DepthWriteEnable;
+                old_dyn_shadow.valid_mask &= ~MergedDynState::DepthWriteEnable;
                 if (clear_masks) {
                     // The draw's own masks again (recorded from its registers).
                     maxwell3d->dirty.flags[Dirty::Blending] = true;
@@ -3304,6 +3381,8 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             const u64 tick = scheduler.CurrentTick();
             if (parent.ConfigureAfterOcclPrepass(*pipeline)) [[likely]] {
                 if (scheduler.CurrentTick() != tick) [[unlikely]] {
+                    lean_dyn_cache.valid_mask = 0;
+                    old_dyn_shadow.valid_mask = 0;
                     UpdateDynamicStates(&parent);
                     query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
                                               maxwell3d->regs.zpass_pixel_count_enable);
@@ -3776,6 +3855,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         const auto& draw_state = maxwell3d->draw_manager.draw_state;
         const u32 num_instances{instance_count};
         if (gpu_count) [[unlikely]] {
+            FlushPendingLeanDyn();
             scheduler.Record([this, counter = *gpu_count, num_instances,
                               base_instance = draw_state.base_instance](vk::CommandBuffer cmdbuf) {
                 if (scheduler.GraphicsPipelineMissing()) {
@@ -3803,6 +3883,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         }
 
         if (mesh_draw && mesh_emulation_vertices_per_group != 0) {
+            FlushPendingLeanDyn();
             const u32 vertices{mesh_emulation_groups * mesh_emulation_vertices_per_group};
             if (vertices == 0) {
                 return;
@@ -3829,31 +3910,76 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
             return;
         }
         if (mesh_draw) {
-            scheduler.Record([this, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
-                if (scheduler.GraphicsPipelineMissing()) {
-                    return;
-                }
-                cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
-            });
+            const MergedDynState dyn = TakePendingLeanDyn();
+            if (dyn.mask != 0) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_fused_with_draw);
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_subcmds_saved,
+                                           dyn.SubCommandCount());
+                scheduler.Record(
+                    [this, dyn, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
+                        dyn.Execute(cmdbuf);
+                        if (scheduler.GraphicsPipelineMissing()) {
+                            return;
+                        }
+                        cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
+                    });
+            } else {
+                scheduler.Record(
+                    [this, groups = draw_params.num_vertices](vk::CommandBuffer cmdbuf) {
+                        if (scheduler.GraphicsPipelineMissing()) {
+                            return;
+                        }
+                        cmdbuf.DrawMeshTasksEXT(groups, 1, 1);
+                    });
+            }
             return;
         }
-        scheduler.Record([this, draw_params, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
-            if (scheduler.GraphicsPipelineMissing()) {
-                return;
-            }
-            scheduler.TraceGpuWork(
-                cmdbuf, hashes.first, hashes.second,
-                {draw_params.num_vertices, draw_params.num_instances, 0}, [&] {
-                    if (draw_params.is_indexed) {
-                        cmdbuf.DrawIndexed(draw_params.num_vertices, draw_params.num_instances,
-                                           draw_params.first_index, draw_params.base_vertex,
-                                           draw_params.base_instance);
-                    } else {
-                        cmdbuf.Draw(draw_params.num_vertices, draw_params.num_instances,
-                                    draw_params.base_vertex, draw_params.base_instance);
+        const MergedDynState dyn = TakePendingLeanDyn();
+        if (dyn.mask != 0) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_fused_with_draw);
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_subcmds_saved,
+                                       dyn.SubCommandCount());
+            scheduler.Record(
+                [this, dyn, draw_params, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
+                    dyn.Execute(cmdbuf);
+                    if (scheduler.GraphicsPipelineMissing()) {
+                        return;
                     }
+                    scheduler.TraceGpuWork(
+                        cmdbuf, hashes.first, hashes.second,
+                        {draw_params.num_vertices, draw_params.num_instances, 0}, [&] {
+                            if (draw_params.is_indexed) {
+                                cmdbuf.DrawIndexed(draw_params.num_vertices,
+                                                   draw_params.num_instances,
+                                                   draw_params.first_index, draw_params.base_vertex,
+                                                   draw_params.base_instance);
+                            } else {
+                                cmdbuf.Draw(draw_params.num_vertices, draw_params.num_instances,
+                                            draw_params.base_vertex, draw_params.base_instance);
+                            }
+                        });
                 });
-        });
+        } else {
+            scheduler.Record(
+                [this, draw_params, hashes = trace_draw_hashes](vk::CommandBuffer cmdbuf) {
+                    if (scheduler.GraphicsPipelineMissing()) {
+                        return;
+                    }
+                    scheduler.TraceGpuWork(
+                        cmdbuf, hashes.first, hashes.second,
+                        {draw_params.num_vertices, draw_params.num_instances, 0}, [&] {
+                            if (draw_params.is_indexed) {
+                                cmdbuf.DrawIndexed(draw_params.num_vertices,
+                                                   draw_params.num_instances,
+                                                   draw_params.first_index, draw_params.base_vertex,
+                                                   draw_params.base_instance);
+                            } else {
+                                cmdbuf.Draw(draw_params.num_vertices, draw_params.num_instances,
+                                            draw_params.base_vertex, draw_params.base_instance);
+                            }
+                        });
+                });
+        }
 
         // Log draw call
         if (GPU::Logging::IsActive() &&
@@ -3895,6 +4021,7 @@ void RasterizerVulkan::DrawIndirect() {
     }
     buffer_cache.SetDrawIndirect(&params);
     PrepareDraw(params.is_indexed, [this, &params] {
+        FlushPendingLeanDyn();
         if (VideoCommon::RenderTrace::SampleFrame(render_trace_frame) && render_trace_draws <= 2048) {
             LOG_DEBUG(Render_Vulkan,
                       "Render trace indirect: frame={} draw={} address={:#x} count_address={:#x} "
@@ -4141,16 +4268,34 @@ void RasterizerVulkan::DrawListWords() {
         }
         recorded = true;
         mesh = args.mesh;
-        scheduler.Record([this, args](vk::CommandBuffer cmdbuf) {
-            if (scheduler.GraphicsPipelineMissing()) {
-                return;
-            }
-            if (args.mesh) {
-                cmdbuf.DrawMeshTasksIndirectEXT(args.buffer, args.offset, 1, 0);
-            } else {
-                cmdbuf.DrawIndirect(args.buffer, args.offset, 1, 0);
-            }
-        });
+        const MergedDynState dyn = TakePendingLeanDyn();
+        if (dyn.mask != 0) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_fused_with_draw);
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_subcmds_saved,
+                                       dyn.SubCommandCount());
+            scheduler.Record([this, dyn, args](vk::CommandBuffer cmdbuf) {
+                dyn.Execute(cmdbuf);
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                if (args.mesh) {
+                    cmdbuf.DrawMeshTasksIndirectEXT(args.buffer, args.offset, 1, 0);
+                } else {
+                    cmdbuf.DrawIndirect(args.buffer, args.offset, 1, 0);
+                }
+            });
+        } else {
+            scheduler.Record([this, args](vk::CommandBuffer cmdbuf) {
+                if (scheduler.GraphicsPipelineMissing()) {
+                    return;
+                }
+                if (args.mesh) {
+                    cmdbuf.DrawMeshTasksIndirectEXT(args.buffer, args.offset, 1, 0);
+                } else {
+                    cmdbuf.DrawIndirect(args.buffer, args.offset, 1, 0);
+                }
+            });
+        }
     }, true);
     // A draw that was not prepared as far as its copy leaves the request behind.
     (void)mem_player.TakeListDrawArgs();
@@ -5344,6 +5489,8 @@ void RasterizerVulkan::DrawTexture() {
         return; // CheezyEmu a08015f893: a bound target got no memory
     }
 
+    lean_dyn_cache.valid_mask = 0;
+    old_dyn_shadow.valid_mask = 0;
     UpdateDynamicStates(nullptr);
 
     query_cache.NotifySegment(true);
@@ -10257,6 +10404,7 @@ void RasterizerVulkan::TickFrame() {
     }
     async_compute_skip.TickFrame(); // FRITCHII_ASYNC_COMPUTE_SKIP's frame clock and 10 s line
     VideoCommon::HeadchiR::MaybeLogLeanCmd();
+    VideoCommon::HeadchiR::MaybeLogLeanState();
     HeadchiDryTickFrame();
     const bool frame_end_times = FrameEndTimes::On();
     if (frame_end_times) [[unlikely]] {
@@ -11355,6 +11503,971 @@ void RasterizerVulkan::InitHeadchiDryMask() noexcept {
         headchi_dry_dyn_mask.set(Dirty::VertexInput);
         headchi_dry_dyn_mask.set(VideoCommon::Dirty::VertexBuffers);
     }
+}
+
+void RasterizerVulkan::InitHeadchiVtxMask() noexcept {
+    if (headchi_vtx_mask_init) [[likely]] {
+        return;
+    }
+    headchi_vtx_mask_init = true;
+    headchi_vtx_keep_mask.set();
+    for (size_t i = 0; i < Maxwell::NumVertexAttributes; ++i) {
+        headchi_vtx_keep_mask.reset(Dirty::VertexAttribute0 + i);
+    }
+    for (size_t i = 0; i < Maxwell::NumVertexArrays; ++i) {
+        headchi_vtx_keep_mask.reset(Dirty::VertexBinding0 + i);
+    }
+}
+
+void RasterizerVulkan::MergedDynState::Execute(vk::CommandBuffer cmdbuf) const noexcept {
+    const u32 m = mask;
+    if ((m & DepthBias) != 0) {
+        if (depth_bias_control != 0) {
+            static VkDepthBiasRepresentationInfoEXT bias_info{
+                .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT,
+                .pNext = nullptr,
+                .depthBiasRepresentation =
+                    VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT,
+                .depthBiasExact = VK_FALSE,
+            };
+            cmdbuf.SetDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_factor,
+                                &bias_info);
+        } else {
+            cmdbuf.SetDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_factor);
+        }
+    }
+    if ((m & BlendConstants) != 0) {
+        cmdbuf.SetBlendConstants(blend_constants.data());
+    }
+    if ((m & DepthBounds) != 0) {
+        cmdbuf.SetDepthBounds(depth_bounds_min, depth_bounds_max);
+    }
+    if ((m & StencilRef) != 0) {
+        const bool set_back = stencil_ref_two_sided != 0 && stencil_front_ref != stencil_back_ref;
+        cmdbuf.SetStencilReference(
+            set_back ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_FRONT_AND_BACK,
+            stencil_front_ref);
+        if (set_back) {
+            cmdbuf.SetStencilReference(VK_STENCIL_FACE_BACK_BIT, stencil_back_ref);
+        }
+    }
+    if ((m & StencilWriteMask) != 0) {
+        const bool set_back =
+            stencil_write_two_sided != 0 && stencil_front_write != stencil_back_write;
+        cmdbuf.SetStencilWriteMask(
+            set_back ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_FRONT_AND_BACK,
+            stencil_front_write);
+        if (set_back) {
+            cmdbuf.SetStencilWriteMask(VK_STENCIL_FACE_BACK_BIT, stencil_back_write);
+        }
+    }
+    if ((m & StencilCompareMask) != 0) {
+        const bool set_back =
+            stencil_compare_two_sided != 0 && stencil_front_compare != stencil_back_compare;
+        cmdbuf.SetStencilCompareMask(
+            set_back ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_FRONT_AND_BACK,
+            stencil_front_compare);
+        if (set_back) {
+            cmdbuf.SetStencilCompareMask(VK_STENCIL_FACE_BACK_BIT, stencil_back_compare);
+        }
+    }
+    if ((m & LineWidth) != 0) {
+        cmdbuf.SetLineWidth(line_width);
+    }
+    if ((m & CullMode) != 0) {
+        cmdbuf.SetCullModeEXT(cull_mode);
+    }
+    if ((m & DepthCompareOp) != 0) {
+        cmdbuf.SetDepthCompareOpEXT(depth_compare_op);
+    }
+    if ((m & FrontFace) != 0) {
+        cmdbuf.SetFrontFaceEXT(front_face);
+    }
+    if ((m & StencilOp) != 0) {
+        if (stencil_op_two_sided != 0) {
+            cmdbuf.SetStencilOpEXT(VK_STENCIL_FACE_FRONT_BIT, stencil_front_fail,
+                                   stencil_front_zpass, stencil_front_zfail,
+                                   stencil_front_compare_op);
+            cmdbuf.SetStencilOpEXT(VK_STENCIL_FACE_BACK_BIT, stencil_back_fail, stencil_back_zpass,
+                                   stencil_back_zfail, stencil_back_compare_op);
+        } else {
+            cmdbuf.SetStencilOpEXT(VK_STENCIL_FACE_FRONT_AND_BACK, stencil_front_fail,
+                                   stencil_front_zpass, stencil_front_zfail,
+                                   stencil_front_compare_op);
+        }
+    }
+    if ((m & DepthBoundsEnable) != 0) {
+        cmdbuf.SetDepthBoundsTestEnableEXT(depth_bounds_enable != 0);
+    }
+    if ((m & DepthTestEnable) != 0) {
+        cmdbuf.SetDepthTestEnableEXT(depth_test_enable != 0);
+    }
+    if ((m & DepthWriteEnable) != 0) {
+        cmdbuf.SetDepthWriteEnableEXT(depth_write_enable != 0);
+    }
+    if ((m & StencilTestEnable) != 0) {
+        cmdbuf.SetStencilTestEnableEXT(stencil_test_enable != 0);
+    }
+    if ((m & PrimitiveTopology) != 0) {
+        cmdbuf.SetPrimitiveTopologyEXT(primitive_topology);
+    }
+    if ((m & PrimitiveRestart) != 0) {
+        cmdbuf.SetPrimitiveRestartEnableEXT(primitive_restart != 0);
+    }
+    if ((m & RasterizerDiscard) != 0) {
+        cmdbuf.SetRasterizerDiscardEnableEXT(rasterizer_discard != 0);
+    }
+    if ((m & DepthBiasEnable) != 0) {
+        cmdbuf.SetDepthBiasEnableEXT(depth_bias_enable != 0);
+    }
+    if ((m & LogicOp) != 0) {
+        cmdbuf.SetLogicOpEXT(logic_op);
+    }
+    if ((m & ColorWriteEnable) != 0) {
+        std::array<VkBool32, Maxwell::NumRenderTargets> enables{};
+        for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+            enables[i] = ((color_write_enable_mask >> i) & 1U) != 0 ? VK_TRUE : VK_FALSE;
+        }
+        cmdbuf.SetColorWriteEnableEXT(enables);
+    }
+}
+
+void RasterizerVulkan::FlushPendingLeanDyn() {
+    if (pending_lean_dyn.mask == 0) [[likely]] {
+        return;
+    }
+    const MergedDynState dyn = pending_lean_dyn;
+    pending_lean_dyn.mask = 0;
+    const u32 sub = dyn.SubCommandCount();
+    if (sub > 1) {
+        VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_subcmds_saved, sub - 1);
+    }
+    scheduler.Record([dyn](vk::CommandBuffer cmdbuf) { dyn.Execute(cmdbuf); });
+}
+
+RasterizerVulkan::MergedDynState RasterizerVulkan::TakePendingLeanDyn() noexcept {
+    const MergedDynState dyn = pending_lean_dyn;
+    pending_lean_dyn.mask = 0;
+    return dyn;
+}
+
+void RasterizerVulkan::UpdateDynamicStatesLean(const GraphicsPipeline* pipeline, bool dry_capture,
+                                               MergedDynState& out_cmd) {
+    InitHeadchiDryMask();
+    InitHeadchiVtxMask();
+    out_cmd.mask = 0;
+    auto& regs = maxwell3d->regs;
+    auto& flags = maxwell3d->dirty.flags;
+    const bool emulated_mesh{pipeline != nullptr && pipeline->IsEmulatedMesh()};
+    if (emulated_mesh) {
+        state_tracker.InvalidateInputState();
+    }
+    if (lean_dyn_cache.generation != state_tracker.vertex_input_generation) {
+        lean_dyn_cache.generation = state_tracker.vertex_input_generation;
+        lean_dyn_cache.valid_mask = 0;
+    }
+    if (pipeline == nullptr || !pipeline->UsesExtendedDynamicState()) {
+        lean_dyn_cache.valid_mask = 0;
+    }
+
+    const auto topology = maxwell3d->draw_manager.draw_state.topology;
+    const bool topology_changed = !emulated_mesh && state_tracker.ChangePrimitiveTopology(topology);
+    dynamic_host_topology = MaxwellToVK::PrimitiveTopology(device, topology);
+    if (pipeline != nullptr && pipeline->HasTessellation()) {
+        dynamic_host_topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    } else if (dynamic_host_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
+        dynamic_host_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    }
+    const bool host_topology_changed =
+        !emulated_mesh && state_tracker.ChangeHostPrimitiveTopology(dynamic_host_topology);
+    if (topology_changed || host_topology_changed) {
+        flags[Dirty::DepthBiasEnable] = true;
+        flags[Dirty::PrimitiveRestartEnable] = true;
+    }
+
+    if ((flags & headchi_dry_dyn_mask).none() && !host_topology_changed) {
+        if (device.IsExtVertexInputDynamicStateSupported() && !emulated_mesh) {
+            const GraphicsPipeline* const gp =
+                pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
+            if (gp && !gp->HasDynamicVertexInput()) {
+                vertex_input_memo_valid = false;
+            }
+        }
+        VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_clean_skips);
+        return;
+    }
+
+    if (flags[Dirty::Viewports] || flags[VideoCommon::Dirty::RescaleViewports]) {
+        if (dry_capture) {
+            if (state_tracker.TouchViewports()) {
+                flags[Dirty::Scissors] = true;
+            }
+        } else {
+            UpdateViewportsState(regs);
+        }
+    }
+    if (flags[Dirty::Scissors] || flags[VideoCommon::Dirty::RescaleScissors]) {
+        if (dry_capture) {
+            static_cast<void>(state_tracker.TouchScissors());
+        } else {
+            UpdateScissorsState(regs);
+        }
+    }
+
+    if ((flags[Dirty::DepthBias] || flags[VideoCommon::Dirty::DepthBiasGlobal]) &&
+        state_tracker.TouchDepthBias()) {
+        float units = regs.depth_bias / 2.0f;
+        const bool is_d24 = regs.zeta.format == Tegra::DepthFormat::Z24_UNORM_S8_UINT ||
+                            regs.zeta.format == Tegra::DepthFormat::X8Z24_UNORM ||
+                            regs.zeta.format == Tegra::DepthFormat::S8Z24_UNORM ||
+                            regs.zeta.format == Tegra::DepthFormat::V8Z24_UNORM;
+        if (is_d24 && !device.SupportsD24DepthBuffer()) {
+            static constexpr size_t length = sizeof(NEEDS_D24) / sizeof(NEEDS_D24[0]);
+            if (std::find(NEEDS_D24, NEEDS_D24 + length, program_id) != NEEDS_D24 + length) {
+                const double rescale_factor =
+                    static_cast<double>(1ULL << (32 - 24)) / (static_cast<double>(0x1.ep+127));
+                units = static_cast<float>(static_cast<double>(units) * rescale_factor);
+            }
+        }
+        const u32 c_bits = std::bit_cast<u32>(units);
+        const u32 cl_bits = std::bit_cast<u32>(regs.depth_bias_clamp);
+        const u32 f_bits = std::bit_cast<u32>(regs.slope_scale_depth_bias);
+        if ((lean_dyn_cache.valid_mask & MergedDynState::DepthBias) != 0 &&
+            lean_dyn_cache.depth_bias_constant_bits == c_bits &&
+            lean_dyn_cache.depth_bias_clamp_bits == cl_bits &&
+            lean_dyn_cache.depth_bias_factor_bits == f_bits) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+        } else {
+            lean_dyn_cache.valid_mask |= MergedDynState::DepthBias;
+            lean_dyn_cache.depth_bias_constant_bits = c_bits;
+            lean_dyn_cache.depth_bias_clamp_bits = cl_bits;
+            lean_dyn_cache.depth_bias_factor_bits = f_bits;
+            out_cmd.mask |= MergedDynState::DepthBias;
+            out_cmd.depth_bias_control = device.IsExtDepthBiasControlSupported() ? 1 : 0;
+            out_cmd.depth_bias_constant = units;
+            out_cmd.depth_bias_clamp = regs.depth_bias_clamp;
+            out_cmd.depth_bias_factor = regs.slope_scale_depth_bias;
+        }
+    }
+
+    if (flags[Dirty::BlendConstants] && state_tracker.TouchBlendConstants()) {
+        const std::array<f32, 4> bc{regs.blend_color.r, regs.blend_color.g, regs.blend_color.b,
+                                    regs.blend_color.a};
+        const std::array<u32, 4> bc_bits{std::bit_cast<u32>(bc[0]), std::bit_cast<u32>(bc[1]),
+                                         std::bit_cast<u32>(bc[2]), std::bit_cast<u32>(bc[3])};
+        if ((lean_dyn_cache.valid_mask & MergedDynState::BlendConstants) != 0 &&
+            lean_dyn_cache.blend_constants_bits == bc_bits) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+        } else {
+            lean_dyn_cache.valid_mask |= MergedDynState::BlendConstants;
+            lean_dyn_cache.blend_constants_bits = bc_bits;
+            out_cmd.mask |= MergedDynState::BlendConstants;
+            out_cmd.blend_constants = bc;
+        }
+    }
+
+    if (flags[Dirty::DepthBounds] && state_tracker.TouchDepthBounds()) {
+        const u32 mn_bits = std::bit_cast<u32>(regs.depth_bounds[0]);
+        const u32 mx_bits = std::bit_cast<u32>(regs.depth_bounds[1]);
+        if ((lean_dyn_cache.valid_mask & MergedDynState::DepthBounds) != 0 &&
+            lean_dyn_cache.depth_bounds_min_bits == mn_bits &&
+            lean_dyn_cache.depth_bounds_max_bits == mx_bits) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+        } else {
+            lean_dyn_cache.valid_mask |= MergedDynState::DepthBounds;
+            lean_dyn_cache.depth_bounds_min_bits = mn_bits;
+            lean_dyn_cache.depth_bounds_max_bits = mx_bits;
+            out_cmd.mask |= MergedDynState::DepthBounds;
+            out_cmd.depth_bounds_min = regs.depth_bounds[0];
+            out_cmd.depth_bounds_max = regs.depth_bounds[1];
+        }
+    }
+
+    if (flags[Dirty::StencilProperties] && state_tracker.TouchStencilProperties()) {
+        bool update_references = state_tracker.TouchStencilReference();
+        bool update_write_mask = state_tracker.TouchStencilWriteMask();
+        bool update_compare_masks = state_tracker.TouchStencilCompare();
+        if (state_tracker.TouchStencilSide(regs.stencil_two_side_enable != 0)) {
+            update_references = true;
+            update_write_mask = true;
+            update_compare_masks = true;
+        }
+        const bool two_sided = regs.stencil_two_side_enable != 0;
+        if (update_references) {
+            const bool f_ch = state_tracker.CheckStencilReferenceFront(regs.stencil_front_ref);
+            const bool b_ch = state_tracker.CheckStencilReferenceBack(
+                two_sided ? regs.stencil_back_ref : regs.stencil_front_ref);
+            if (f_ch || b_ch) {
+                out_cmd.mask |= MergedDynState::StencilRef;
+                out_cmd.stencil_ref_two_sided = two_sided ? 1 : 0;
+                out_cmd.stencil_front_ref = regs.stencil_front_ref;
+                out_cmd.stencil_back_ref = regs.stencil_back_ref;
+            }
+        }
+        if (update_write_mask) {
+            const bool f_ch = state_tracker.CheckStencilWriteMaskFront(regs.stencil_front_mask);
+            const bool b_ch = state_tracker.CheckStencilWriteMaskBack(
+                two_sided ? regs.stencil_back_mask : regs.stencil_front_mask);
+            if (f_ch || b_ch) {
+                out_cmd.mask |= MergedDynState::StencilWriteMask;
+                out_cmd.stencil_write_two_sided = two_sided ? 1 : 0;
+                out_cmd.stencil_front_write = regs.stencil_front_mask;
+                out_cmd.stencil_back_write = regs.stencil_back_mask;
+            }
+        }
+        if (update_compare_masks) {
+            const bool f_ch =
+                state_tracker.CheckStencilCompareMaskFront(regs.stencil_front_func_mask);
+            const bool b_ch = state_tracker.CheckStencilCompareMaskBack(
+                two_sided ? regs.stencil_back_func_mask : regs.stencil_front_func_mask);
+            if (f_ch || b_ch) {
+                out_cmd.mask |= MergedDynState::StencilCompareMask;
+                out_cmd.stencil_compare_two_sided = two_sided ? 1 : 0;
+                out_cmd.stencil_front_compare = regs.stencil_front_func_mask;
+                out_cmd.stencil_back_compare = regs.stencil_back_func_mask;
+            }
+        }
+        state_tracker.ClearStencilReset();
+    }
+
+    if (flags[Dirty::LineWidth] && state_tracker.TouchLineWidth()) {
+        const f32 width =
+            regs.line_anti_alias_enable ? regs.line_width_smooth : regs.line_width_aliased;
+        const u32 w_bits = std::bit_cast<u32>(width);
+        if ((lean_dyn_cache.valid_mask & MergedDynState::LineWidth) != 0 &&
+            lean_dyn_cache.line_width_bits == w_bits) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+        } else {
+            lean_dyn_cache.valid_mask |= MergedDynState::LineWidth;
+            lean_dyn_cache.line_width_bits = w_bits;
+            out_cmd.mask |= MergedDynState::LineWidth;
+            out_cmd.line_width = width;
+        }
+    }
+
+    if (device.IsExtExtendedDynamicStateSupported()) {
+        if (flags[Dirty::CullMode] && state_tracker.TouchCullMode()) {
+            const VkCullModeFlags cm = regs.gl_cull_test_enabled
+                                           ? MaxwellToVK::CullFace(regs.gl_cull_face)
+                                           : VK_CULL_MODE_NONE;
+            if ((lean_dyn_cache.valid_mask & MergedDynState::CullMode) != 0 &&
+                lean_dyn_cache.cull_mode == cm) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::CullMode;
+                lean_dyn_cache.cull_mode = cm;
+                out_cmd.mask |= MergedDynState::CullMode;
+                out_cmd.cull_mode = cm;
+            }
+        }
+        if (flags[Dirty::DepthCompareOp] && state_tracker.TouchDepthCompareOp()) {
+            const VkCompareOp op = MaxwellToVK::ComparisonOp(regs.depth_test_func);
+            if ((lean_dyn_cache.valid_mask & MergedDynState::DepthCompareOp) != 0 &&
+                lean_dyn_cache.depth_compare_op == op) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::DepthCompareOp;
+                lean_dyn_cache.depth_compare_op = op;
+                out_cmd.mask |= MergedDynState::DepthCompareOp;
+                out_cmd.depth_compare_op = op;
+            }
+        }
+        if (flags[Dirty::FrontFace] && state_tracker.TouchFrontFace()) {
+            VkFrontFace ff = MaxwellToVK::FrontFace(regs.gl_front_face);
+            if (regs.window_origin.flip_y != 0) {
+                ff = ff == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                                   : VK_FRONT_FACE_CLOCKWISE;
+            }
+            if ((lean_dyn_cache.valid_mask & MergedDynState::FrontFace) != 0 &&
+                lean_dyn_cache.front_face == ff) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::FrontFace;
+                lean_dyn_cache.front_face = ff;
+                out_cmd.mask |= MergedDynState::FrontFace;
+                out_cmd.front_face = ff;
+            }
+        }
+        if (flags[Dirty::StencilOp] && state_tracker.TouchStencilOp()) {
+            const u8 two_sided = regs.stencil_two_side_enable != 0 ? 1 : 0;
+            const VkStencilOp ff = MaxwellToVK::StencilOp(regs.stencil_front_op.fail);
+            const VkStencilOp fp = MaxwellToVK::StencilOp(regs.stencil_front_op.zpass);
+            const VkStencilOp fz = MaxwellToVK::StencilOp(regs.stencil_front_op.zfail);
+            const VkCompareOp fc = MaxwellToVK::ComparisonOp(regs.stencil_front_op.func);
+            const VkStencilOp bf =
+                two_sided != 0 ? MaxwellToVK::StencilOp(regs.stencil_back_op.fail) : ff;
+            const VkStencilOp bp =
+                two_sided != 0 ? MaxwellToVK::StencilOp(regs.stencil_back_op.zpass) : fp;
+            const VkStencilOp bz =
+                two_sided != 0 ? MaxwellToVK::StencilOp(regs.stencil_back_op.zfail) : fz;
+            const VkCompareOp bc =
+                two_sided != 0 ? MaxwellToVK::ComparisonOp(regs.stencil_back_op.func) : fc;
+            if ((lean_dyn_cache.valid_mask & MergedDynState::StencilOp) != 0 &&
+                lean_dyn_cache.stencil_op_two_sided == two_sided &&
+                lean_dyn_cache.stencil_front_fail == ff &&
+                lean_dyn_cache.stencil_front_zpass == fp &&
+                lean_dyn_cache.stencil_front_zfail == fz &&
+                lean_dyn_cache.stencil_front_compare_op == fc &&
+                (two_sided == 0 || (lean_dyn_cache.stencil_back_fail == bf &&
+                                    lean_dyn_cache.stencil_back_zpass == bp &&
+                                    lean_dyn_cache.stencil_back_zfail == bz &&
+                                    lean_dyn_cache.stencil_back_compare_op == bc))) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::StencilOp;
+                lean_dyn_cache.stencil_op_two_sided = two_sided;
+                lean_dyn_cache.stencil_front_fail = ff;
+                lean_dyn_cache.stencil_front_zpass = fp;
+                lean_dyn_cache.stencil_front_zfail = fz;
+                lean_dyn_cache.stencil_front_compare_op = fc;
+                lean_dyn_cache.stencil_back_fail = bf;
+                lean_dyn_cache.stencil_back_zpass = bp;
+                lean_dyn_cache.stencil_back_zfail = bz;
+                lean_dyn_cache.stencil_back_compare_op = bc;
+                out_cmd.mask |= MergedDynState::StencilOp;
+                out_cmd.stencil_op_two_sided = two_sided;
+                out_cmd.stencil_front_fail = ff;
+                out_cmd.stencil_front_zpass = fp;
+                out_cmd.stencil_front_zfail = fz;
+                out_cmd.stencil_front_compare_op = fc;
+                out_cmd.stencil_back_fail = bf;
+                out_cmd.stencil_back_zpass = bp;
+                out_cmd.stencil_back_zfail = bz;
+                out_cmd.stencil_back_compare_op = bc;
+            }
+        }
+        if (flags[Dirty::StateEnable] && state_tracker.TouchStateEnable()) {
+            if (state_tracker.TouchDepthBoundsTestEnable()) {
+                bool enabled = regs.depth_bounds_enable;
+                if (enabled && !device.IsDepthBoundsSupported()) {
+                    if (!dry_capture) {
+                        LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+                    }
+                    enabled = false;
+                }
+                const u8 en = enabled ? 1 : 0;
+                if ((lean_dyn_cache.valid_mask & MergedDynState::DepthBoundsEnable) != 0 &&
+                    lean_dyn_cache.depth_bounds_enable == en) {
+                    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+                } else {
+                    lean_dyn_cache.valid_mask |= MergedDynState::DepthBoundsEnable;
+                    lean_dyn_cache.depth_bounds_enable = en;
+                    out_cmd.mask |= MergedDynState::DepthBoundsEnable;
+                    out_cmd.depth_bounds_enable = en;
+                }
+            }
+            if (state_tracker.TouchDepthTestEnable()) {
+                const u8 en = regs.depth_test_enable != 0 ? 1 : 0;
+                if ((lean_dyn_cache.valid_mask & MergedDynState::DepthTestEnable) != 0 &&
+                    lean_dyn_cache.depth_test_enable == en) {
+                    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+                } else {
+                    lean_dyn_cache.valid_mask |= MergedDynState::DepthTestEnable;
+                    lean_dyn_cache.depth_test_enable = en;
+                    out_cmd.mask |= MergedDynState::DepthTestEnable;
+                    out_cmd.depth_test_enable = en;
+                }
+            }
+            if (state_tracker.TouchDepthWriteEnable()) {
+                const u8 en = regs.depth_write_enabled != 0 ? 1 : 0;
+                if ((lean_dyn_cache.valid_mask & MergedDynState::DepthWriteEnable) != 0 &&
+                    lean_dyn_cache.depth_write_enable == en) {
+                    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+                } else {
+                    lean_dyn_cache.valid_mask |= MergedDynState::DepthWriteEnable;
+                    lean_dyn_cache.depth_write_enable = en;
+                    out_cmd.mask |= MergedDynState::DepthWriteEnable;
+                    out_cmd.depth_write_enable = en;
+                }
+            }
+            if (state_tracker.TouchStencilTestEnable()) {
+                const u8 en = regs.stencil_enable != 0 ? 1 : 0;
+                if ((lean_dyn_cache.valid_mask & MergedDynState::StencilTestEnable) != 0 &&
+                    lean_dyn_cache.stencil_test_enable == en) {
+                    VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+                } else {
+                    lean_dyn_cache.valid_mask |= MergedDynState::StencilTestEnable;
+                    lean_dyn_cache.stencil_test_enable = en;
+                    out_cmd.mask |= MergedDynState::StencilTestEnable;
+                    out_cmd.stencil_test_enable = en;
+                }
+            }
+        }
+        if (host_topology_changed) {
+            out_cmd.mask |= MergedDynState::PrimitiveTopology;
+            out_cmd.primitive_topology = dynamic_host_topology;
+        }
+    }
+
+    if (device.IsExtExtendedDynamicState2Supported()) {
+        if (!emulated_mesh && flags[Dirty::PrimitiveRestartEnable] &&
+            state_tracker.TouchPrimitiveRestartEnable()) {
+            bool enable = regs.primitive_restart.enabled != 0;
+            if (device.IsMoltenVK()) {
+                enable = true;
+            } else if (enable) {
+                enable = IsPrimitiveRestartSupported(device, dynamic_host_topology);
+            }
+            const u8 en = enable ? 1 : 0;
+            if ((lean_dyn_cache.valid_mask & MergedDynState::PrimitiveRestart) != 0 &&
+                lean_dyn_cache.primitive_restart == en) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::PrimitiveRestart;
+                lean_dyn_cache.primitive_restart = en;
+                out_cmd.mask |= MergedDynState::PrimitiveRestart;
+                out_cmd.primitive_restart = en;
+            }
+        }
+        if (flags[Dirty::RasterizerDiscardEnable] && state_tracker.TouchRasterizerDiscardEnable()) {
+            const u8 disc = regs.rasterize_enable == 0 ? 1 : 0;
+            if ((lean_dyn_cache.valid_mask & MergedDynState::RasterizerDiscard) != 0 &&
+                lean_dyn_cache.rasterizer_discard == disc) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::RasterizerDiscard;
+                lean_dyn_cache.rasterizer_discard = disc;
+                out_cmd.mask |= MergedDynState::RasterizerDiscard;
+                out_cmd.rasterizer_discard = disc;
+            }
+        }
+        if (flags[Dirty::DepthBiasEnable] && state_tracker.TouchDepthBiasEnable()) {
+            constexpr size_t POINT = 0;
+            constexpr size_t LINE = 1;
+            constexpr size_t POLYGON = 2;
+            static constexpr std::array POLYGON_OFFSET_ENABLE_LUT = {
+                POINT, LINE, LINE, LINE, POLYGON, POLYGON, POLYGON, POLYGON,
+                POLYGON, POLYGON, LINE, LINE, POLYGON, POLYGON, POLYGON,
+            };
+            const std::array enabled_lut{
+                regs.polygon_offset_point_enable,
+                regs.polygon_offset_line_enable,
+                regs.polygon_offset_fill_enable,
+            };
+            const u32 topology_index = u32(maxwell3d->draw_manager.draw_state.topology);
+            const u8 en = enabled_lut[POLYGON_OFFSET_ENABLE_LUT[topology_index]] != 0 ? 1 : 0;
+            if ((lean_dyn_cache.valid_mask & MergedDynState::DepthBiasEnable) != 0 &&
+                lean_dyn_cache.depth_bias_enable == en) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+            } else {
+                lean_dyn_cache.valid_mask |= MergedDynState::DepthBiasEnable;
+                lean_dyn_cache.depth_bias_enable = en;
+                out_cmd.mask |= MergedDynState::DepthBiasEnable;
+                out_cmd.depth_bias_enable = en;
+            }
+        }
+    }
+
+    if (device.IsExtExtendedDynamicState2ExtrasSupported() && flags[Dirty::LogicOp] &&
+        state_tracker.TouchLogicOp()) {
+        const auto op_value = static_cast<u32>(regs.logic_op.op);
+        const VkLogicOp op = op_value >= 0x1500 && op_value < 0x1510
+                                 ? static_cast<VkLogicOp>(op_value - 0x1500)
+                                 : VK_LOGIC_OP_NO_OP;
+        if ((lean_dyn_cache.valid_mask & MergedDynState::LogicOp) != 0 &&
+            lean_dyn_cache.logic_op == op) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+        } else {
+            lean_dyn_cache.valid_mask |= MergedDynState::LogicOp;
+            lean_dyn_cache.logic_op = op;
+            out_cmd.mask |= MergedDynState::LogicOp;
+            out_cmd.logic_op = op;
+        }
+    }
+
+    if (device.IsExtColorWriteEnableSupported() && flags[Dirty::ColorMask] &&
+        state_tracker.TouchColorMask()) {
+        u8 cw_mask = 0;
+        for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+            const auto& cm = regs.color_mask[regs.color_mask_common ? 0 : i];
+            if (cm.R || cm.G || cm.B || cm.A) {
+                cw_mask |= static_cast<u8>(1U << i);
+            }
+        }
+        if ((lean_dyn_cache.valid_mask & MergedDynState::ColorWriteEnable) != 0 &&
+            lean_dyn_cache.color_write_enable_mask == cw_mask) {
+            VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
+        } else {
+            lean_dyn_cache.valid_mask |= MergedDynState::ColorWriteEnable;
+            lean_dyn_cache.color_write_enable_mask = cw_mask;
+            out_cmd.mask |= MergedDynState::ColorWriteEnable;
+            out_cmd.color_write_enable_mask = cw_mask;
+        }
+    }
+
+    if (device.IsExtVertexInputDynamicStateSupported() && !emulated_mesh) {
+        const GraphicsPipeline* const gp =
+            pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
+        if (gp && gp->HasDynamicVertexInput()) {
+            if (flags[Dirty::VertexInput] || flags[VideoCommon::Dirty::VertexBuffers]) {
+                if (dry_capture) {
+                    const bool vb_dirty = flags[VideoCommon::Dirty::VertexBuffers];
+                    flags[Dirty::VertexInput] = false;
+                    if (vb_dirty && VideoCommon::MemoryStageLink::BackServed() &&
+                        VideoCommon::MemoryStageLink::Ahead() != 0) {
+                        flags[VideoCommon::Dirty::VertexBuffers] = false;
+                    }
+                    flags &= headchi_vtx_keep_mask;
+                } else {
+                    UpdateVertexInput(regs);
+                }
+            }
+        } else if (gp) {
+            vertex_input_memo_valid = false;
+        }
+    }
+}
+
+bool RasterizerVulkan::VerifyLeanDynState(
+    const GraphicsPipeline* pipeline,
+    const Tegra::Engines::Maxwell3D::DirtyState::Flags& flags_before,
+    const StateTracker::Snapshot& tracker_before, const MergedDynState& lean_cmd) {
+    // Independently tracks the exact scalar EDS1/EDS2 values the OLD UpdateDynamicStates path
+    // wrote to the current command buffer (old_dyn_shadow) and verifies ALL 21 bits of lean_cmd:
+    // - if emitted by lean_cmd: packed Vulkan value == independently computed old-path value;
+    // - if value-deduped by lean_cmd (dirty in flags_before, clear in lean_cmd.mask):
+    //   old_dyn_shadow was valid at the same command-buffer generation AND had the identical value.
+    const auto& regs = maxwell3d->regs;
+    const bool emulated_mesh = pipeline != nullptr && pipeline->IsEmulatedMesh();
+    const u64 gen_now = state_tracker.vertex_input_generation;
+    if (old_dyn_shadow.generation != gen_now) {
+        old_dyn_shadow.generation = gen_now;
+        old_dyn_shadow.valid_mask = 0;
+    }
+    if (pipeline == nullptr || !pipeline->UsesExtendedDynamicState()) {
+        old_dyn_shadow.valid_mask = 0;
+    }
+    const bool topo_ch =
+        !emulated_mesh && tracker_before.current_topology != maxwell3d->draw_manager.draw_state.topology;
+    const bool host_topo_ch =
+        !emulated_mesh && tracker_before.current_host_topology != dynamic_host_topology;
+    const bool force_bias_restart = topo_ch || host_topo_ch;
+    bool ok = true;
+
+    // 1. DepthBias
+    if (flags_before[Dirty::DepthBias] || flags_before[VideoCommon::Dirty::DepthBiasGlobal]) {
+        float units = regs.depth_bias / 2.0f;
+        const bool is_d24 = regs.zeta.format == Tegra::DepthFormat::Z24_UNORM_S8_UINT ||
+                            regs.zeta.format == Tegra::DepthFormat::X8Z24_UNORM ||
+                            regs.zeta.format == Tegra::DepthFormat::S8Z24_UNORM ||
+                            regs.zeta.format == Tegra::DepthFormat::V8Z24_UNORM;
+        if (is_d24 && !device.SupportsD24DepthBuffer()) {
+            static constexpr size_t length = sizeof(NEEDS_D24) / sizeof(NEEDS_D24[0]);
+            if (std::find(NEEDS_D24, NEEDS_D24 + length, program_id) != NEEDS_D24 + length) {
+                const double rescale_factor =
+                    static_cast<double>(1ULL << (32 - 24)) / (static_cast<double>(0x1.ep+127));
+                units = static_cast<float>(static_cast<double>(units) * rescale_factor);
+            }
+        }
+        const u32 c_b = std::bit_cast<u32>(units);
+        const u32 cl_b = std::bit_cast<u32>(regs.depth_bias_clamp);
+        const u32 f_b = std::bit_cast<u32>(regs.slope_scale_depth_bias);
+        const u8 ctrl = device.IsExtDepthBiasControlSupported() ? 1 : 0;
+        if ((lean_cmd.mask & MergedDynState::DepthBias) != 0) {
+            ok &= std::bit_cast<u32>(lean_cmd.depth_bias_constant) == c_b &&
+                  std::bit_cast<u32>(lean_cmd.depth_bias_clamp) == cl_b &&
+                  std::bit_cast<u32>(lean_cmd.depth_bias_factor) == f_b &&
+                  lean_cmd.depth_bias_control == ctrl;
+        } else {
+            ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthBias) != 0 &&
+                  old_dyn_shadow.depth_bias_constant_bits == c_b &&
+                  old_dyn_shadow.depth_bias_clamp_bits == cl_b &&
+                  old_dyn_shadow.depth_bias_factor_bits == f_b;
+        }
+        old_dyn_shadow.valid_mask |= MergedDynState::DepthBias;
+        old_dyn_shadow.depth_bias_constant_bits = c_b;
+        old_dyn_shadow.depth_bias_clamp_bits = cl_b;
+        old_dyn_shadow.depth_bias_factor_bits = f_b;
+    }
+
+    // 2. BlendConstants
+    if (flags_before[Dirty::BlendConstants]) {
+        const std::array<u32, 4> bc_b{
+            std::bit_cast<u32>(regs.blend_color.r), std::bit_cast<u32>(regs.blend_color.g),
+            std::bit_cast<u32>(regs.blend_color.b), std::bit_cast<u32>(regs.blend_color.a)};
+        if ((lean_cmd.mask & MergedDynState::BlendConstants) != 0) {
+            ok &= std::bit_cast<u32>(lean_cmd.blend_constants[0]) == bc_b[0] &&
+                  std::bit_cast<u32>(lean_cmd.blend_constants[1]) == bc_b[1] &&
+                  std::bit_cast<u32>(lean_cmd.blend_constants[2]) == bc_b[2] &&
+                  std::bit_cast<u32>(lean_cmd.blend_constants[3]) == bc_b[3];
+        } else {
+            ok &= (old_dyn_shadow.valid_mask & MergedDynState::BlendConstants) != 0 &&
+                  old_dyn_shadow.blend_constants_bits == bc_b;
+        }
+        old_dyn_shadow.valid_mask |= MergedDynState::BlendConstants;
+        old_dyn_shadow.blend_constants_bits = bc_b;
+    }
+
+    // 3. DepthBounds
+    if (flags_before[Dirty::DepthBounds]) {
+        const u32 mn_b = std::bit_cast<u32>(regs.depth_bounds[0]);
+        const u32 mx_b = std::bit_cast<u32>(regs.depth_bounds[1]);
+        if ((lean_cmd.mask & MergedDynState::DepthBounds) != 0) {
+            ok &= std::bit_cast<u32>(lean_cmd.depth_bounds_min) == mn_b &&
+                  std::bit_cast<u32>(lean_cmd.depth_bounds_max) == mx_b;
+        } else {
+            ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthBounds) != 0 &&
+                  old_dyn_shadow.depth_bounds_min_bits == mn_b &&
+                  old_dyn_shadow.depth_bounds_max_bits == mx_b;
+        }
+        old_dyn_shadow.valid_mask |= MergedDynState::DepthBounds;
+        old_dyn_shadow.depth_bounds_min_bits = mn_b;
+        old_dyn_shadow.depth_bounds_max_bits = mx_b;
+    }
+
+    // 4-6. StencilRef / StencilWriteMask / StencilCompareMask (deduped by state_tracker)
+    if ((lean_cmd.mask & MergedDynState::StencilRef) != 0) {
+        ok &= lean_cmd.stencil_ref_two_sided == (regs.stencil_two_side_enable != 0 ? 1 : 0) &&
+              lean_cmd.stencil_front_ref == regs.stencil_front_ref &&
+              lean_cmd.stencil_back_ref == regs.stencil_back_ref;
+    }
+    if ((lean_cmd.mask & MergedDynState::StencilWriteMask) != 0) {
+        ok &= lean_cmd.stencil_write_two_sided == (regs.stencil_two_side_enable != 0 ? 1 : 0) &&
+              lean_cmd.stencil_front_write == regs.stencil_front_mask &&
+              lean_cmd.stencil_back_write == regs.stencil_back_mask;
+    }
+    if ((lean_cmd.mask & MergedDynState::StencilCompareMask) != 0) {
+        ok &= lean_cmd.stencil_compare_two_sided == (regs.stencil_two_side_enable != 0 ? 1 : 0) &&
+              lean_cmd.stencil_front_compare == regs.stencil_front_func_mask &&
+              lean_cmd.stencil_back_compare == regs.stencil_back_func_mask;
+    }
+
+    // 7. LineWidth
+    if (flags_before[Dirty::LineWidth]) {
+        const f32 w = regs.line_anti_alias_enable ? regs.line_width_smooth : regs.line_width_aliased;
+        const u32 w_b = std::bit_cast<u32>(w);
+        if ((lean_cmd.mask & MergedDynState::LineWidth) != 0) {
+            ok &= std::bit_cast<u32>(lean_cmd.line_width) == w_b;
+        } else {
+            ok &= (old_dyn_shadow.valid_mask & MergedDynState::LineWidth) != 0 &&
+                  old_dyn_shadow.line_width_bits == w_b;
+        }
+        old_dyn_shadow.valid_mask |= MergedDynState::LineWidth;
+        old_dyn_shadow.line_width_bits = w_b;
+    }
+
+    // 8-16. EDS1
+    if (device.IsExtExtendedDynamicStateSupported()) {
+        if (flags_before[Dirty::CullMode]) {
+            const VkCullModeFlags cm = regs.gl_cull_test_enabled
+                                           ? MaxwellToVK::CullFace(regs.gl_cull_face)
+                                           : VK_CULL_MODE_NONE;
+            if ((lean_cmd.mask & MergedDynState::CullMode) != 0) {
+                ok &= lean_cmd.cull_mode == cm;
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::CullMode) != 0 &&
+                      old_dyn_shadow.cull_mode == cm;
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::CullMode;
+            old_dyn_shadow.cull_mode = cm;
+        }
+        if (flags_before[Dirty::DepthCompareOp]) {
+            const VkCompareOp op = MaxwellToVK::ComparisonOp(regs.depth_test_func);
+            if ((lean_cmd.mask & MergedDynState::DepthCompareOp) != 0) {
+                ok &= lean_cmd.depth_compare_op == op;
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthCompareOp) != 0 &&
+                      old_dyn_shadow.depth_compare_op == op;
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::DepthCompareOp;
+            old_dyn_shadow.depth_compare_op = op;
+        }
+        if (flags_before[Dirty::FrontFace]) {
+            VkFrontFace ff = MaxwellToVK::FrontFace(regs.gl_front_face);
+            if (regs.window_origin.flip_y != 0) {
+                ff = ff == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE
+                                                   : VK_FRONT_FACE_CLOCKWISE;
+            }
+            if ((lean_cmd.mask & MergedDynState::FrontFace) != 0) {
+                ok &= lean_cmd.front_face == ff;
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::FrontFace) != 0 &&
+                      old_dyn_shadow.front_face == ff;
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::FrontFace;
+            old_dyn_shadow.front_face = ff;
+        }
+        if (flags_before[Dirty::StencilOp]) {
+            const u8 ts = regs.stencil_two_side_enable != 0 ? 1 : 0;
+            const VkStencilOp ff = MaxwellToVK::StencilOp(regs.stencil_front_op.fail);
+            const VkStencilOp fp = MaxwellToVK::StencilOp(regs.stencil_front_op.zpass);
+            const VkStencilOp fz = MaxwellToVK::StencilOp(regs.stencil_front_op.zfail);
+            const VkCompareOp fc = MaxwellToVK::ComparisonOp(regs.stencil_front_op.func);
+            const VkStencilOp bf = ts != 0 ? MaxwellToVK::StencilOp(regs.stencil_back_op.fail) : ff;
+            const VkStencilOp bp =
+                ts != 0 ? MaxwellToVK::StencilOp(regs.stencil_back_op.zpass) : fp;
+            const VkStencilOp bz =
+                ts != 0 ? MaxwellToVK::StencilOp(regs.stencil_back_op.zfail) : fz;
+            const VkCompareOp bc =
+                ts != 0 ? MaxwellToVK::ComparisonOp(regs.stencil_back_op.func) : fc;
+            if ((lean_cmd.mask & MergedDynState::StencilOp) != 0) {
+                ok &= lean_cmd.stencil_op_two_sided == ts && lean_cmd.stencil_front_fail == ff &&
+                      lean_cmd.stencil_front_zpass == fp && lean_cmd.stencil_front_zfail == fz &&
+                      lean_cmd.stencil_front_compare_op == fc &&
+                      (ts == 0 || (lean_cmd.stencil_back_fail == bf &&
+                                   lean_cmd.stencil_back_zpass == bp &&
+                                   lean_cmd.stencil_back_zfail == bz &&
+                                   lean_cmd.stencil_back_compare_op == bc));
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::StencilOp) != 0 &&
+                      old_dyn_shadow.stencil_op_two_sided == ts &&
+                      old_dyn_shadow.stencil_front_fail == ff &&
+                      old_dyn_shadow.stencil_front_zpass == fp &&
+                      old_dyn_shadow.stencil_front_zfail == fz &&
+                      old_dyn_shadow.stencil_front_compare_op == fc &&
+                      (ts == 0 || (old_dyn_shadow.stencil_back_fail == bf &&
+                                   old_dyn_shadow.stencil_back_zpass == bp &&
+                                   old_dyn_shadow.stencil_back_zfail == bz &&
+                                   old_dyn_shadow.stencil_back_compare_op == bc));
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::StencilOp;
+            old_dyn_shadow.stencil_op_two_sided = ts;
+            old_dyn_shadow.stencil_front_fail = ff;
+            old_dyn_shadow.stencil_front_zpass = fp;
+            old_dyn_shadow.stencil_front_zfail = fz;
+            old_dyn_shadow.stencil_front_compare_op = fc;
+            old_dyn_shadow.stencil_back_fail = bf;
+            old_dyn_shadow.stencil_back_zpass = bp;
+            old_dyn_shadow.stencil_back_zfail = bz;
+            old_dyn_shadow.stencil_back_compare_op = bc;
+        }
+        if (flags_before[Dirty::StateEnable]) {
+            if (flags_before[Dirty::DepthBoundsEnable]) {
+                const u8 en = (regs.depth_bounds_enable && device.IsDepthBoundsSupported()) ? 1 : 0;
+                if ((lean_cmd.mask & MergedDynState::DepthBoundsEnable) != 0) {
+                    ok &= lean_cmd.depth_bounds_enable == en;
+                } else {
+                    ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthBoundsEnable) != 0 &&
+                          old_dyn_shadow.depth_bounds_enable == en;
+                }
+                old_dyn_shadow.valid_mask |= MergedDynState::DepthBoundsEnable;
+                old_dyn_shadow.depth_bounds_enable = en;
+            }
+            if (flags_before[Dirty::DepthTestEnable]) {
+                const u8 en = regs.depth_test_enable != 0 ? 1 : 0;
+                if ((lean_cmd.mask & MergedDynState::DepthTestEnable) != 0) {
+                    ok &= lean_cmd.depth_test_enable == en;
+                } else {
+                    ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthTestEnable) != 0 &&
+                          old_dyn_shadow.depth_test_enable == en;
+                }
+                old_dyn_shadow.valid_mask |= MergedDynState::DepthTestEnable;
+                old_dyn_shadow.depth_test_enable = en;
+            }
+            if (flags_before[Dirty::DepthWriteEnable]) {
+                const u8 en = regs.depth_write_enabled != 0 ? 1 : 0;
+                if ((lean_cmd.mask & MergedDynState::DepthWriteEnable) != 0) {
+                    ok &= lean_cmd.depth_write_enable == en;
+                } else {
+                    ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthWriteEnable) != 0 &&
+                          old_dyn_shadow.depth_write_enable == en;
+                }
+                old_dyn_shadow.valid_mask |= MergedDynState::DepthWriteEnable;
+                old_dyn_shadow.depth_write_enable = en;
+            }
+            if (flags_before[Dirty::StencilTestEnable]) {
+                const u8 en = regs.stencil_enable != 0 ? 1 : 0;
+                if ((lean_cmd.mask & MergedDynState::StencilTestEnable) != 0) {
+                    ok &= lean_cmd.stencil_test_enable == en;
+                } else {
+                    ok &= (old_dyn_shadow.valid_mask & MergedDynState::StencilTestEnable) != 0 &&
+                          old_dyn_shadow.stencil_test_enable == en;
+                }
+                old_dyn_shadow.valid_mask |= MergedDynState::StencilTestEnable;
+                old_dyn_shadow.stencil_test_enable = en;
+            }
+        }
+        if (host_topo_ch) {
+            ok &= (lean_cmd.mask & MergedDynState::PrimitiveTopology) != 0 &&
+                  lean_cmd.primitive_topology == dynamic_host_topology;
+        }
+    }
+
+    // 17-19. EDS2
+    if (device.IsExtExtendedDynamicState2Supported()) {
+        if (!emulated_mesh && (flags_before[Dirty::PrimitiveRestartEnable] || force_bias_restart)) {
+            bool enable = regs.primitive_restart.enabled != 0;
+            if (device.IsMoltenVK()) {
+                enable = true;
+            } else if (enable) {
+                enable = IsPrimitiveRestartSupported(device, dynamic_host_topology);
+            }
+            const u8 en = enable ? 1 : 0;
+            if ((lean_cmd.mask & MergedDynState::PrimitiveRestart) != 0) {
+                ok &= lean_cmd.primitive_restart == en;
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::PrimitiveRestart) != 0 &&
+                      old_dyn_shadow.primitive_restart == en;
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::PrimitiveRestart;
+            old_dyn_shadow.primitive_restart = en;
+        }
+        if (flags_before[Dirty::RasterizerDiscardEnable]) {
+            const u8 disc = regs.rasterize_enable == 0 ? 1 : 0;
+            if ((lean_cmd.mask & MergedDynState::RasterizerDiscard) != 0) {
+                ok &= lean_cmd.rasterizer_discard == disc;
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::RasterizerDiscard) != 0 &&
+                      old_dyn_shadow.rasterizer_discard == disc;
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::RasterizerDiscard;
+            old_dyn_shadow.rasterizer_discard = disc;
+        }
+        if (flags_before[Dirty::DepthBiasEnable] || force_bias_restart) {
+            static constexpr std::array<size_t, 15> LUT = {0, 1, 1, 1, 2, 2, 2, 2,
+                                                           2, 2, 1, 1, 2, 2, 2};
+            const std::array enabled_lut{regs.polygon_offset_point_enable,
+                                         regs.polygon_offset_line_enable,
+                                         regs.polygon_offset_fill_enable};
+            const u8 en =
+                enabled_lut[LUT[u32(maxwell3d->draw_manager.draw_state.topology)]] != 0 ? 1 : 0;
+            if ((lean_cmd.mask & MergedDynState::DepthBiasEnable) != 0) {
+                ok &= lean_cmd.depth_bias_enable == en;
+            } else {
+                ok &= (old_dyn_shadow.valid_mask & MergedDynState::DepthBiasEnable) != 0 &&
+                      old_dyn_shadow.depth_bias_enable == en;
+            }
+            old_dyn_shadow.valid_mask |= MergedDynState::DepthBiasEnable;
+            old_dyn_shadow.depth_bias_enable = en;
+        }
+    }
+
+    // 20. LogicOp
+    if (device.IsExtExtendedDynamicState2ExtrasSupported() && flags_before[Dirty::LogicOp]) {
+        const auto op_value = static_cast<u32>(regs.logic_op.op);
+        const VkLogicOp op = op_value >= 0x1500 && op_value < 0x1510
+                                 ? static_cast<VkLogicOp>(op_value - 0x1500)
+                                 : VK_LOGIC_OP_NO_OP;
+        if ((lean_cmd.mask & MergedDynState::LogicOp) != 0) {
+            ok &= lean_cmd.logic_op == op;
+        } else {
+            ok &= (old_dyn_shadow.valid_mask & MergedDynState::LogicOp) != 0 &&
+                  old_dyn_shadow.logic_op == op;
+        }
+        old_dyn_shadow.valid_mask |= MergedDynState::LogicOp;
+        old_dyn_shadow.logic_op = op;
+    }
+
+    // 21. ColorWriteEnable
+    if (device.IsExtColorWriteEnableSupported() && flags_before[Dirty::ColorMask]) {
+        u8 cw_mask = 0;
+        for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+            const auto& cm = regs.color_mask[regs.color_mask_common ? 0 : i];
+            if (cm.R || cm.G || cm.B || cm.A) {
+                cw_mask |= static_cast<u8>(1U << i);
+            }
+        }
+        if ((lean_cmd.mask & MergedDynState::ColorWriteEnable) != 0) {
+            ok &= lean_cmd.color_write_enable_mask == cw_mask;
+        } else {
+            ok &= (old_dyn_shadow.valid_mask & MergedDynState::ColorWriteEnable) != 0 &&
+                  old_dyn_shadow.color_write_enable_mask == cw_mask;
+        }
+        old_dyn_shadow.valid_mask |= MergedDynState::ColorWriteEnable;
+        old_dyn_shadow.color_write_enable_mask = cw_mask;
+    }
+
+    return ok;
 }
 
 void RasterizerVulkan::HeadchiDryNoteDraw(const GraphicsPipeline* pipeline, bool dyn_flags_clean,
@@ -12661,11 +13774,16 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         }
     }
 
-    for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
-        dirty[Dirty::VertexAttribute0 + index] = false;
-    }
-    for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
-        dirty[Dirty::VertexBinding0 + index] = false;
+    if (VideoCommon::HeadchiR::LeanStateOn()) {
+        InitHeadchiVtxMask();
+        dirty &= headchi_vtx_keep_mask;
+    } else {
+        for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
+            dirty[Dirty::VertexAttribute0 + index] = false;
+        }
+        for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
+            dirty[Dirty::VertexBinding0 + index] = false;
+        }
     }
 
     // EDEN_NX2_EXP83 (live, 0 = off; fable52_answer_microcuts 3.2): a vertex buffer address or
@@ -12695,6 +13813,10 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         if (same) {
             ++vertex_input_repeats;
             if (memo_mode != 0) {
+                return;
+            }
+            if (VideoCommon::HeadchiR::LeanStateOn() && !VideoCommon::HeadchiR::LeanStateCheck()) {
+                VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_val_deduped);
                 return;
             }
         }

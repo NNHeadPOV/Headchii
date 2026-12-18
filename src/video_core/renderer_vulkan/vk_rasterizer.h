@@ -37,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_mem_stage.h"
 #include "video_core/renderer_vulkan/vk_seam_clock.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
+#include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -534,6 +535,133 @@ private:
     Tegra::Engines::Maxwell3D::DirtyState::Flags headchi_dry_dyn_mask{};
     bool headchi_dry_mask_init{};
     HeadchiDryState headchi_dry{};
+
+    /// HEADCHI_R_LEAN_STATE: single trivially-copyable EDS1/EDS2 dynamic-state packet,
+    /// value-deduplicated per command buffer and fused into the draw command on R.
+    struct MergedDynState {
+        enum Bit : u32 {
+            DepthBias = 1u << 0,
+            BlendConstants = 1u << 1,
+            DepthBounds = 1u << 2,
+            StencilRef = 1u << 3,
+            StencilWriteMask = 1u << 4,
+            StencilCompareMask = 1u << 5,
+            LineWidth = 1u << 6,
+            CullMode = 1u << 7,
+            DepthCompareOp = 1u << 8,
+            FrontFace = 1u << 9,
+            StencilOp = 1u << 10,
+            DepthBoundsEnable = 1u << 11,
+            DepthTestEnable = 1u << 12,
+            DepthWriteEnable = 1u << 13,
+            StencilTestEnable = 1u << 14,
+            PrimitiveTopology = 1u << 15,
+            PrimitiveRestart = 1u << 16,
+            RasterizerDiscard = 1u << 17,
+            DepthBiasEnable = 1u << 18,
+            LogicOp = 1u << 19,
+            ColorWriteEnable = 1u << 20,
+        };
+
+        u32 mask{};
+        u8 depth_bias_control{};
+        u8 stencil_ref_two_sided{};
+        u8 stencil_write_two_sided{};
+        u8 stencil_compare_two_sided{};
+        u8 stencil_op_two_sided{};
+        u8 depth_bounds_enable{};
+        u8 depth_test_enable{};
+        u8 depth_write_enable{};
+        u8 stencil_test_enable{};
+        u8 primitive_restart{};
+        u8 rasterizer_discard{};
+        u8 depth_bias_enable{};
+        u8 color_write_enable_mask{};
+        f32 depth_bias_constant{};
+        f32 depth_bias_clamp{};
+        f32 depth_bias_factor{};
+        std::array<f32, 4> blend_constants{};
+        f32 depth_bounds_min{};
+        f32 depth_bounds_max{};
+        f32 line_width{};
+        u32 stencil_front_ref{};
+        u32 stencil_back_ref{};
+        u32 stencil_front_write{};
+        u32 stencil_back_write{};
+        u32 stencil_front_compare{};
+        u32 stencil_back_compare{};
+        VkCullModeFlags cull_mode{};
+        VkCompareOp depth_compare_op{};
+        VkFrontFace front_face{};
+        VkStencilOp stencil_front_fail{};
+        VkStencilOp stencil_front_zpass{};
+        VkStencilOp stencil_front_zfail{};
+        VkCompareOp stencil_front_compare_op{};
+        VkStencilOp stencil_back_fail{};
+        VkStencilOp stencil_back_zpass{};
+        VkStencilOp stencil_back_zfail{};
+        VkCompareOp stencil_back_compare_op{};
+        VkPrimitiveTopology primitive_topology{};
+        VkLogicOp logic_op{};
+
+        void Execute(vk::CommandBuffer cmdbuf) const noexcept;
+        [[nodiscard]] u32 SubCommandCount() const noexcept {
+            u32 c = 0;
+            for (u32 m = mask; m != 0; m &= m - 1) {
+                ++c;
+            }
+            return c;
+        }
+    };
+
+    struct LeanDynCache {
+        u64 generation{~u64{0}};
+        u32 valid_mask{};
+        u8 depth_bounds_enable{};
+        u8 depth_test_enable{};
+        u8 depth_write_enable{};
+        u8 stencil_test_enable{};
+        u8 primitive_restart{};
+        u8 rasterizer_discard{};
+        u8 depth_bias_enable{};
+        u8 color_write_enable_mask{};
+        u8 stencil_op_two_sided{};
+        u32 depth_bias_constant_bits{};
+        u32 depth_bias_clamp_bits{};
+        u32 depth_bias_factor_bits{};
+        std::array<u32, 4> blend_constants_bits{};
+        u32 depth_bounds_min_bits{};
+        u32 depth_bounds_max_bits{};
+        u32 line_width_bits{};
+        VkCullModeFlags cull_mode{};
+        VkCompareOp depth_compare_op{};
+        VkFrontFace front_face{};
+        VkStencilOp stencil_front_fail{};
+        VkStencilOp stencil_front_zpass{};
+        VkStencilOp stencil_front_zfail{};
+        VkCompareOp stencil_front_compare_op{};
+        VkStencilOp stencil_back_fail{};
+        VkStencilOp stencil_back_zpass{};
+        VkStencilOp stencil_back_zfail{};
+        VkCompareOp stencil_back_compare_op{};
+        VkLogicOp logic_op{};
+    };
+
+    void InitHeadchiVtxMask() noexcept;
+    void UpdateDynamicStatesLean(const GraphicsPipeline* pipeline, bool dry_capture,
+                                 MergedDynState& out_cmd);
+    [[nodiscard]] bool VerifyLeanDynState(
+        const GraphicsPipeline* pipeline,
+        const Tegra::Engines::Maxwell3D::DirtyState::Flags& flags_before,
+        const StateTracker::Snapshot& tracker_before, const MergedDynState& lean_cmd);
+    void FlushPendingLeanDyn();
+    [[nodiscard]] MergedDynState TakePendingLeanDyn() noexcept;
+
+    MergedDynState pending_lean_dyn{};
+    LeanDynCache lean_dyn_cache{};
+    LeanDynCache old_dyn_shadow{}; ///< HEADCHI_R_LEAN_STATE=2 ground truth from old path
+    Tegra::Engines::Maxwell3D::DirtyState::Flags headchi_vtx_keep_mask{};
+    bool headchi_vtx_mask_init{};
 
     /// EXP83 (fable52_answer_microcuts 3.2): the vertex input state last recorded in this command
     /// buffer, so an identical one is not sent again. Valid while vertex_input_memo_generation
