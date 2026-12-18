@@ -40,6 +40,7 @@
 #include "video_core/fritchii_s4_count.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/headchi_f3_events.h"
 #include "video_core/headchi_front_trace.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/guest_memory.h"
@@ -1104,6 +1105,11 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     // after a 3D draw macro call up to the next one) goes to Maxwell3D::FrontTrace first, at its
     // first header. Off: one load of a static and a branch a chunk.
     const bool trace = FrontRuns::Mode() != 0 && lane != nullptr && !lane_verify;
+    std::optional<F3Events::Chunk> f3_events;
+    if (const auto* config = F3Events::Select(channel_state.bind_id, dma_state.dma_get);
+        config != nullptr) [[unlikely]] {
+        f3_events.emplace(*config, channel_state.bind_id, dma_state.dma_get, word_offset, commands);
+    }
     if (!trace) {
         trace_run_start = false;
     } else if (!trace_run_start && dma_state.method_count == 0 && !commands.empty() &&
@@ -1175,6 +1181,9 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
             dma_state.method_count--;
             index++;
         } else {
+            if (f3_events) [[unlikely]] {
+                f3_events->header = index;
+            }
             if (trace) [[unlikely]] {
                 if (trace_check_pending && index == trace_check_end) {
                     trace_check_end_here();

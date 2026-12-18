@@ -60,6 +60,7 @@
 #include "video_core/rasterizer_download_area.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/texture.h"
+#include "video_core/headchi_f3_events.h"
 #include "video_core/headchi_front_trace.h"
 #include "video_core/macro_hle_oot.h"
 #include "video_core/macro_ops_oot.h"
@@ -2234,6 +2235,32 @@ struct Maxwell3D::FrontState {
     /// HEADCHI_FRONT_TRACE (headchi_front_trace.h): shapes, stream, counters; made at the first
     /// run start with the switch on.
     std::unique_ptr<FrontRuns::State> trace;
+    bool f3_coverage{};
+    u64 f3_checked{}, f3_e2c_checked{}, f3_e2c_differ{}, f3_abandoned{}, f3_sampled{};
+    std::array<u64, 3> f3_refused{};
+
+    void AccumulateF3Coverage() {
+        const auto& stats = trace->stats;
+        using Reason = FrontRuns::Reason;
+        f3_checked += stats.checked;
+        f3_e2c_checked += stats.e2c_checked;
+        f3_e2c_differ += stats.e2c_differ;
+        f3_abandoned += stats.abandoned;
+        f3_sampled += stats.sampled_out;
+        f3_refused[0] += stats.reasons[static_cast<size_t>(Reason::CheckE2cOrder)];
+        f3_refused[1] += stats.reasons[static_cast<size_t>(Reason::CheckE2cSnapshot)];
+        f3_refused[2] += stats.reasons[static_cast<size_t>(Reason::CheckE2cReport)];
+    }
+
+    ~FrontState() {
+        if (f3_coverage) {
+            AccumulateF3Coverage();
+            LOG_INFO(HW_GPU, "F3 final mode=2 checked={} e2c={} differences={} e2c-differences={} "
+                     "order={} snapshot={} report={} abandoned={} sampled-out={} check-open={}",
+                     f3_checked, f3_e2c_checked, trace->differ_total, f3_e2c_differ, f3_refused[0],
+                     f3_refused[1], f3_refused[2], f3_abandoned, f3_sampled, trace->check_open);
+        }
+    }
 };
 
 namespace {
@@ -3764,8 +3791,16 @@ void Maxwell3D::FrontRunMacroFeaturesT(Core::System& system, VideoCommon::GpuSpl
     fs.packet_on = fs.packet_mode != 0 && fs.exp22 == 0 && fs.same_experiment == 0 &&
                    !VideoCommon::GpuSplit::MacroSink();
     fs.e2c_call = oot == OotMacros::Id::E2C;
+    const F3Events::Hit* e2c_event = nullptr;
     if (fs.e2c_call) {
         materialize(); // its FIFO read appends six words
+        if (const auto* chunk = F3Events::current_chunk; chunk != nullptr) [[unlikely]] {
+            e2c_event = chunk->Find(chunk->header);
+            if (e2c_event != nullptr) {
+                e2c_event->Log("ordinary begin method={:#x} entry={:#x} params={} position={}",
+                               method, start, fs.parameters.size(), split.WritePositionPeek());
+            }
+        }
         // FRITCHII_DELAY_E2C_US (live, 0 = off): the delay test "W", every call (hits too),
         // before its read, whether the handler or the JIT runs it. Off: one load and a branch.
         VideoCommon::GpuSplit::DelayWorkIf(VideoCore::Nx2Debug::g_delay_e2c_us,
@@ -3914,7 +3949,13 @@ void Maxwell3D::FrontRunMacroFeaturesT(Core::System& system, VideoCommon::GpuSpl
                     }
                 }
             }
+            const u64 before = e2c_event != nullptr ? split.WritePositionPeek() : 0;
             FrontWrite(split, fs, address, value, true, true);
+            if (e2c_event != nullptr) [[unlikely]] {
+                e2c_event->Log("ordinary emit method={:#x} value={:#x} reg={:#x} shadow={:#x} "
+                               "ring={}->{}", address, value, fs.regs[address], fs.shadow[address],
+                               before, split.WritePositionPeek());
+            }
             // MME_DMA_READ (into data RAM) and MME_DMA_READ_FIFOED (into the load FIFO).
             if (address == 0x157 || address == 0x158) {
                 if (predicate && address == 0x158) {
@@ -3941,6 +3982,7 @@ void Maxwell3D::FrontRunMacroFeaturesT(Core::System& system, VideoCommon::GpuSpl
                                            value == 6
                                        ? e2c_mode
                                        : 0;
+                    const F3Events::DmaScope probe{e2c_event};
                     FrontDmaRead(split, fs, method, address, value);
                     fs.e2c_defer = 0;
                 }
@@ -4139,6 +4181,10 @@ void Maxwell3D::FrontRunMacroFeaturesT(Core::System& system, VideoCommon::GpuSpl
                 }
             }
         }
+    }
+    if (e2c_event != nullptr) [[unlikely]] {
+        e2c_event->Log("ordinary end 0x556={:#x} shadow={:#x} position={}", fs.regs[0x556],
+                       fs.shadow[0x556], split.WritePositionPeek());
     }
     fs.e2c_call = false;
     if (dry != nullptr) [[unlikely]] {
@@ -5527,6 +5573,60 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     const u32 words = std::min<u32>(count, 0x1000);
     const size_t read_bytes = size_t{words} * sizeof(u32);
     static const bool full_drain = std::getenv("EDEN_NX2_MACRO_DMA_DRAIN") != nullptr;
+    const auto* event = F3Events::current_dma;
+    const size_t fifo_before = fs.parameters.size();
+    const u64 dma_start = event != nullptr ? split.WritePositionPeek() : 0;
+    const u64 ring_start = event != nullptr ? split.TraceOpenBlockStart() : 0;
+    struct EventRing {
+        std::vector<u64> raw, prefix;
+        bool prefix_ok{};
+    };
+    std::optional<EventRing> event_ring;
+    const char* path = "drained";
+    if (event != nullptr) [[unlikely]] {
+        auto& [raw, prefix, prefix_ok] = event_ring.emplace();
+        prefix_ok = dma_start - ring_start <= 128 && split.TraceRingWords(ring_start, dma_start, raw) &&
+                    VideoCommon::GpuSplit::TraceFlatten(raw.data(), raw.size(), prefix);
+        event->Log("dma begin actual-source={:#x} method={:#x} count={} fifo={} position={}",
+                   source, method, words, fifo_before, dma_start);
+    }
+    SCOPE_EXIT {
+        if (event != nullptr) [[unlikely]] {
+            const u64 end = split.WritePositionPeek();
+            auto& [raw, prefix, prefix_ok] = *event_ring;
+            std::vector<u64> flat;
+            if (prefix_ok && end >= dma_start && end - ring_start <= 128 &&
+                split.TraceRingWords(ring_start, end, raw) &&
+                VideoCommon::GpuSplit::TraceFlatten(raw.data(), raw.size(), flat) &&
+                flat.size() >= prefix.size() && std::equal(prefix.begin(), prefix.end(), flat.begin())) {
+                // The fixed code anchor keeps Call identity comparable across ASLR relocations
+                // of the same build. The remainder of each item is logged as observed.
+                const u64 anchor = reinterpret_cast<u64>(&F3Events::Parse);
+                std::string words_text;
+                for (size_t at = prefix.size(); at < flat.size();) {
+                    const u64 head = flat[at];
+                    const size_t size = static_cast<size_t>(head >> 8);
+                    for (size_t i = 0; i <= size; ++i) {
+                        const u64 word = flat[at + i];
+                        const u64 stable = (head & 0xff) == 4 && i == 2 ? word - anchor : word;
+                        fmt::format_to(std::back_inserter(words_text), " {:x}", stable);
+                    }
+                    at += 1 + size;
+                }
+                event->Log("dma ring flat{}", words_text);
+            } else {
+                event->Log("dma ring unavailable start={} end={}", dma_start, end);
+            }
+            if (method == 0x158 && words == 6 && fs.parameters.size() == fifo_before + 6) {
+                const auto* data = fs.parameters.data() + fifo_before;
+                event->Log("dma end path={} words={:08x} {:08x} {:08x} {:08x} {:08x} {:08x} "
+                           "position={}", path, data[0], data[1], data[2], data[3], data[4], data[5],
+                           end);
+            } else {
+                event->Log("dma end path={} six-words-unavailable position={}", path, end);
+            }
+        }
+    };
     // EDEN_NX2_DEPTH_CENSUS (fable52_answer_potroom 4b): the occlusion reads of macro 0xe2c.
     namespace ReportCensus = VideoCommon::Nx2ReportCensus;
     const bool census_read = macro == 0xe2c && ReportCensus::Enabled();
@@ -5537,6 +5637,7 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     namespace FrontSplit = VideoCommon::FrontSplit;
     const bool e2c_read = macro == 0xe2c;
     const auto defer_read = [&](bool pages) {
+        path = "deferred";
         FrontSplit::NoteDmaRead(FrontSplit::DmaAnswer::Deferred, e2c_read); // FS0 count
         fs.parameters.insert(fs.parameters.end(), words, 0U);
         fs.e2c_deferred = true;
@@ -5560,6 +5661,10 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     }
     const auto flush_if_dirty = [&] {
         if (memory_manager.IsMemoryDirty(source, read_bytes, VideoCommon::CacheType::BufferCache)) {
+            if (event != nullptr) [[unlikely]] {
+                event->Log("dma call buffer-flush range={:#x}+{} at={}", source, read_bytes,
+                           split.WritePositionPeek());
+            }
             split.Run(
                 [memory = &memory_manager, source, read_bytes] {
                     memory->FlushRegion(source, read_bytes, VideoCommon::CacheType::BufferCache);
@@ -5575,6 +5680,7 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
         thread_local std::vector<u32> forwarded;
         forwarded.resize(words);
         if (split.ForwardRead(memory_manager.GetID() + 1, source, words, forwarded.data())) {
+            path = "forwarded";
             VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::DmaReadsForwarded, 1);
             FrontSplit::NoteDmaRead(FrontSplit::DmaAnswer::Forwarded, e2c_read);
             if (census_read) [[unlikely]] {
@@ -5603,6 +5709,10 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
                                          9);
     // Waits until pending reports in the range have landed, as the drained path below.
     const auto flush_queries = [&](GPUVAddr begin, size_t bytes) {
+        if (event != nullptr) [[unlikely]] {
+            event->Log("dma call snapshot-flush-reports range={:#x}+{} at={}", begin, bytes,
+                       split.WritePositionPeek());
+        }
         split.Run(
             [this, begin, bytes] {
                 VideoCommon::QueryDma::FlushPending(memory_manager, *rasterizer, begin, bytes);
@@ -5709,6 +5819,15 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
             }
             for (u64 page = first_page; page <= last_page && hit; ++page) {
                 const auto it = fs.dma_snapshots.find(page);
+                if (event != nullptr) [[unlikely]] {
+                    if (it == fs.dma_snapshots.end()) {
+                        event->Log("dma snapshot page={:#x} missing", page);
+                    } else {
+                        const auto& snap = it->second;
+                        event->Log("dma snapshot page={:#x} position={} pending={} listed={}",
+                                   page, snap.position, snap.pending, snap.listed.count);
+                    }
+                }
                 if (it == fs.dma_snapshots.end()) {
                     hit = false;
                     ++miss_reasons[0];
@@ -5859,10 +5978,18 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
             }
             // A report's value is up to 8 bytes, listed by its first 4: look 12 bytes back. A
             // listed report may not be in guest memory yet: take the drained path.
-            if (!hit || !rasterizer->HasCachedReports(*device - 12, u64{read_bytes} + 12)) {
+            const bool cached_report = hit &&
+                                       rasterizer->HasCachedReports(*device - 12, u64{read_bytes} + 12);
+            if (event != nullptr) [[unlikely]] {
+                event->Log("dma snapshot mode={} device={:#x} hit={} cached={} pending-miss={}",
+                           snapshot_mode, *device, hit, hit ? (cached_report ? "yes" : "no") :
+                           "not-probed", pending_miss);
+            }
+            if (!cached_report) {
                 thread_local std::vector<u32> snap_words;
                 snap_words.resize(words);
                 if (hit) {
+                    path = "snapshot-hit";
                     ++hits;
                     FrontSplit::NoteDmaRead(FrontSplit::DmaAnswer::SnapshotHit, e2c_read);
                     if (ran_passed || scan_passed) {
@@ -5893,6 +6020,7 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
                         }
                     }
                 } else {
+                    path = "snapshot-miss";
                     if (fs.e2c_defer != 0 && !ran_verify) {
                         // FRITCHII_E2C_ON_E: the drain below is E's read at its place
                         // (FRITCHII_FRONT_RAN_READS=2's compares keep their drain).
@@ -5922,10 +6050,17 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
                     // FRITCHII_DELAY_MACRO_DRAIN_US (live, 0 = off): the delay test of this drain.
                     using DelayTest = VideoCommon::GpuSplit::DelayTest;
                     const u32 delay_us = split.DelayBeforeWait(DelayTest::MacroDrain);
+                    if (event != nullptr) [[unlikely]] {
+                        event->Log("dma wait snapshot-drain at={}", split.WritePositionPeek());
+                    }
                     split.Drain(VideoCommon::DrainSite::MacroDmaRead);
                     VideoCommon::GpuSplit::DelayAfterWait(DelayTest::MacroDrain, delay_us);
                     if (memory_manager.IsMemoryDirty(flush_begin, flush_bytes,
                                                      VideoCommon::CacheType::BufferCache)) {
+                        if (event != nullptr) [[unlikely]] {
+                            event->Log("dma call snapshot-flush-buffer range={:#x}+{} at={}",
+                                       flush_begin, flush_bytes, split.WritePositionPeek());
+                        }
                         split.Run(
                             [memory = &memory_manager, flush_begin, flush_bytes] {
                                 memory->FlushRegion(flush_begin, flush_bytes,
@@ -5938,8 +6073,14 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
                     // reports are listed over the bytes read (the hit path's own test, 12 bytes
                     // back): otherwise FlushPending finds nothing and split.Run is an empty round
                     // trip to the back, ~2,850 a second in the Stalchild fight.
-                    if (VideoCore::Nx2Debug::Experiment(73) == 0 ||
-                        rasterizer->HasCachedReports(*device - 12, u64{read_bytes} + 12)) {
+                    const bool force_flush = VideoCore::Nx2Debug::Experiment(73) == 0;
+                    const bool cached_miss = !force_flush &&
+                        rasterizer->HasCachedReports(*device - 12, u64{read_bytes} + 12);
+                    if (event != nullptr) [[unlikely]] {
+                        event->Log("dma snapshot miss-query={}",
+                                   force_flush ? "not-probed" : cached_miss ? "cached" : "clear");
+                    }
+                    if (force_flush || cached_miss) {
                         ++miss_report_flushes;
                         flush_queries(source, read_bytes);
                     }
@@ -6138,8 +6279,14 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     FrontSplit::NoteDmaRead(drained_answer, e2c_read);
     VideoCommon::Nx2Profile::CountDmaRead(macro);
     if (full_drain) {
+        if (event != nullptr) [[unlikely]] {
+            event->Log("dma wait drain at={}", split.WritePositionPeek());
+        }
         split.Drain(VideoCommon::DrainSite::MacroDmaRead);
     } else {
+        if (event != nullptr) [[unlikely]] {
+            event->Log("dma wait memory-writers at={}", split.WritePositionPeek());
+        }
         split.WaitForMemoryWriters(VideoCommon::DrainSite::MacroDmaRead, source,
                                    source + read_bytes);
     }
@@ -6148,6 +6295,9 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     }
     // EDEN_NX2_QUERY_DMA_TRACE: reads of reports whose host query result is still pending.
     if (VideoCommon::QueryDma::TraceEnabled()) {
+        if (event != nullptr) [[unlikely]] {
+            event->Log("dma call query-trace at={}", split.WritePositionPeek());
+        }
         split.Run(
             [this, macro, method, source, read_bytes] {
                 if (VideoCommon::QueryDma::HasPendingQueries(memory_manager, *rasterizer, source,
@@ -6169,6 +6319,10 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
     }
     // Write out the reports held in the query cache, or the read returns stale occlusion counts.
     bool census_pending = false;
+    if (event != nullptr) [[unlikely]] {
+        event->Log("dma call drained-flush-reports range={:#x}+{} at={}", source, read_bytes,
+                   split.WritePositionPeek());
+    }
     split.Run(
         [this, source, read_bytes, census_read, &census_pending] {
             if (census_read) [[unlikely]] {
@@ -6179,6 +6333,9 @@ void Maxwell3D::FrontDmaRead(VideoCommon::GpuSplit& split, FrontState& fs, u32 m
         },
         VideoCommon::DrainSite::MacroDmaFlush,
         VideoCommon::Nx2FastDrawCount::Neutral());
+    if (event != nullptr) [[unlikely]] {
+        event->Log("dma return drained-flush-reports position={}", split.WritePositionPeek());
+    }
     thread_local std::vector<u32> census_words;
     if (census_read) [[unlikely]] {
         census_words.clear();
@@ -8074,6 +8231,8 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
     u64 hash = 0xcbf29ce484222325ULL;
     size_t at = 0;
     bool ends_with_draw = false;
+    auto* const event_chunk = F3Events::current_chunk;
+    size_t event_macros = 0;
     for (;;) {
         if (at >= in.available) {
             if (header_count >= 2) {
@@ -8108,6 +8267,9 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
         hash = Runs::HashStep(hash, h);
         at += 1 + data;
         if (method >= MacroRegistersStart && (mode == Runs::ModeInline || data != 0)) {
+            if (event_chunk != nullptr) [[unlikely]] {
+                ++event_macros;
+            }
             size_t slot;
             if (!slot_of(method, slot)) {
                 return fail(Reason::SlotUnknown);
@@ -8117,6 +8279,9 @@ void* Maxwell3D::FrontTraceProgram(FrontState& fs, const FrontTraceIn& in, u8& r
                 break;
             }
         }
+    }
+    if (event_chunk != nullptr) [[unlikely]] {
+        event_chunk->Discover(header_count, at, event_macros);
     }
     // 2. The program for the shape.
     const u64 key = hash ^ (u64{header_count} << 52);
@@ -8824,6 +8989,14 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
             const auto id = static_cast<OotMacros::Id>(s.id);
             const char* macro_error = nullptr;
             if (id == OotMacros::Id::E2C) {
+                const auto* event_chunk = F3Events::current_chunk;
+                const auto* event = event_chunk != nullptr
+                                        ? event_chunk->Find(event_chunk->header + s.header)
+                                        : nullptr;
+                if (event != nullptr && event->run != event_chunk->header) {
+                    event->Log("compiled target reached under a different run boundary");
+                    event = nullptr;
+                }
                 // 0xe2c: 0x154=p1, 0x155=p2, 0x158=6 (FrontDmaRead -> 6 words), 0x556=mode.
                 if (param_count < 3) {
                     reason = static_cast<u8>(Reason::Declined);
@@ -8832,51 +9005,117 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                 const u32 p0 = param_ptr[0];
                 const u32 p1 = param_ptr[1];
                 const u32 p2 = param_ptr[2];
+                const GPUVAddr source = (GPUVAddr{p1 & 0x1ffffff} << 32) | p2;
                 std::array<u32, 6> check_words;
+                const u64 position = event != nullptr ? split.WritePositionPeek() : 0;
+                if (event != nullptr) [[unlikely]] {
+                    event->Log("{} candidate source={:#x} method={:#x} p0={:#x} p1={:#x} p2={:#x} "
+                               "params={} prefix-words={} prefix-steps={} position={}",
+                               live ? "live" : "check", source, s.method, p0, p1, p2, param_count,
+                               s.header, &s - p.steps.data(), position);
+                }
                 if (!live) {
                     // Old-path work before the read must already have played, or be pure
                     // register writes in this run. No queued forwarding or early report probe.
-                    if (fs.draw_pending || !split.Ran(split.WritePositionPeek()) ||
-                        !std::all_of(p.steps.data(), &s, [](const Runs::Step& step) {
-                            return step.kind == Runs::StepKind::State;
-                        })) {
+                    const char* order_refusal = nullptr;
+                    if (fs.draw_pending) {
+                        order_refusal = "draw-pending";
+                    } else if (!split.Ran(split.WritePositionPeek())) {
+                        order_refusal = "unplayed";
+                    } else if (!std::all_of(p.steps.data(), &s, [](const Runs::Step& step) {
+                                   return step.kind == Runs::StepKind::State;
+                               })) {
+                        order_refusal = "non-state-prefix";
+                    }
+                    if (order_refusal != nullptr) {
+                        if (event != nullptr) [[unlikely]] {
+                            event->Log("check refuse gate=order detail={} snapshot=not-probed "
+                                       "query=not-probed", order_refusal);
+                        }
                         reason = static_cast<u8>(Reason::CheckE2cOrder);
                         return s.header;
                     }
                     namespace Debug = VideoCore::Nx2Debug;
                     constexpr size_t read_bytes = 6 * sizeof(u32);
                     static const bool full_drain = std::getenv("EDEN_NX2_MACRO_DMA_DRAIN") != nullptr;
-                    const GPUVAddr source = (GPUVAddr{p1 & 0x1ffffff} << 32) | p2;
                     const auto device = memory_manager.GpuToCpuAddress(source);
+                    const char* mapping_refusal = nullptr;
                     if (full_drain || Tegra::Nx2CmdPageDiag::g_enabled ||
                         VideoCommon::QueryDma::TraceEnabled() ||
                         Debug::g_dma_snapshot.load(std::memory_order_relaxed) != 9 ||
-                        Debug::g_front_ran_reads.load(std::memory_order_relaxed) == 2 || !device ||
-                        *device < 12 || (*device & 0xfff) > 0x1000 - read_bytes ||
-                        memory_manager.GpuToCpuAddress(source + read_bytes - 1) !=
-                            *device + read_bytes - 1) {
+                        Debug::g_front_ran_reads.load(std::memory_order_relaxed) == 2) {
+                        mapping_refusal = "configuration";
+                    } else if (!device || *device < 12) {
+                        mapping_refusal = "unmapped-or-underflow";
+                    } else if ((*device & 0xfff) > 0x1000 - read_bytes) {
+                        mapping_refusal = "cross-page";
+                    } else if (memory_manager.GpuToCpuAddress(source + read_bytes - 1) !=
+                               *device + read_bytes - 1) {
+                        mapping_refusal = "noncontiguous";
+                    }
+                    if (mapping_refusal != nullptr) {
+                        if (event != nullptr) [[unlikely]] {
+                            event->Log("check refuse gate=snapshot detail={} "
+                                       "mapped={} device={:#x} query=not-probed",
+                                       mapping_refusal, bool(device), device.value_or(0));
+                        }
                         reason = static_cast<u8>(Reason::CheckE2cSnapshot);
                         return s.header;
                     }
                     const auto& snapshots = std::as_const(fs.dma_snapshots);
                     const auto snapshot = snapshots.find(*device >> 12);
-                    if (snapshot == snapshots.end() || snapshot->second.pending != 0 ||
-                        snapshot->second.listed.count != 0 ||
-                        !split.TraceDmaSnapshotClean(snapshot->second.position)) {
+                    const char* snapshot_refusal = nullptr;
+                    if (snapshot == snapshots.end()) {
+                        snapshot_refusal = "missing";
+                    } else if (snapshot->second.pending != 0) {
+                        snapshot_refusal = "pending";
+                    } else if (snapshot->second.listed.count != 0) {
+                        snapshot_refusal = "listed";
+                    } else if (!split.TraceDmaSnapshotClean(snapshot->second.position)) {
+                        snapshot_refusal = "newer-writer";
+                    }
+                    if (event != nullptr && snapshot != snapshots.end()) [[unlikely]] {
+                        const auto& snap = snapshot->second;
+                        event->Log("check snapshot page={:#x} position={} pending={} listed={} "
+                                   "writer-cursor={} dispatch-cursor={}", *device >> 12,
+                                   snap.position, snap.pending, snap.listed.count,
+                                   snap.writer_ranges, snap.dispatch_writes);
+                    }
+                    if (event != nullptr) [[unlikely]] {
+                        event->snapshot_page = *device >> 12;
+                    }
+                    if (snapshot_refusal != nullptr) {
+                        if (event != nullptr) [[unlikely]] {
+                            event->Log("check refuse gate=snapshot detail={} query=not-probed",
+                                       snapshot_refusal);
+                        }
                         reason = static_cast<u8>(Reason::CheckE2cSnapshot);
                         return s.header;
                     }
                     if (rasterizer->HasCachedReports(*device - 12, read_bytes + 12)) {
+                        if (event != nullptr) [[unlikely]] {
+                            event->Log("check refuse gate=report query=cached");
+                        }
                         reason = static_cast<u8>(Reason::CheckE2cReport);
                         return s.header;
                     }
                     memory_manager.ReadBlockUnsafe(source, check_words.data(), read_bytes);
                     t.check_e2c = true;
+                    if (event != nullptr) [[unlikely]] {
+                        event->Log("check admit query=clear words={:08x} {:08x} {:08x} {:08x} "
+                                   "{:08x} {:08x}", check_words[0], check_words[1], check_words[2],
+                                   check_words[3], check_words[4], check_words[5]);
+                    }
                 }
                 const auto emit_state = [&](u32 m, u32 val) {
                     const bool shadow_kept = fs.shadow[m] == val;
                     fs.shadow[m] = val;
-                    if (fs.regs[m] == val && shadow_kept) {
+                    const bool dropped = fs.regs[m] == val && shadow_kept;
+                    if (event != nullptr) [[unlikely]] {
+                        event->Log("{} emit method={:#x} value={:#x} dropped={}",
+                                   live ? "live" : "check", m, val, dropped);
+                    }
+                    if (dropped) {
                         ++t.stats.dropped;
                         return;
                     }
@@ -8890,7 +9129,14 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                 emit_state(0x158, 6);
                 if (live) {
                     FrontTraceFlush(fs, split);
-                    FrontDmaRead(split, fs, s.method, 0x158, 6);
+                    if (event != nullptr) [[unlikely]] {
+                        event->Log("live prefix published ring={}->{}", position,
+                                   split.WritePositionPeek());
+                    }
+                    {
+                        const F3Events::DmaScope probe{event};
+                        FrontDmaRead(split, fs, s.method, 0x158, 6);
+                    }
                     const size_t total = size_t{param_count} + fs.parameters.size();
                     if (total < 9) {
                         macro_error = "parameter FIFO underflow";
@@ -8905,6 +9151,10 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                         const u32 mode_val = differ != 0 ? (p0 ^ 1) : p0;
                         fs.parameters.clear();
                         (void)FrontTraceWrite(fs, split, 0x556, mode_val, true, true, live);
+                        if (event != nullptr) [[unlikely]] {
+                            event->Log("live predicate value={:#x} reg={:#x} shadow={:#x}",
+                                       mode_val, fs.regs[0x556], fs.shadow[0x556]);
+                        }
                     }
                 } else {
                     const auto param_at = [&](u32 idx) -> u32 {
@@ -8914,6 +9164,11 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                         (param_at(3) ^ param_at(7)) | (param_at(4) ^ param_at(8));
                     const u32 mode_val = differ != 0 ? (p0 ^ 1) : p0;
                     (void)FrontTraceWrite(fs, split, 0x556, mode_val, true, true, live);
+                    if (event != nullptr) [[unlikely]] {
+                        event->Log("check predicate value={:#x} reg={:#x} shadow={:#x} ring={}->{}",
+                                   mode_val, fs.regs[0x556], fs.shadow[0x556], position,
+                                   split.WritePositionPeek());
+                    }
                 }
                 t.escaped = false;
             } else {
@@ -9004,6 +9259,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     }
     if (!fs.trace) [[unlikely]] {
         fs.trace = std::make_unique<Runs::State>(Regs::NUM_REGS);
+        fs.f3_coverage = mode == 2 && F3Events::Settings().kind != F3Events::Config::Off;
         TraceStreamReset(*fs.trace);
         LOG_INFO(HW_GPU, "Front trace (HEADCHI_FRONT_TRACE={}): {}", mode,
                  mode == 1   ? "dry count, nothing changes"
@@ -9018,6 +9274,19 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         ++t.stats.abandoned;
     }
     u8 reason = FrontTraceReady(fs, split);
+    auto* const event_chunk = F3Events::current_chunk;
+    const char* outcome = "unavailable";
+    size_t program_words = 0;
+    size_t executed_words = 0;
+    SCOPE_EXIT {
+        if (event_chunk != nullptr) [[unlikely]] {
+            event_chunk->LogRun(event_chunk->header,
+                                "run outcome={} reason={} program-words={} executed-words={} "
+                                "live-used={} check-words={}", outcome,
+                                Runs::ReasonName(static_cast<Reason>(reason)), program_words,
+                                executed_words, out.used, out.check_words);
+        }
+    };
     void* program = nullptr;
     if (reason == static_cast<u8>(Reason::None)) {
         program = FrontTraceProgram(fs, in, reason);
@@ -9027,6 +9296,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         return;
     }
     auto& p = *static_cast<Runs::Program*>(program);
+    program_words = p.words;
     const auto count_run = [&t, &p] {
         if (p.ends_with_draw) {
             ++t.stats.runs;
@@ -9038,6 +9308,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         t.stats.macro_calls += p.macro_calls;
     };
     if (mode == 1) {
+        outcome = "dry";
         count_run();
         return;
     }
@@ -9045,6 +9316,8 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         TraceStreamReset(t);
         const size_t stopped =
             FrontTraceExecute(fs, split, program, in.words, in.is_last_call, true, reason);
+        outcome = stopped == p.words ? "live-complete" : "live-partial";
+        executed_words = stopped;
         const u32 left_folded = std::exchange(t.folded_instances, 0);
         FrontTraceFlush(fs, split);
         for (u32 k = 0; k < left_folded; ++k) {
@@ -9061,6 +9334,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     }
     // Mode 2: every run of a shape for its first 64, then 1 in 16.
     if (p.checked >= 64 && (++t.check_tick & 15) != 0) {
+        outcome = "sampled-out";
         count_run();
         ++t.stats.sampled_out;
         return;
@@ -9085,9 +9359,33 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     t.dram = native_data_ram;
     t.check_e2c = false;
     TraceStreamReset(t);
+    const u64 position_before = event_chunk != nullptr ? split.WritePositionPeek() : 0;
+    const size_t snapshots_before = event_chunk != nullptr ? fs.dma_snapshots.size() : 0;
     const size_t stopped =
         FrontTraceExecute(fs, split, program, in.words, in.is_last_call, false, reason);
+    executed_words = stopped;
+    if (event_chunk != nullptr) [[unlikely]] {
+        event_chunk->ForRun(event_chunk->header, [&](const F3Events::Hit& event) {
+            event.Log("simulation effects ring={}->{} snapshots={}->{} admitted-e2c={}",
+                      position_before, split.WritePositionPeek(), snapshots_before,
+                      fs.dma_snapshots.size(), t.check_e2c);
+            if (event.snapshot_page) {
+                const auto& snapshots = std::as_const(fs.dma_snapshots);
+                const auto snapshot = snapshots.find(*event.snapshot_page);
+                if (snapshot != snapshots.end()) {
+                    const auto& snap = snapshot->second;
+                    event.Log("simulation snapshot-after page={:#x} position={} pending={} "
+                              "listed={} writer-cursor={} dispatch-cursor={}", *event.snapshot_page,
+                              snap.position, snap.pending, snap.listed.count, snap.writer_ranges,
+                              snap.dispatch_writes);
+                } else {
+                    event.Log("simulation snapshot-after page={:#x} missing", *event.snapshot_page);
+                }
+            }
+        });
+    }
     if (stopped != p.words || t.folded_instances != 0) {
+        outcome = "simulation-abandoned";
         put_back();
         TraceStreamReset(t);
         if (stopped != p.words) {
@@ -9104,6 +9402,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         VideoCommon::GpuSplit::TraceFlatten(t.stream.data(), t.stream.size(), t.mine);
     TraceStreamReset(t);
     if (!flat) {
+        outcome = "flatten-abandoned";
         ++t.stats.abandoned;
         return;
     }
@@ -9115,6 +9414,10 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     t.check_open = true;
     t.check_program = &p;
     out.check_words = p.words;
+    outcome = "awaiting-ordinary";
+    if (event_chunk != nullptr) [[unlikely]] {
+        event_chunk->check = event_chunk->header;
+    }
 }
 
 void Maxwell3D::FrontTraceCheckEnd(VideoCommon::GpuSplit& split, bool dma_same) {
@@ -9161,8 +9464,16 @@ void Maxwell3D::FrontTraceCheckEnd(VideoCommon::GpuSplit& split, bool dma_same) 
     ++t.stats.checked;
     t.stats.e2c_checked += t.check_e2c ? 1 : 0;
     ++p.checked;
-    if (stream_same && regs_same && shadow_same && dram_same && small_same && dma_same)
-        [[likely]] {
+    const bool same = stream_same && regs_same && shadow_same && dram_same && small_same && dma_same;
+    if (auto* chunk = F3Events::current_chunk; chunk != nullptr) [[unlikely]] {
+        chunk->LogRun(std::exchange(chunk->check, F3Events::NoHeader),
+                      "comparison same={} e2c-in-run={} ring-readable={} stream={} registers={} "
+                      "shadow={} dram={} front={} dma={} checked-window={} e2c-window={} "
+                      "differ-since-boot={}", same, t.check_e2c, ring_read, stream_same, regs_same,
+                      shadow_same, dram_same, small_same, dma_same, t.stats.checked,
+                      t.stats.e2c_checked, t.differ_total + (same ? 0 : 1));
+    }
+    if (same) [[likely]] {
         return;
     }
     ++t.stats.differ;
@@ -9200,6 +9511,10 @@ void Maxwell3D::FrontTraceCheckEnd(VideoCommon::GpuSplit& split, bool dma_same) 
 
 void Maxwell3D::FrontTraceCheckAbandon() {
     if (front && front->trace && front->trace->check_open) {
+        if (auto* chunk = F3Events::current_chunk; chunk != nullptr) [[unlikely]] {
+            chunk->LogRun(std::exchange(chunk->check, F3Events::NoHeader),
+                          "comparison abandoned in ordinary path");
+        }
         front->trace->check_open = false;
         ++front->trace->stats.abandoned;
     }
@@ -9274,6 +9589,9 @@ void Maxwell3D::FrontTraceReport(FrontState& fs) {
                  s.reasons[static_cast<size_t>(Runs::Reason::CheckE2cReport)]);
     }
     const u64 clears = s.clears;
+    if (fs.f3_coverage) [[unlikely]] {
+        fs.AccumulateF3Coverage();
+    }
     s = {};
     s.clears = clears;
     s.report = now;

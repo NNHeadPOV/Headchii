@@ -726,6 +726,18 @@ public:
                (writer_range_count == 0 ||
                 writer_ranges[(writer_range_count - 1) % writer_ranges.size()].position <= since);
     }
+    // A diagnostic may start in the middle of an open block. Back up to its actual head
+    // so the ring decoder never treats a payload word as an entry header.
+    [[nodiscard]] u64 TraceOpenBlockStart() const {
+        u64 start = write_position;
+        for (const u64* const header : {pairs_header, delta_header, cb_header}) {
+            if (header != nullptr) {
+                const u64 index = static_cast<u64>(header - ring.get());
+                start = (std::min)(start, write_position - ((write_position - index) & RingMask));
+            }
+        }
+        return start;
+    }
     /// Check mode: the ring words of the entries committed between positions `from` (an entry's
     /// start) and `to`, entry by entry (a Wrap skips to the ring's start, as ReserveSlow did).
     /// Returns false for an entry it can't size.
