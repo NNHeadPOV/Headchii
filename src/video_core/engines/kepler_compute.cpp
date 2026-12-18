@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <bitset>
@@ -40,6 +41,7 @@
 #include "video_core/memory_manager.h"
 #include "video_core/memstage_stats.h"
 #include "video_core/memstage_shadow.h"
+#include "video_core/native_qmd_trace.h"
 #include "video_core/native_query_trace.h"
 #include "video_core/nx2_grid_taint.h"
 #include "video_core/nx2_list_dispatch.h"
@@ -53,6 +55,54 @@
 namespace Tegra::Engines {
 
 namespace {
+
+int QmdTraceMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_QMD_SIGNAL");
+        if (value && std::strcmp(value, "1") == 0) {
+            return 1;
+        }
+        return value && std::strcmp(value, "2") == 0 ? 2 : 0;
+    }();
+    return mode;
+}
+
+void TraceQmdAddress(MemoryManager& memory, u32 event, GPUVAddr address, u32 type, u64 value,
+                     u32 flags) {
+    const auto resolve = [&](u64 gpu) { return memory.GpuToCpuAddress(gpu).value_or(0); };
+    const int mode = QmdTraceMode();
+    const auto result = VideoCommon::QmdTrace::TraceAddress(
+        mode, {event, memory.GetID(), address, type, value, flags}, resolve,
+        VideoCommon::QmdTrace::WriteRow);
+    if (mode != 2) {
+        return;
+    }
+    struct Counts {
+        u64 checked{};
+        u64 lookups{};
+        u64 rows{};
+        u64 mismatches{};
+    };
+    static thread_local std::array<Counts, 10> counts_by_event{};
+    if (event >= counts_by_event.size()) {
+        LOG_ERROR(HW_GPU, "Unexpected QMD trace event: {}", event);
+        return;
+    }
+    auto& counts = counts_by_event[event];
+    ++counts.checked;
+    counts.lookups += result.lookups;
+    counts.rows += result.rows;
+    counts.mismatches += result.mismatch;
+    if (result.mismatch) {
+        LOG_ERROR(HW_GPU, "QMD trace mismatch: event={} gpu={:#x} lookups={} rows={}", event,
+                  address, result.lookups, result.rows);
+    }
+    if (std::has_single_bit(counts.checked)) {
+        LOG_INFO(HW_GPU, "QMD trace checks: event={} checked={} lookups={} rows={} mismatches={}",
+                 event, counts.checked, counts.lookups, counts.rows, counts.mismatches);
+    }
+}
+
 /// Settings oot_movie_upscale: whether Ocarina's movies keep the game's own upscaler (the network)
 /// instead of the bilinear copy. Automatic: where tensor operations run natively. Logged once.
 bool OotMovieNetworkChosen() {
@@ -1247,8 +1297,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         return true;
     case 0xae: case 0xaf: case 0xb0: {
         const GPUVAddr qmd_address = GPUVAddr{native_registers[0xad]} << 8;
-        VideoCommon::TraceNativeQuery(9, memory_manager.GetID(), qmd_address,
-            memory_manager.GpuToCpuAddress(qmd_address).value_or(0), method, argument, 0);
+        TraceQmdAddress(memory_manager, 9, qmd_address, method, argument, 0);
         if (method == 0xae || (method == 0xaf && !(argument & 2)) ||
             (method == 0xb0 && ((argument & 15) == 0 || (argument & 15) == 1))) return true;
         static const bool qmd_diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
@@ -1302,9 +1351,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     const u32 flags = descriptor[25 + slot * 4];
                     if (!(flags & (1U << 23))) continue;
                     const GPUVAddr destination = (GPUVAddr{flags & 0xff} << 32) | descriptor[24 + slot * 4];
-                    VideoCommon::TraceNativeQuery(7 + slot, memory_manager.GetID(), destination,
-                        memory_manager.GpuToCpuAddress(destination).value_or(0),
-                        descriptor[4], descriptor[26 + slot * 4], flags);
+                    TraceQmdAddress(memory_manager, 7 + slot, destination, descriptor[4],
+                                    descriptor[26 + slot * 4], flags);
                 }
                 return true;
             },
@@ -1379,8 +1427,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         if (watch != 0 && (address & ~u64{0xf}) == watch) {
                             LOG_INFO(HW_GPU, "Semaphore watch: QMD release reduction {:#x} -> {:#x}", address, value);
                         }
-                        VideoCommon::TraceNativeQuery(1, memory_manager.GetID(), address,
-                            memory_manager.GpuToCpuAddress(address).value_or(0), 0, value, 1U << 26);
+                        TraceQmdAddress(memory_manager, 1, address, 0, value, 1U << 26);
                     });
                 } else if (four_words) {
                     rasterizer->Query(address, VideoCommon::QueryType::Payload,

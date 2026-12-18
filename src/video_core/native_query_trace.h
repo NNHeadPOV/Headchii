@@ -22,6 +22,10 @@ inline State& GetState() {
     static State state;
     return state;
 }
+inline bool Enabled() {
+    static const bool diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
+    return diagnostics;
+}
 } // namespace NativeQueryDiagnostics
 
 // Events: 0=request, 1=written, 2=invalidated, 3=unsynchronized,
@@ -30,8 +34,7 @@ inline State& GetState() {
 // 10=DMA destination (value=source, flags=line bytes), 11=inline write.
 // Keep this opt-in and bounded.
 inline void TraceNativeQuery(u32 event, u64 asid, u64 gpu, u64 cpu, u32 type, u64 value, u32 flags) {
-    static const bool diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
-    if (!diagnostics) return;
+    if (!NativeQueryDiagnostics::Enabled()) return;
     auto& state = NativeQueryDiagnostics::GetState();
     const std::scoped_lock lock{state.mutex};
     if (state.records++ < 1000000 || event == 4 || event == 5) {

@@ -3,13 +3,17 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <map>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "video_core/native_qmd.h"
+#include "video_core/native_qmd_trace.h"
 
 using Tegra::NativeQmdScheduler;
 using Address = NativeQmdScheduler::Address;
@@ -148,4 +152,151 @@ TEST_CASE("Semaphore reductions follow the documented ops", "[video_core][native
     REQUIRE(ReduceSemaphore(5, false, 0b1100, 0b1010) == 0b1000);
     REQUIRE(ReduceSemaphore(6, false, 0b1100, 0b1010) == 0b1110);
     REQUIRE(ReduceSemaphore(7, false, 0b1100, 0b1010) == 0b0110);
+}
+
+TEST_CASE("QMD trace modes preserve the legacy row and expected translation count",
+          "[video_core][native_qmd]") {
+    using namespace VideoCommon::QmdTrace;
+
+    // Run in separate processes with EDEN_NATIVE_DRAW_DIAGNOSTICS absent and set.
+    const bool enabled = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
+    std::vector<std::string> expected_rows{"event,asid,gpu,cpu,type,value,flags"};
+    for (const int mode : {0, 1, 2}) {
+        for (const u32 event : {1U, 7U, 8U, 9U}) {
+            for (const u64 device : {u64{0}, u64{0x800003000}}) {
+                CAPTURE(mode, event, device, enabled);
+                unsigned calls = 0;
+                unsigned writes = 0;
+                const auto result = TraceAddress(
+                    mode, {event, 65537, 0x100002000, 0xa, 0x200003000, 0x80000f},
+                    [&](u64 gpu) {
+                        REQUIRE(gpu == 0x100002000);
+                        ++calls;
+                        return device;
+                    },
+                    [&](const Row& row) {
+                        ++writes;
+                        WriteRow(row);
+                    });
+                REQUIRE(calls == (mode == 0 || enabled ? 1U : 0U));
+                REQUIRE(writes == calls);
+                if (mode == 2) {
+                    REQUIRE_FALSE(result.mismatch);
+                    REQUIRE(result.lookups == (enabled ? 1U : 0U));
+                    REQUIRE(result.rows == (enabled ? 1U : 0U));
+                }
+                if (enabled) {
+                    expected_rows.push_back(std::to_string(event) + ",65537,100002000," +
+                                            (device == 0 ? "0" : "800003000") +
+                                            ",a,200003000,80000f");
+                }
+            }
+        }
+    }
+    if (enabled) {
+        VideoCommon::TraceNativeQuery(4, 0, 0, 0, 0, 0, 0); // The legacy event flushes the CSV.
+        expected_rows.emplace_back("4,0,0,0,0,0,0");
+        std::ifstream csv{"native-query-trace.csv"};
+        REQUIRE(csv.is_open());
+        std::vector<std::string> rows;
+        for (std::string row; std::getline(csv, row);) {
+            rows.push_back(row);
+        }
+        REQUIRE(rows == expected_rows);
+    }
+}
+
+TEST_CASE("QMD trace check rejects lookup and row faults", "[video_core][native_qmd]") {
+    using namespace VideoCommon::QmdTrace;
+
+    constexpr Request request{7, 13, 0x2000, 3, 0x700000004, 5};
+    constexpr Row expected{request, 0x3000};
+    const auto reject = [&](bool legacy_enabled, const auto& candidate, unsigned lookups,
+                            unsigned rows) {
+        unsigned memory_calls = 0;
+        unsigned writes = 0;
+        const auto result = CheckTranslated(
+            request, legacy_enabled,
+            [&](u64) {
+                ++memory_calls;
+                return expected.cpu;
+            },
+            [&](const Row&) { ++writes; }, candidate);
+        REQUIRE(result.mismatch);
+        REQUIRE(result.lookups == lookups);
+        REQUIRE(result.rows == rows);
+        REQUIRE(memory_calls == (lookups > 0 ? 1U : 0U));
+        REQUIRE(writes == 0);
+    };
+
+    const auto skip = [](const Request&, const auto&, const auto&) {};
+    const auto emit = [](const Request& input, const auto& resolve, const auto& write) {
+        write(Row{input, resolve(input.gpu)});
+    };
+    reject(true, skip, 0, 0);
+    reject(false, emit, 1, 1);
+    reject(true, [&](const Request&, const auto&, const auto& write) { write(expected); }, 0, 1);
+    reject(true, [](const Request& input, const auto& resolve, const auto& write) {
+        resolve(input.gpu);
+        write(Row{input, resolve(input.gpu)});
+    }, 2, 1);
+    reject(true, [](const Request& input, const auto& resolve, const auto& write) {
+        write(Row{input, resolve(input.gpu + 1)});
+    }, 1, 1);
+    reject(true, [](const Request& input, const auto& resolve, const auto&) {
+        resolve(input.gpu);
+    }, 1, 0);
+    reject(true, [](const Request& input, const auto& resolve, const auto& write) {
+        const Row row{input, resolve(input.gpu)};
+        write(row);
+        write(row);
+    }, 1, 2);
+
+    std::array<Row, 7> bad_rows;
+    bad_rows.fill(expected);
+    ++bad_rows[0].request.event;
+    ++bad_rows[1].request.asid;
+    ++bad_rows[2].request.gpu;
+    ++bad_rows[3].request.type;
+    ++bad_rows[4].request.value;
+    ++bad_rows[5].request.flags;
+    ++bad_rows[6].cpu;
+    for (const auto& row : bad_rows) {
+        reject(true, [&](const Request& input, const auto& resolve, const auto& write) {
+            resolve(input.gpu);
+            write(row);
+        }, 1, 1);
+    }
+}
+
+TEST_CASE("A QMD release uses the descriptor at execution, including an immediate launch",
+          "[video_core][native_qmd]") {
+    for (const Word dependencies : {0U, 1U}) {
+        NativeQmdScheduler scheduler;
+        NativeQmdScheduler::StateTable table;
+        scheduler.table = &table;
+        constexpr Address address = 0x40000;
+        unsigned reads = 0;
+        std::vector<Released> releases;
+        const auto read = [&](Address, Descriptor& qmd) {
+            qmd = MakeQmd();
+            qmd[4] = dependencies << 14;
+            // Model a CPU write between the dependency load and the execution read.
+            ++reads;
+            SetRelease(qmd, 24, 0x2800, Enable | OneWord, reads == 1 ? 5 : 11);
+            return true;
+        };
+        const auto release = [&](Address destination, Word payload, Word flags) {
+            releases.push_back({destination, payload, flags});
+            return true;
+        };
+        REQUIRE(scheduler.Signal(address, 3, read, release).empty());
+        if (dependencies != 0) {
+            REQUIRE(reads == 1);
+            REQUIRE(releases.empty());
+            REQUIRE(scheduler.Signal(address, 7, read, release).empty());
+        }
+        REQUIRE(reads == 2);
+        REQUIRE(releases == std::vector<Released>{{0x2800, 11, Enable | OneWord}});
+    }
 }
