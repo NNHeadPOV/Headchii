@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <boost/container/small_vector.hpp>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -569,6 +570,67 @@ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
     }
 
     Wake();
+}
+
+// Lichii #3166 and #3239 (Zortos, therealshulgin). Keep the original
+// NoWait unlock, scheduling and Wake boundaries. Do not change Event layout.
+void CoreTiming::UnscheduleHardwareTimer(const std::shared_ptr<EventType>& timer) {
+    static const int mode = [] {
+        const char* value = std::getenv("HEADCHI_HARDWARE_CANCEL");
+        return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                   ? value[0] - '0'
+                   : 0;
+    }();
+    if (!mode) {
+        UnscheduleEvent(timer, UnscheduleEventType::NoWait);
+        return;
+    }
+
+    bool bad = false;
+    size_t removed = 0;
+    {
+        std::scoped_lock<std::mutex> lk{basic_lock};
+        // No new shared owners for unrelated events. Only KHardwareTimer holds
+        // this make_shared event, with no aliasing constructor or raw re-wrap.
+        boost::container::small_vector<heap_t::handle_type, 2> matches;
+        for (const auto& e : event_queue) {
+            if (!e.type.owner_before(timer) && !timer.owner_before(e.type) &&
+                e.type.lock().get() == timer.get()) {
+                matches.push_back(e.handle);
+            }
+        }
+        if (mode == 2) {
+            // Original pointer matcher, including expired entries. Compare node
+            // identities before erasing, and use the baseline list on a mismatch.
+            std::vector<heap_t::handle_type> expected;
+            for (const auto& e : event_queue) {
+                if (e.type.lock().get() == timer.get()) {
+                    expected.push_back(e.handle);
+                }
+            }
+            bad = !std::equal(matches.begin(), matches.end(), expected.begin(), expected.end());
+            if (bad) {
+                matches.assign(expected.begin(), expected.end());
+            }
+        }
+        // Erasing during traversal would invalidate heap iterators.
+        removed = matches.size();
+        for (const auto& h : matches) {
+            event_queue.erase(h);
+        }
+        ++timer->sequence_number;
+    }
+    if (mode == 2) {
+        static thread_local u64 checked{}, empty{}, multiple{}, mismatches{};
+        ++checked;
+        empty += removed == 0;
+        multiple += removed > 1;
+        mismatches += bad;
+        if (checked == 1 || checked % 16384 == 0 || (bad && mismatches == 1)) {
+            LOG_INFO(Core_Timing, "HEADCHI_HARDWARE_CANCEL checked={} empty={} multiple={} mismatches={}",
+                     checked, empty, multiple, mismatches);
+        }
+    }
 }
 
 void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,

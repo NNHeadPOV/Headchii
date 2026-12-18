@@ -124,6 +124,9 @@ public:
                               const std::shared_ptr<EventType>& event_type,
                               bool absolute_time = false);
 
+    // For the private, non-aliased KHardwareTimer event created by CreateEvent only.
+    void UnscheduleHardwareTimer(const std::shared_ptr<EventType>& timer);
+
     void UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
                          UnscheduleEventType type = UnscheduleEventType::Wait);
 
