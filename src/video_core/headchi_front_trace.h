@@ -55,6 +55,28 @@ namespace Tegra::FrontRuns {
     return mode;
 }
 
+// Presence of the opt-in with a wrong value or mode disables trace dispatch for that boot.
+enum class PilotSetting { Off, Invalid, Check };
+
+[[nodiscard]] inline PilotSetting ParsePilot(const char* trace, const char* pilot) noexcept {
+    if (pilot == nullptr) {
+        return PilotSetting::Off;
+    }
+    return trace != nullptr && trace[0] == '2' && trace[1] == '\0' &&
+                   pilot[0] == '1' && pilot[1] == '\0'
+               ? PilotSetting::Check
+               : PilotSetting::Invalid;
+}
+
+[[nodiscard]] inline PilotSetting Pilot() {
+    static const auto setting =
+        ParsePilot(std::getenv("HEADCHI_FRONT_TRACE"), std::getenv("HEADCHI_FRONT_PILOT110"));
+    return setting;
+}
+
+inline constexpr u32 PilotWordLimit = 64;
+inline constexpr u64 PilotCheckLimit = 2048; // per handler per Maxwell front lifetime
+
 /// DmaPusher's SubmissionMode values (dma_pusher.h), and a header word's fields.
 inline constexpr u32 ModeIncreasing = 1;
 inline constexpr u32 ModeNonIncreasing = 3;
@@ -170,6 +192,51 @@ enum class Reason : u8 {
     return index < std::size(names) ? names[index] : "?";
 }
 
+enum class PilotReject : u8 {
+    None, Source, History26, History25, E2c, NonDraw, Width, DrawHandler, DrawPacket,
+    DrawArguments, Prefix, Busy, Grid, Tick, OpenBlock, Budget, Count,
+};
+
+struct PilotStats {
+    struct Draw {
+        u64 eligible{};
+        u64 attempted{};
+        u64 simulated{};
+        u64 compared{};
+        u64 same{};
+    };
+
+    u64 id{};
+    u64 starts{};
+    u64 warm{};
+    u64 warm_draw{};
+    u64 ordinary_draw_headers{};
+    u64 e2c{};
+    u64 simulated_e2c{};
+    u64 simulation_stopped{};
+    u64 simulation_dirty{};
+    u64 simulation_stream{};
+    u64 ordinary_abandoned{};
+    u64 ordinary_failed{};
+    std::array<Draw, 2> draws{}; // E04, E52
+    std::array<u64, static_cast<size_t>(PilotReject::Count)> rejects{};
+    std::array<u64, static_cast<size_t>(Reason::Count)> unavailable{};
+    size_t check_draw{};
+    u64 check_native{};
+    u64 check_macros{};
+    u32 check_generation{};
+    u64 check_code_generation{};
+    u64 check_descriptor{};
+    size_t check_offset{};
+    int check_channel{};
+    u8 check_mode{};
+    std::vector<u64> finish; // flattened FinishMacro for this front, with its exact payload
+
+    void Reject(PilotReject reason) {
+        ++rejects[static_cast<size_t>(reason)];
+    }
+};
+
 enum class StepKind : u8 {
     State,   ///< count words to state registers method.. (Increasing), or 1 (Inline)
     Cb,      ///< count words to constant buffer data registers method.. (Increasing), or 1 (Inline)
@@ -266,6 +333,7 @@ struct State {
     }
     std::unordered_map<u64, std::unique_ptr<Program>> cache;
     Stats stats{};
+    std::unique_ptr<PilotStats> pilot;
     u64 differ_total{};
     u32 rejected_method{};                 ///< the last list method a shape was refused for (log)
     std::array<u64, 8> rejected_methods{}; ///< method | count << 16, most seen (log)

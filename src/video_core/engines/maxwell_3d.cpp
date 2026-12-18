@@ -2253,6 +2253,44 @@ struct Maxwell3D::FrontState {
     }
 
     ~FrontState() {
+        if (trace && trace->pilot) {
+            const auto& p = *trace->pilot;
+            constexpr std::array reasons{
+                "none", "source", "history-26-53-18", "history-25-48-17", "e2c", "non-draw",
+                "width", "handler", "packet", "arguments", "prefix", "busy", "grid", "tick",
+                "open-block", "budget",
+            };
+            static_assert(reasons.size() == static_cast<size_t>(FrontRuns::PilotReject::Count));
+            std::string rejects;
+            for (size_t i = 1; i < p.rejects.size(); ++i) {
+                if (p.rejects[i] != 0) {
+                    rejects += fmt::format(" {}={}", reasons[i], p.rejects[i]);
+                }
+            }
+            for (size_t i = 1; i < p.unavailable.size(); ++i) {
+                if (p.unavailable[i] != 0) {
+                    rejects += fmt::format(
+                        " [{}]={}", FrontRuns::ReasonName(static_cast<FrontRuns::Reason>(i)),
+                        p.unavailable[i]);
+                }
+            }
+            const auto& a = p.draws[0];
+            const auto& b = p.draws[1];
+            LOG_INFO(HW_GPU,
+                     "Front pilot110 final id={} starts={} warm={} warm-draw={} "
+                     "ordinary-draw-headers={} e2c-warm={} simulated-e2c={} "
+                     "sim-stopped={} sim-dirty={} sim-stream={} old-abandoned={} old-failed={} "
+                     "check-open={} eligible={} attempted={} simulated={} compared={} same={} "
+                     "e04={}/{}/{}/{}/{} e52={}/{}/{}/{}/{} rejects={}",
+                     p.id, p.starts, p.warm, p.warm_draw, p.ordinary_draw_headers, p.e2c,
+                     p.simulated_e2c, p.simulation_stopped, p.simulation_dirty, p.simulation_stream,
+                     p.ordinary_abandoned, p.ordinary_failed, trace->check_open,
+                     a.eligible + b.eligible,
+                     a.attempted + b.attempted, a.simulated + b.simulated, a.compared + b.compared,
+                     a.same + b.same, a.eligible, a.attempted, a.simulated, a.compared, a.same,
+                     b.eligible, b.attempted, b.simulated, b.compared, b.same,
+                     rejects.empty() ? " none" : rejects);
+        }
         if (f3_coverage) {
             AccumulateF3Coverage();
             LOG_INFO(HW_GPU, "F3 final mode=2 checked={} e2c={} differences={} e2c-differences={} "
@@ -8117,7 +8155,44 @@ struct TraceContext {
     }
 };
 
-} // Anonymous namespace
+// Check an actual flattened trace for its one indexed draw and the exact FinishMacro call.
+[[nodiscard]] bool PilotDrawStream(const std::vector<u64>& flat, const std::vector<u64>& finish,
+                                  u32 begin, u32 count) {
+    using Split = VideoCommon::GpuSplit;
+    const std::array<u64, 3> draw{
+        Split::TraceMethodWord(MAXWELL3D_REG_INDEX(draw.begin), begin, true, true),
+        Split::TraceMethodWord(MAXWELL3D_REG_INDEX(index_buffer.count), count, true, true),
+        Split::TraceMethodWord(MAXWELL3D_REG_INDEX(draw.end), 0, true, true),
+    };
+    size_t reached = 0;
+    for (size_t i = 0; i < flat.size();) {
+        const size_t n = flat[i] >> 8;
+        const u64 tag = flat[i] & 0xff;
+        if (tag == 4) {
+            return reached == draw.size() && flat.size() - i == finish.size() &&
+                   std::equal(finish.begin(), finish.end(), flat.begin() + i);
+        }
+        if (n != 1 || i + 1 >= flat.size() || (tag != 1 && tag != 2)) {
+            return false;
+        }
+        if (tag == 2) {
+            const u64 word = flat[i + 1];
+            const u64 method = (word >> 8) & 0xffff;
+            if (method == MAXWELL3D_REG_INDEX(draw.begin) ||
+                method == MAXWELL3D_REG_INDEX(index_buffer.count) ||
+                method == MAXWELL3D_REG_INDEX(draw.end)) {
+                if (reached == draw.size() || word != draw[reached]) {
+                    return false;
+                }
+                ++reached;
+            }
+        }
+        i += 2;
+    }
+    return false;
+}
+
+} // namespace
 
 bool Maxwell3D::FrontTraceIsDraw(u32 method) {
     if (!front || method < MacroRegistersStart) {
@@ -8136,6 +8211,9 @@ bool Maxwell3D::FrontTraceIsDraw(u32 method) {
     }
     if (fs.trace) {
         ++fs.trace->stats.draws_old;
+        if (fs.trace->pilot) [[unlikely]] {
+            ++fs.trace->pilot->ordinary_draw_headers;
+        }
     }
     return true;
 }
@@ -8987,6 +9065,10 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
             const u32 param_count = s.count;
             t.macro_method = s.method;
             const auto id = static_cast<OotMacros::Id>(s.id);
+            if (!live && t.pilot && id != OotMacros::Id::E04 && id != OotMacros::Id::E52) {
+                reason = static_cast<u8>(Reason::MacroNoHandler);
+                return s.header;
+            }
             const char* macro_error = nullptr;
             if (id == OotMacros::Id::E2C) {
                 const auto* event_chunk = F3Events::current_chunk;
@@ -9174,6 +9256,32 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
             } else {
                 bool escaped = false;
                 const auto write = [&](u32 method, u32 value) {
+                    if (!live && t.pilot) [[unlikely]] {
+                        // This is a pure state/indexed-draw simulation. Reject a changed
+                        // handler's unexpected emit before it can reach FrontTraceWrite.
+                        switch (method) {
+                        case 0x446:
+                        case 0x50d:
+                        case 0x50e:
+                        case 0x585:
+                        case 0x586:
+                        case 0x5f2:
+                        case 0x5f3:
+                        case 0x5f6:
+                        case 0x5f7:
+                        case 0x5f8:
+                            break;
+                        default:
+                            escaped = true;
+                            return;
+                        }
+                        const u8 kind = fs.op_kinds[method];
+                        if (memory_write_mask[method] ||
+                            (kind != FrontState::OpState && kind != FrontState::OpDraw)) {
+                            escaped = true;
+                            return;
+                        }
+                    }
                     if (!FrontTraceWrite(fs, split, method, value, true, true, live)) {
                         escaped = true;
                     }
@@ -9195,6 +9303,10 @@ size_t Maxwell3D::FrontTraceExecute(FrontState& fs, VideoCommon::GpuSplit& split
                     return s.header;
                 }
                 macro_error = context.error;
+                if (!live && t.pilot && macro_error != nullptr) [[unlikely]] {
+                    reason = static_cast<u8>(Reason::Declined);
+                    return s.header;
+                }
             }
             if (live) {
                 // The counters the old path's call keeps (FrontRunMacro, FrontCallMultiMethod,
@@ -9253,6 +9365,11 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     if (mode == 0 || !front) {
         return;
     }
+    const auto pilot_setting = Runs::Pilot();
+    if (pilot_setting == Runs::PilotSetting::Invalid ||
+        (pilot_setting == Runs::PilotSetting::Check && mode != 2)) {
+        return;
+    }
     FrontState& fs = *front;
     if (fs.system != &system) [[unlikely]] {
         return;
@@ -9261,6 +9378,22 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         fs.trace = std::make_unique<Runs::State>(Regs::NUM_REGS);
         fs.f3_coverage = mode == 2 && F3Events::Settings().kind != F3Events::Config::Off;
         TraceStreamReset(*fs.trace);
+        if (pilot_setting == Runs::PilotSetting::Check) {
+            static std::atomic<u64> sequence{};
+            fs.trace->pilot = std::make_unique<Runs::PilotStats>();
+            auto& pilot = *fs.trace->pilot;
+            pilot.id = sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+            std::vector<u64> finish;
+            using Split = VideoCommon::GpuSplit;
+            Split::TraceCall(finish, StageCall::FinishMacro{this, fs.system},
+                             VideoCommon::Nx2FastDrawCount::Neutral() | StageCall::FinishMacroFlags);
+            const bool finish_ok = Split::TraceFlatten(finish.data(), finish.size(), pilot.finish);
+            if (!finish_ok) {
+                pilot.finish.clear();
+            }
+            LOG_INFO(HW_GPU, "Front pilot110 start id={} word-cap={} per-handler-cap={} finish-ready={}",
+                     pilot.id, Runs::PilotWordLimit, Runs::PilotCheckLimit, finish_ok);
+        }
         LOG_INFO(HW_GPU, "Front trace (HEADCHI_FRONT_TRACE={}): {}", mode,
                  mode == 1   ? "dry count, nothing changes"
                  : mode == 2 ? "check: compiled runs compared with the old path (must be 0)"
@@ -9269,9 +9402,23 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     auto& t = *fs.trace;
     ++t.stats.starts;
     FrontTraceReport(fs);
+    auto* const pilot = t.pilot.get();
+    if (pilot) [[unlikely]] {
+        ++pilot->starts;
+    }
     if (t.check_open) [[unlikely]] {
         t.check_open = false; // never ended by the pusher
         ++t.stats.abandoned;
+        if (pilot) {
+            ++pilot->ordinary_abandoned;
+            ++pilot->unavailable[static_cast<size_t>(Reason::Busy)];
+            t.check_program->bad = true;
+            return;
+        }
+    }
+    if (pilot && in.pilot_descriptor == 0) [[unlikely]] {
+        pilot->Reject(Runs::PilotReject::Source);
+        return;
     }
     u8 reason = FrontTraceReady(fs, split);
     auto* const event_chunk = F3Events::current_chunk;
@@ -9293,10 +9440,143 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     }
     if (program == nullptr) {
         TraceCount(t, static_cast<Reason>(reason));
+        if (pilot) {
+            ++pilot->unavailable[reason];
+        }
         return;
     }
     auto& p = *static_cast<Runs::Program*>(program);
     program_words = p.words;
+    u32 pilot_begin = 0;
+    u32 pilot_count = 0;
+    if (pilot) [[unlikely]] {
+        using Reject = Runs::PilotReject;
+        using Id = OotMacros::Id;
+        ++pilot->warm;
+        pilot->warm_draw += p.ends_with_draw;
+        // Current slot IDs include aliases; literal E2C is refused even with a different ID.
+        const bool e2c =
+            std::ranges::find(p.ids, static_cast<u8>(Id::E2C)) != p.ids.end() ||
+            std::ranges::any_of(p.headers, [](u32 h) { return Runs::HeaderMethod(h) == 0xe2c; });
+        pilot->e2c += e2c;
+        const auto preflight = [&]() -> Reject {
+            if (p.headers.size() == 26 && p.words == 53 && p.macro_calls == 18) {
+                return Reject::History26;
+            }
+            if (p.headers.size() == 25 && p.words == 48 && p.macro_calls == 17) {
+                return Reject::History25;
+            }
+            if (e2c) {
+                return Reject::E2c;
+            }
+            if (!p.ends_with_draw) {
+                return Reject::NonDraw;
+            }
+            if (p.words > Runs::PilotWordLimit || p.words > in.available) {
+                return Reject::Width;
+            }
+            if (p.macro_calls != 1 || p.steps.empty()) {
+                return Reject::DrawHandler;
+            }
+            const auto& terminal = p.steps.back();
+            const auto id = static_cast<Id>(terminal.id);
+            if (terminal.kind != Runs::StepKind::Macro || !terminal.draw ||
+                !((terminal.method == 0xe04 && id == Id::E04) ||
+                  (terminal.method == 0xe52 && id == Id::E52))) {
+                return Reject::DrawHandler;
+            }
+            const bool e04 = id == Id::E04;
+            if ((terminal.mode != Runs::ModeIncreasing &&
+                 terminal.mode != Runs::ModeIncreaseOnce &&
+                 terminal.mode != Runs::ModeNonIncreasing) ||
+                terminal.count != (e04 ? 5 : 6) || terminal.header >= p.words ||
+                terminal.data != terminal.header + 1 || terminal.data + terminal.count != p.words) {
+                return Reject::DrawPacket;
+            }
+            const u32* const args = in.words + terminal.data;
+            pilot_begin = args[0];
+            pilot_count = args[e04 ? 4 : 1];
+            if (((pilot_begin >> 26) & 3) != 0 || pilot_count == 0 || (!e04 && args[2] != 1)) {
+                return Reject::DrawArguments;
+            }
+            if (p.steps.size() != p.headers.size()) {
+                return Reject::Prefix;
+            }
+            u32 offset = 0;
+            for (size_t i = 0; i + 1 < p.steps.size(); ++i) {
+                const auto& s = p.steps[i];
+                const u32 h = p.headers[i];
+                const u32 packet_mode = Runs::HeaderMode(h);
+                const bool inlined = packet_mode == Runs::ModeInline;
+                const u32 count = inlined ? 1 : Runs::HeaderCount(h);
+                if (s.kind != Runs::StepKind::State ||
+                    (packet_mode != Runs::ModeIncreasing && !inlined) || s.mode != packet_mode ||
+                    s.header != offset || s.method != Runs::HeaderMethod(h) || s.count != count ||
+                    count == 0 ||
+                    s.data != (inlined ? offset : offset + 1) ||
+                    u32{s.method} + count > front_lane_methods.size()) {
+                    return Reject::Prefix;
+                }
+                for (u32 method = s.method; method < u32{s.method} + count; ++method) {
+                    if (front_lane_methods[method] == 0 || fs.op_kinds[method] != FrontState::OpState) {
+                        return Reject::Prefix;
+                    }
+                }
+                offset += inlined ? 1 : 1 + count;
+            }
+            if (offset != terminal.header) {
+                return Reject::Prefix;
+            }
+            const auto& engine = GetNativeMacroEngine();
+            const auto positions = GetNativeMacroPositions();
+            const size_t slot = terminal.slot;
+            const u32 generation =
+                VideoCore::Nx2Debug::g_switch_generation.load(std::memory_order_acquire);
+            if (fs.experiments_generation != generation || fs.switches_seen != generation ||
+                slot >= positions.size() || slot >= FrontState::MacroSlots ||
+                slot != ((terminal.method - MacroRegistersStart) >> 1) % positions.size() ||
+                !fs.oot_known[slot] ||
+                fs.oot_generation[slot] != engine.native_code_generation ||
+                fs.oot_start[slot] != positions[slot] || fs.oot_id[slot] != id ||
+                fs.draw_pending || fs.instance_loop || fs.in_list_draw ||
+                engine.native_execution_failed || t.escaped || pilot->finish.empty()) {
+                return Reject::Busy;
+            }
+            if (grid_marker.In(native_data_ram)) {
+                return Reject::Grid;
+            }
+            if (((fs.macro_calls + 1) & 1023) == 0 ||
+                ((fs.oot_ticks + 1) & 0xffff) == 0 ||
+                ((fs.call_lean_stats.ticks + 1) & 0xffff) == 0) {
+                return Reject::Tick;
+            }
+            if (split.TraceOpenBlockStart() != split.WritePositionPeek()) {
+                return Reject::OpenBlock;
+            }
+            const size_t draw = e04 ? 0 : 1;
+            ++pilot->draws[draw].eligible;
+            if (pilot->draws[draw].attempted >= Runs::PilotCheckLimit) {
+                return Reject::Budget;
+            }
+            ++pilot->draws[draw].attempted;
+            pilot->check_draw = draw;
+            pilot->check_native = fs.oot_stats.native;
+            pilot->check_macros = fs.macro_calls;
+            pilot->check_generation = generation;
+            pilot->check_code_generation = engine.native_code_generation;
+            pilot->check_descriptor = in.pilot_descriptor;
+            pilot->check_offset = in.pilot_offset;
+            pilot->check_channel = in.pilot_channel;
+            pilot->check_mode = terminal.mode;
+            return Reject::None;
+        };
+        const Reject reject = preflight();
+        if (reject != Reject::None) {
+            pilot->Reject(reject);
+            outcome = "pilot-ordinary";
+            return;
+        }
+    }
     const auto count_run = [&t, &p] {
         if (p.ends_with_draw) {
             ++t.stats.runs;
@@ -9333,7 +9613,7 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
         return;
     }
     // Mode 2: every run of a shape for its first 64, then 1 in 16.
-    if (p.checked >= 64 && (++t.check_tick & 15) != 0) {
+    if (!pilot && p.checked >= 64 && (++t.check_tick & 15) != 0) {
         outcome = "sampled-out";
         count_run();
         ++t.stats.sampled_out;
@@ -9359,8 +9639,8 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     t.dram = native_data_ram;
     t.check_e2c = false;
     TraceStreamReset(t);
-    const u64 position_before = event_chunk != nullptr ? split.WritePositionPeek() : 0;
-    const size_t snapshots_before = event_chunk != nullptr ? fs.dma_snapshots.size() : 0;
+    const u64 position_before = (pilot || event_chunk != nullptr) ? split.WritePositionPeek() : 0;
+    const size_t snapshots_before = (pilot || event_chunk != nullptr) ? fs.dma_snapshots.size() : 0;
     const size_t stopped =
         FrontTraceExecute(fs, split, program, in.words, in.is_last_call, false, reason);
     executed_words = stopped;
@@ -9384,7 +9664,24 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
             }
         });
     }
-    if (stopped != p.words || t.folded_instances != 0) {
+    const bool pilot_clean = !pilot ||
+        (reason == static_cast<u8>(Reason::None) && !t.check_e2c && !t.escaped &&
+         t.notes.empty() && fs.parameters.empty() && fs.call_words.empty() && !fs.draw_pending &&
+         !fs.instance_loop && fs.executing_macro == 0 && native_data_ram == t.dram &&
+         !GetNativeMacroEngine().native_execution_failed &&
+         split.WritePositionPeek() == position_before && fs.dma_snapshots.size() == snapshots_before);
+    if (pilot && t.check_e2c) {
+        ++pilot->simulated_e2c;
+    }
+    if (stopped != p.words || t.folded_instances != 0 || !pilot_clean) {
+        if (pilot) {
+            if (stopped != p.words) {
+                ++pilot->simulation_stopped;
+            } else {
+                ++pilot->simulation_dirty;
+            }
+            p.bad = true;
+        }
         outcome = "simulation-abandoned";
         put_back();
         TraceStreamReset(t);
@@ -9401,15 +9698,24 @@ void Maxwell3D::FrontTrace(Core::System& system, VideoCommon::GpuSplit& split,
     const bool flat =
         VideoCommon::GpuSplit::TraceFlatten(t.stream.data(), t.stream.size(), t.mine);
     TraceStreamReset(t);
-    if (!flat) {
+    if (!flat || (pilot && !PilotDrawStream(t.mine, pilot->finish, pilot_begin, pilot_count))) {
         outcome = "flatten-abandoned";
         ++t.stats.abandoned;
+        if (pilot) {
+            ++pilot->simulation_stream;
+            p.bad = true;
+        }
         return;
+    }
+    if (pilot) {
+        ++pilot->draws[pilot->check_draw].simulated;
     }
     count_run();
     // The old path runs the same words into entries of their own (an open block ends here, as
     // a publish would end it), then FrontTraceCheckEnd compares.
-    split.TraceEndBlocks();
+    if (!pilot) {
+        split.TraceEndBlocks();
+    } // pilot preflight required a natural ring boundary
     t.check_position = split.WritePositionPeek();
     t.check_open = true;
     t.check_program = &p;
@@ -9464,7 +9770,32 @@ void Maxwell3D::FrontTraceCheckEnd(VideoCommon::GpuSplit& split, bool dma_same) 
     ++t.stats.checked;
     t.stats.e2c_checked += t.check_e2c ? 1 : 0;
     ++p.checked;
-    const bool same = stream_same && regs_same && shadow_same && dram_same && small_same && dma_same;
+    bool same = stream_same && regs_same && shadow_same && dram_same && small_same && dma_same;
+    if (auto* const pilot = t.pilot.get()) [[unlikely]] {
+        const auto& engine = GetNativeMacroEngine();
+        const bool ordinary_native =
+            fs.oot_stats.native == pilot->check_native + 1 &&
+            fs.macro_calls == pilot->check_macros + 1 && fs.call_words.empty() &&
+            !engine.native_execution_failed &&
+            engine.native_code_generation == pilot->check_code_generation &&
+            VideoCore::Nx2Debug::g_switch_generation.load(std::memory_order_acquire) ==
+                pilot->check_generation;
+        same &= ordinary_native && !t.check_e2c;
+        auto& draw = pilot->draws[pilot->check_draw];
+        ++draw.compared;
+        if (!same) {
+            ++pilot->ordinary_failed;
+        }
+        if (same && ++draw.same == 1) {
+            LOG_INFO(HW_GPU,
+                     "Front pilot110 proof id={} source=submitted channel={} descriptor={:#018x} "
+                     "offset={} handler={} mode={} words={} flat-words={} native=1 draw=1 "
+                     "finish=1 same=true",
+                     pilot->id, pilot->check_channel, pilot->check_descriptor, pilot->check_offset,
+                     pilot->check_draw == 0 ? "e04" : "e52", pilot->check_mode, p.words,
+                     t.theirs.size());
+        }
+    }
     if (auto* chunk = F3Events::current_chunk; chunk != nullptr) [[unlikely]] {
         chunk->LogRun(std::exchange(chunk->check, F3Events::NoHeader),
                       "comparison same={} e2c-in-run={} ring-readable={} stream={} registers={} "
@@ -9517,6 +9848,10 @@ void Maxwell3D::FrontTraceCheckAbandon() {
         }
         front->trace->check_open = false;
         ++front->trace->stats.abandoned;
+        if (auto* const pilot = front->trace->pilot.get()) {
+            ++pilot->ordinary_abandoned;
+            front->trace->check_program->bad = true;
+        }
     }
 }
 

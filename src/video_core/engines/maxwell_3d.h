@@ -3306,6 +3306,9 @@ public:
         size_t available;  ///< words from there to the end of the chunk
         u32 subchannel;    ///< the 3D engine's subchannel in this channel
         bool is_last_call; ///< DmaState::is_last_call before the run (an Inline word reads it)
+        u64 pilot_descriptor{}; ///< nonzero only for stable, pusher-owned submitted words
+        size_t pilot_offset{};
+        int pilot_channel{};
     };
     struct FrontTraceOut {
         size_t used{};        ///< words run compiled, from the first header (0: the old path)

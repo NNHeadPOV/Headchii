@@ -261,7 +261,9 @@ private:
     void PopFrontList();
     /// Returns how many words were processed: fewer than given when a semaphore acquire
     /// suspended the channel.
-    size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0);
+    // Only the fresh submitted descriptor path can supply a stable even pilot epoch.
+    size_t ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset = 0,
+                           u64 submitted_epoch = 1, u64 submitted_descriptor = 0);
     size_t command_resume_offset{}; ///< Words of the current entry done before a suspension
 
     void SetState(const CommandHeader& command_header);

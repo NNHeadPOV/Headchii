@@ -961,7 +961,12 @@ bool DmaPusher::Step() {
                 header.size};
             RecordParsedEntry(header, commands);
             Nx2CmdPageDiag::CountEntry(Nx2CmdPageDiag::Path::Submitted);
-            command_resume_offset += ProcessCommands(commands, 0);
+            // The existing submitted test proves the owned snapshot, extent and no resume.
+            // A refresh across ResumeAcquire cannot provide pilot provenance.
+            const u64 epoch = command_list.snapshot_suspensions == suspensions_before
+                                  ? suspensions_before
+                                  : 1;
+            command_resume_offset += ProcessCommands(commands, 0, epoch, header.raw);
         } else if (use_safe) {
             Tegra::Memory::GpuGuestMemory<Tegra::CommandHeader, Tegra::Memory::GuestMemoryFlags::SafeRead>headers(memory_manager, dma_state.dma_get, header.size, &command_headers);
             const std::span<const CommandHeader> commands{headers.data(), headers.size()};
@@ -1092,7 +1097,8 @@ static bool RecordParsedEntries() {
     return record;
 }
 
-size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset) {
+size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_t word_offset,
+                                  u64 submitted_epoch, u64 submitted_descriptor) {
     // fable_stage_levelpoints 15.7 (profile 2): a GP entry's methods out of "push" (and out of
     // "resume pending" for a resumed channel's); "push" keeps the entry's fetch and checks.
     const VideoCommon::Nx2Profile::Scope methods_zone{
@@ -1168,7 +1174,27 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
     // HEADCHI_FRONT_TRACE (boot, default 0): with the lane on for the chunk, a run (the headers
     // after a 3D draw macro call up to the next one) goes to Maxwell3D::FrontTrace first, at its
     // first header. Off: one load of a static and a branch a chunk.
-    const bool trace = FrontRuns::Mode() != 0 && lane != nullptr && !lane_verify;
+    using PilotSetting = FrontRuns::PilotSetting;
+    const int trace_mode = FrontRuns::Mode();
+    const auto pilot = trace_mode != 0 ? FrontRuns::Pilot() : PilotSetting::Off;
+    if (pilot != PilotSetting::Off) [[unlikely]] {
+        static const bool reported = [pilot] {
+            LOG_INFO(HW_GPU, "Front pilot110 config mode={} status={}", FrontRuns::Mode(),
+                     pilot == PilotSetting::Check ? "check" : "refused");
+            return true;
+        }();
+        (void)reported;
+    }
+    const bool trace =
+        trace_mode != 0 && pilot != PilotSetting::Invalid && lane != nullptr && !lane_verify;
+    const auto pilot_input = [&] {
+        CommandListHeader descriptor{};
+        descriptor.raw = submitted_descriptor;
+        return submitted_descriptor != 0 && descriptor.size == commands.size() &&
+               descriptor.addr == dma_state.dma_get && word_offset == 0 &&
+               (submitted_epoch & 1) == 0 && !puller.HasPendingAcquire() &&
+               suspensions.load(std::memory_order_acquire) == submitted_epoch;
+    };
     std::optional<F3Events::Chunk> f3_events;
     if (const auto* config = F3Events::Select(channel_state.bind_id, dma_state.dma_get);
         config != nullptr) [[unlikely]] {
@@ -1193,7 +1219,9 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                           a.is_last_call == b.is_last_call &&
                           dma_increment_once == trace_check_once;
         trace_check_pending = false;
-        lane->FrontTraceCheckEnd(VideoCommon::GpuSplit::Get(), same);
+        const bool source_same =
+            pilot != PilotSetting::Check || (pilot_input() && subchannels[lane_sub] == lane);
+        lane->FrontTraceCheckEnd(VideoCommon::GpuSplit::Get(), same && source_same);
     };
     for (size_t index = 0; index < commands.size();) {
         // Data word of methods command
@@ -1256,7 +1284,9 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                     trace_run_start = false;
                     const Engines::Maxwell3D::FrontTraceIn in{
                         &commands[index].argument, commands.size() - index, lane_sub,
-                        dma_state.is_last_call};
+                        dma_state.is_last_call,
+                        pilot == PilotSetting::Check && pilot_input() ? submitted_descriptor : 0,
+                        index, channel_state.bind_id};
                     Engines::Maxwell3D::FrontTraceOut out;
                     lane->FrontTrace(system, VideoCommon::GpuSplit::Get(), in, out);
                     if (out.used != 0) {
