@@ -280,9 +280,8 @@ endif()
 if (ENABLE_QT)
     add_subdirectory(qt_common)
     add_subdirectory(yuzu)
-    if (WIN32)
-        add_subdirectory(lichii_forwarder)
-    endif()
+    # Headchii: upstream legacy lichii.exe compatibility forwarder is excluded from the build
+    # (source kept in src/lichii_forwarder/ for upstream attribution).
 endif()
 
 if (ENABLE_WEB_SERVICE)

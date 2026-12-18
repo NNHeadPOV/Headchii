@@ -22,7 +22,6 @@ ManifestDPIAware true
 
 !define PRODUCT_NAME "Headchii"
 !define PRODUCT_PUBLISHER "Headchii"
-!define PRODUCT_WEB_SITE "https://github.com/zortos293/Eglantine"
 !define PRODUCT_DIR_REGKEY "Software\Microsoft\Windows\CurrentVersion\App Paths\${PRODUCT_NAME}.exe"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 
@@ -40,7 +39,7 @@ ShowUnInstDetails show
 !include "nsDialogs.nsh"
 
 ; MUI Settings
-!define MUI_ICON "lichii.ico"
+!define MUI_ICON "fritchii.ico"
 !define MUI_UNICON "${NSISDIR}\Contrib\Graphics\Icons\modern-uninstall.ico"
 
 ; License page
@@ -141,7 +140,6 @@ Section -Post
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "DisplayName" "$(^Name)"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "UninstallString" "$INSTDIR\uninst.exe"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "DisplayIcon" "$INSTDIR\headchii.exe"
-  WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "URLInfoAbout" "${PRODUCT_WEB_SITE}"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
   WriteRegStr HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation" "$INSTDIR"
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
@@ -162,8 +160,6 @@ Section Uninstall
 
   ; Be a bit careful to not delete files a user may have put into the install directory.
   Delete "$INSTDIR\headchii.exe"
-  Delete "$INSTDIR\lichii.exe"
-  Delete "$INSTDIR\eden-cli.exe"
   Delete "$INSTDIR\uninst.exe"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\README.md"
@@ -175,8 +171,6 @@ Section Uninstall
   DeleteRegKey HKCU "Software\Classes\.nro"
   DeleteRegKey HKCU "Software\Classes\.kip"
   DeleteRegKey HKCU "Software\Classes\$(^Name)"
-
-  DeleteRegKey HKCU "Software\Classes\discord-1397286652128264252"
 
   DeleteRegKey HKCU "${PRODUCT_UNINST_KEY}"
   DeleteRegKey HKCU "${PRODUCT_DIR_REGKEY}"
