@@ -118,6 +118,19 @@ public:
     void EmitExclusiveReadMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
     template<std::size_t bitsize, auto callback>
     void EmitExclusiveWriteMemoryInline(A64EmitContext& ctx, IR::Inst* inst);
+    using AtomicFallbackFn = bool (*)(const A64::UserConfig*, u64, u64*, const u32*);
+    void EmitAtomicNotRetired(IR::Inst* inst);
+    void EmitAtomicStubCall(IR::Inst* inst, std::size_t bitsize, std::optional<Xbyak::Reg64> result,
+                            bool use_monitor, AtomicFallbackFn fallback);
+    void EmitAtomicHostCall(A64EmitContext& ctx, IR::Inst* inst, std::size_t bitsize, AtomicFallbackFn fallback);
+    template<std::size_t bitsize, auto write_cb>
+    void EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize, auto write_cb>
+    void EmitAtomicAdd(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize, auto write_cb>
+    void EmitAtomicSwap(A64EmitContext& ctx, IR::Inst* inst);
+    template<std::size_t bitsize, auto write_cb>
+    void EmitAtomicBitOp(A64EmitContext& ctx, IR::Inst* inst);
 
     // Terminal instruction emitters
     bool EmitLeafTerminal(IR::Term::LeafTerminal const& terminal, IR::LocationDescriptor initial_location, bool is_single_step) noexcept override;

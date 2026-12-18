@@ -205,6 +205,70 @@ public:
         return Inst<IR::U32>(Opcode::A64ExclusiveWriteMemory128, ImmCurrentLocationDescriptor(), vaddr, value, IR::Value{acc_type});
     }
 
+    IR::U8 AtomicCAS8(const IR::U64& vaddr, const IR::U8& expected, const IR::U8& desired) noexcept {
+        return Inst<IR::U8>(Opcode::A64AtomicCAS8, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+    }
+
+    IR::U16 AtomicCAS16(const IR::U64& vaddr, const IR::U16& expected, const IR::U16& desired) noexcept {
+        return Inst<IR::U16>(Opcode::A64AtomicCAS16, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+    }
+
+    IR::U32 AtomicCAS32(const IR::U64& vaddr, const IR::U32& expected, const IR::U32& desired) noexcept {
+        return Inst<IR::U32>(Opcode::A64AtomicCAS32, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+    }
+
+    IR::U64 AtomicCAS64(const IR::U64& vaddr, const IR::U64& expected, const IR::U64& desired) noexcept {
+        return Inst<IR::U64>(Opcode::A64AtomicCAS64, ImmCurrentLocationDescriptor(), vaddr, expected, desired);
+    }
+
+    IR::U8 AtomicAdd8(const IR::U64& vaddr, const IR::U8& addend) noexcept {
+        return Inst<IR::U8>(Opcode::A64AtomicAdd8, ImmCurrentLocationDescriptor(), vaddr, addend);
+    }
+
+    IR::U16 AtomicAdd16(const IR::U64& vaddr, const IR::U16& addend) noexcept {
+        return Inst<IR::U16>(Opcode::A64AtomicAdd16, ImmCurrentLocationDescriptor(), vaddr, addend);
+    }
+
+    IR::U32 AtomicAdd32(const IR::U64& vaddr, const IR::U32& addend) noexcept {
+        return Inst<IR::U32>(Opcode::A64AtomicAdd32, ImmCurrentLocationDescriptor(), vaddr, addend);
+    }
+
+    IR::U64 AtomicAdd64(const IR::U64& vaddr, const IR::U64& addend) noexcept {
+        return Inst<IR::U64>(Opcode::A64AtomicAdd64, ImmCurrentLocationDescriptor(), vaddr, addend);
+    }
+
+    IR::U8 AtomicSwap8(const IR::U64& vaddr, const IR::U8& value) noexcept {
+        return Inst<IR::U8>(Opcode::A64AtomicSwap8, ImmCurrentLocationDescriptor(), vaddr, value);
+    }
+
+    IR::U16 AtomicSwap16(const IR::U64& vaddr, const IR::U16& value) noexcept {
+        return Inst<IR::U16>(Opcode::A64AtomicSwap16, ImmCurrentLocationDescriptor(), vaddr, value);
+    }
+
+    IR::U32 AtomicSwap32(const IR::U64& vaddr, const IR::U32& value) noexcept {
+        return Inst<IR::U32>(Opcode::A64AtomicSwap32, ImmCurrentLocationDescriptor(), vaddr, value);
+    }
+
+    IR::U64 AtomicSwap64(const IR::U64& vaddr, const IR::U64& value) noexcept {
+        return Inst<IR::U64>(Opcode::A64AtomicSwap64, ImmCurrentLocationDescriptor(), vaddr, value);
+    }
+
+    IR::U8 AtomicBitOp8(const IR::U64& vaddr, const IR::U8& operand, u8 op_kind) noexcept {
+        return Inst<IR::U8>(Opcode::A64AtomicBitOp8, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_kind));
+    }
+
+    IR::U16 AtomicBitOp16(const IR::U64& vaddr, const IR::U16& operand, u8 op_kind) noexcept {
+        return Inst<IR::U16>(Opcode::A64AtomicBitOp16, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_kind));
+    }
+
+    IR::U32 AtomicBitOp32(const IR::U64& vaddr, const IR::U32& operand, u8 op_kind) noexcept {
+        return Inst<IR::U32>(Opcode::A64AtomicBitOp32, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_kind));
+    }
+
+    IR::U64 AtomicBitOp64(const IR::U64& vaddr, const IR::U64& operand, u8 op_kind) noexcept {
+        return Inst<IR::U64>(Opcode::A64AtomicBitOp64, ImmCurrentLocationDescriptor(), vaddr, operand, Imm8(op_kind));
+    }
+
     IR::U32 GetW(Reg reg) noexcept {
         if (reg == Reg::ZR)
             return Imm32(0);

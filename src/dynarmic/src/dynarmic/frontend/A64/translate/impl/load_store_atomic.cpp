@@ -8,9 +8,51 @@
 // store fails (another core touched the monitor in between) no register is changed and the
 // same instruction is executed again, so the operation stays atomic with multiple cores.
 
+#include <cstdlib>
+
+#include "common/logging.h"
 #include "dynarmic/frontend/A64/translate/impl/impl.h"
 
 namespace Dynarmic::A64 {
+
+// Headchii: HEADCHI_JIT_NATIVE_LSE (boot, default 0). Emit native x86-64 atomic IR for ARMv8.1
+// LSE CAS, LDADD, SWP, LDCLR, LDEOR, LDSET instead of lowering to LL/SC exclusive loops.
+static bool NativeLseEnabled() {
+#ifdef ARCHITECTURE_x86_64
+    static const bool enabled = [] {
+        const char* text = std::getenv("HEADCHI_JIT_NATIVE_LSE");
+        const bool value = text != nullptr && std::atoi(text) != 0;
+        if (value) {
+            LOG_INFO(Core_ARM, "HEADCHI_JIT_NATIVE_LSE=1: native x86-64 LSE atomics (CAS, LDADD, SWP, LDCLR, LDSET, LDEOR)");
+        }
+        return value;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+static IR::UAny AtomicReadOperand(TranslatorVisitor& v, Reg r, size_t bytes) {
+    switch (bytes) {
+    case 1:
+        return v.ir.LeastSignificantByte(IR::U32{v.X(32, r)});
+    case 2:
+        return v.ir.LeastSignificantHalf(IR::U32{v.X(32, r)});
+    case 4:
+        return v.X(32, r);
+    default:
+        return v.X(64, r);
+    }
+}
+
+static void AtomicWriteResult(TranslatorVisitor& v, Reg r, size_t bytes, const IR::UAny& old) {
+    if (r == Reg::ZR) {
+        return;
+    }
+    const size_t regsize = bytes == 8 ? 64 : 32;
+    v.X(regsize, r, bytes < 4 ? v.ZeroExtend(old, regsize) : IR::U32U64{old});
+}
 
 static Reg AtomicNextReg(Reg r) {
     return static_cast<Reg>(static_cast<size_t>(r) + 1);
@@ -85,6 +127,37 @@ bool TranslatorVisitor::AtomicMemOp(Imm<2> size, bool A, bool R, Reg Rs, Imm<4> 
     }
 
     const IR::U64 address = AtomicAddress(*this, Rn);
+    if (NativeLseEnabled() && (opv <= 0b0011 || opv == 0b1000)) {
+        const IR::UAny operand = AtomicReadOperand(*this, Rs, bytes);
+        const IR::UAny old = [&]() -> IR::UAny {
+            if (opv == 0b0000) {
+                switch (bytes) {
+                case 1: return ir.AtomicAdd8(address, IR::U8{operand});
+                case 2: return ir.AtomicAdd16(address, IR::U16{operand});
+                case 4: return ir.AtomicAdd32(address, IR::U32{operand});
+                default: return ir.AtomicAdd64(address, IR::U64{operand});
+                }
+            }
+            if (opv == 0b1000) {
+                switch (bytes) {
+                case 1: return ir.AtomicSwap8(address, IR::U8{operand});
+                case 2: return ir.AtomicSwap16(address, IR::U16{operand});
+                case 4: return ir.AtomicSwap32(address, IR::U32{operand});
+                default: return ir.AtomicSwap64(address, IR::U64{operand});
+                }
+            }
+            const u8 op_kind = static_cast<u8>(opv);  // 1 = CLR, 2 = EOR, 3 = SET
+            switch (bytes) {
+            case 1: return ir.AtomicBitOp8(address, IR::U8{operand}, op_kind);
+            case 2: return ir.AtomicBitOp16(address, IR::U16{operand}, op_kind);
+            case 4: return ir.AtomicBitOp32(address, IR::U32{operand}, op_kind);
+            default: return ir.AtomicBitOp64(address, IR::U64{operand}, op_kind);
+            }
+        }();
+        AtomicWriteResult(*this, Rt, bytes, old);
+        return true;
+    }
+
     const IR::AccType acctype = AtomicAccType(A, R);
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);
     const IR::U64 s = AtomicZeroExtendReg(*this, Rs, bytes);
@@ -137,6 +210,21 @@ bool TranslatorVisitor::LDAPR_sz(Imm<2> size, Reg Rn, Reg Rt) {
 bool TranslatorVisitor::CompareAndSwap(Imm<2> size, bool L, Reg Rs, bool o0, Reg Rn, Reg Rt) {
     const size_t bytes = size_t{1} << size.ZeroExtend<size_t>();
     const IR::U64 address = AtomicAddress(*this, Rn);
+    if (NativeLseEnabled()) {
+        const IR::UAny expected = AtomicReadOperand(*this, Rs, bytes);
+        const IR::UAny desired = AtomicReadOperand(*this, Rt, bytes);
+        const IR::UAny old = [&]() -> IR::UAny {
+            switch (bytes) {
+            case 1: return ir.AtomicCAS8(address, IR::U8{expected}, IR::U8{desired});
+            case 2: return ir.AtomicCAS16(address, IR::U16{expected}, IR::U16{desired});
+            case 4: return ir.AtomicCAS32(address, IR::U32{expected}, IR::U32{desired});
+            default: return ir.AtomicCAS64(address, IR::U64{expected}, IR::U64{desired});
+            }
+        }();
+        AtomicWriteResult(*this, Rs, bytes, old);
+        return true;
+    }
+
     const IR::AccType acctype = AtomicAccType(L, o0);
 
     const IR::U64 old = AtomicLoadZext(*this, address, bytes, acctype);

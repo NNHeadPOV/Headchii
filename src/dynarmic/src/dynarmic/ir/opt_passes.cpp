@@ -624,10 +624,14 @@ static void A64GetSetElimination(IR::Block& block) {
             break;
         }
         default: {
-            if (ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
+            // Ported from Lichii PR #3191 (c0152980c9): an LSE atomic that does not retire leaves
+            // the block at its own PC, so every guest register/flag store before it must reach
+            // the JIT state.
+            const bool is_lse_atomic = IsExclusiveMemoryRead(opcode) && IsExclusiveMemoryWrite(opcode);
+            if (is_lse_atomic || ReadsFromCPSR(opcode) || WritesToCPSR(opcode)) {
                 nzcv_info = {};
             }
-            if (ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
+            if (is_lse_atomic || ReadsFromCoreRegister(opcode) || WritesToCoreRegister(opcode)) {
                 reg_info = {};
                 vec_info = {};
                 sp_info = {};

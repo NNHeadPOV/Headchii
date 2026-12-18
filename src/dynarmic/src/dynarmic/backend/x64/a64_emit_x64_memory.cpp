@@ -7,7 +7,9 @@
  */
 
 #include <array>
+#include <atomic>
 #include <initializer_list>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -409,6 +411,669 @@ void A64EmitX64::EmitA64ExclusiveWriteMemory128(A64EmitContext& ctx, IR::Inst* i
     } else {
         EmitExclusiveWriteMemory<128, &A64::UserCallbacks::MemoryWriteExclusive128>(ctx, inst);
     }
+}
+
+namespace {
+
+// Ported from Lichii PR #3191 (c0152980c9): returns false when the atomic must not retire
+// (MemoryAbort pending after read, or exclusive store failed while any halt is pending).
+// Run then exits at the atomic's PC with no guest register changed so it retries on re-entry.
+// On success *value receives the old memory value.
+template<std::size_t bitsize, auto write_cb, bool use_global_monitor, typename NewValue>
+bool AtomicFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u32* halt_reason, NewValue new_value) {
+    using T = mcl::unsigned_integer_of_size<bitsize>;
+    const bool use_monitor = use_global_monitor &&
+                             conf->global_monitor != nullptr &&
+                             !conf->HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor);
+    const auto pending = [halt_reason](u32 mask) {
+        return (std::atomic_ref<const u32>{*halt_reason}.load(std::memory_order_relaxed) & mask) != 0;
+    };
+    for (;;) {
+        T old_val;
+        if (use_monitor) {
+            old_val = conf->global_monitor->ReadAndMark<T>(conf->processor_id, vaddr, [&]() -> T {
+                return static_cast<T>(conf->callbacks->MemoryRead(vaddr, bitsize / CHAR_BIT));
+            });
+        } else {
+            old_val = static_cast<T>(conf->callbacks->MemoryRead(vaddr, bitsize / CHAR_BIT));
+        }
+        if (pending(static_cast<u32>(HaltReason::MemoryAbort))) {
+            return false;
+        }
+        const T new_val = new_value(old_val);
+        bool ok;
+        if (use_monitor) {
+            ok = conf->global_monitor->DoExclusiveOperation<T>(conf->processor_id, vaddr, [&](T expected) -> bool {
+                return (conf->callbacks->*write_cb)(vaddr, new_val, expected);
+            });
+        } else {
+            ok = (conf->callbacks->*write_cb)(vaddr, new_val, old_val);
+        }
+        if (ok) {
+            *value = static_cast<u64>(old_val);
+            return true;
+        }
+        if (pending(~u32{0})) {
+            return false;
+        }
+    }
+}
+
+// pair: expected in pair[0], desired in pair[1]; old memory value out in pair[0].
+template<std::size_t bitsize, auto write_cb, bool use_global_monitor>
+bool AtomicCasFallback(const A64::UserConfig* conf, u64 vaddr, u64* pair, const u32* halt_reason) {
+    using T = mcl::unsigned_integer_of_size<bitsize>;
+    const T expected = static_cast<T>(pair[0]);
+    const T desired = static_cast<T>(pair[1]);
+    return AtomicFallback<bitsize, write_cb, use_global_monitor>(conf, vaddr, pair, halt_reason, [expected, desired](T old_val) -> T {
+        return old_val == expected ? desired : old_val;
+    });
+}
+
+// value: addend in, old memory value out.
+template<std::size_t bitsize, auto write_cb, bool use_global_monitor>
+bool AtomicAddFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u32* halt_reason) {
+    using T = mcl::unsigned_integer_of_size<bitsize>;
+    const T addend = static_cast<T>(*value);
+    return AtomicFallback<bitsize, write_cb, use_global_monitor>(conf, vaddr, value, halt_reason, [addend](T old_val) -> T {
+        return static_cast<T>(old_val + addend);
+    });
+}
+
+// value: swap operand in, old memory value out.
+template<std::size_t bitsize, auto write_cb, bool use_global_monitor>
+bool AtomicSwapFallback(const A64::UserConfig* conf, u64 vaddr, u64* value, const u32* halt_reason) {
+    using T = mcl::unsigned_integer_of_size<bitsize>;
+    const T operand = static_cast<T>(*value);
+    return AtomicFallback<bitsize, write_cb, use_global_monitor>(conf, vaddr, value, halt_reason, [operand](T) -> T {
+        return operand;
+    });
+}
+
+// values: operand in values[0], op_kind (1=CLR, 2=EOR, 3=SET) in values[1]; old memory value out in values[0].
+template<std::size_t bitsize, auto write_cb, bool use_global_monitor>
+bool AtomicBitOpFallback(const A64::UserConfig* conf, u64 vaddr, u64* values, const u32* halt_reason) {
+    using T = mcl::unsigned_integer_of_size<bitsize>;
+    const T operand = static_cast<T>(values[0]);
+    const u8 op_kind = static_cast<u8>(values[1]);
+    return AtomicFallback<bitsize, write_cb, use_global_monitor>(conf, vaddr, values, halt_reason, [operand, op_kind](T old_val) -> T {
+        if (op_kind == 1) {
+            return static_cast<T>(old_val & ~operand);
+        }
+        if (op_kind == 2) {
+            return static_cast<T>(old_val ^ operand);
+        }
+        return static_cast<T>(old_val | operand);
+    });
+}
+
+}  // namespace
+
+// Ported from Lichii PR #3191 (c0152980c9): leave the block at the atomic's PC without retiring it.
+void A64EmitX64::EmitAtomicNotRetired(IR::Inst* inst) {
+    const A64::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
+    code.mov(rax, current_location.PC());
+    code.mov(qword[code.ABI_JIT_PTR + offsetof(A64JitState, pc)], rax);
+    code.ForceReturnFromRunCode();
+}
+
+void A64EmitX64::EmitAtomicStubCall(IR::Inst* inst, std::size_t bitsize, std::optional<Xbyak::Reg64> result,
+                                    bool use_monitor, AtomicFallbackFn fallback) {
+    code.lea(code.ABI_PARAM3, code.ptr[rsp + ABI_SHADOW_SPACE]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
+    code.CallFunction(fallback);
+    Xbyak::Label not_retired;
+    code.test(al, al);
+    if (result) {
+        code.mov(*result, qword[rsp + ABI_SHADOW_SPACE]);
+    }
+    code.lea(rsp, ptr[rsp + 16 + ABI_SHADOW_SPACE]);
+    code.jz(not_retired, code.T_NEAR);
+    if (result) {
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result->getIdx()));
+        code.ZeroExtendFrom(bitsize, *result);
+    } else {
+        ABI_PopCallerSaveRegistersAndAdjustStack(code);
+    }
+    code.ret();
+    code.L(not_retired);
+    if (result) {
+        ABI_PopCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(result->getIdx()));
+    } else {
+        ABI_PopCallerSaveRegistersAndAdjustStack(code);
+    }
+    code.add(rsp, 8);
+    if (use_monitor) {
+        EmitExclusiveUnlock(code, conf, rax, ecx);
+    }
+    EmitAtomicNotRetired(inst);
+}
+
+void A64EmitX64::EmitAtomicHostCall(A64EmitContext& ctx, IR::Inst* inst, std::size_t bitsize, AtomicFallbackFn fallback) {
+    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
+    code.MovCoreRef(code.ABI_PARAM1, CoreRef::Conf, u64(&conf));
+    code.lea(code.ABI_PARAM3, code.ptr[rsp + ABI_SHADOW_SPACE]);
+    code.lea(code.ABI_PARAM4, code.ptr[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)]);
+    code.CallFunction(fallback);
+    code.movzx(code.ABI_PARAM1.cvt32(), al);
+    code.mov(rax, qword[rsp + ABI_SHADOW_SPACE]);
+    code.ZeroExtendFrom(bitsize, rax);
+    ctx.reg_alloc.ReleaseStackSpace(code, 16 + ABI_SHADOW_SPACE);
+    Xbyak::Label retired;
+    code.test(code.ABI_PARAM1.cvt32(), code.ABI_PARAM1.cvt32());
+    code.jnz(retired);
+    EmitAtomicNotRetired(inst);
+    code.L(retired);
+}
+
+template<std::size_t bitsize, auto write_cb>
+void A64EmitX64::EmitAtomicCAS(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto fastmem_marker = conf.fastmem_exclusive_access ? ShouldFastmem(ctx, inst) : std::nullopt;
+
+    if (!fastmem_marker) {
+        ctx.reg_alloc.HostCall(code, inst->HasUses() ? inst : nullptr, {}, args[1], args[2], args[3]);
+        ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], code.ABI_PARAM3);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], code.ABI_PARAM4);
+        EmitAtomicHostCall(ctx, inst, bitsize, &AtomicCasFallback<bitsize, write_cb, true>);
+        return;
+    }
+
+    ctx.reg_alloc.UseScratch(code, args[2], HostLoc::RAX);
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
+    const Xbyak::Reg64 desired = ctx.reg_alloc.UseGpr(code, args[3]);
+    const bool use_monitor = !conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && conf.global_monitor != nullptr;
+    const Xbyak::Reg64 mon_tmp = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const Xbyak::Reg64 mon_tmp2 = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const std::optional<Xbyak::Reg64> fastmem_tmp =
+        use_monitor ? std::optional<Xbyak::Reg64>{mon_tmp}
+                    : (conf.fastmem_address_space_bits < 64 ? std::optional<Xbyak::Reg64>{ctx.reg_alloc.ScratchGpr(code)}
+                                                            : std::nullopt);
+
+    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
+    if (use_monitor) {
+        EmitExclusiveLock(code, conf, mon_tmp, mon_tmp2.cvt32());
+        EmitExclusiveTestAndClear(code, conf, vaddr, mon_tmp, mon_tmp2);
+    }
+
+    SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+    bool require_abort_handling = false;
+    const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling, fastmem_tmp);
+
+    const auto location = code.getCurr();
+    code.lock();
+    switch (bitsize) {
+    case 8:
+        code.cmpxchg(code.byte[dest_ptr], desired.cvt8());
+        break;
+    case 16:
+        code.cmpxchg(word[dest_ptr], desired.cvt16());
+        break;
+    case 32:
+        code.cmpxchg(dword[dest_ptr], desired.cvt32());
+        break;
+    case 64:
+        code.cmpxchg(qword[dest_ptr], desired);
+        break;
+    default:
+        UNREACHABLE();
+    }
+    if constexpr (bitsize < 32) {
+        code.ZeroExtendFrom(bitsize, rax);
+    }
+
+    ctx.deferred_emits.emplace_back([=, this] {
+        const auto fallback_stub = code.getCurr<void (*)()>();
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+        code.sub(rsp, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], rax);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], desired);
+        if (vaddr.getIdx() != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, vaddr);
+        }
+        code.MovCoreRef(code.ABI_PARAM1, CoreRef::Conf, u64(&conf));
+        EmitAtomicStubCall(inst, bitsize, rax, use_monitor, &AtomicCasFallback<bitsize, write_cb, false>);
+
+        code.L(*abort);
+        code.call(fallback_stub);
+        AddFastmemPatch(location, code.getCurr(), fallback_stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    code.L(*end);
+    if (use_monitor) {
+        EmitExclusiveUnlock(code, conf, mon_tmp, mon_tmp2.cvt32());
+    }
+    if (inst->HasUses()) {
+        ctx.reg_alloc.DefineValue(code, inst, rax);
+    }
+}
+
+template<std::size_t bitsize, auto write_cb>
+void A64EmitX64::EmitAtomicAdd(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto fastmem_marker = conf.fastmem_exclusive_access ? ShouldFastmem(ctx, inst) : std::nullopt;
+
+    if (!fastmem_marker) {
+        ctx.reg_alloc.HostCall(code, inst->HasUses() ? inst : nullptr, {}, args[1], args[2]);
+        ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], code.ABI_PARAM3);
+        EmitAtomicHostCall(ctx, inst, bitsize, &AtomicAddFallback<bitsize, write_cb, true>);
+        return;
+    }
+
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
+    const Xbyak::Reg64 val = ctx.reg_alloc.UseScratchGpr(code, args[2]);
+    const bool use_monitor = !conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && conf.global_monitor != nullptr;
+    const Xbyak::Reg64 mon_tmp = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const Xbyak::Reg64 mon_tmp2 = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const std::optional<Xbyak::Reg64> fastmem_tmp =
+        use_monitor ? std::optional<Xbyak::Reg64>{mon_tmp}
+                    : (conf.fastmem_address_space_bits < 64 ? std::optional<Xbyak::Reg64>{ctx.reg_alloc.ScratchGpr(code)}
+                                                            : std::nullopt);
+
+    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
+    if (use_monitor) {
+        EmitExclusiveLock(code, conf, mon_tmp, mon_tmp2.cvt32());
+        EmitExclusiveTestAndClear(code, conf, vaddr, mon_tmp, mon_tmp2);
+    }
+
+    SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+    bool require_abort_handling = false;
+    const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling, fastmem_tmp);
+
+    const auto location = code.getCurr();
+    code.lock();
+    switch (bitsize) {
+    case 8:
+        code.xadd(code.byte[dest_ptr], val.cvt8());
+        break;
+    case 16:
+        code.xadd(word[dest_ptr], val.cvt16());
+        break;
+    case 32:
+        code.xadd(dword[dest_ptr], val.cvt32());
+        break;
+    case 64:
+        code.xadd(qword[dest_ptr], val);
+        break;
+    default:
+        UNREACHABLE();
+    }
+    if constexpr (bitsize < 32) {
+        code.ZeroExtendFrom(bitsize, val);
+    }
+
+    ctx.deferred_emits.emplace_back([=, this] {
+        const auto fallback_stub = code.getCurr<void (*)()>();
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(val.getIdx()));
+        code.sub(rsp, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], val);
+        if (vaddr.getIdx() != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, vaddr);
+        }
+        code.MovCoreRef(code.ABI_PARAM1, CoreRef::Conf, u64(&conf));
+        EmitAtomicStubCall(inst, bitsize, val, use_monitor, &AtomicAddFallback<bitsize, write_cb, false>);
+
+        code.L(*abort);
+        code.call(fallback_stub);
+        AddFastmemPatch(location, code.getCurr(), fallback_stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    code.L(*end);
+    if (use_monitor) {
+        EmitExclusiveUnlock(code, conf, mon_tmp, mon_tmp2.cvt32());
+    }
+    if (inst->HasUses()) {
+        ctx.reg_alloc.DefineValue(code, inst, val);
+    }
+}
+
+template<std::size_t bitsize, auto write_cb>
+void A64EmitX64::EmitAtomicSwap(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto fastmem_marker = conf.fastmem_exclusive_access ? ShouldFastmem(ctx, inst) : std::nullopt;
+
+    if (!fastmem_marker) {
+        ctx.reg_alloc.HostCall(code, inst->HasUses() ? inst : nullptr, {}, args[1], args[2]);
+        ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], code.ABI_PARAM3);
+        EmitAtomicHostCall(ctx, inst, bitsize, &AtomicSwapFallback<bitsize, write_cb, true>);
+        return;
+    }
+
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
+    const Xbyak::Reg64 val = ctx.reg_alloc.UseScratchGpr(code, args[2]);
+    const bool use_monitor = !conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && conf.global_monitor != nullptr;
+    const Xbyak::Reg64 mon_tmp = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const Xbyak::Reg64 mon_tmp2 = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const std::optional<Xbyak::Reg64> fastmem_tmp =
+        use_monitor ? std::optional<Xbyak::Reg64>{mon_tmp}
+                    : (conf.fastmem_address_space_bits < 64 ? std::optional<Xbyak::Reg64>{ctx.reg_alloc.ScratchGpr(code)}
+                                                            : std::nullopt);
+
+    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
+    if (use_monitor) {
+        EmitExclusiveLock(code, conf, mon_tmp, mon_tmp2.cvt32());
+        EmitExclusiveTestAndClear(code, conf, vaddr, mon_tmp, mon_tmp2);
+    }
+
+    SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+    bool require_abort_handling = false;
+    const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling, fastmem_tmp);
+
+    const auto location = code.getCurr();
+    switch (bitsize) {
+    case 8:
+        code.xchg(code.byte[dest_ptr], val.cvt8());
+        break;
+    case 16:
+        code.xchg(word[dest_ptr], val.cvt16());
+        break;
+    case 32:
+        code.xchg(dword[dest_ptr], val.cvt32());
+        break;
+    case 64:
+        code.xchg(qword[dest_ptr], val);
+        break;
+    default:
+        UNREACHABLE();
+    }
+    if constexpr (bitsize < 32) {
+        code.ZeroExtendFrom(bitsize, val);
+    }
+
+    ctx.deferred_emits.emplace_back([=, this] {
+        const auto fallback_stub = code.getCurr<void (*)()>();
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLocRegIdx(val.getIdx()));
+        code.sub(rsp, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], val);
+        if (vaddr.getIdx() != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, vaddr);
+        }
+        code.MovCoreRef(code.ABI_PARAM1, CoreRef::Conf, u64(&conf));
+        EmitAtomicStubCall(inst, bitsize, val, use_monitor, &AtomicSwapFallback<bitsize, write_cb, false>);
+
+        code.L(*abort);
+        code.call(fallback_stub);
+        AddFastmemPatch(location, code.getCurr(), fallback_stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    code.L(*end);
+    if (use_monitor) {
+        EmitExclusiveUnlock(code, conf, mon_tmp, mon_tmp2.cvt32());
+    }
+    if (inst->HasUses()) {
+        ctx.reg_alloc.DefineValue(code, inst, val);
+    }
+}
+
+template<std::size_t bitsize, auto write_cb>
+void A64EmitX64::EmitAtomicBitOp(A64EmitContext& ctx, IR::Inst* inst) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const u8 op_kind = args[3].GetImmediateU8();  // 1 = CLR, 2 = EOR, 3 = SET
+    const auto fastmem_marker = conf.fastmem_exclusive_access ? ShouldFastmem(ctx, inst) : std::nullopt;
+
+    if (!fastmem_marker) {
+        ctx.reg_alloc.HostCall(code, inst->HasUses() ? inst : nullptr, {}, args[1], args[2]);
+        ctx.reg_alloc.AllocStackSpace(code, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], code.ABI_PARAM3);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], u32(op_kind));
+        EmitAtomicHostCall(ctx, inst, bitsize, &AtomicBitOpFallback<bitsize, write_cb, true>);
+        return;
+    }
+
+    const bool need_old = inst->HasUses();
+    if (need_old) {
+        // Reserve RAX before allocating vaddr/operand/scratches so none can lock RAX first.
+        ctx.reg_alloc.ScratchGpr(code, HostLoc::RAX);
+    }
+    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(code, args[1]);
+    const Xbyak::Reg64 operand = ctx.reg_alloc.UseGpr(code, args[2]);
+    const Xbyak::Reg64 tmp = (need_old || op_kind == 1) ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const bool use_monitor = !conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && conf.global_monitor != nullptr;
+    const Xbyak::Reg64 mon_tmp = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const Xbyak::Reg64 mon_tmp2 = use_monitor ? ctx.reg_alloc.ScratchGpr(code) : Xbyak::Reg64{-1};
+    const std::optional<Xbyak::Reg64> fastmem_tmp =
+        use_monitor ? std::optional<Xbyak::Reg64>{mon_tmp}
+                    : (conf.fastmem_address_space_bits < 64 ? std::optional<Xbyak::Reg64>{ctx.reg_alloc.ScratchGpr(code)}
+                                                            : std::nullopt);
+
+    code.mov(code.byte[code.ABI_JIT_PTR + offsetof(A64JitState, exclusive_state)], u8(0));
+    if (use_monitor) {
+        EmitExclusiveLock(code, conf, mon_tmp, mon_tmp2.cvt32());
+        EmitExclusiveTestAndClear(code, conf, vaddr, mon_tmp, mon_tmp2);
+    }
+
+    SharedLabel abort = ctx.GenSharedLabel(), end = ctx.GenSharedLabel();
+    bool require_abort_handling = false;
+    const auto dest_ptr = EmitFastmemVAddr(code, ctx, *abort, vaddr, require_abort_handling, fastmem_tmp);
+
+    if (!need_old) {
+        if (op_kind == 1) {
+            if constexpr (bitsize == 64) {
+                code.mov(tmp, operand);
+                code.not_(tmp);
+            } else {
+                code.mov(tmp.cvt32(), operand.cvt32());
+                code.not_(tmp.cvt32());
+            }
+        }
+        const Xbyak::Reg64 src = op_kind == 1 ? tmp : operand;
+        const auto location = code.getCurr();
+        code.lock();
+        if (op_kind == 1) {
+            switch (bitsize) {
+            case 8: code.and_(code.byte[dest_ptr], src.cvt8()); break;
+            case 16: code.and_(word[dest_ptr], src.cvt16()); break;
+            case 32: code.and_(dword[dest_ptr], src.cvt32()); break;
+            case 64: code.and_(qword[dest_ptr], src); break;
+            default: UNREACHABLE();
+            }
+        } else if (op_kind == 2) {
+            switch (bitsize) {
+            case 8: code.xor_(code.byte[dest_ptr], src.cvt8()); break;
+            case 16: code.xor_(word[dest_ptr], src.cvt16()); break;
+            case 32: code.xor_(dword[dest_ptr], src.cvt32()); break;
+            case 64: code.xor_(qword[dest_ptr], src); break;
+            default: UNREACHABLE();
+            }
+        } else {
+            switch (bitsize) {
+            case 8: code.or_(code.byte[dest_ptr], src.cvt8()); break;
+            case 16: code.or_(word[dest_ptr], src.cvt16()); break;
+            case 32: code.or_(dword[dest_ptr], src.cvt32()); break;
+            case 64: code.or_(qword[dest_ptr], src); break;
+            default: UNREACHABLE();
+            }
+        }
+
+        ctx.deferred_emits.emplace_back([=, this] {
+            const auto fallback_stub = code.getCurr<void (*)()>();
+            ABI_PushCallerSaveRegistersAndAdjustStack(code);
+            code.sub(rsp, 16 + ABI_SHADOW_SPACE);
+            code.mov(qword[rsp + ABI_SHADOW_SPACE], operand);
+            code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], u32(op_kind));
+            if (vaddr.getIdx() != code.ABI_PARAM2.getIdx()) {
+                code.mov(code.ABI_PARAM2, vaddr);
+            }
+            code.MovCoreRef(code.ABI_PARAM1, CoreRef::Conf, u64(&conf));
+            EmitAtomicStubCall(inst, bitsize, std::nullopt, use_monitor, &AtomicBitOpFallback<bitsize, write_cb, false>);
+
+            code.L(*abort);
+            code.call(fallback_stub);
+            AddFastmemPatch(location, code.getCurr(), fallback_stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
+            code.jmp(*end, code.T_NEAR);
+        });
+
+        code.L(*end);
+        if (use_monitor) {
+            EmitExclusiveUnlock(code, conf, mon_tmp, mon_tmp2.cvt32());
+        }
+        return;
+    }
+
+    const auto loc_read = code.getCurr();
+    switch (bitsize) {
+    case 8: code.movzx(eax, code.byte[dest_ptr]); break;
+    case 16: code.movzx(eax, word[dest_ptr]); break;
+    case 32: code.mov(eax, dword[dest_ptr]); break;
+    case 64: code.mov(rax, qword[dest_ptr]); break;
+    default: UNREACHABLE();
+    }
+
+    SharedLabel retry = ctx.GenSharedLabel(), retry_check = ctx.GenSharedLabel();
+    code.L(*retry);
+    if (op_kind == 1) {
+        if (code.HasHostFeature(HostFeature::BMI1)) {
+            if constexpr (bitsize == 64) {
+                code.andn(tmp, operand, rax);
+            } else {
+                code.andn(tmp.cvt32(), operand.cvt32(), eax);
+            }
+        } else {
+            if constexpr (bitsize == 64) {
+                code.mov(tmp, operand);
+                code.not_(tmp);
+                code.and_(tmp, rax);
+            } else {
+                code.mov(tmp.cvt32(), operand.cvt32());
+                code.not_(tmp.cvt32());
+                code.and_(tmp.cvt32(), eax);
+            }
+        }
+    } else if (op_kind == 2) {
+        if constexpr (bitsize == 64) {
+            code.mov(tmp, rax);
+            code.xor_(tmp, operand);
+        } else {
+            code.mov(tmp.cvt32(), eax);
+            code.xor_(tmp.cvt32(), operand.cvt32());
+        }
+    } else {
+        if constexpr (bitsize == 64) {
+            code.mov(tmp, rax);
+            code.or_(tmp, operand);
+        } else {
+            code.mov(tmp.cvt32(), eax);
+            code.or_(tmp.cvt32(), operand.cvt32());
+        }
+    }
+
+    const auto loc_cas = code.getCurr();
+    code.lock();
+    switch (bitsize) {
+    case 8: code.cmpxchg(code.byte[dest_ptr], tmp.cvt8()); break;
+    case 16: code.cmpxchg(word[dest_ptr], tmp.cvt16()); break;
+    case 32: code.cmpxchg(dword[dest_ptr], tmp.cvt32()); break;
+    case 64: code.cmpxchg(qword[dest_ptr], tmp); break;
+    default: UNREACHABLE();
+    }
+    code.jnz(*retry_check, code.T_NEAR);
+    if constexpr (bitsize < 32) {
+        code.ZeroExtendFrom(bitsize, rax);
+    }
+
+    ctx.deferred_emits.emplace_back([=, this] {
+        code.L(*retry_check);
+        code.cmp(dword[code.ABI_JIT_PTR + offsetof(A64JitState, halt_reason)], u32(0));
+        code.je(*retry, code.T_NEAR);
+        if (use_monitor) {
+            EmitExclusiveUnlock(code, conf, rax, ecx);
+        }
+        EmitAtomicNotRetired(inst);
+
+        const auto fallback_stub = code.getCurr<void (*)()>();
+        ABI_PushCallerSaveRegistersAndAdjustStackExcept(code, HostLoc::RAX);
+        code.sub(rsp, 16 + ABI_SHADOW_SPACE);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE], operand);
+        code.mov(qword[rsp + ABI_SHADOW_SPACE + 8], u32(op_kind));
+        if (vaddr.getIdx() != code.ABI_PARAM2.getIdx()) {
+            code.mov(code.ABI_PARAM2, vaddr);
+        }
+        code.MovCoreRef(code.ABI_PARAM1, CoreRef::Conf, u64(&conf));
+        EmitAtomicStubCall(inst, bitsize, rax, use_monitor, &AtomicBitOpFallback<bitsize, write_cb, false>);
+
+        code.L(*abort);
+        code.call(fallback_stub);
+        const auto resume = code.getCurr();
+        AddFastmemPatch(loc_read, resume, fallback_stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
+        AddFastmemPatch(loc_cas, resume, fallback_stub, *fastmem_marker, conf.recompile_on_exclusive_fastmem_failure);
+        code.jmp(*end, code.T_NEAR);
+    });
+
+    code.L(*end);
+    if (use_monitor) {
+        EmitExclusiveUnlock(code, conf, mon_tmp, mon_tmp2.cvt32());
+    }
+    ctx.reg_alloc.DefineValue(code, inst, rax);
+}
+
+void A64EmitX64::EmitA64AtomicCAS8(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS<8, &A64::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicCAS16(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS<16, &A64::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicCAS32(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS<32, &A64::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicCAS64(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicCAS<64, &A64::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicAdd8(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicAdd<8, &A64::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicAdd16(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicAdd<16, &A64::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicAdd32(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicAdd<32, &A64::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicAdd64(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicAdd<64, &A64::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicSwap8(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicSwap<8, &A64::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicSwap16(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicSwap<16, &A64::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicSwap32(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicSwap<32, &A64::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicSwap64(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicSwap<64, &A64::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicBitOp8(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicBitOp<8, &A64::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicBitOp16(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicBitOp<16, &A64::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicBitOp32(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicBitOp<32, &A64::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
+}
+
+void A64EmitX64::EmitA64AtomicBitOp64(A64EmitContext& ctx, IR::Inst* inst) {
+    EmitAtomicBitOp<64, &A64::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
 }
 
 void A64EmitX64::EmitCheckMemoryAbort(A64EmitContext&, IR::Inst* inst, Xbyak::Label* end) {

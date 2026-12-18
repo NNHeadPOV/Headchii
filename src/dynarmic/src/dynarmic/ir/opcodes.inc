@@ -720,6 +720,22 @@ A64OPC(ExclusiveWriteMemory16,                              U32,            U64,
 A64OPC(ExclusiveWriteMemory32,                              U32,            U64,            U64,            U32,            AccType         )
 A64OPC(ExclusiveWriteMemory64,                              U32,            U64,            U64,            U64,            AccType         )
 A64OPC(ExclusiveWriteMemory128,                             U32,            U64,            U64,            U128,           AccType         )
+A64OPC(AtomicCAS8,                                          U8,             U64,            U64,            U8,             U8              )
+A64OPC(AtomicCAS16,                                         U16,            U64,            U64,            U16,            U16             )
+A64OPC(AtomicCAS32,                                         U32,            U64,            U64,            U32,            U32             )
+A64OPC(AtomicCAS64,                                         U64,            U64,            U64,            U64,            U64             )
+A64OPC(AtomicAdd8,                                          U8,             U64,            U64,            U8                              )
+A64OPC(AtomicAdd16,                                         U16,            U64,            U64,            U16                             )
+A64OPC(AtomicAdd32,                                         U32,            U64,            U64,            U32                             )
+A64OPC(AtomicAdd64,                                         U64,            U64,            U64,            U64                             )
+A64OPC(AtomicSwap8,                                         U8,             U64,            U64,            U8                              )
+A64OPC(AtomicSwap16,                                        U16,            U64,            U64,            U16                             )
+A64OPC(AtomicSwap32,                                        U32,            U64,            U64,            U32                             )
+A64OPC(AtomicSwap64,                                        U64,            U64,            U64,            U64                             )
+A64OPC(AtomicBitOp8,                                        U8,             U64,            U64,            U8,             U8              )
+A64OPC(AtomicBitOp16,                                       U16,            U64,            U64,            U16,            U8              )
+A64OPC(AtomicBitOp32,                                       U32,            U64,            U64,            U32,            U8              )
+A64OPC(AtomicBitOp64,                                       U64,            U64,            U64,            U64,            U8              )
 
 // Remember to update:
 // - a32_emit_x64.cpp
