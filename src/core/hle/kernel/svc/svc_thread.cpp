@@ -13,6 +13,7 @@
 #include "common/logging.h"
 #include "common/nx2_timeline.h"
 #include "common/scope_exit.h"
+#include "core/arm/arm_interface.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_hardware_timer.h"
@@ -227,6 +228,50 @@ void NoteSleepAsked(s64 ns) {
              c[0] / 5.0, c[1] / 5.0, c[2] / 5.0, c[3] / 5.0, c[4] / 5.0, c[5] / 5.0, c[6] / 5.0,
              c[7] / 5.0, c[8] / 5.0, c[9] / 5.0, c[10] / 5.0);
 }
+
+// The link register is an opaque return-site tag. Never dereference it.
+// Read the live SVC context before the sleep can move this fiber to another core.
+void TraceSleepCaller(KernelCore& kernel, s64 ns, int mode) {
+    const auto& process = GetCurrentProcess(kernel);
+    if (!process.Is64Bit()) {
+        return;
+    }
+    const auto& thread = GetCurrentThread(kernel);
+    const auto* arm = process.GetArmInterface(kernel.CurrentPhysicalCoreIndex());
+    ThreadContext context{};
+    if (arm) {
+        arm->GetContext(context);
+    }
+    const u64 main_base = process.GetOotMainCodeAddress();
+    const u64 image_base = GetInteger(process.GetEntryPoint());
+    const bool main_relative = main_base && context.lr >= main_base;
+    const u64 base = main_relative ? main_base : image_base;
+    const bool valid = arm && base && context.lr >= base && (context.lr & 3) == 0;
+    // Check the independent SVC argument path and the identity of the current
+    // call. A wrapper shared by multiple callers can still have a single tag.
+    const bool bad = mode == 2 &&
+                     (!arm || thread.GetOwnerProcess() != &process ||
+                      arm->GetSvcNumber() != static_cast<u32>(SvcId::SleepThread) ||
+                      context.r[0] != static_cast<u64>(ns));
+    const char* name = !valid || bad ? "guest sleep caller unknown"
+                       : main_relative ? "guest sleep caller main"
+                                       : "guest sleep caller image";
+    Common::Nx2Timeline::Instant(name, {"tid", thread.GetThreadId()}, {"asked_ns", ns},
+                                 {"caller", valid && !bad ? context.lr - base : u64{0}});
+    if (mode == 2) {
+        static thread_local u64 checked{}, main_tags{}, image_tags{}, unknown{}, mismatches{};
+        ++checked;
+        main_tags += valid && !bad && main_relative;
+        image_tags += valid && !bad && !main_relative;
+        unknown += !valid || bad;
+        mismatches += bad;
+        if (checked == 1 || checked % 16384 == 0 || (bad && mismatches == 1)) {
+            LOG_INFO(Kernel_SVC,
+                     "HEADCHI_SLEEP_CALLER checked={} main={} image={} unknown={} mismatches={}",
+                     checked, main_tags, image_tags, unknown, mismatches);
+        }
+    }
+}
 } // namespace
 
 void SleepThread(Core::System& system, s64 ns) {
@@ -266,6 +311,16 @@ void SleepThread(Core::System& system, s64 ns) {
                        ? value[0] - '0'
                        : 0;
         }();
+
+        static const int caller_mode = [] {
+            const char* value = std::getenv("HEADCHI_SLEEP_CALLER");
+            return value && (value[0] == '1' || value[0] == '2') && value[1] == '\0'
+                       ? value[0] - '0'
+                       : 0;
+        }();
+        if (caller_mode && Common::Nx2Timeline::Guest()) {
+            TraceSleepCaller(kernel, ns, caller_mode);
+        }
 
         // Convert the timeout from nanoseconds to ticks.
         // NOTE: Nintendo does not use this conversion logic in WaitSynchronization...
