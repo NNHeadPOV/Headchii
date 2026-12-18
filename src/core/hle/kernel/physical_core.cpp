@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <thread>
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -13,7 +14,11 @@
 #elif defined(__aarch64__)
 #define NX2_IDLE_HAS_PAUSE 1
 #endif
+#include "common/cpu_features.h"
 #include "common/logging.h"
+#if defined(ARCHITECTURE_x86_64)
+#include "common/x64/rdtsc.h"
+#endif
 #include "common/lowend_sim.h"
 #include "common/nx2_hitch.h"
 #include "common/nx2_timeline.h"
@@ -76,6 +81,80 @@ bool CoreLockEnabled() {
     return enabled;
 }
 
+/// HEADCHI_FAST_CORE_WAKE=1 (boot switch, default off): replaces std::mutex m_guard on
+/// PhysicalCore::Interrupt/ClearInterrupt/EnterContext/ExitContext/RequestBacktrace with a
+/// cache-line-isolated atomic wake word (UMWAIT C0.1 + RDTSC deadline + Dekker WaitOnAddress
+/// that skips notify_all on polling/busy wakes) and a lock-free running refcount.
+bool FastCoreWakeEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HEADCHI_FAST_CORE_WAKE");
+        const bool on = value != nullptr && value[0] != '\0' && value[0] != '0';
+        if (on) {
+            LOG_INFO(Core_ARM, "HEADCHI_FAST_CORE_WAKE=1: lock-free PhysicalCore wake/context "
+                               "(UMWAIT C0.1 + RDTSC + Dekker WaitOnAddress)");
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+#if defined(ARCHITECTURE_x86_64) && defined(__clang__)
+__attribute__((target("waitpkg,mwaitx")))
+#endif
+bool FastWaitForWakeFlag(const std::atomic<u32>& wake_state, u32 wake_mask,
+                         std::chrono::nanoseconds poll_window) {
+    if ((wake_state.load(std::memory_order_acquire) & wake_mask) != 0) {
+        return true;
+    }
+    if (poll_window.count() <= 0) {
+        return false;
+    }
+#ifdef ARCHITECTURE_x86_64
+    const auto& caps = Common::g_cpu_caps;
+    if ((caps.waitpkg || caps.monitorx) && Common::g_wall_clock.IsNative()) {
+        auto* const line = const_cast<std::atomic<u32>*>(std::addressof(wake_state));
+        const u64 wait_ticks = Common::g_wall_clock.NsToTicks(poll_window);
+        if (wait_ticks == 0) {
+            return (wake_state.load(std::memory_order_acquire) & wake_mask) != 0;
+        }
+        const u64 deadline_tsc = Common::X64::FencedRDTSC() + wait_ticks;
+        while (true) {
+            if (caps.waitpkg) {
+                _umonitor(line);
+            } else {
+                _mm_monitorx(line, 0, 0);
+            }
+            if ((wake_state.load(std::memory_order_acquire) & wake_mask) != 0) {
+                return true;
+            }
+            const u64 now_tsc = Common::X64::FencedRDTSC();
+            if (now_tsc >= deadline_tsc) {
+                return (wake_state.load(std::memory_order_acquire) & wake_mask) != 0;
+            }
+            if (caps.waitpkg) {
+                // Control bit 0 = 1 selects C0.1 (lower wake latency than C0.2).
+                _umwait(1, deadline_tsc);
+            } else {
+                const u64 rem = deadline_tsc - now_tsc;
+                const u32 cycles =
+                    rem > static_cast<u64>((std::numeric_limits<u32>::max)())
+                        ? (std::numeric_limits<u32>::max)()
+                        : static_cast<u32>(rem);
+                _mm_mwaitx(1 << 1, 0u, cycles);
+            }
+        }
+    }
+#endif
+    const auto deadline = Common::g_wall_clock.GetTimeNS() + poll_window;
+    for (u32 n = 1; (wake_state.load(std::memory_order_acquire) & wake_mask) == 0; ++n) {
+        IdlePause();
+        if ((n & 15) == 0 && Common::g_wall_clock.GetTimeNS() >= deadline) {
+            break;
+        }
+    }
+    return (wake_state.load(std::memory_order_acquire) & wake_mask) != 0;
+}
+
 /// The guest thread's nn::os name for the timeline (Common::Nx2Timeline::NameGuestThread), once
 /// it has one; threads the SDK did not create keep their id.
 void NameGuestThreadForTimeline(const KThread* thread) {
@@ -118,7 +197,8 @@ private:
 
 PhysicalCore::PhysicalCore(KernelCore& kernel, std::size_t core_index)
     : m_core_index{core_index}, m_core_lock{CoreLockEnabled()},
-      m_idle_stats{std::getenv("EDEN_NX2_IDLE_STATS") != nullptr}
+      m_idle_stats{std::getenv("EDEN_NX2_IDLE_STATS") != nullptr},
+      m_fast_core_wake{FastCoreWakeEnabled()}
 {
     m_is_single_core = !kernel.IsMulticore();
 }
@@ -138,6 +218,34 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
     };
 
     const auto EnterContext = [&]() {
+        if (m_fast_core_wake) {
+            if ((m_fast_wake_state.load(std::memory_order_acquire) & FastWakeInterrupted) != 0) {
+                return false;
+            }
+            m_arm_interface = interface;
+            m_current_thread = thread;
+            interface->LockThread(thread);
+            // Dekker pair with Interrupt(): publish FastRunActive (seq_cst) before checking
+            // FastWakeInterrupted (seq_cst), so Interrupt() cannot miss an active JIT context.
+            m_fast_run_state.fetch_or(FastRunActive, std::memory_order_seq_cst);
+            if ((m_fast_wake_state.load(std::memory_order_seq_cst) & FastWakeInterrupted) != 0) {
+                const u32 prev =
+                    m_fast_run_state.fetch_and(~FastRunActive, std::memory_order_acq_rel);
+                if ((prev & ~FastRunActive) != 0) {
+                    ++m_fast_exit_waits;
+                    while ((m_fast_run_state.load(std::memory_order_acquire) & ~FastRunActive) !=
+                           0) {
+                        IdlePause();
+                    }
+                }
+                m_arm_interface = nullptr;
+                m_current_thread = nullptr;
+                interface->UnlockThread(thread);
+                return false;
+            }
+            return true;
+        }
+
         // Lock the core context.
         ScopedGuard lk{*this};
 
@@ -168,6 +276,19 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
 
         // Unlock the thread.
         interface->UnlockThread(thread);
+
+        if (m_fast_core_wake) {
+            const u32 prev = m_fast_run_state.fetch_and(~FastRunActive, std::memory_order_acq_rel);
+            if ((prev & ~FastRunActive) != 0) {
+                ++m_fast_exit_waits;
+                while ((m_fast_run_state.load(std::memory_order_acquire) & ~FastRunActive) != 0) {
+                    IdlePause();
+                }
+            }
+            m_arm_interface = nullptr;
+            m_current_thread = nullptr;
+            return;
+        }
 
         // Lock the core context.
         ScopedGuard lk{*this};
@@ -370,14 +491,24 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     // Prices the "arriving at a block" share (code layout): compare fps before and after.
     if (const int pack = VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_jit_hot_pack,
                                                           "FRITCHII_JIT_HOT_PACK");
-        pack != 0 && !m_is_interrupted.load(std::memory_order_acquire)) [[unlikely]] {
+        pack != 0 && !IsInterrupted()) [[unlikely]] {
         thread_local int served = 0;
         if (pack != served) {
             served = pack;
             if (KProcess* const process = kernel.ApplicationProcess()) {
                 if (auto* const arm = process->GetArmInterface(m_core_index)) {
                     const auto start = std::chrono::steady_clock::now();
+                    if (m_fast_core_wake) {
+                        m_is_interrupted.store(false, std::memory_order_relaxed);
+                        m_fast_warm_active.store(true, std::memory_order_seq_cst);
+                        if (IsInterrupted()) {
+                            m_is_interrupted.store(true, std::memory_order_release);
+                        }
+                    }
                     const std::size_t compiled = arm->PackHotCode(m_is_interrupted);
+                    if (m_fast_core_wake) {
+                        m_fast_warm_active.store(false, std::memory_order_release);
+                    }
                     LOG_INFO(Core_ARM,
                              "JIT hot pack (FRITCHII_JIT_HOT_PACK={}) core {}: cache cleared, {} hot "
                              "blocks gone through in {} ms{}",
@@ -385,14 +516,12 @@ void PhysicalCore::Idle(KernelCore& kernel) {
                              std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - start)
                                  .count(),
-                             m_is_interrupted.load(std::memory_order_acquire)
-                                 ? " (stopped by an interrupt)"
-                                 : "");
+                             IsInterrupted() ? " (stopped by an interrupt)" : "");
                 }
             }
         }
     }
-    if (Common::Nx2Hitch::JitWarmEnabled() && !m_is_interrupted.load(std::memory_order_acquire)) {
+    if (Common::Nx2Hitch::JitWarmEnabled() && !IsInterrupted()) {
         if (KProcess* const process = kernel.ApplicationProcess()) {
             if (auto* const arm = process->GetArmInterface(m_core_index)) {
                 using Clock = std::chrono::steady_clock;
@@ -406,12 +535,22 @@ void PhysicalCore::Idle(KernelCore& kernel) {
                     window_start = now;
                     used = {};
                 }
-                while (used < Budget && !m_is_interrupted.load(std::memory_order_acquire) &&
+                if (m_fast_core_wake) {
+                    m_is_interrupted.store(false, std::memory_order_relaxed);
+                    m_fast_warm_active.store(true, std::memory_order_seq_cst);
+                    if (IsInterrupted()) {
+                        m_is_interrupted.store(true, std::memory_order_release);
+                    }
+                }
+                while (used < Budget && !IsInterrupted() &&
                        Common::Nx2Hitch::TakeWarmKeys(static_cast<u32>(m_core_index), keys, 16) != 0) {
                     static_cast<void>(arm->WarmCompile(keys, m_is_interrupted));
                     const auto after = Clock::now();
                     used += after - now;
                     now = after;
+                }
+                if (m_fast_core_wake) {
+                    m_fast_warm_active.store(false, std::memory_order_release);
                 }
             }
         }
@@ -444,6 +583,67 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         }
 #endif
     }
+    if (m_fast_core_wake) {
+        const std::chrono::nanoseconds limit = std::chrono::microseconds{spin_us};
+        const auto start_ns = Common::g_wall_clock.GetTimeNS();
+        bool polled = false;
+        if (limit.count() > 0) {
+            if (m_idle_poll.count() <= 0 || m_idle_poll > limit) {
+                m_idle_poll = limit;
+            }
+            polled = FastWaitForWakeFlag(m_fast_wake_state, FastWakeInterrupted, m_idle_poll);
+        }
+        if (!polled) {
+            while (true) {
+                u32 expected = 0;
+                if (m_fast_wake_state.compare_exchange_strong(expected, FastWakeSleeping,
+                                                              std::memory_order_acq_rel,
+                                                              std::memory_order_acquire)) {
+                    m_fast_wake_state.wait(FastWakeSleeping, std::memory_order_acquire);
+                    const u32 st = m_fast_wake_state.fetch_and(~FastWakeSleeping,
+                                                               std::memory_order_acq_rel);
+                    if ((st & FastWakeInterrupted) != 0) {
+                        break;
+                    }
+                    continue;
+                }
+                if ((expected & FastWakeInterrupted) != 0) {
+                    break;
+                }
+                m_fast_bad_state.fetch_add(1, std::memory_order_relaxed);
+                m_fast_wake_state.fetch_and(~FastWakeSleeping, std::memory_order_acq_rel);
+            }
+            ++m_fast_idle_blocked;
+        } else {
+            ++m_fast_idle_polled;
+        }
+        const auto end_ns = Common::g_wall_clock.GetTimeNS();
+        if (limit.count() > 0) {
+            m_idle_poll = Common::NextPollWindow(m_idle_poll, end_ns - start_ns, limit);
+        }
+        const s64 now_ns = end_ns.count();
+        if (m_fast_stats_start_ns == 0) {
+            m_fast_stats_start_ns = now_ns;
+        } else if (now_ns - m_fast_stats_start_ns >= 10'000'000'000) {
+            const double sec = static_cast<double>(now_ns - m_fast_stats_start_ns) / 1e9;
+            LOG_INFO(Core_ARM,
+                     "HEADCHI_FAST_CORE_WAKE core {} ({:.1f} s): interrupts={} os_notifies={} "
+                     "jit_signals={} exit_waits={} idle_polled={} idle_blocked={} poll_us={:.1f} "
+                     "bad_state={} (must be 0)",
+                     m_core_index, sec, m_fast_interrupts.exchange(0, std::memory_order_relaxed),
+                     m_fast_os_notifies.exchange(0, std::memory_order_relaxed),
+                     m_fast_jit_signals.exchange(0, std::memory_order_relaxed), m_fast_exit_waits,
+                     m_fast_idle_polled, m_fast_idle_blocked,
+                     std::chrono::duration<double, std::micro>{m_idle_poll}.count(),
+                     m_fast_bad_state.load(std::memory_order_relaxed));
+            m_fast_exit_waits = 0;
+            m_fast_idle_polled = 0;
+            m_fast_idle_blocked = 0;
+            m_fast_stats_start_ns = now_ns;
+        }
+        return;
+    }
+
     if (VideoCore::Nx2Debug::Experiment(79) == 0) {
         const auto spin = std::chrono::microseconds{spin_us};
         if (spin.count() > 0) {
@@ -562,6 +762,23 @@ void PhysicalCore::Idle(KernelCore& kernel) {
 }
 
 u64 PhysicalCore::RequestBacktrace(const char* reason) {
+    if (m_fast_core_wake) {
+        u32 rs = m_fast_run_state.load(std::memory_order_acquire);
+        while ((rs & FastRunActive) != 0) {
+            if (m_fast_run_state.compare_exchange_weak(rs, rs + FastRunReaderUnit,
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+                u64 tid = ~u64{0};
+                if (m_arm_interface != nullptr && m_current_thread != nullptr) {
+                    m_arm_interface->RequestBacktrace(m_current_thread, reason);
+                    tid = m_current_thread->GetThreadId();
+                }
+                m_fast_run_state.fetch_sub(FastRunReaderUnit, std::memory_order_release);
+                return tid;
+            }
+        }
+        return ~u64{0};
+    }
     ScopedGuard lk{*this};
     if (m_arm_interface == nullptr || m_current_thread == nullptr) {
         return ~u64{0};
@@ -571,10 +788,42 @@ u64 PhysicalCore::RequestBacktrace(const char* reason) {
 }
 
 bool PhysicalCore::IsInterrupted() const {
+    if (m_fast_core_wake) {
+        return (m_fast_wake_state.load(std::memory_order_acquire) & FastWakeInterrupted) != 0;
+    }
     return m_is_interrupted;
 }
 
 void PhysicalCore::Interrupt() {
+    if (m_fast_core_wake) {
+        m_fast_interrupts.fetch_add(1, std::memory_order_relaxed);
+        // Dekker pair with EnterContext(): set FastWakeInterrupted (seq_cst) before reading
+        // FastRunActive (seq_cst). This also writes the isolated wake line immediately for UMWAIT.
+        const u32 prev_wake =
+            m_fast_wake_state.fetch_or(FastWakeInterrupted, std::memory_order_seq_cst);
+        if ((prev_wake & FastWakeSleeping) != 0) {
+            m_fast_os_notifies.fetch_add(1, std::memory_order_relaxed);
+            m_fast_wake_state.notify_all();
+        }
+        if (m_fast_warm_active.load(std::memory_order_acquire)) [[unlikely]] {
+            m_is_interrupted.store(true, std::memory_order_release);
+        }
+        u32 rs = m_fast_run_state.load(std::memory_order_seq_cst);
+        while ((rs & FastRunActive) != 0) {
+            if (m_fast_run_state.compare_exchange_weak(rs, rs + FastRunReaderUnit,
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_acquire)) {
+                if (m_arm_interface != nullptr) {
+                    m_fast_jit_signals.fetch_add(1, std::memory_order_relaxed);
+                    m_arm_interface->SignalInterrupt(m_current_thread);
+                }
+                m_fast_run_state.fetch_sub(FastRunReaderUnit, std::memory_order_release);
+                break;
+            }
+        }
+        return;
+    }
+
     if (m_core_lock) {
         {
             ScopedGuard lk{*this};
@@ -620,6 +869,13 @@ void PhysicalCore::Interrupt() {
 }
 
 void PhysicalCore::ClearInterrupt() {
+    if (m_fast_core_wake) {
+        const u32 prev = m_fast_wake_state.exchange(0, std::memory_order_acq_rel);
+        if ((prev & FastWakeSleeping) != 0) [[unlikely]] {
+            m_fast_bad_state.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
     ScopedGuard lk{*this};
     m_is_interrupted = false;
 }

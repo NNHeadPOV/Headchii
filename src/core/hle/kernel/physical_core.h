@@ -85,6 +85,10 @@ private:
     // many of those periods its poll caught, and how long blocked periods took to wake after the
     // interrupt. Read when the core is made, after nx2_switches.txt was applied.
     const bool m_idle_stats;
+    // HEADCHI_FAST_CORE_WAKE=1 (boot switch, default off): lock-free PhysicalCore wake/context
+    // handoff using cache-line-isolated m_fast_wake_state (UMWAIT C0.1 + Dekker WaitOnAddress),
+    // lock-free m_fast_run_state reader refcount, and RDTSC idle timing.
+    const bool m_fast_core_wake;
     std::mutex m_guard;
     KSpinLock m_fast_guard;
     std::condition_variable m_on_interrupt;
@@ -92,6 +96,23 @@ private:
     KThread* m_current_thread{};
     std::atomic<bool> m_is_interrupted{};
     bool m_is_single_core{};
+
+    static constexpr u32 FastWakeInterrupted = 1u << 0;
+    static constexpr u32 FastWakeSleeping = 1u << 1;
+    static constexpr u32 FastRunActive = 1u << 0;
+    static constexpr u32 FastRunReaderUnit = 1u << 1;
+
+    alignas(64) std::atomic<u32> m_fast_wake_state{0};
+    alignas(64) std::atomic<u32> m_fast_run_state{0};
+    std::atomic<bool> m_fast_warm_active{false};
+    std::atomic<u64> m_fast_interrupts{0};
+    std::atomic<u64> m_fast_os_notifies{0};
+    std::atomic<u64> m_fast_jit_signals{0};
+    std::atomic<u64> m_fast_bad_state{0};
+    u64 m_fast_exit_waits{0};
+    u64 m_fast_idle_polled{0};
+    u64 m_fast_idle_blocked{0};
+    s64 m_fast_stats_start_ns{0};
 
     std::chrono::nanoseconds m_idle_poll{};
     // EDEN_NX2_IDLE_STATS: when Interrupt last ran, and this core's idle periods since m_stats_start.
