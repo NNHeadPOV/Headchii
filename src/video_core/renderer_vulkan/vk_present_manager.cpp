@@ -857,12 +857,18 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT, {},
                            {}, {}, pre_barriers);
 
+    const bool size_mismatch = frame->width != extent.width || frame->height != extent.height;
     if (blit_supported && (frame->color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
-                           frame->width != extent.width || frame->height != extent.height)) {
+                           size_mismatch)) {
+        // HDR10 stores PQ BT.2020. Linear filtering interpolates code values, not nits.
+        // Nearest still scales onto the full swapchain, so a DPI mismatch does not crop.
+        const VkFilter filter = frame->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT
+                                    ? VK_FILTER_NEAREST
+                                    : VK_FILTER_LINEAR;
         cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
-                         VK_FILTER_LINEAR);
+                         filter);
     } else {
         // A DPI-rounded extent may stay one pixel larger than the render target.
         // A copy-only surface cannot scale. Clear uncovered edges, then copy the intersection.

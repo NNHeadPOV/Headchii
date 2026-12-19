@@ -195,8 +195,12 @@ bool Swapchain::RefreshOutput(void* window) {
     const auto peak = Settings::values.hdr_peak_luminance.GetValue();
     const auto white = Settings::values.hdr_reference_white.GetValue();
     const u64 generation = monitor.Generation();
-    if (!mode_change && preference == next_preference && display_generation == generation &&
-        peak_setting == peak && white_setting == white) {
+    bool retry_due = false;
+    if (hdr_fallback_wait > 0 && --hdr_fallback_wait == 0) {
+        retry_due = true;
+    }
+    if (!retry_due && !mode_change && preference == next_preference &&
+        display_generation == generation && peak_setting == peak && white_setting == white) {
         return false;
     }
 
@@ -207,7 +211,12 @@ bool Swapchain::RefreshOutput(void* window) {
                        (display && next_display &&
                         (display->monitor != next_display->monitor ||
                          display->hdr_enabled != next_display->hdr_enabled));
-    const bool recreate = moved || mode_change || preference != next_preference ||
+    if (moved || mode_change || preference != next_preference) {
+        hdr_fallback_latched = false;
+        hdr_fallback_wait = 0;
+        retry_due = false;
+    }
+    const bool recreate = retry_due || moved || mode_change || preference != next_preference ||
                           requested.enabled != resolved.enabled;
     display = next_display;
     preference = next_preference;
@@ -235,6 +244,16 @@ void Swapchain::PublishOutput() {
                   committed.peak_luminance}, std::memory_order_relaxed);
     if (HdrConfigured()) {
         Common::DisplayHdrMonitor::Instance().CommitOutput(committed);
+    }
+    if (hdr || !requested.enabled) {
+        hdr_fallback_wait = 0;
+        hdr_fallback_latched = false;
+    } else if (hdr_create_rejected && !hdr_fallback_latched) {
+        // One delayed retry after a recoverable advertised-HDR create rejection.
+        hdr_fallback_wait = 30;
+        hdr_fallback_latched = true;
+    } else {
+        hdr_fallback_wait = 0;
     }
 }
 
@@ -426,6 +445,7 @@ u64 Swapchain::Present(VkSemaphore render_semaphore) {
 }
 
 void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
+    hdr_create_rejected = false;
     const auto physical_device{device.GetPhysical()};
     const auto formats{physical_device.GetSurfaceFormatsKHR(VkSurfaceKHR(surface))};
     const auto present_modes = physical_device.GetSurfacePresentModesKHR(VkSurfaceKHR(surface));
@@ -523,6 +543,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
                 if (swapchain) {
                     break;
                 }
+                hdr_create_rejected = true;
             } catch (const vk::Exception& error) {
                 switch (error.GetResult()) {
                 case VK_ERROR_SURFACE_LOST_KHR:
@@ -532,6 +553,7 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
                 case VK_ERROR_OUT_OF_HOST_MEMORY:
                     throw;
                 default:
+                    hdr_create_rejected = true;
                     LOG_WARNING(Render_Vulkan, "HDR swapchain {} rejected ({})",
                                 string_VkFormat(pair.format), error.what());
                 }
@@ -554,6 +576,9 @@ void Swapchain::CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities) {
             swapchain_ci.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
         }
         create(*sdr);
+    }
+    if (swapchain && surface_format.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        hdr_create_rejected = false;
     }
     if (!swapchain) {
         return;

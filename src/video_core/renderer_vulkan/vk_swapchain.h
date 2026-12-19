@@ -203,6 +203,9 @@ private:
     u16 white_setting{};
     u64 display_generation{};
     std::optional<Common::DisplayHdrInfo> display;
+    bool hdr_create_rejected{};
+    bool hdr_fallback_latched{};
+    u8 hdr_fallback_wait{};
     bool surface_lost{};
     VkExtent2D extent{};
     VkPresentModeKHR present_mode{};
