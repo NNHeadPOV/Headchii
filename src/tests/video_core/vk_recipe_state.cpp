@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
+#include <optional>
 #include <string_view>
 
 #include <catch2/catch_test_macros.hpp>
@@ -40,7 +42,7 @@ TEST_CASE("Recipe preparation matches the draw's provoking vertex and colour mas
             REQUIRE(key.color_write_enable_dynamic.Value() == static_cast<u32>(color));
             REQUIRE(key.attachments[0].raw == 0xf);
             REQUIRE(key.attachments[1].raw == 0x5);
-            REQUIRE(std::string_view{Vulkan::RecipeState::StampSuffix(device)}.empty() ==
+            REQUIRE(std::string_view{Vulkan::RecipeState::StampSuffix(device, true)}.empty() ==
                     (last && color));
             if (!color) {
                 auto disabled = key;
@@ -76,4 +78,71 @@ TEST_CASE("Adapting a recipe preserves independent device mismatches", "[vulkan]
     device.has_color_write_enable = true;
     Vulkan::RecipeState::Adapt(state, device);
     REQUIRE_FALSE(Compatible(state, device));
+}
+
+TEST_CASE("Only native task and mesh sequences can omit the recorded layout", "[vulkan]") {
+    using Shader::Stage;
+    const auto mesh = [](std::initializer_list<Stage> stages) {
+        return Vulkan::RecipeState::IsMeshSequence(stages.size(),
+                                                  [&](size_t i) { return stages.begin()[i]; });
+    };
+    REQUIRE(mesh({Stage::Mesh}));
+    REQUIRE(mesh({Stage::Task, Stage::Mesh}));
+    REQUIRE(mesh({Stage::Mesh, Stage::Fragment}));
+    REQUIRE(mesh({Stage::Task, Stage::Mesh, Stage::Fragment}));
+    REQUIRE_FALSE(mesh({}));
+    REQUIRE_FALSE(mesh({Stage::Task}));
+    REQUIRE_FALSE(mesh({Stage::VertexB, Stage::Fragment}));
+    REQUIRE_FALSE(mesh({Stage::Task, Stage::VertexB, Stage::Fragment}));
+    REQUIRE_FALSE(mesh({Stage::Mesh, Stage::VertexB}));
+    REQUIRE_FALSE(mesh({Stage::Mesh, Stage::Fragment, Stage::Fragment}));
+    REQUIRE_FALSE(mesh({Stage::Task, Stage::Mesh, Stage::Fragment, Stage::Fragment}));
+    REQUIRE_FALSE(Vulkan::RecipeState::IsMeshSequence(2, [](size_t i) -> std::optional<Stage> {
+        if (i == 0) {
+            return Stage::Mesh;
+        }
+        return std::nullopt;
+    }));
+}
+
+TEST_CASE("Static mesh preparation matches the draw without changing shared vertex records",
+          "[vulkan]") {
+    using namespace Vulkan;
+    FixedPipelineState recorded{};
+    recorded.dynamic_vertex_input.Assign(1);
+    recorded.extended_dynamic_state.Assign(1);
+    recorded.attributes[2].raw = 7;
+    recorded.binding_divisors[5] = 9;
+    recorded.vertex_strides[4] = 32;
+    recorded.attachments[1].raw = 5;
+    DynamicFeatures device{};
+    device.has_extended_dynamic_state = true;
+    device.has_provoking_vertex_last_mode = true;
+    device.has_color_write_enable = true;
+    recorded.color_write_enable_dynamic.Assign(1);
+    auto vertex = recorded;
+    REQUIRE_FALSE(RecipeState::AdaptMesh(vertex, device, true, false));
+    REQUIRE_FALSE(RecipeState::AdaptMesh(vertex, device, false, true));
+    REQUIRE_FALSE(Compatible(vertex, device));
+    REQUIRE(std::memcmp(&recorded, &vertex, sizeof(vertex)) == 0);
+    auto mesh = recorded;
+    REQUIRE(RecipeState::AdaptMesh(mesh, device, true, true));
+    REQUIRE(Compatible(mesh, device));
+    REQUIRE(mesh.Size() == 368);
+    REQUIRE(mesh.attribute_types == 0);
+    REQUIRE(mesh.attributes[2].raw == 0);
+    REQUIRE(mesh.binding_divisors[5] == 0);
+    REQUIRE(mesh.vertex_strides[4] == 0);
+    REQUIRE(mesh.attachments[1].raw == 5);
+    REQUIRE_FALSE(RecipeState::AdaptMesh(mesh, device, true, true));
+    REQUIRE_FALSE(std::string_view{RecipeState::StampSuffix(device, true)}.empty());
+    REQUIRE(std::string_view{RecipeState::StampSuffix(device, false)}.empty());
+    device.has_color_write_enable = false;
+    REQUIRE(std::string_view{RecipeState::StampSuffix(device, true)} ==
+            " recipe-state-v2 recipe-static-mesh-v1");
+    device.has_color_write_enable = true;
+    device.has_dynamic_vertex_input = true;
+    REQUIRE_FALSE(RecipeState::AdaptMesh(vertex, device, true, true));
+    REQUIRE(Compatible(vertex, device));
+    REQUIRE(std::string_view{RecipeState::StampSuffix(device, true)}.empty());
 }

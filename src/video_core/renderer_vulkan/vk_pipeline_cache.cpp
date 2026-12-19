@@ -1559,14 +1559,7 @@ bool MeshKeysDropVertexInput() {
 /// for those keys. Only without dynamic vertex input: with it the key's only hashed vertex input
 /// is the attribute types, which a task/mesh key already holds none of (the programs' attribute
 /// mask is empty), so those keys and their lookup are unchanged.
-void ClearVertexInput(FixedPipelineState& state) noexcept {
-    state.attribute_types = 0; // enabled_divisors too
-    for (auto& attribute : state.attributes) {
-        attribute.raw = 0;
-    }
-    state.binding_divisors.fill(0);
-    state.vertex_strides.fill(0);
-}
+using RecipeState::ClearVertexInput;
 
 /// Whether a cached record's programs are a native task/mesh pipeline's (drawn while
 /// Maxwell3D::Regs::IsMeshEnabled: the first program is the task or mesh program).
@@ -7221,10 +7214,12 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
     const std::string scale_part =
         scale.active ? fmt::format(" scale {}/{}", scale.up_scale, 1U << scale.down_shift)
                      : std::string{};
+    const bool drop_mesh_input = MeshKeysDropVertexInput();
+    const auto recipe_suffix = RecipeState::StampSuffix(dynamic_features, drop_mesh_input);
     const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}{}\n", file_size, modified,
                                           device.GetDriverVersion(), NX2_SHADER_STAMP,
                                           device.GetModelName(), PipelineBinary::StampSuffix(),
-                                          scale_part, RecipeState::StampSuffix(dynamic_features));
+                                          scale_part, recipe_suffix);
     // EDEN_NX2_PRECOMPILED_FAST: the preparation keeps each pipeline's infos and SPIR-V too
     // (vk_precompiled_kept.h), for this release, its settings and GPU. Whether this build
     // translates them the same is checked on a sample at boot (CheckKeptSample), not stamped.
@@ -7399,6 +7394,9 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
     std::vector<u8> record_rank;
     /// Which records are compute ones (the compute pass takes only those).
     std::vector<u8> record_compute;
+    // Only task/mesh draws can recover an omitted vertex layout. Keep this decision per
+    // record so priority lookup and preparation see the same key, even for shared states.
+    std::vector<u8> adapt_mesh;
     const auto used_keys = precompile_used_keys;
     try {
         std::ifstream in(path, std::ios::binary);
@@ -7437,6 +7435,15 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
             return;
         }
         record_offsets.reserve(record_count);
+        struct StageInfo {
+            bool checked{};
+            std::optional<Shader::Stage> native;
+        };
+        std::vector<StageInfo> native_stages;
+        if (!compute_only && drop_mesh_input && !dynamic_features.has_dynamic_vertex_input) {
+            adapt_mesh.resize(record_count);
+            native_stages.resize(env_count);
+        }
         std::array<u32, Maxwell::MaxShaderProgram> ids{};
         for (u32 i = 0; i < record_count; ++i) {
             record_offsets.push_back(static_cast<u64>(in.tellg()));
@@ -7457,7 +7464,7 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
                 return;
             }
             record_compute.push_back(compute ? 1 : 0);
-            if (order_mode == 0 || compute_only) {
+            if ((order_mode == 0 && (compute || adapt_mesh.empty())) || compute_only) {
                 in.seekg(compute ? sizeof(ComputePipelineCacheKey)
                                  : sizeof(GraphicsPipelineCacheKey),
                          std::ios::cur);
@@ -7473,7 +7480,43 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
             }
             GraphicsPipelineCacheKey key{};
             in.read(reinterpret_cast<char*>(&key), sizeof(key));
+            if (!adapt_mesh.empty() && key.state.dynamic_vertex_input &&
+                key.state.attribute_types == 0) {
+                if (stop_loading.stop_requested()) {
+                    return;
+                }
+                // Nonzero types rule out canonical mesh keys. Zero alone proves nothing.
+                // Check the actual stages and cache the native ones by environment ID.
+                const auto next = in.tellg();
+                adapt_mesh[i] = RecipeState::IsMeshSequence(count, [&](size_t slot) {
+                    const u32 id = ids[slot];
+                    auto& stage = native_stages[id];
+                    if (!stage.checked) {
+                        const auto [offset, size] = env_index[id];
+                        in.seekg(static_cast<std::streamoff>(offset));
+                        if (!FileEnvironment::RecordFits(in, size)) {
+                            throw std::ios_base::failure("environment larger than its entry");
+                        }
+                        FileEnvironment env;
+                        env.Deserialize(in);
+                        if (env.IsNativeProgram()) {
+                            stage.native = env.ShaderStage();
+                        }
+                        stage.checked = true;
+                    }
+                    return stage.native;
+                });
+                in.seekg(next);
+            }
+            if (order_mode == 0) {
+                if (compute_first) {
+                    record_rank.push_back(RankRest);
+                }
+                continue;
+            }
             RecordedKeyForThisDevice(key);
+            RecipeState::AdaptMesh(key.state, dynamic_features, drop_mesh_input,
+                                   !adapt_mesh.empty() && adapt_mesh[i]);
             const u64 hash = key.Hash();
             u8 rank = RankRest;
             if (used_keys) {
@@ -7895,6 +7938,8 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
                 } else {
                     in.read(reinterpret_cast<char*>(&record_key), sizeof(record_key));
                     RecordedKeyForThisDevice(record_key);
+                    RecipeState::AdaptMesh(record_key.state, dynamic_features, drop_mesh_input,
+                                           !adapt_mesh.empty() && adapt_mesh[index]);
                     const auto flags = RecipeState::DynamicStates(record_key.state, dynamic_features);
                     const bool other_device = std::any_of(flags.begin(), flags.end(), [](auto flag) {
                         return flag.first != flag.second;
@@ -8617,15 +8662,27 @@ bool PipelineCache::CheckKeptSample(const PrecompiledKept::Index& index,
                                                  sizeof(record_key)))) {
                 return "its precompiled record (unreadable)";
             }
-            RecordedKeyForThisDevice(record_key);
-            if (record_key.Hash() != record.key_hash) {
-                return "the key (as this device and EDEN_NX2_CANONICAL_KEYS key it)";
-            }
         }
         std::vector<FileEnvironment> envs(count);
         for (size_t i = 0; i < count; ++i) {
             if (!index.ReadEnvironment(record.envs[i], envs[i])) {
                 return "its recorded environments (unreadable)";
+            }
+        }
+        if (!compute) {
+            const bool candidate = record_key.state.dynamic_vertex_input &&
+                                   record_key.state.attribute_types == 0;
+            RecordedKeyForThisDevice(record_key);
+            if (candidate && !dynamic_features.has_dynamic_vertex_input && MeshKeysDropVertexInput()) {
+                const bool mesh = RecipeState::IsMeshSequence(count, [&](size_t i) {
+                    return envs[i].IsNativeProgram() ? std::optional{envs[i].ShaderStage()}
+                                                     : std::nullopt;
+                });
+                RecipeState::AdaptMesh(record_key.state, dynamic_features, MeshKeysDropVertexInput(),
+                                       mesh);
+            }
+            if (record_key.Hash() != record.key_hash) {
+                return "the key (as this device and EDEN_NX2_CANONICAL_KEYS key it)";
             }
         }
         // Without VK_EXT_mesh_shader a task/mesh record translates to the compute fallback's
