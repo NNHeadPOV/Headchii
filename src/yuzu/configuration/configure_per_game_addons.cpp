@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <set>
 #include <utility>
 
 #include <fmt/format.h>
@@ -104,31 +105,37 @@ void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
 }
 
 void ConfigurePerGameAddons::ApplyConfiguration() {
-    std::vector<std::string> disabled_addons;
+    // Only the rows shown in this dialog can change a saved choice. In particular,
+    // turning off High Refresh hides its built-in patch until the next time it is enabled.
+    const auto& saved = Settings::values.disabled_addons[title_id];
+    std::set<std::string> unlisted(saved.begin(), saved.end());
+    std::set<std::string> disabled;
 
     for (const auto& item : list_items) {
-        const auto disabled = item.front()->checkState() == Qt::Unchecked;
-        if (disabled) {
-            QVariant userData = item.front()->data(Qt::UserRole);
-            if (userData.isValid() && userData.canConvert<quint32>() &&
-                item.front()->text() == QStringLiteral("Update")) {
-                quint32 numeric_version = userData.toUInt();
-                disabled_addons.push_back(fmt::format("Update@{}", numeric_version));
-            } else {
-                disabled_addons.push_back(item.front()->text().toStdString());
-            }
+        const auto* row = item.front();
+        const auto version = row->data(NUMERIC_VERSION);
+        auto key = row->text().toStdString();
+        if (version.isValid() && version.canConvert<quint32>()) {
+            // Per-version choices supersede the legacy all-versions switch.
+            unlisted.erase("Update");
+            key = fmt::format("Update@{}", version.toUInt());
+        }
+        unlisted.erase(key);
+        if (row->checkState() == Qt::Unchecked) {
+            disabled.insert(std::move(key));
         }
     }
 
-    auto current = Settings::values.disabled_addons[title_id];
-    std::sort(disabled_addons.begin(), disabled_addons.end());
+    disabled.merge(unlisted);
+    std::vector<std::string> disabled_addons(disabled.begin(), disabled.end());
+    auto current = saved;
     std::sort(current.begin(), current.end());
     if (disabled_addons != current) {
         Common::FS::RemoveFile(Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) /
                                "game_list" / fmt::format("{:016X}.pv.txt", title_id));
     }
 
-    Settings::values.disabled_addons[title_id] = disabled_addons;
+    Settings::values.disabled_addons[title_id] = std::move(disabled_addons);
 }
 
 void ConfigurePerGameAddons::LoadFromFile(FileSys::VirtualFile file_) {

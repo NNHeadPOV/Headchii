@@ -876,7 +876,7 @@ void NvidiaDlssPanel::Refresh() {
             needed << QStringLiteral("nvngx_dlss.dll");
         }
         if (!needed.isEmpty()) {
-            status = Tr("<b>Missing or invalid files:</b> %1.")
+            status = Tr("<b>Local installation incomplete.</b> Missing or invalid files include %1.")
                          .arg(needed.join(QStringLiteral(", ")));
         }
         if (files.dlss_mixed) {
@@ -886,8 +886,11 @@ void NvidiaDlssPanel::Refresh() {
             status += Tr("<b>Version mismatch.</b> The Streamline loader and plugins must be "
                          "from one release.");
         }
-        if (files.HasModel()) {
-            status += Tr(" %1 will be used.").arg(dlss);
+        if (!files.interposer.empty() && files.HasModel() && !files.dlss_mixed) {
+            status += Tr(" Found %1. DLSS may already work with plugins from the NVIDIA app. "
+                         "Check the status bar while playing.").arg(dlss);
+        } else if (files.HasModel()) {
+            status += Tr(" Found %1.").arg(dlss);
         }
         status += Tr(" If DLSS is unavailable, games use AMD FSR 3.1.");
         button = files.HasStreamline() && files.folder == Streamline::UserFolder()
@@ -948,7 +951,9 @@ void NvidiaDlssPanel::Download() {
     };
 
     if (!Streamline::CanInstallDlss()) {
-        fail("restart Headchii and retry before starting a game");
+        session.Message(QMessageBox::Warning,
+                        Tr("DLSS files are in use. Save your settings with OK, restart Headchii "
+                           "and retry the download before starting a game."));
         return;
     }
 
@@ -1042,7 +1047,8 @@ void NvidiaDlssPanel::Download() {
     progress.close();
     session.Refresh();
     session.Message(QMessageBox::Information,
-                    Tr("NVIDIA DLSS is ready. It is used the next time a game starts."));
+                    Tr("DLSS files installed. To use DLSS in supported games, enable NVIDIA DLSS "
+                       "and click OK to save your settings before starting the next game."));
 }
 
 #endif

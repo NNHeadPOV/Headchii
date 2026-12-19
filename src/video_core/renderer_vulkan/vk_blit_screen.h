@@ -93,6 +93,7 @@ private:
     Settings::ScalingFilter scaling_filter{};
     std::unique_ptr<WindowAdaptPass> window_adapt{};
     std::list<Layer> layers{};
+    VkExtent2D layers_extent{};
 
     struct Hdr10Composite {
         vk::Image image{};

@@ -41,6 +41,7 @@ void BlitScreen::WaitIdle(const Device& device) {
 
 void BlitScreen::SetWindowAdaptPass(const Device& device) {
     layers.clear();
+    layers_extent = {};
     scaling_filter = filters.get_scaling_filter();
 
     hdr10_composite.clear();
@@ -153,8 +154,16 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
         .height = layout.screen.GetHeight(),
     };
 
-    if (layers.size() != framebuffers.size()) {
+    // A fresh capture frame already has the requested dimensions, but a cached
+    // layer can still own upscaler targets sized for an earlier thumbnail.
+    const bool resized = layers_extent.width != window_size.width ||
+                         layers_extent.height != window_size.height;
+    if (layers.size() != framebuffers.size() || resized) {
+        if (resized && !layers.empty()) {
+            WaitIdle(device);
+        }
         layers.clear();
+        layers_extent = window_size;
         for (size_t i = 0; i < framebuffers.size(); ++i) {
             layers.emplace_back(device, memory_allocator, scheduler, device_memory, image_count,
                                 window_size, window_adapt->GetDescriptorSetLayout(), filters,
