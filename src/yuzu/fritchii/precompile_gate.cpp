@@ -23,6 +23,7 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/shader_notify.h"
 #include "yuzu/loading_screen.h"
+#include "yuzu/fritchii/launch_panel.h"
 
 namespace FritchiiUi {
 namespace {
@@ -183,6 +184,24 @@ void PrecompileGate::ShowScreen() {
     connect(screen, &QDialog::rejected, this, &PrecompileGate::PlayNow);
 
     auto* outer = new QVBoxLayout(screen);
+    if (Launch::Modern()) {
+        outer->setContentsMargins(0, 0, 0, 0);
+        auto* panel = new Launch::Panel(screen, true);
+        const auto* loading = Launch::Panel::Find(window->findChild<LoadingScreen*>());
+        Launch::GameArt art = loading ? loading->game : Launch::GameArt{};
+        const auto name = hooks.game_name();
+        if (!name.isEmpty())
+            art.title = name;
+        panel->SetGame(std::move(art));
+        panel->Progress(Launch::Panel::Step::Shaders, 0, 0, {});
+        connect(panel->play, &QPushButton::clicked, this, &PrecompileGate::PlayNow);
+        outer->addWidget(panel);
+        PlaceScreen();
+        screen->show();
+        screen->raise();
+        screen->activateWindow();
+        return;
+    }
     outer->addStretch(1);
     auto* column_row = new QHBoxLayout;
     column_row->addStretch(1);
@@ -194,8 +213,8 @@ void PrecompileGate::ShowScreen() {
     column->addWidget(title);
     column->addSpacing(14);
 
-    sentence = new QLabel(tr("This happens once, so %1 runs smoothly from the start.")
-                              .arg(hooks.game_name()));
+    sentence = new QLabel(
+        tr("This happens once, so %1 runs smoothly from the start.").arg(hooks.game_name()));
     sentence->setObjectName(QStringLiteral("FritchiiLead"));
     sentence->setWordWrap(true);
     column->addWidget(sentence);
@@ -243,6 +262,11 @@ void PrecompileGate::UpdateScreen(size_t done, size_t total) {
     if (!screen) {
         return;
     }
+    if (auto* panel = Launch::Panel::Find(screen)) {
+        panel->Progress(Launch::Panel::Step::Shaders, done, total,
+                        total > done ? TimeLeft(done, total) : QString{});
+        return;
+    }
     const QLocale locale;
     if (total == 0) {
         // Looking for the file or assembling it from the recipe: no count yet.
@@ -255,7 +279,7 @@ void PrecompileGate::UpdateScreen(size_t done, size_t total) {
     bar->setRange(0, 1000);
     bar->setValue(static_cast<int>(done * 1000 / total));
     count->setText(tr("%1 / %2").arg(locale.toString(static_cast<qulonglong>(done)),
-                                      locale.toString(static_cast<qulonglong>(total))));
+                                     locale.toString(static_cast<qulonglong>(total))));
     eta->setText(TimeLeft(done, total));
 }
 

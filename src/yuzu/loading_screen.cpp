@@ -18,6 +18,7 @@
 #include "ui_loading_screen.h"
 #include "video_core/rasterizer_interface.h"
 #include "yuzu/loading_screen.h"
+#include "yuzu/fritchii/launch_panel.h"
 #include "yuzu/fritchii/fritchii_ui.h"
 
 // Mingw seems to not have QMovie at all. If QMovie is missing then use a single frame instead of an
@@ -72,6 +73,18 @@ LoadingScreen::LoadingScreen(QWidget* parent)
     fadeout_animation->setEndValue(0);
     fadeout_animation->setEasingCurve(QEasingCurve::OutBack);
 
+    if (FritchiiUi::Launch::Modern()) {
+        fadeout_animation->setDuration(280);
+        fadeout_animation->setEasingCurve(QEasingCurve::OutCubic);
+        for (auto* widget :
+             ui->fade_parent->findChildren<QWidget*>(QString{}, Qt::FindDirectChildrenOnly))
+            widget->hide();
+        delete ui->fade_parent->layout();
+        auto* layout = new QVBoxLayout(ui->fade_parent);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->addWidget(new FritchiiUi::Launch::Panel(ui->fade_parent));
+    }
+
     // After the fade completes, hide the widget and reset the opacity
     connect(fadeout_animation.get(), &QPropertyAnimation::finished, [this] {
         hide();
@@ -107,7 +120,28 @@ LoadingScreen::LoadingScreen(QWidget* parent)
 LoadingScreen::~LoadingScreen() = default;
 
 void LoadingScreen::Prepare(Loader::AppLoader& loader) {
+    using namespace FritchiiUi::Launch;
     std::vector<u8> buffer;
+    if (auto* panel = Panel::Find(ui->fade_parent)) {
+        fadeout_animation->stop();
+        opacity_effect->setOpacity(1);
+        u64 id{};
+        std::string title;
+        if (loader.ReadProgramId(id) != Loader::ResultStatus::Success)
+            id = 0;
+        if (loader.ReadTitle(title) != Loader::ResultStatus::Success)
+            title.clear();
+        GameArt art{title.empty() ? QStringLiteral("Headchii") : QString::fromStdString(title),
+                    Artwork(id, false), Artwork(id, true)};
+        if (art.cover.isNull() && loader.ReadIcon(buffer) == Loader::ResultStatus::Success)
+            art.cover.loadFromData(buffer.data(), static_cast<uint>(buffer.size()));
+        if (art.cover.isNull())
+            art.cover = windowIcon().pixmap(256);
+        panel->SetGame(std::move(art));
+        slow_shader_compile_start = false;
+        OnLoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
+        return;
+    }
     if (loader.ReadBanner(buffer) == Loader::ResultStatus::Success) {
 #ifdef YUZU_QT_MOVIE_MISSING
         QPixmap map;
@@ -142,29 +176,36 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
                                    std::size_t total) {
     using namespace std::chrono;
     const auto now = steady_clock::now();
-    // reset the timer if the stage changes
-    if (stage != previous_stage) {
-        ui->progress_bar->setStyleSheet(QString::fromUtf8(progressbar_style[stage]));
-        // Hide the progress bar during the prepare stage
-        if (stage == VideoCore::LoadCallbackStage::Prepare) {
-            ui->progress_bar->hide();
-        } else {
-            ui->progress_bar->show();
-        }
+    using Panel = FritchiiUi::Launch::Panel;
+    auto* panel = Panel::Find(ui->fade_parent);
+    if (panel && stage != previous_stage) {
         previous_stage = stage;
-        // reset back to fast shader compiling since the stage changed
         slow_shader_compile_start = false;
     }
-    // update the max of the progress bar if the number of shaders change
-    if (total != previous_total) {
-        ui->progress_bar->setMaximum(static_cast<int>(total));
-        previous_total = total;
+    if (!panel) {
+        // reset the timer if the stage changes
+        if (stage != previous_stage) {
+            ui->progress_bar->setStyleSheet(QString::fromUtf8(progressbar_style[stage]));
+            // Hide the progress bar during the prepare stage
+            if (stage == VideoCore::LoadCallbackStage::Prepare) {
+                ui->progress_bar->hide();
+            } else {
+                ui->progress_bar->show();
+            }
+            previous_stage = stage;
+            // reset back to fast shader compiling since the stage changed
+            slow_shader_compile_start = false;
+        }
+        // update the max of the progress bar if the number of shaders change
+        if (total != previous_total) {
+            ui->progress_bar->setMaximum(static_cast<int>(total));
+            previous_total = total;
+        }
+        // Reset the progress bar ranges if compilation is done
+        if (stage == VideoCore::LoadCallbackStage::Complete) {
+            ui->progress_bar->setRange(0, 0);
+        }
     }
-    // Reset the progress bar ranges if compilation is done
-    if (stage == VideoCore::LoadCallbackStage::Complete) {
-        ui->progress_bar->setRange(0, 0);
-    }
-
     QString estimate;
     // If there's a drastic slowdown in the rate, then display an estimate
     if (now - previous_time > milliseconds{50} || slow_shader_compile_start) {
@@ -175,7 +216,7 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
         }
         // only calculate an estimate time after a second has passed since stage change
         const auto diff = duration_cast<milliseconds>(now - slow_shader_start);
-        if (diff > seconds{1}) {
+        if (diff > seconds{1} && value > slow_shader_first_value && total > value) {
             const auto eta_mseconds =
                 static_cast<long>(static_cast<double>(total - slow_shader_first_value) /
                                   (value - slow_shader_first_value) * diff.count());
@@ -187,6 +228,15 @@ void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size
         }
     }
 
+    if (panel) {
+        using Stage = VideoCore::LoadCallbackStage;
+        const auto step = stage == Stage::Prepare    ? Panel::Step::Loading
+                          : stage == Stage::Complete ? Panel::Step::Launching
+                                                     : Panel::Step::Shaders;
+        panel->Progress(step, value, stage == Stage::Build ? total : 0, estimate);
+        previous_time = now;
+        return;
+    }
     // update labels and progress bar
     if (stage == VideoCore::LoadCallbackStage::Build) {
         ui->stage->setText(stage_translations[stage].arg(value).arg(total));
@@ -207,6 +257,10 @@ void LoadingScreen::paintEvent(QPaintEvent* event) {
 }
 
 void LoadingScreen::Clear() {
+    if (FritchiiUi::Launch::Modern()) {
+        fadeout_animation->stop();
+        opacity_effect->setOpacity(1);
+    }
 #ifndef YUZU_QT_MOVIE_MISSING
     animation.reset();
     backing_buf.reset();
