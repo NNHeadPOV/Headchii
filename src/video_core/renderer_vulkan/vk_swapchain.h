@@ -5,9 +5,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/display_hdr.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Layout {
@@ -19,6 +21,29 @@ namespace Vulkan {
 class Device;
 class Scheduler;
 
+// One load on the render thread, even while the presenter is replacing the swapchain.
+// Only these two non-SDR view formats can be published, each with one exact encoding.
+struct FrameOutput {
+#ifdef __ANDROID__
+    VkFormat format{VK_FORMAT_R8G8B8A8_UNORM};
+#else
+    VkFormat format{VK_FORMAT_B8G8R8A8_UNORM};
+#endif
+    u16 reference_white{Common::SdrOutput.reference_white};
+    u16 peak{Common::SdrOutput.peak_luminance};
+
+    VkColorSpaceKHR ColorSpace() const {
+        switch (format) {
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
+        default:
+            return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        }
+    }
+};
+
 class Swapchain {
 public:
     explicit Swapchain(
@@ -26,8 +51,22 @@ public:
         const Device& device,
         Scheduler& scheduler,
         u32 width,
-        u32 height);
+        u32 height,
+        void* window);
     ~Swapchain();
+
+    // Present thread only, after construction.
+    bool HdrConfigured() const {
+        return mode != Settings::HdrMode::Off;
+    }
+    // True requests an in-place luminance update under the present-wait lock.
+    bool RefreshOutput(void* window);
+    void PublishOutput();
+    void Retire();
+    void InvalidateOutput();
+    bool SurfaceLost() const {
+        return surface_lost;
+    }
 
     /// Creates (or recreates) the swapchain with a given size.
     void Create(
@@ -95,8 +134,12 @@ public:
         return images[image_index];
     }
 
+    FrameOutput Output() const {
+        return output.load(std::memory_order_relaxed);
+    }
+
     VkFormat GetImageViewFormat() const {
-        return image_view_format;
+        return Output().format;
     }
 
     VkFormat GetImageFormat() const {
@@ -126,7 +169,7 @@ public:
 private:
     void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
     void CreateSemaphores();
-    void CreateImageViews();
+    void SetHdrMetadata(u16 peak_luminance, u16 reference_white) const;
 
     void Destroy();
 
@@ -152,7 +195,15 @@ private:
     u32 frame_index{};
     u64 next_present_id{};
 
-    VkFormat image_view_format{};
+    std::atomic<FrameOutput> output{FrameOutput{}};
+    Common::HdrOutput requested{Common::SdrOutput};
+    Settings::HdrMode mode{Settings::HdrMode::Off};
+    Settings::HdrSwapchain preference{Settings::HdrSwapchain::Hdr10};
+    u16 peak_setting{};
+    u16 white_setting{};
+    u64 display_generation{};
+    std::optional<Common::DisplayHdrInfo> display;
+    bool surface_lost{};
     VkExtent2D extent{};
     VkPresentModeKHR present_mode{};
     VkSurfaceFormatKHR surface_format{};

@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
+#include "common/settings.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/framebuffer_config.h"
 #include "video_core/host_shaders/vulkan_present_frag_spv.h"
@@ -15,13 +17,26 @@
 #include "video_core/renderer_vulkan/present/present_push_constants.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/present/window_adapt_pass.h"
-#include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/test_watermark.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 
 namespace Vulkan {
+
+namespace {
+
+// The window pass targets either SDR or linear scRGB, including the HDR10 composite.
+f32 WindowChannel(f32 srgb, const HdrPresent& output) {
+    if (!output.IsHdr()) {
+        return srgb;
+    }
+    const f32 linear = srgb <= 0.04045f ? srgb / 12.92f
+                                        : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+    return linear * output.reference_white / 80.0f;
+}
+
+} // Anonymous namespace
 
 WindowAdaptPass::WindowAdaptPass(const Device& device, VkFormat frame_format, vk::Sampler&& sampler_, vk::ShaderModule&& fragment_shader_)
     : sampler(std::move(sampler_))
@@ -40,16 +55,10 @@ void WindowAdaptPass::Draw(const Device& device, MemoryAllocator& memory_allocat
                            RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
                            std::list<Layer>& layers,
                            std::span<const Tegra::FramebufferConfig> configs,
-                           const Layout::FramebufferLayout& layout, Frame* dst) {
-
-    const VkFramebuffer host_framebuffer{*dst->framebuffer};
+                           const Layout::FramebufferLayout& layout, VkFramebuffer host_framebuffer,
+                           VkExtent2D render_area, const HdrPresent& output) {
     const VkRenderPass renderpass{*render_pass};
     const VkPipelineLayout graphics_pipeline_layout{*pipeline_layout};
-    const VkExtent2D render_area{
-        .width = dst->width,
-        .height = dst->height,
-    };
-
     const size_t layer_count = configs.size();
     std::vector<PresentPushConstants> push_constants(layer_count);
     std::vector<VkDescriptorSet> descriptor_sets(layer_count);
@@ -71,7 +80,7 @@ void WindowAdaptPass::Draw(const Device& device, MemoryAllocator& memory_allocat
         }
 
         layer_it->ConfigureDraw(device, &push_constants[i], &descriptor_sets[i], rasterizer, *sampler,
-                                image_index, configs[i], layout);
+                                image_index, configs[i], layout, output);
         layer_it++;
     }
 
@@ -85,15 +94,17 @@ void WindowAdaptPass::Draw(const Device& device, MemoryAllocator& memory_allocat
     if (mark_mode == 0) {
         static bool logged = false; // the log line only (Build is never called again after it)
         if (!logged &&
-            !VideoCore::TestWatermark::Build(layout.screen, dst->width, dst->height).text.empty()) {
+            !VideoCore::TestWatermark::Build(layout.screen, render_area.width, render_area.height)
+                 .text.empty()) {
             logged = true;
             VideoCore::TestWatermark::LogMode("off");
         }
     } else if (mark_mode == 1) {
-        mark_draw = PrepareTestMark(device, memory_allocator, scheduler, layout, dst->width,
-                                    dst->height);
+        mark_draw = PrepareTestMark(device, memory_allocator, scheduler, layout, render_area.width,
+                                    render_area.height, output);
     } else {
-        const auto& mark = VideoCore::TestWatermark::Build(layout.screen, dst->width, dst->height);
+        const auto& mark =
+            VideoCore::TestWatermark::Build(layout.screen, render_area.width, render_area.height);
         const auto to_rects = [](const std::vector<VideoCore::TestWatermark::Block>& blocks,
                                  std::vector<VkClearRect>& out) {
             out.reserve(blocks.size());
@@ -117,9 +128,9 @@ void WindowAdaptPass::Draw(const Device& device, MemoryAllocator& memory_allocat
     const PresentPushConstants mark_push = test_mark_push;
 
     scheduler.Record([=](vk::CommandBuffer cmdbuf) {
-        const f32 bg_red = Settings::values.bg_red.GetValue() / 255.0f;
-        const f32 bg_green = Settings::values.bg_green.GetValue() / 255.0f;
-        const f32 bg_blue = Settings::values.bg_blue.GetValue() / 255.0f;
+        const f32 bg_red = WindowChannel(Settings::values.bg_red.GetValue() / 255.0f, output);
+        const f32 bg_green = WindowChannel(Settings::values.bg_green.GetValue() / 255.0f, output);
+        const f32 bg_blue = WindowChannel(Settings::values.bg_blue.GetValue() / 255.0f, output);
         const VkClearAttachment clear_attachment{
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
             .colorAttachment = 0,
@@ -151,11 +162,13 @@ void WindowAdaptPass::Draw(const Device& device, MemoryAllocator& memory_allocat
         }
 
         if (!mark_text.empty()) {
-            const auto attachment = [](const float (&c)[4]) {
+            const auto attachment = [&output](const float (&c)[4]) {
                 return VkClearAttachment{
                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                     .colorAttachment = 0,
-                    .clearValue = {.color = {.float32 = {c[0], c[1], c[2], c[3]}}},
+                    .clearValue = {.color = {.float32 = {WindowChannel(c[0], output),
+                                                         WindowChannel(c[1], output),
+                                                         WindowChannel(c[2], output), c[3]}}},
                 };
             };
             cmdbuf.ClearAttachments({attachment(VideoCore::TestWatermark::ShadowColor)},
@@ -172,6 +185,15 @@ void WindowAdaptPass::Draw(const Device& device, MemoryAllocator& memory_allocat
 
         cmdbuf.EndRenderPass();
     });
+
+    // Preparing a later layer can flush the scheduler. Retire all sampled views at
+    // the tick of the draw that actually consumed them.
+    if (layer_count > 1 || (layer_count == 1 && output.IsHdr())) {
+        const u64 tick = scheduler.CurrentTick();
+        for (auto& layer : layers) {
+            layer.MarkUsed(image_index, tick);
+        }
+    }
 }
 
 VkDescriptorSetLayout WindowAdaptPass::GetDescriptorSetLayout() {
@@ -225,7 +247,7 @@ void WindowAdaptPass::CreatePipelines(const Device& device) {
 bool WindowAdaptPass::PrepareTestMark(const Device& device, MemoryAllocator& memory_allocator,
                                       Scheduler& scheduler,
                                       const Layout::FramebufferLayout& layout, u32 width,
-                                      u32 height) {
+                                      u32 height, const HdrPresent& output) {
     using namespace VideoCore::TestWatermark;
     const Blocks& mark = Build(layout.screen, width, height);
     if (mark.text.empty()) {
@@ -238,9 +260,11 @@ bool WindowAdaptPass::PrepareTestMark(const Device& device, MemoryAllocator& mem
         std::erase_if(test_mark_retired,
                       [&](const TestMarkTexture& old) { return scheduler.IsFree(old.tick); });
     }
-    if (test_mark_ready && mark.version == test_mark_version) {
+    const f32 white = output.IsHdr() ? output.reference_white : 0.0f;
+    if (test_mark_ready && mark.version == test_mark_version && white == test_mark_white) {
         return true;
     }
+    test_mark_white = white;
     test_mark_version = mark.version;
     LogMode("one textured draw");
 
@@ -262,11 +286,13 @@ bool WindowAdaptPass::PrepareTestMark(const Device& device, MemoryAllocator& mem
     const u32 mark_height = y1 - y0;
     std::vector<float> texels(std::size_t{mark_width} * mark_height * 4, 0.0f);
     const auto fill = [&](const std::vector<Block>& blocks, const float (&color)[4]) {
+        const float rgba[]{WindowChannel(color[0], output), WindowChannel(color[1], output),
+                           WindowChannel(color[2], output), color[3]};
         for (const Block& b : blocks) {
             for (u32 y = b.y - y0; y < b.y - y0 + b.height; ++y) {
                 float* row = texels.data() + (std::size_t{y} * mark_width + (b.x - x0)) * 4;
                 for (u32 x = 0; x < b.width; ++x) {
-                    std::memcpy(row + std::size_t{x} * 4, color, sizeof(color));
+                    std::memcpy(row + std::size_t{x} * 4, rgba, sizeof(rgba));
                 }
             }
         }

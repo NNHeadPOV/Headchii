@@ -35,6 +35,7 @@
 #include "common/dkb_frame_trace.h"
 #include "common/game_presets.h"
 #include "common/scope_exit.h"
+#include "common/display_hdr.h"
 #include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
@@ -79,6 +80,7 @@
 #include "core/hle/service/nvdrv/nvdrv.h"
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
 #include "core/hle/service/nx2_stub_interface.h"
+#include "core/hle/service/nx2_hdr_notifications.h"
 #include "core/hle/service/nx2_image_layout.h"
 #include "core/hle/service/nx2_video_input_queue.h"
 #include "core/hle/service/nx2_present_pacer.h"
@@ -88,6 +90,13 @@
 #include "core/hle/service/service.h"
 
 namespace Service {
+
+// Native format negotiation is fixed for the session. Surface availability and
+// actual output can still change when a window moves or the monitor changes.
+inline bool Nx2NativeHdrRequested() {
+    return Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off &&
+           Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan;
+}
 
 // Creates a session served by `iface` and returns its client end. Unlike PushIpcInterface this
 // works from a domain too, for callers that want a raw session handle.
@@ -2607,13 +2616,17 @@ private:
     // shown_size: the present's word 7, ((height - 1) << 16) | (width - 1) of the area the game drew
     // into from the image's top-left corner (0 when it gives none).
     void Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 shown_size) {
+        if (m_hdr_requested) {
+            NotifyHdrChange();
+        }
         Common::Nx2Timeline::Span timeline_span{"present: composite"};
         u64 address{};
         u32 parent{};
         u64 parent_offset{};
         std::optional<Nx2NativeObjects::VideoTrace> video_trace;
         Nx2ImageLayout layout{};
-        u32 image_format{};
+        Nx2NativeImageFormat image_format{};
+        u16 linear_unit_luminance{};
         {
             std::scoped_lock lk{m_objects->mutex};
             const auto image = m_objects->images.find(image_id);
@@ -2627,8 +2640,17 @@ private:
             address = memory->second.address + image->second.offset;
             parent = memory->second.parent;
             parent_offset = memory->second.parent_offset + image->second.offset;
-            layout = Nx2CalculateImageLayout(image->second.preference.data());
-            image_format = image->second.preference[6];
+            const auto& preference = image->second.preference;
+            layout = Nx2CalculateImageLayout(preference.data(), m_hdr_requested);
+            image_format = static_cast<Nx2NativeImageFormat>(preference[6]);
+            if (image_format == Nx2NativeImageFormat::Rgba16Float) {
+                if (m_hdr_requested) {
+                    linear_unit_luminance = static_cast<u16>((preference[7] >> 8) & 0xffff);
+                } else {
+                    // Keep the existing four-byte interpretation with native HDR disabled.
+                    image_format = Nx2NativeImageFormat::Rgba8;
+                }
+            }
             if (Nx2VideoTraceEnabled()) {
                 video_trace = m_objects->last_video_write;
             }
@@ -2712,14 +2734,20 @@ private:
             .offset = 0,
             .width = layout.width,
             .height = layout.height,
-            .stride = static_cast<u32>(layout.pitch / 4),
-            // Preference word 6: 1 = RGBA8, 4 = RGB10A2.
-            .pixel_format = image_format == 4 ? android::PixelFormat::Rgba1010102
-                                              : android::PixelFormat::Rgba8888,
+            .stride = static_cast<u32>(
+                layout.pitch / (image_format == Nx2NativeImageFormat::Rgba16Float ? 8 : 4)),
+            .pixel_format = image_format == Nx2NativeImageFormat::Rgba16Float
+                                ? android::PixelFormat::RgbaFp16
+                            : image_format == Nx2NativeImageFormat::Rgb10A2
+                                ? android::PixelFormat::Rgba1010102
+                                : android::PixelFormat::Rgba8888,
             .transform_flags = android::BufferTransformFlags::Unset,
             .crop_rect = {0, 0, static_cast<int>(crop_width), static_cast<int>(crop_height)},
             .blending = Tegra::BlendMode::Opaque,
             .native_tiling = true,
+            // Tag a 10-bit SDR frame as PQ only after the guest received an HDR reply.
+            .color_space = Nx2NativeImageColorSpace(image_format, m_hdr_notifications.ToldHdr()),
+            .linear_unit_luminance = linear_unit_luminance,
         }};
         std::vector<Nvidia::NvFence> fences;
         if (fence_id < 192) {
@@ -2826,22 +2854,42 @@ private:
         TipcReplyWords(ctx, {60, 0});
     }
 
-    // nn::vi2::QueryDisplayHdrPaperWhite(display name): u16 paper white in nits. The empty reply
-    // left it to the message buffer's leftovers; answer the BT.2408 reference white.
-    void QueryDisplayHdrPaperWhite(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {203});
+    // The renderer publishes a single coherent reply only after a successful
+    // swapchain creation. A request for HDR is not evidence of an HDR surface.
+    Common::HdrOutput QueryHostHdrOutput() const {
+        return m_hdr_requested ? Common::DisplayHdrMonitor::Instance().CommittedOutput()
+                               : Common::HdrOutput{false, 400, 203};
     }
 
-    // nn::vi2::QueryDisplayHdrStatus(display name): u64 HdrOutputFormat, u16. The sdk's
-    // DefaultDisplay::QueryHdrStatus takes format 1 as HDR output and fails with 0x272 on
-    // anything above 1. With the empty auto stub reply it read the request's leftover words as
-    // the format; Kirby Air Riders re-queries whenever its HDR status event fires and rebuilt its
-    // window images every few frames, which showed black. Report SDR output.
-    // nn::vi2::QueryDisplayHdrStatus(display name): u64 output format, u16 peak luminance in
-    // nits. The sdk takes format 1 as SDR and 2 as HDR and fails the query on any other value.
-    // Report SDR output with a typical SDR panel's peak.
+    void NotifyHdrChange() {
+        const auto& monitor = Common::DisplayHdrMonitor::Instance();
+        const u64 generation = monitor.Generation();
+        if (generation == m_hdr_generation) {
+            return;
+        }
+        m_hdr_generation = generation;
+        if (!(m_hdr_status_slots | m_hdr_paper_white_slots)) {
+            return;
+        }
+        // Track changes to each reply separately. A paper-white query must
+        // never acknowledge a pending display-format change or vice versa.
+        const u32 slots = m_hdr_notifications.ChangedSlots(
+            monitor.CommittedOutput(), m_hdr_status_slots, m_hdr_paper_white_slots);
+        for (u32 index = 0; index < m_native_events.size(); ++index) {
+            if ((slots & (1U << index)) && m_native_events[index]) {
+                m_native_events[index]->Signal(system.Kernel());
+            }
+        }
+    }
+
+    void QueryDisplayHdrPaperWhite(HLERequestContext& ctx) {
+        TipcReplyWords(ctx, {m_hdr_notifications.RecordPaperWhite(QueryHostHdrOutput())});
+    }
+
+    // Wire format is 1 for SDR, 2 for HDR, followed by the peak in nits.
     void QueryDisplayHdrStatus(HLERequestContext& ctx) {
-        TipcReplyWords(ctx, {1, 0, 400});
+        const auto status = m_hdr_notifications.RecordStatus(QueryHostHdrOutput());
+        TipcReplyWords(ctx, {status.enabled ? 2U : 1U, 0, status.peak_luminance});
     }
 
     // 212(u64 layer): u64 bits of the layer's buffer slots that are ready. The client polls it once
@@ -2943,20 +2991,24 @@ private:
         LOG_INFO(Service, "nx2:vi2 261 native event {} -> vsync", index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, true);
+            m_hdr_status_slots &= ~(1U << index);
+            m_hdr_paper_white_slots &= ~(1U << index);
         }
         TipcReplyWords(ctx, {});
     }
 
     // 263/265/267/269/271(u64 display name, u32 index): fire the slot when the display's refresh
     // rate, HDR status, HDR paper white, buffer max resolution or mode capability changes, so the
-    // game re-queries it. None of them change here: fire once so the game reads the current
-    // state, then leave the slot quiet. Kirby Air Riders re-queried its HDR status on every
-    // present while this slot fired with vsync.
+    // game re-queries it. Fire once at bind, then only when the corresponding reply changes.
     void BindChange(HLERequestContext& ctx) {
         const u32 index = ctx.CommandBuffer()[4];
         LOG_INFO(Service, "nx2:vi2 {} native event {} -> change notification", ctx.GetCommand(), index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, false);
+            const u32 bit = 1U << index;
+            const u32 command = ctx.GetCommand();
+            m_hdr_status_slots = (m_hdr_status_slots & ~bit) | (command == 265 ? bit : 0);
+            m_hdr_paper_white_slots = (m_hdr_paper_white_slots & ~bit) | (command == 267 ? bit : 0);
             m_native_events[index]->Signal(system.Kernel());
         }
         TipcReplyWords(ctx, {});
@@ -2968,6 +3020,8 @@ private:
         LOG_INFO(Service, "nx2:vi2 {} native event {} unbound", ctx.GetCommand(), index);
         if (index < m_native_events.size() && m_native_events[index]) {
             SetVsyncSlot(index, false);
+            m_hdr_status_slots &= ~(1U << index);
+            m_hdr_paper_white_slots &= ~(1U << index);
         }
         TipcReplyWords(ctx, {});
     }
@@ -3086,6 +3140,11 @@ private:
     KernelHelpers::ServiceContext m_context;
     std::shared_ptr<Nx2NativeObjects> m_objects;
     std::vector<Kernel::KEvent*> m_events;
+    const bool m_hdr_requested{Nx2NativeHdrRequested()};
+    u64 m_hdr_generation{};
+    u32 m_hdr_status_slots{};
+    u32 m_hdr_paper_white_slots{};
+    Nx2HdrNotifications m_hdr_notifications;
     std::array<Kernel::KEvent*, 8> m_native_events{}; ///< 31's slots, also listed in m_events
     // Shared with the vsync timer callback, which can outlive the session by one call.
     struct VsyncState {
@@ -4781,7 +4840,7 @@ private:
     void CalculateRequirements(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
         const auto layout = Nx2CalculateNativeImageRequirements(
-            std::span<const u32, 16>{w + 2, 16}, w[18]);
+            std::span<const u32, 16>{w + 2, 16}, w[18], Nx2NativeHdrRequested());
         const auto trace = Core::WindowTrace::Enabled()
                                ? Core::WindowTrace::sessions.Find(ctx.GetThread().GetOwnerProcess())
                                : nullptr;
@@ -4823,7 +4882,8 @@ private:
     // 435(preference[16], u32 count): result, u64 size of a GPU native image.
     void CalculateNativeImageSize(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
-        const u64 size = Nx2CalculateImageLayout(w + 2).size * std::max<u32>(w[18], 1);
+        const u64 size = Nx2CalculateImageLayout(w + 2, Nx2NativeHdrRequested()).size *
+                         std::max<u32>(w[18], 1);
         LOG_DEBUG(Service, "nx2:gsv 435 count={} -> size={:#x}", w[18], size);
         TipcReplyWords(ctx, {static_cast<u32>(size), static_cast<u32>(size >> 32)});
     }
@@ -4905,7 +4965,7 @@ private:
         m_objects->next_image += image.count;
         image.memory = w[19];
         std::copy_n(w + 2, image.preference.size(), image.preference.begin());
-        image.size = Nx2CalculateImageLayout(w + 2).size;
+        image.size = Nx2CalculateImageLayout(w + 2, Nx2NativeHdrRequested()).size;
         LOG_INFO(Service, "nx2:gsv 429 CreateNativeImage memory={} count={} size={:#x} -> id {}",
                  w[19], w[18], image.size, id);
         TipcReplyWords(ctx, {id});
@@ -4918,7 +4978,7 @@ private:
     // the camera pool (1211) got memory for none of its images.
     void CalculateChatImagePoolSize(HLERequestContext& ctx) {
         const auto* w = ctx.CommandBuffer();
-        const auto layout = Nx2CalculateImageLayout(w + 2);
+        const auto layout = Nx2CalculateImageLayout(w + 2, Nx2NativeHdrRequested());
         const u64 size = layout.size * std::max<u32>(w[18], 1);
         LOG_DEBUG(Service, "nx2:gsv 1291 {}x{} count={} -> size={:#x}", layout.width,
                   layout.height, w[18], size);
@@ -4959,7 +5019,7 @@ private:
                 }
             }
         }
-        const auto layout = Nx2CalculateImageLayout(preference.data());
+        const auto layout = Nx2CalculateImageLayout(preference.data(), Nx2NativeHdrRequested());
         const u64 gpu_address = ctx.GetCommand() == 426 ? memory_address + image_offset : 0;
         std::array<u32, 37> words{};
         words[0] = static_cast<u32>(gpu_address);

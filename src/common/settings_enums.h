@@ -178,6 +178,9 @@ ENUM(OotRefreshCap, Display, Hz90, Hz120, Hz144, Hz165, Unlimited);
 ENUM(OcclusionSpeedup, Off, Standard, Full);
 // Ocarina of Time's texture LOD bias while DLSS or FSR upscales (Settings oot_texture_sharpness).
 ENUM(OotTextureSharpness, Auto, Sharper, Custom);
+ENUM(HdrMode, Off, On, Auto);
+ENUM(HdrSwapchain, Hdr10, Scrgb);
+
 
 template <typename Type>
 inline std::string_view CanonicalizeEnum(Type id) {

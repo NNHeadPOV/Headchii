@@ -17,6 +17,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDoubleSpinBox>
+#include <QGroupBox>
 #include <QIcon>
 #include <QLabel>
 #include <QLineEdit>
@@ -239,6 +240,9 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 
     QLayout& graphics_layout = *ui->graphics_widget->layout();
 
+    hdr_group = new QGroupBox(tr("High dynamic range (HDR)"), this);
+    auto* hdr_layout = new QVBoxLayout(hdr_group);
+
     std::map<u32, QWidget*> hold_graphics;
     std::map<u32, QWidget*> all_rows; ///< Every built row by setting id (not the groups)
     std::vector<QWidget*> hold_api;
@@ -262,6 +266,12 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 #endif
 
         ConfigurationShared::Widget* widget = [&]() {
+            if (setting->Id() == Settings::values.hdr_reference_white.Id() ||
+                setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
+                return builder.BuildWidget(setting, apply_funcs,
+                                           ConfigurationShared::RequestType::SpinBox, true, 1.0f,
+                                           nullptr, tr(" nits"));
+            }
             if (setting->Id() == Settings::values.fsr_sharpening_slider.Id()) {
                 // FSR needs a reversed slider and a 0.5 multiplier
                 return builder.BuildWidget(
@@ -289,6 +299,13 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         if (setting->Id() == Settings::values.nvidia_dlss_quality.Id()) {
             dlss_quality_combobox = widget->combobox;
             dlss_quality_widget = widget;
+        }
+        if (setting->Id() == Settings::values.hdr_mode.Id() ||
+            setting->Id() == Settings::values.hdr_swapchain.Id() ||
+            setting->Id() == Settings::values.hdr_reference_white.Id() ||
+            setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
+            hdr_layout->addWidget(widget);
+            continue;
         }
         all_rows.emplace(setting->Id(), widget);
         if (setting->Id() == Settings::values.nvidia_dlss_quality.Id() ||
@@ -447,6 +464,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     for (const auto& [id, widget] : hold_graphics) {
         graphics_layout.addWidget(widget);
     }
+    graphics_layout.addWidget(hdr_group);
 
     for (auto widget : hold_api) {
         api_grid_layout->addWidget(widget);
@@ -622,6 +640,7 @@ void ConfigureGraphics::UpdateAPILayout() {
     const auto current_backend = GetCurrentGraphicsBackend();
     const bool is_vulkan = current_backend == Settings::RendererBackend::Vulkan;
     vulkan_device_widget->setVisible(is_vulkan);
+    hdr_group->setVisible(is_vulkan);
     if (is_vulkan && int(vulkan_device) < vulkan_device_combobox->count()) {
         vulkan_device_combobox->setCurrentIndex(vulkan_device);
     }

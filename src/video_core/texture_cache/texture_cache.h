@@ -34,6 +34,7 @@
 #include "video_core/dirty_flags.h"
 #include "video_core/early_compute.h"
 #include "video_core/engines/kepler_compute.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/guest_memory.h"
 #include "video_core/headchi_r_lean.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -5167,6 +5168,17 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
             return PixelFormat::R5G6B5_UNORM;
         case Service::android::PixelFormat::Bgra8888:
             return PixelFormat::B8G8R8A8_UNORM;
+        case Service::android::PixelFormat::Rgba1010102:
+            // Preserve the legacy SDR view with HDR off. An already queued PQ layer
+            // still needs its actual 10-bit view for tone mapping after a downgrade.
+            if (config.color_space == Tegra::ColorSpace::RGB2020_PQ ||
+                (Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off &&
+                 Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan)) {
+                return PixelFormat::A2B10G10R10_UNORM;
+            }
+            return PixelFormat::A8B8G8R8_UNORM;
+        case Service::android::PixelFormat::RgbaFp16:
+            return PixelFormat::R16G16B16A16_FLOAT;
         default:
             return PixelFormat::A8B8G8R8_UNORM;
         }

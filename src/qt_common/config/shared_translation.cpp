@@ -137,6 +137,20 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            "other race conditions."));
 
     // Renderer
+    INSERT(Settings, hdr_mode, tr("HDR output:"),
+           tr("Off keeps standard dynamic range. Auto follows Use HDR on the current Windows "
+              "display. On requests HDR whenever the Vulkan surface supports it.\n"
+              "The game sees HDR only after an HDR swapchain is active. HDR output uses its own "
+              "scaling and color conversion. Screenshots are saved in SDR."));
+    INSERT(Settings, hdr_swapchain, tr("HDR format:"),
+           tr("Prefer 10-bit HDR10 or 16-bit floating-point scRGB. Try scRGB if you see color "
+              "banding. Headchii tries the other HDR format before falling back to SDR."));
+    INSERT(Settings, hdr_reference_white, tr("Reference white:"),
+           tr("Brightness of SDR content and the paper white reported to the game, in nits. "
+              "Zero uses the Windows SDR brightness setting or a value based on peak brightness."));
+    INSERT(Settings, hdr_peak_luminance, tr("Peak brightness:"),
+           tr("Peak brightness reported to the game and used for HDR10 metadata, in nits. "
+              "Zero uses the display's reported peak or 300 nits if unavailable."));
     INSERT(Settings, renderer_backend, tr("API:"),
            tr("Changes the output graphics API.\nVulkan is recommended."));
     INSERT(Settings, vulkan_device, tr("Device:"),
@@ -659,6 +673,17 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(OotTextureSharpness, Auto, tr("Auto")),
                               PAIR(OotTextureSharpness, Sharper, tr("Sharper")),
                               PAIR(OotTextureSharpness, Custom, tr("Custom")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrMode>::Index(),
+                          {
+                              PAIR(HdrMode, Off, tr("Off")),
+                              PAIR(HdrMode, Auto, tr("Auto")),
+                              PAIR(HdrMode, On, tr("On")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrSwapchain>::Index(),
+                          {
+                              PAIR(HdrSwapchain, Hdr10, tr("HDR10 (10-bit)")),
+                              PAIR(HdrSwapchain, Scrgb, tr("scRGB (16-bit float)")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AspectRatio>::Index(),
                           {

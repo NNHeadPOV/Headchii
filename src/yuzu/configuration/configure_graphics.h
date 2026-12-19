@@ -187,6 +187,7 @@ private:
     QComboBox* vsync_mode_combobox;
     QPushButton* vsync_restore_global_button;
     QWidget* vulkan_device_widget;
+    QWidget* hdr_group{};
     QWidget* api_widget;
     QComboBox* aspect_ratio_combobox;
     QComboBox* resolution_combobox;

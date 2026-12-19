@@ -139,12 +139,18 @@ FramebufferTextureInfo Layer::LoadFBToScreenInfo(const Tegra::FramebufferConfig&
     const u32 bytes_per_pixel{VideoCore::Surface::BytesPerBlock(pixel_format)};
     const u64 size_in_bytes{Tegra::Texture::CalculateSize(
         true, bytes_per_pixel, framebuffer.stride, framebuffer.height, 1, block_height_log2, 0)};
+    const bool fp16 = framebuffer.pixel_format == Service::android::PixelFormat::RgbaFp16;
+    if (fp16) {
+        gl_framebuffer_data.resize(static_cast<size_t>(framebuffer.stride) * framebuffer.height *
+                                   bytes_per_pixel);
+    }
     const u8* const host_ptr{device_memory.GetPointer<u8>(framebuffer_addr)};
     if (host_ptr) {
         const std::span<const u8> input_data(host_ptr, size_in_bytes);
         Tegra::Texture::UnswizzleTexture(gl_framebuffer_data, input_data, bytes_per_pixel,
-                                         framebuffer.width, framebuffer.height, 1,
-                                         block_height_log2, 0);
+                                         fp16 ? framebuffer.stride : framebuffer.width,
+                                         framebuffer.height, 1, block_height_log2, 0, 1,
+                                         fp16 && framebuffer.native_tiling);
     }
 
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
@@ -186,6 +192,11 @@ void Layer::ConfigureFramebufferTexture(const Tegra::FramebufferConfig& framebuf
         internal_format = GL_RGB10_A2;
         framebuffer_texture.gl_format = GL_RGBA;
         framebuffer_texture.gl_type = GL_UNSIGNED_INT_2_10_10_10_REV;
+        break;
+    case Service::android::PixelFormat::RgbaFp16:
+        internal_format = GL_RGBA16F;
+        framebuffer_texture.gl_format = GL_RGBA;
+        framebuffer_texture.gl_type = GL_HALF_FLOAT;
         break;
     case Service::android::PixelFormat::Rgb565:
         internal_format = GL_RGB565;

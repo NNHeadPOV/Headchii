@@ -70,6 +70,8 @@ SWITCHABLE(DlssPreset, false);
 SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(OotRefreshCap, false);
 SWITCHABLE(OotMovieUpscale, false);
+SWITCHABLE(HdrMode, false);
+SWITCHABLE(HdrSwapchain, false);
 SWITCHABLE(AspectRatio, true);
 SWITCHABLE(AstcDecodeMode, true);
 SWITCHABLE(AstcRecompression, true);
@@ -362,6 +364,15 @@ struct Values {
     // name, and empty means no choice yet (Vulkan::PickPhysicalDevice).
     SwitchableSetting<std::string> vulkan_device_name{linkage, std::string(), "vulkan_device_name",
                                                       Category::Renderer};
+
+    // Native HDR output (Lichii #1326). These settings are locked during emulation.
+    SwitchableSetting<HdrMode> hdr_mode{linkage, HdrMode::Off, "hdr_mode", Category::Renderer};
+    SwitchableSetting<HdrSwapchain> hdr_swapchain{linkage, HdrSwapchain::Hdr10, "hdr_swapchain",
+                                                 Category::Renderer};
+    SwitchableSetting<u16, true> hdr_reference_white{linkage, 0, 0, 1000, "hdr_reference_white",
+                                                    Category::Renderer, Specialization::Scalar};
+    SwitchableSetting<u16, true> hdr_peak_luminance{linkage, 0, 0, 10000, "hdr_peak_luminance",
+                                                   Category::Renderer, Specialization::Scalar};
 
     // Graphics Settings
     ResolutionScalingInfo resolution_info{};

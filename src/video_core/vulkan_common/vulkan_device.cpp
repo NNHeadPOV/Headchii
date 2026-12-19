@@ -707,6 +707,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     format_properties(GetFormatProperties(physical)) {
     // Get suitability and device properties.
     const bool is_suitable = GetSuitability(surface != VkSurfaceKHR{});
+    if (!surface || !dld.swapchain_color_space) {
+        RemoveExtension(extensions.hdr_metadata, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    }
 
     const VkDriverId driver_id = properties.driver.driverID;
 
@@ -1128,7 +1131,19 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         }
     }
     if (global_priority_extension == nullptr) {
-        logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
+        const auto create = [&] {
+            return vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions),
+                                      first_next, dld);
+        };
+        try {
+            logical = create();
+        } catch (const vk::Exception& error) {
+            if (!extensions.hdr_metadata || error.GetResult() != VK_ERROR_EXTENSION_NOT_PRESENT) {
+                throw;
+            }
+            RemoveExtension(extensions.hdr_metadata, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+            logical = create();
+        }
     }
 
     graphics_queue = logical.GetQueue(graphics_family);

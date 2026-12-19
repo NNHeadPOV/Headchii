@@ -31,9 +31,14 @@ class Scheduler;
 class Swapchain;
 
 struct Frame {
-    u32 width;
-    u32 height;
-    u32 index;
+    u32 width{};
+    u32 height{};
+    u32 index{};
+    VkFormat format{};
+    VkFormat image_format{};
+    VkColorSpaceKHR color_space{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    u16 reference_white{};
+    u16 peak{};
     vk::Image image;
     vk::ImageView image_view;
     vk::Framebuffer framebuffer;
@@ -60,6 +65,12 @@ public:
 
     /// Pushes a frame for presentation
     void Present(Frame* frame);
+
+    // The presented pixels are already encoded. The backing image always uses the view's
+    // format, including the UNORM view used for a byte copy into an SDR sRGB swapchain.
+    [[nodiscard]] VkFormat GetFrameImageFormat(VkFormat view_format) const {
+        return view_format;
+    }
 
     /// Recreates the present frame to match the provided parameters
     void RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat image_view_format,
@@ -117,7 +128,9 @@ private:
     std::mutex queue_mutex;
     std::mutex free_mutex;
     std::jthread present_thread;
-    bool blit_supported;
+    void* surface_window{};
+    bool replace_surface{};
+    bool blit_supported{};
     bool use_present_thread;
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};

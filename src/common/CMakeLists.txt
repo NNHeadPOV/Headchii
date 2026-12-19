@@ -43,6 +43,8 @@ add_library(
     demangle.h
     device_power_state.cpp
     device_power_state.h
+    display_hdr.cpp
+    display_hdr.h
     div_ceil.h
     dkb_cpu_trace.cpp
     dkb_cpu_trace.h
@@ -210,7 +212,7 @@ if(WIN32)
         windows/timer_resolution.h)
     # pdh: the machine pulse's clock and thermal counters (nx2_hitch.cpp) and the GPU memory
     # counters of FRITCHII_VRAM_BUDGET_MODE=os (memory_detect.cpp)
-    target_link_libraries(common PRIVATE ntdll pdh)
+    target_link_libraries(common PRIVATE dxgi ntdll pdh)
 endif()
 
 if(NOT WIN32)

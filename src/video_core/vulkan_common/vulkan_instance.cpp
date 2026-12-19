@@ -3,7 +3,9 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <future>
 #include <optional>
 #include <span>
@@ -12,6 +14,7 @@
 #include "common/common_types.h"
 #include "common/dynamic_library.h"
 #include "common/logging.h"
+#include "common/settings.h"
 #include <ranges>
 #include <vulkan/vulkan_core.h>
 #include "core/frontend/emu_window.h"
@@ -19,7 +22,6 @@
 #include "video_core/vulkan_common/vulkan_instance.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #ifdef EGLANTINE_STREAMLINE
-#include <algorithm>
 #include <string>
 #include "video_core/vulkan_common/streamline.h"
 #endif
@@ -42,7 +44,7 @@ namespace {
 
 [[nodiscard]] std::vector<const char*> RequiredExtensions(
     const vk::InstanceDispatch& dld, std::vector<VkExtensionProperties> const& properties,
-    Core::Frontend::WindowSystemType window_type, bool enable_validation) {
+    Core::Frontend::WindowSystemType window_type, bool enable_validation, bool request_hdr) {
     std::vector<const char*> extensions;
     extensions.reserve(6);
     switch (window_type) {
@@ -78,6 +80,12 @@ namespace {
     }
     if (window_type != Core::Frontend::WindowSystemType::Headless) {
         extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        if (request_hdr && std::ranges::any_of(properties, [](const VkExtensionProperties& property) {
+                return std::strcmp(property.extensionName,
+                                   VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+            })) {
+            extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        }
     }
     // Probe optional extensions against the same snapshot the caller verifies against, so the
     // check here and the verification in CreateInstance can never disagree (see TOCTOU note below).
@@ -165,8 +173,10 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
         LOG_ERROR(Render_Vulkan, "Failed to query instance extension properties");
         throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
     }
-    std::vector<const char*> const extensions =
-        RequiredExtensions(dld, *properties, window_type, enable_validation);
+    const bool request_hdr = window_type != Core::Frontend::WindowSystemType::Headless &&
+                             Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off;
+    std::vector<const char*> extensions =
+        RequiredExtensions(dld, *properties, window_type, enable_validation, request_hdr);
     if (!AreExtensionsSupported(dld, *properties, extensions))
         throw vk::Exception(VK_ERROR_EXTENSION_NOT_PRESENT);
     std::vector<const char*> layers = Layers(enable_validation);
@@ -181,7 +191,27 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
     }
     vk::Instance instance =
         std::async([&] {
-            return vk::Instance::Create(available_version, layers, extensions, dld);
+            // Preserve the ordinary extension list, including any independent Streamline
+            // requirements, when the user has disabled HDR.
+            if (!request_hdr) {
+                dld.swapchain_color_space = false;
+                return vk::Instance::Create(available_version, layers, extensions, dld);
+            }
+            const auto color_space = std::ranges::find_if(extensions, [](const char* name) {
+                return std::strcmp(name, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+            });
+            dld.swapchain_color_space = color_space != extensions.end();
+            try {
+                return vk::Instance::Create(available_version, layers, extensions, dld);
+            } catch (const vk::Exception& error) {
+                if (!dld.swapchain_color_space ||
+                    error.GetResult() != VK_ERROR_EXTENSION_NOT_PRESENT) {
+                    throw;
+                }
+                extensions.erase(color_space);
+                dld.swapchain_color_space = false;
+                return vk::Instance::Create(available_version, layers, extensions, dld);
+            }
         }).get();
     if (!vk::Load(*instance, dld)) {
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan instance function pointers");

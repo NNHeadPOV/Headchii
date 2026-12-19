@@ -33,9 +33,15 @@ namespace {
 constexpr size_t MAX_FRAMES_IN_FLIGHT = 7;
 constexpr u32 MAX_PRESENT_ATTEMPTS = 3;
 
-bool CanBlitToSwapchain(const vk::PhysicalDevice& physical_device, VkFormat format) {
-    const VkFormatProperties props{physical_device.GetFormatProperties(format)};
-    return (props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT);
+bool CanBlitToSwapchain(const vk::PhysicalDevice& physical, const Swapchain& swapchain) {
+    if (!swapchain.IsCreated() || swapchain.GetImageViewFormat() != swapchain.GetImageFormat()) {
+        // Blitting UNORM into an sRGB destination would encode the pixels a second time.
+        return false;
+    }
+    constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const auto props = physical.GetFormatProperties(swapchain.GetImageFormat());
+    return (props.optimalTilingFeatures & required) == required;
 }
 
 /// The host pacer's hold: sleeps until a millisecond before `target`, then yields until it.
@@ -137,7 +143,7 @@ PresentManager::PresentManager(const vk::Instance& instance_,
     , scheduler{scheduler_}
     , swapchain{swapchain_}
     , surface{surface_}
-    , blit_supported{CanBlitToSwapchain(device.GetPhysical(), swapchain.GetImageViewFormat())}
+    , surface_window{render_window.GetWindowInfo().render_surface}
     , use_present_thread{Settings::values.async_presentation.GetValue()}
 {
     SetImageCount();
@@ -297,15 +303,20 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
                                    VkRenderPass rd) {
     auto& dld = device.GetLogical();
 
+    // GetRenderFrame waited for this slot. Retire dependents before replacing its image.
+    frame->framebuffer.reset();
+    frame->image_view.reset();
     frame->width = width;
     frame->height = height;
+    frame->format = image_view_format;
+    frame->image_format = GetFrameImageFormat(image_view_format);
 
     frame->image = memory_allocator.CreateImage({
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = swapchain.GetImageFormat(),
+        .format = frame->image_format,
         .extent =
             {
                 .width = width,
@@ -639,7 +650,17 @@ void PresentManager::RecreateSwapchain(Frame* frame) {
             ReportShown(item.id, std::chrono::steady_clock::now(), true);
         }
     }
-    swapchain.Create(*surface, frame->width, frame->height); // Pass raw pointer
+    if (replace_surface) {
+        swapchain.Retire();
+        const auto& info = render_window.GetWindowInfo();
+        if (!info.render_surface) {
+            return;
+        }
+        surface = CreateSurface(instance, info);
+        surface_window = info.render_surface;
+        replace_surface = false;
+    }
+    swapchain.Create(*surface, frame->width, frame->height);
     SetImageCount();
 }
 
@@ -647,8 +668,11 @@ void PresentManager::SetImageCount() {
     // We cannot have more than 7 images in flight at any given time.
     // FRAMES_IN_FLIGHT is 8, and the cache TICKS_TO_DESTROY is 8.
     // Mali drivers will give us 6.
-    image_count = std::min<size_t>(swapchain.GetImageCount(), MAX_FRAMES_IN_FLIGHT);
-    swapchain_image_count = swapchain.GetImageCount();
+    // A minimized window at startup still needs a slot to trigger its first real creation.
+    const size_t count = (std::max<size_t>)(swapchain.GetImageCount(), 1);
+    image_count = std::min<size_t>(count, MAX_FRAMES_IN_FLIGHT);
+    swapchain_image_count = count;
+    blit_supported = CanBlitToSwapchain(device.GetPhysical(), swapchain);
 }
 
 void PresentManager::DiscardFrame(Frame* frame) {
@@ -676,6 +700,9 @@ void PresentManager::DiscardFrame(Frame* frame) {
     }
     // Nothing will signal the fence now, and the next use of this frame waits on it for good.
     LOG_ERROR(Render_Vulkan, "Discarding a frame failed ({})", string_VkResult(result));
+    // The wait was never queued. Retire the outstanding signal before replacing its semaphore.
+    vk::Check(device.GetLogical().WaitIdle());
+    frame->render_ready = device.GetLogical().CreateSemaphore();
     frame->present_done = device.GetLogical().CreateFence({
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
         .pNext = nullptr,
@@ -684,54 +711,63 @@ void PresentManager::DiscardFrame(Frame* frame) {
 }
 
 void PresentManager::CopyToSwapchain(Frame* frame) {
-    bool requires_recreation = false;
-
-    for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
-        try {
-            // Recreate surface and swapchain if needed.
-            if (requires_recreation) {
-#ifdef __ANDROID__
-                surface = CreateSurface(instance, render_window.GetWindowInfo());
-#endif
-                RecreateSwapchain(frame);
-            }
-
-            // Draw to swapchain.
-            return CopyToSwapchainImpl(frame);
-        } catch (const vk::Exception& except) {
-            const VkResult result = except.GetResult();
-            if (result != VK_ERROR_SURFACE_LOST_KHR && result != VK_INCOMPLETE &&
-                result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
-                throw;
-            }
-
-            requires_recreation = true;
+    const auto& info = render_window.GetWindowInfo();
+    // HDR controls are locked during play. Off does not read settings or poll a monitor.
+    if (swapchain.HdrConfigured()) {
+        void* window = info.type == Core::Frontend::WindowSystemType::Windows
+                           ? info.render_surface
+                           : nullptr;
+        if (swapchain.RefreshOutput(window) && !replace_surface &&
+            surface_window == info.render_surface) {
+            std::scoped_lock lock{present_wait_mutex};
+            swapchain.PublishOutput();
         }
     }
+    replace_surface |= swapchain.SurfaceLost() || surface_window != info.render_surface;
+    for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
+        try {
+            if (replace_surface || attempt || swapchain.NeedsRecreation() ||
+                swapchain.IsOutDated() || swapchain.GetWidth() != frame->width ||
+                swapchain.GetHeight() != frame->height) {
+                RecreateSwapchain(frame);
+            }
+            if (!swapchain.IsCreated()) {
+                return DiscardFrame(frame);
+            }
 
+            // Revalidate after EVERY recreation, including an out-of-date acquire. No acquire
+            // semaphore may be outstanding when a stale frame takes the discard submission.
+            const auto output = swapchain.Output();
+            if (frame->format != output.format || frame->image_format != output.format ||
+                frame->color_space != output.ColorSpace() ||
+                (frame->color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+                 (frame->peak != output.peak || frame->reference_white != output.reference_white))) {
+                return DiscardFrame(frame);
+            }
+            if (swapchain.AcquireNextImage(!use_present_thread)) {
+                continue;
+            }
+        } catch (const vk::Exception& except) {
+            const auto result = except.GetResult();
+            if (result == VK_ERROR_SURFACE_LOST_KHR) {
+                replace_surface = true;
+            } else if (result != VK_INCOMPLETE && result != VK_ERROR_OUT_OF_DATE_KHR &&
+                       result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR &&
+                       !(replace_surface && result == VK_ERROR_INITIALIZATION_FAILED)) {
+                throw;
+            }
+            continue;
+        }
+        // From here the copy consumes render_ready and signals present_done exactly once.
+        return CopyToSwapchainImpl(frame);
+    }
+
+    swapchain.InvalidateOutput();
     DiscardFrame(frame);
 }
 
 void PresentManager::CopyToSwapchainImpl(Frame* frame) {
-
-    // If the size of the incoming frames has changed, recreate the swapchain
-    // to account for that.
-    const bool is_suboptimal = swapchain.NeedsRecreation() || swapchain.IsOutDated();
-    const bool size_changed =
-        swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
-    if (is_suboptimal || size_changed) {
-        RecreateSwapchain(frame);
-    }
-    if (!swapchain.IsCreated()) {
-        DiscardFrame(frame);
-        return;
-    }
-
-    while (swapchain.AcquireNextImage(!use_present_thread)) {
-        RecreateSwapchain(frame);
-    }
-
-    const vk::CommandBuffer cmdbuf{frame->cmdbuf};
+    vk::CommandBuffer cmdbuf{frame->cmdbuf};
     cmdbuf.Begin({
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .pNext = nullptr,
@@ -821,12 +857,29 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, VK_PIPELINE_STAGE_TRANSFER_BIT, {},
                            {}, {}, pre_barriers);
 
-    if (blit_supported) {
+    if (blit_supported && (frame->color_space == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR ||
+                           frame->width != extent.width || frame->height != extent.height)) {
         cmdbuf.BlitImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          MakeImageBlit(frame->width, frame->height, extent.width, extent.height),
                          VK_FILTER_LINEAR);
     } else {
+        // A DPI-rounded extent may stay one pixel larger than the render target.
+        // A copy-only surface cannot scale. Clear uncovered edges, then copy the intersection.
+        if (swapchain.HdrConfigured() &&
+            (frame->width < extent.width || frame->height < extent.height)) {
+            const std::array ranges{pre_barriers.front().subresourceRange};
+            cmdbuf.ClearColorImage(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   VkClearColorValue{.float32 = {0.0f, 0.0f, 0.0f, 1.0f}}, ranges);
+            const std::array writes{VkMemoryBarrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            }};
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, writes, {}, {});
+        }
         cmdbuf.CopyImage(*frame->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                          MakeImageCopy(frame->width, frame->height, extent.width, extent.height));

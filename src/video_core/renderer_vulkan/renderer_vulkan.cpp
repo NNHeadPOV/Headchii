@@ -23,6 +23,7 @@
 #include "video_core/gpu.h"
 #include "video_core/present.h"
 #include "video_core/render_trace.h"
+#include "video_core/renderer_vulkan/present/hdr_convert.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #ifdef HAS_RESHADE
 #include "video_core/post_processing/fx_chain.h"
@@ -64,6 +65,12 @@ constexpr VkExtent3D CaptureImageExtent{
 };
 
 constexpr VkFormat CaptureFormat = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+
+HdrPresent CaptureOutput(const Swapchain& swapchain) {
+    const auto output = swapchain.Output();
+    return {VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, static_cast<f32>(output.reference_white),
+            static_cast<f32>(output.peak)};
+}
 
 std::string GetReadableVersion(u32 version) {
     return fmt::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
@@ -160,7 +167,10 @@ try
                 device,
                 scheduler,
                render_window.GetFramebufferLayout().width,
-               render_window.GetFramebufferLayout().height)
+               render_window.GetFramebufferLayout().height,
+               render_window.GetWindowInfo().type == Core::Frontend::WindowSystemType::Windows
+                   ? render_window.GetWindowInfo().render_surface
+                   : nullptr)
     , present_manager(instance,
                       render_window,
                       device,
@@ -222,6 +232,10 @@ try
 
 RendererVulkan::~RendererVulkan() {
     scheduler.RegisterOnSubmit([] {});
+    if (Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
+        scheduler.WaitWorker();
+        present_manager.WaitPresent();
+    }
     void(device.GetLogical().WaitIdle());
 }
 
@@ -254,11 +268,19 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     const auto acquired = trace ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
 
+    const auto output = swapchain.Output();
+    frame->color_space = output.ColorSpace();
+    if (frame->color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        frame->reference_white = output.reference_white;
+        frame->peak = output.peak;
+    }
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
                                render_window.GetFramebufferLayout(),
                                present_manager.SwapchainImageCount(),
-                               swapchain.GetImageViewFormat());
+                               output.format,
+                               {frame->color_space, static_cast<f32>(output.reference_white),
+                                static_cast<f32>(output.peak)});
 
     if (trace) {
         scheduler.MarkFrameEnd(++trace_frame);
@@ -353,15 +375,19 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
                                           VkDeviceSize buffer_size) {
     auto frame = [&]() {
         Frame f{};
+        f.width = layout.width;
+        f.height = layout.height;
+        f.format = f.image_format = format;
         f.image =
-            CreateWrappedImage(memory_allocator, VkExtent2D{layout.width, layout.height}, format);
+            CreateWrappedImage(memory_allocator, VkExtent2D{layout.width, layout.height}, format, true);
         f.image_view = CreateWrappedImageView(device, f.image, format);
         f.framebuffer = blit_capture.CreateFramebuffer(device, layout, *f.image_view, format);
         return f;
     }();
 
     auto dst_buffer = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
-    blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format);
+    blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format,
+                             CaptureOutput(swapchain));
 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
@@ -386,11 +412,11 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
         framebuffers, renderer_settings.screenshot_layer_stack, screenshot_layer_scratch);
 
     const auto& layout{renderer_settings.screenshot_framebuffer_layout};
-    const auto dst_buffer = RenderToBuffer(screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
-                                           layout.width * layout.height * 4);
+    const size_t bytes = static_cast<size_t>(layout.width) * layout.height * 4;
+    const auto dst_buffer =
+        RenderToBuffer(screenshot_layers, layout, VK_FORMAT_B8G8R8A8_UNORM, bytes);
 
-    std::memcpy(renderer_settings.screenshot_bits, dst_buffer.Mapped().data(),
-                dst_buffer.Mapped().size());
+    std::memcpy(renderer_settings.screenshot_bits, dst_buffer.Mapped().data(), bytes);
     renderer_settings.screenshot_complete_callback(false);
     renderer_settings.screenshot_requested = false;
 }
@@ -437,7 +463,11 @@ void RendererVulkan::RenderAppletCaptureLayer(
         return;
 
     if (!applet_frame.image) {
-        applet_frame.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat);
+        applet_frame.width = CaptureImageSize.width;
+        applet_frame.height = CaptureImageSize.height;
+        applet_frame.format = applet_frame.image_format = CaptureFormat;
+        applet_frame.image =
+            CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat, true);
         applet_frame.image_view = CreateWrappedImageView(device, applet_frame.image, CaptureFormat);
         applet_frame.framebuffer = blit_applet.CreateFramebuffer(device,
             VideoCore::Capture::Layout, *applet_frame.image_view, CaptureFormat);
@@ -445,7 +475,7 @@ void RendererVulkan::RenderAppletCaptureLayer(
 
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_applet.DrawToFrame(device, rasterizer, &applet_frame, capture_layers, VideoCore::Capture::Layout, 1,
-                            CaptureFormat);
+                            CaptureFormat, CaptureOutput(swapchain));
 }
 
 #ifdef EGLANTINE_STREAMLINE

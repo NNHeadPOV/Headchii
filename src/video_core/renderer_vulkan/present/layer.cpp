@@ -53,6 +53,8 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
         return VK_FORMAT_B8G8R8A8_UNORM;
     case Service::android::PixelFormat::Rgba1010102:
         return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case Service::android::PixelFormat::RgbaFp16:
+        return VK_FORMAT_R16G16B16A16_SFLOAT;
     default:
         UNIMPLEMENTED_MSG("Unknown framebuffer pixel format: {}",
                           static_cast<u32>(framebuffer.pixel_format));
@@ -62,7 +64,10 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
 
 } // Anonymous namespace
 
-Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_, Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_, VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_)
+Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler& scheduler_,
+             Tegra::MaxwellDeviceMemoryManager& device_memory_, size_t image_count_,
+             VkExtent2D output_size, VkDescriptorSetLayout layout, const PresentFilters& filters_,
+             bool hdr_output)
     : memory_allocator(memory_allocator_)
     , scheduler(scheduler_)
     , device_memory(device_memory_)
@@ -71,6 +76,9 @@ Layer::Layer(const Device& device, MemoryAllocator& memory_allocator_, Scheduler
 {
     CreateDescriptorPool(device);
     CreateDescriptorSets(device, layout);
+    if (hdr_output) {
+        return;
+    }
     if (filters.get_scaling_filter() == Settings::ScalingFilter::Fsr) {
         sr_filter.emplace<FSR>(device, memory_allocator, image_count, output_size);
     } else if (filters.get_scaling_filter() == Settings::ScalingFilter::Sgsr) {
@@ -86,11 +94,37 @@ Layer::~Layer() {
     ReleaseRawImages();
 }
 
+Layer::DirectSource Layer::PrepareDirectSource(const Device& device,
+                                               RasterizerVulkan& rasterizer, size_t image_index,
+                                               const Tegra::FramebufferConfig& framebuffer) {
+    // As ConfigureDraw does for an HDR frame, which skips anti-aliasing, post-processing and
+    // upscaling.
+    const auto texture_info = rasterizer.AccelerateDisplay(
+        framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride);
+    const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
+    const u32 texture_height = texture_info ? texture_info->height : framebuffer.height;
+
+    RefreshResources(device, framebuffer);
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Wait(resource_ticks[image_index]);
+
+    if (!texture_info) {
+        CreateRawImage(device, framebuffer, image_index);
+        UpdateRawImage(framebuffer, image_index);
+    }
+    const auto crop = Tegra::NormalizeCrop(framebuffer, texture_width, texture_height);
+    return DirectSource{
+        .image = texture_info ? texture_info->image : *raw_images[image_index],
+        .image_view = texture_info ? texture_info->image_view : *raw_image_views[image_index],
+        .region = {crop.left, crop.top, crop.right, crop.bottom},
+    };
+}
+
 void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_constants,
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
                           const Tegra::FramebufferConfig& framebuffer,
-                          const Layout::FramebufferLayout& layout) {
+                          const Layout::FramebufferLayout& layout, const HdrPresent& output) {
     const auto texture_info = rasterizer.AccelerateDisplay(
         framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride);
     const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
@@ -98,13 +132,15 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     const u32 scaled_width = texture_info ? texture_info->scaled_width : texture_width;
     const u32 scaled_height = texture_info ? texture_info->scaled_height : texture_height;
     const bool use_accelerated = texture_info.has_value();
+    const bool hdr_output = output.IsHdr();
     const bool is_applet =
         (framebuffer.layer_stack_mask & Service::Nvnflinger::LayerStackBit(
                                             Service::Nvnflinger::LayerStackId::Recording)) == 0;
 
     // The Auto window filter (present.h): Area while the picture is bigger than the window it
     // fills (5% slack, so a picture that only matches the window keeps FSR 1).
-    if (!is_applet && layout.screen.GetWidth() != 0 && layout.screen.GetHeight() != 0) {
+    if (!hdr_output && !is_applet && layout.screen.GetWidth() != 0 &&
+        layout.screen.GetHeight() != 0) {
         const bool bigger = scaled_width * 20 > layout.screen.GetWidth() * 21 ||
                             scaled_height * 20 > layout.screen.GetHeight() * 21;
         if (g_present_picture_bigger.exchange(bigger, std::memory_order_relaxed) != bigger &&
@@ -116,9 +152,11 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     }
 
     RefreshResources(device, framebuffer);
-    SetAntiAliasPass(device);
+    if (!hdr_output) {
+        SetAntiAliasPass(device);
+    }
 #ifdef HAS_RESHADE
-    SetPostProcessPass(device, is_applet);
+    SetPostProcessPass(device, is_applet || hdr_output);
 #endif
 
     // Finish any pending renderpass
@@ -129,6 +167,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     };
 
     if (!use_accelerated) {
+        CreateRawImage(device, framebuffer, image_index);
         UpdateRawImage(framebuffer, image_index);
     }
 
@@ -136,10 +175,15 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     VkImageView source_image_view =
         texture_info ? texture_info->image_view : *raw_image_views[image_index];
 
+    if (hdr_output || framebuffer.color_space != Tegra::ColorSpace::RGB709) {
+        ConvertLayer(device, image_index, MakeHdrConvertParams(framebuffer, output),
+                     VkExtent2D{scaled_width, scaled_height}, source_image, source_image_view);
+    }
+
     const bool already_upscaled = texture_info && texture_info->already_upscaled;
     // FXAA or SMAA on top of NVIDIA DLSS's image only blurs it.
     const bool anti_aliased = already_upscaled || (texture_info && texture_info->anti_aliased);
-    if (!anti_aliased) {
+    if (!anti_aliased && !hdr_output) {
         if (auto* fxaa = std::get_if<FXAA>(&anti_alias)) {
             fxaa->Draw(device, scheduler, image_index, &source_image, &source_image_view);
         } else if (auto* smaa = std::get_if<SMAA>(&anti_alias)) {
@@ -148,7 +192,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     }
 
 #ifdef HAS_RESHADE
-    if (!already_upscaled && post_process.has_value()) {
+    if (!hdr_output && !already_upscaled && post_process.has_value()) {
         post_process->Draw(device, scheduler, image_index, &source_image, &source_image_view);
     }
 #endif
@@ -159,7 +203,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         .height = scaled_height,
     };
 
-    if (!already_upscaled) {
+    if (!already_upscaled && !hdr_output) {
         if (auto* fsr = std::get_if<FSR>(&sr_filter)) {
             source_image_view = fsr->Draw(device, scheduler, image_index, source_image, source_image_view, render_extent, crop_rect);
             crop_rect = {0, 0, 1, 1};
@@ -181,6 +225,23 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
 
     UpdateDescriptorSet(device, source_image_view, sampler, image_index);
     *out_descriptor_set = descriptor_sets[image_index];
+}
+
+void Layer::ConvertLayer(const Device& device, size_t image_index, const HdrConvertParams& params,
+                         VkExtent2D extent, VkImage& image, VkImageView& view) {
+    if (!NeedsHdrConvert(params)) {
+        return;
+    }
+    if (!hdr_convert || hdr_convert->Extent().width != extent.width ||
+        hdr_convert->Extent().height != extent.height) {
+        if (hdr_convert) {
+            for (const u64 tick : resource_ticks) {
+                scheduler.Wait(tick);
+            }
+        }
+        hdr_convert.emplace(device, memory_allocator, image_count, extent);
+    }
+    hdr_convert->Draw(device, scheduler, image_index, params, &image, &view);
 }
 
 void Layer::CreateDescriptorPool(const Device& device) {
@@ -209,30 +270,45 @@ void Layer::CreateStagingBuffer(const Device& device, const Tegra::FramebufferCo
 }
 
 void Layer::CreateRawImages(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
-    const auto format = GetFormat(framebuffer);
     resource_ticks.resize(image_count);
     raw_images.resize(image_count);
     raw_image_views.resize(image_count);
 
-    for (size_t i = 0; i < image_count; ++i) {
-        raw_images[i] =
-            CreateWrappedImage(memory_allocator, {framebuffer.width, framebuffer.height}, format);
-        raw_image_views[i] = CreateWrappedImageView(device, raw_images[i], format);
+    // Keep SDR allocation timing. Defer large HDR images until the texture cache misses.
+    if (framebuffer.color_space == Tegra::ColorSpace::RGB709) {
+        for (size_t i = 0; i < image_count; ++i) {
+            CreateRawImage(device, framebuffer, i);
+        }
     }
+}
+
+void Layer::CreateRawImage(const Device& device, const Tegra::FramebufferConfig& framebuffer,
+                           size_t image_index) {
+    if (raw_images[image_index]) {
+        return;
+    }
+    const auto format = GetFormat(framebuffer);
+    auto image =
+        CreateWrappedImage(memory_allocator, {framebuffer.width, framebuffer.height}, format);
+    auto view = CreateWrappedImageView(device, image, format);
+    raw_images[image_index] = std::move(image);
+    raw_image_views[image_index] = std::move(view);
 }
 
 void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
     if (framebuffer.width == raw_width && framebuffer.height == raw_height &&
-        framebuffer.pixel_format == pixel_format && !raw_images.empty()) {
+        framebuffer.pixel_format == pixel_format && !raw_images.empty() &&
+        (framebuffer.color_space == Tegra::ColorSpace::RGB709 || framebuffer.stride == raw_stride)) {
         return;
     }
 
     raw_width = framebuffer.width;
     raw_height = framebuffer.height;
+    raw_stride = framebuffer.stride;
     pixel_format = framebuffer.pixel_format;
-    anti_alias.emplace<std::monostate>();
 
     ReleaseRawImages();
+    anti_alias.emplace<std::monostate>();
     CreateStagingBuffer(device, framebuffer);
     CreateRawImages(device, framebuffer);
 }
@@ -306,6 +382,7 @@ void Layer::ReleaseRawImages() {
     for (const u64 tick : resource_ticks) {
         scheduler.Wait(tick);
     }
+    raw_image_views.clear();
     raw_images.clear();
     buffer.reset();
 }
@@ -372,18 +449,22 @@ void Layer::UpdateRawImage(const Tegra::FramebufferConfig& framebuffer, size_t i
     constexpr u32 block_height_log2 = 4;
     const u32 bytes_per_pixel = GetBytesPerPixel(framebuffer);
     const u64 linear_size{GetSizeInBytes(framebuffer)};
+    // Preserve padding between native HDR rows, including FP16 pitches in 8-byte pixels.
+    const bool hdr_source = framebuffer.color_space != Tegra::ColorSpace::RGB709;
+    const u32 row_width = hdr_source ? framebuffer.stride : framebuffer.width;
     const u64 tiled_size{Tegra::Texture::CalculateSize(
         true, bytes_per_pixel, framebuffer.stride, framebuffer.height, 1, block_height_log2, 0)};
     if (host_ptr) {
         Tegra::Texture::UnswizzleTexture(
             mapped_span.subspan(image_offset, linear_size), std::span(host_ptr, tiled_size),
-            bytes_per_pixel, framebuffer.width, framebuffer.height, 1, block_height_log2, 0, 1, framebuffer.native_tiling);
+            bytes_per_pixel, row_width, framebuffer.height, 1, block_height_log2, 0, 1,
+            framebuffer.native_tiling);
         buffer.Flush();  // Ensure host writes are visible before the GPU copy.
     }
 
     const VkBufferImageCopy copy{
         .bufferOffset = image_offset,
-        .bufferRowLength = 0,
+        .bufferRowLength = hdr_source ? row_width : 0,
         .bufferImageHeight = 0,
         .imageSubresource =
             {
