@@ -522,6 +522,16 @@ Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, 
     const u32 index{Tegra::Texture::TextureHeaderIndex(handle.first, tic_limit,
                                                        gpu_memory->UsesNativeTiling())};
     Tegra::Texture::TICEntry entry;
+    const auto null_2d_texture = [&entry] {
+        entry.raw.fill(0);
+        entry.format.Assign(Tegra::Texture::TextureFormat::A8B8G8R8);
+        entry.r_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.g_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.b_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.a_type.Assign(Tegra::Texture::ComponentType::UNORM);
+        entry.texture_type.Assign(Tegra::Texture::TextureType::Texture2D);
+        entry.normalized_coords.Assign(1);
+    };
     if (index > tic_limit) {
         // Past the pool, the bytes are not a descriptor: reading them gave the shader a random
         // texture type and format (garbage-format asserts, then crashes and device losses on AMD
@@ -533,14 +543,7 @@ Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, 
                                 "(index {} > limit {}); using a null 2D texture",
                         raw, index, tic_limit);
         }
-        entry.raw.fill(0);
-        entry.format.Assign(Tegra::Texture::TextureFormat::A8B8G8R8);
-        entry.r_type.Assign(Tegra::Texture::ComponentType::UNORM);
-        entry.g_type.Assign(Tegra::Texture::ComponentType::UNORM);
-        entry.b_type.Assign(Tegra::Texture::ComponentType::UNORM);
-        entry.a_type.Assign(Tegra::Texture::ComponentType::UNORM);
-        entry.texture_type.Assign(Tegra::Texture::TextureType::Texture2D);
-        entry.normalized_coords.Assign(1);
+        null_2d_texture();
         return entry;
     }
     const GPUVAddr descriptor_addr{tic_addr + index * sizeof(Tegra::Texture::TICEntry)};
@@ -566,6 +569,12 @@ Tegra::Texture::TICEntry GenericEnvironment::ReadTextureInfo(GPUVAddr tic_addr, 
                         static_cast<u32>(entry.texture_type.Value()),
                         entry.raw[0], entry.raw[1], entry.raw[2], entry.raw[3]);
         }
+    }
+    // Lichii #2220: an unassigned OoT descriptor can still have nonzero metadata.
+    // VisitImageView binds the null view for address zero. Use the same 2D type
+    // as a handle past the pool, even if the shader asks only for its size.
+    if (entry.format.Value() == Tegra::Texture::TextureFormat{} && entry.Address() == 0) {
+        null_2d_texture();
     }
     return entry;
 }

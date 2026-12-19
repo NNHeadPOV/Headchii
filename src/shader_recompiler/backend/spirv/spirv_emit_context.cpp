@@ -1967,8 +1967,11 @@ void EmitContext::DefineInputs(const IR::Program& program) {
         std::ranges::any_of(info.interpolation, [](Interpolation mode) {
             return mode == Interpolation::NoPerspective;
         })};
+    const bool quantized_frag_depth{stage == Stage::Fragment && info.stores_frag_depth &&
+                                    runtime_info.quantize_frag_depth_d24};
     if (loads.AnyComponent(IR::Attribute::PositionX) ||
-        info.passthrough.AnyComponent(IR::Attribute::PositionX) || noperspective_as_smooth) {
+        info.passthrough.AnyComponent(IR::Attribute::PositionX) || noperspective_as_smooth ||
+        quantized_frag_depth) {
         const bool is_fragment{stage == Stage::Fragment};
         if (!is_fragment && profile.has_broken_spirv_position_input) {
             need_input_position_indirect = true;
@@ -2146,7 +2149,11 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     mesh_attributes = DefineVariable(*this, TypeArray(U32[1], Const(mesh_attribute_words)),
                                      std::nullopt, spv::StorageClass::Workgroup);
     Name(mesh_attributes, "isbe_attributes");
-    mesh_map = DefineVariable(*this, TypeArray(U32[1], Const(mesh_map_bytes)), std::nullopt,
+    // Compute fallback: extra words past the map are per-invocation scratch for the
+    // branchless prologue fill. Guest stores and the epilogue still clamp to mesh_map_bytes.
+    const u32 mesh_map_words{as_compute ? mesh_map_bytes + (std::max)(mesh_threads, 1U)
+                                        : mesh_map_bytes};
+    mesh_map = DefineVariable(*this, TypeArray(U32[1], Const(mesh_map_words)), std::nullopt,
                               spv::StorageClass::Workgroup);
     Name(mesh_map, "isbe_map");
     mesh_primitive_count =

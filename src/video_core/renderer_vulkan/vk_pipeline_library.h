@@ -108,13 +108,18 @@ public:
     std::shared_ptr<const GplLibrary> GetOrCreate(GplPart part, const std::string& key,
                                                   const Builder& build, u64 name);
 
-    /// While set on a thread, libraries it builds are not kept indefinitely in the cache (the
-    /// graphics warm-up and precompile: only up to SetPrecompileRetainCap entries are retained
-    /// in a bounded LRU, or 0 to discard immediately).
+    /// While set on a thread, libraries it builds are not kept indefinitely in the cache.
+    /// Graphics warm-up sets only this flag and still discards each library after its build.
+    /// Precompile workers also call SetPrecompileLruOnThisThread so they may retain up to
+    /// SetPrecompileRetainCap entries.
     static void SetNoRetainOnThisThread(bool no_retain) noexcept;
 
-    /// Bounded LRU capacity for libraries built on threads with SetNoRetainOnThisThread(true).
-    /// 0 (default) discards each library immediately after its build.
+    /// While set on a thread that also has SetNoRetainOnThisThread(true), a successful build
+    /// may enter the precompile LRU instead of being discarded. Warm-up must leave this false.
+    static void SetPrecompileLruOnThisThread(bool enable) noexcept;
+
+    /// Bounded LRU capacity for libraries built on precompile-LRU threads.
+    /// 0 (default) discards each such library immediately after its build.
     void SetPrecompileRetainCap(size_t max_entries);
 
     /// Resets the precompile retain cap to 0 and releases all entries retained only for

@@ -243,9 +243,27 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
             modified_size = 0;
         }
     };
+    // Mapped-to-Mapped backing changes keep the entry type, so they never enter modified_*.
+    // Record those GPU pages now, then drop overlapping VirtualRangeCache entries after the new
+    // translations are installed. Unrelated cached ranges stay. Identical remaps stay silent.
+    boost::container::small_vector<std::pair<GPUVAddr, u64>, 8> remapped;
+    GPUVAddr remap_start{};
+    u64 remap_size{};
+    const auto close_remap = [&] {
+        if (remap_size != 0) {
+            remapped.push_back({remap_start, remap_size});
+            remap_size = 0;
+        }
+    };
     for (u64 offset{}; offset < size; offset += page_size) {
         const GPUVAddr current_gpu_addr = gpu_addr + offset;
         [[maybe_unused]] const auto current_entry_type = GetEntry(current_gpu_addr, false);
+        const bool backing_remap =
+            entry_type == EntryType::Mapped && current_entry_type == EntryType::Mapped;
+        u32 previous_dev_page = 0;
+        if (backing_remap) {
+            previous_dev_page = page_table[PageEntryIndex(current_gpu_addr, false)];
+        }
         SetEntry(current_gpu_addr, entry_type, false);
         if (current_entry_type != entry_type) {
             if (modified_size == 0) {
@@ -260,10 +278,26 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
             const auto index = PageEntryIndex(current_gpu_addr, false);
             const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
             page_table[index] = sub_value;
+            if (backing_remap && previous_dev_page != sub_value) {
+                if (remap_size == 0) {
+                    remap_start = current_gpu_addr & ~page_mask;
+                }
+                remap_size += page_size;
+            } else {
+                close_remap();
+            }
+        } else {
+            close_remap();
         }
         remaining_size -= page_size;
     }
     flush_modified();
+    close_remap();
+    if (rasterizer != nullptr) {
+        for (const auto& [remap_addr, remap_run] : remapped) {
+            rasterizer->UnmapGPUMemoryBuffers(unique_identifier, remap_addr, remap_run);
+        }
+    }
     // FRITCHII_RAM_PT_TRIM: the 4 KiB pages of the small-page table (1,024 entries, 4 MiB of
     // address space) this change leaves without a mapped page leave RAM. Their entries are read
     // only for mapped pages, and the map that maps one writes it first. Every change holds
@@ -328,9 +362,24 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
             modified_size = 0;
         }
     };
+    boost::container::small_vector<std::pair<GPUVAddr, u64>, 8> remapped;
+    GPUVAddr remap_start{};
+    u64 remap_size{};
+    const auto close_remap = [&] {
+        if (remap_size != 0) {
+            remapped.push_back({remap_start, remap_size});
+            remap_size = 0;
+        }
+    };
     for (u64 offset{}; offset < size; offset += big_page_size) {
         const GPUVAddr current_gpu_addr = gpu_addr + offset;
         [[maybe_unused]] const auto current_entry_type = GetEntry(current_gpu_addr, true);
+        const bool backing_remap =
+            entry_type == EntryType::Mapped && current_entry_type == EntryType::Mapped;
+        u32 previous_dev_page = 0;
+        if (backing_remap) {
+            previous_dev_page = big_page_table_dev[PageEntryIndex(current_gpu_addr, true)];
+        }
         SetEntry(current_gpu_addr, entry_type, true);
         if (current_entry_type != entry_type) {
             if (modified_size == 0) {
@@ -345,6 +394,14 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
             const auto index = PageEntryIndex(current_gpu_addr, true);
             const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
             big_page_table_dev.Set(index, sub_value);
+            if (backing_remap && previous_dev_page != sub_value) {
+                if (remap_size == 0) {
+                    remap_start = current_gpu_addr & ~big_page_mask;
+                }
+                remap_size += big_page_size;
+            } else {
+                close_remap();
+            }
             // Pointer compares, not reads: hidden from the back read audit.
             const bool is_continuous = BackReadAudit::Unaudited([&] {
                 uintptr_t base_ptr{
@@ -363,10 +420,18 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
                 return true;
             });
             SetBigPageContinuous(index, is_continuous);
+        } else {
+            close_remap();
         }
         remaining_size -= big_page_size;
     }
     flush_modified();
+    close_remap();
+    if (rasterizer != nullptr) {
+        for (const auto& [remap_addr, remap_run] : remapped) {
+            rasterizer->UnmapGPUMemoryBuffers(unique_identifier, remap_addr, remap_run);
+        }
+    }
     {
         std::unique_lock<std::mutex> lock(guard);
         kind_map.Map(gpu_addr, gpu_addr + size, kind);

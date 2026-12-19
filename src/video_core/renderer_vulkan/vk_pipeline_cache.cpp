@@ -391,6 +391,14 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
 
         info.dual_source_blend = key.state.attachment0_dual_source_blend != 0;
 
+        const auto zeta_format{static_cast<Tegra::DepthFormat>(key.state.depth_format.Value())};
+        info.quantize_frag_depth_d24 = key.state.depth_enabled != 0 &&
+                                       !device.SupportsD24DepthBuffer() &&
+                                       (zeta_format == Tegra::DepthFormat::Z24_UNORM_S8_UINT ||
+                                        zeta_format == Tegra::DepthFormat::X8Z24_UNORM ||
+                                        zeta_format == Tegra::DepthFormat::S8Z24_UNORM ||
+                                        zeta_format == Tegra::DepthFormat::V8Z24_UNORM);
+
         if (device.IsMoltenVK()) {
             for (size_t i = 0; i < 8; ++i) {
                 const auto format = static_cast<Tegra::RenderTargetFormat>(key.state.color_formats[i]);
@@ -3528,10 +3536,15 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineClean(bool patch) {
             clean.miss_reasons = {};
         }
     }
-    if (clean.pipeline != nullptr && mesh_vertex_input_cleared &&
+    // Mesh keys hold no vertex input (RefreshGraphicsKey). The programs-only and patch hits
+    // edit the current key in place, so both mesh transitions must refresh: mesh to ordinary
+    // restores the saved layout, and ordinary to mesh must drop the leftover ordinary layout.
+    // EXP52 defaults to 1, so a programs-only hit is the default path.
+    const bool mesh_draw_now =
+        !dynamic_features.has_dynamic_vertex_input && MeshKeysDropVertexInput() &&
+        maxwell3d->GetNativeMacroEngine().native_turing && maxwell3d->regs.IsMeshEnabled();
+    if (clean.pipeline != nullptr && (mesh_vertex_input_cleared || mesh_draw_now) &&
         (patch_blending || patch_vertex_input || patch_blend_value || programs_only)) {
-        // The patches edit a task/mesh key, which holds no vertex input (RefreshGraphicsKey):
-        // new programs may read the registers' one, so the key is refreshed instead.
         clean.pipeline = nullptr;
     }
     if (clean.pipeline != nullptr) {
@@ -5662,16 +5675,30 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
     Shader::StoragePointerSlot filled_slot{};
     GPUVAddr filled_address{};
     if (is_new) {
-        if (const auto evicted = evicted_compute.find(key); evicted != evicted_compute.end()) {
-            // EXP51 evicted it: translated binding the pointers it bound, from the driver's
-            // pipeline cache; its disk cache records are there already.
-            const EvictedCompute learned{std::move(evicted->second)};
-            evicted_compute.erase(evicted);
-            entry = CreateComputePipeline(key, shader, learned.mapped_pointers, false);
-            entry.rebuilds = (std::max)(entry.rebuilds, learned.rebuilds);
-            ++compute_rebuilt_after_evict;
-        } else {
-            entry = CreateComputePipeline(key, shader);
+        try {
+            if (const auto evicted = evicted_compute.find(key); evicted != evicted_compute.end()) {
+                // EXP51 evicted it: translated binding the pointers it bound, from the driver's
+                // pipeline cache; its disk cache records are there already.
+                // Keep mapped_pointers and rebuilds until create returns. A throw must retry
+                // with that history, not as a fresh translation.
+                const auto mapped_pointers{evicted->second.mapped_pointers};
+                const u32 rebuilds{evicted->second.rebuilds};
+                entry = CreateComputePipeline(key, shader, mapped_pointers, false);
+                entry.rebuilds = (std::max)(entry.rebuilds, rebuilds);
+                evicted_compute.erase(key);
+                ++compute_rebuilt_after_evict;
+            } else {
+                entry = CreateComputePipeline(key, shader);
+            }
+        } catch (...) {
+            // A throw after try_emplace must not leave an empty slot: the next dispatch would
+            // skip CreateComputePipeline. A Shader::Exception that returns a failure record is a
+            // normal return and keeps the slot (native programs must not retry every dispatch).
+            // An evicted record stays until a later create returns.
+            if (!entry.pipeline && entry.failure.empty()) {
+                compute_cache.erase(key);
+            }
+            throw;
         }
     } else if (entry.pending) {
         // A rebuild (below) compiles on a worker; switch once it is built (ported:
@@ -5693,12 +5720,29 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
     } else if (entry.pipeline && entry.pipeline->IsPrecompiled() && entry.pipeline->BuildFailed()) {
         // EDEN_NX2_PRECOMPILED_FAST: its kept SPIR-V did not build. Translated from the game's
         // state instead, from now on.
-        precompiled_rejected.insert(key.Hash());
-        ++precompiled_stats.failed;
-        const u32 rebuilds = entry.rebuilds;
-        retired_compute_pipelines.emplace_back(scheduler.CurrentTick(), std::move(entry.pipeline));
-        entry = CreateComputePipeline(key, shader, entry.mapped_pointers);
-        entry.rebuilds = rebuilds;
+        try {
+            precompiled_rejected.insert(key.Hash());
+            ++precompiled_stats.failed;
+            const u32 rebuilds = entry.rebuilds;
+            // Create before retiring the failed pipeline. A throw then keeps this entry,
+            // its mapped_pointers and rebuilds, so the next dispatch retries the translated
+            // replacement. The hash is already rejected, so that retry does not reuse the
+            // kept SPIR-V.
+            auto created{CreateComputePipeline(key, shader, entry.mapped_pointers)};
+            retired_compute_pipelines.emplace_back(scheduler.CurrentTick(),
+                                                   std::move(entry.pipeline));
+            created.rebuilds = rebuilds;
+            entry = std::move(created);
+        } catch (...) {
+            // The failed precompiled pipeline is still here unless it was already moved out.
+            // An empty slot would skip the translated replacement on every later dispatch.
+            if (!entry.pipeline && entry.failure.empty()) {
+                evicted_compute.insert_or_assign(
+                    key, EvictedCompute{std::move(entry.mapped_pointers), entry.rebuilds});
+                compute_cache.erase(key);
+            }
+            throw;
+        }
     } else if (!entry.unbound_pointer_slots.empty() && entry.rebuilds < MaxComputeRebuilds &&
                StaleUnboundPointerSlot(entry, &filled_slot, &filled_address)) {
         // The translation dropped accesses through a pointer that was unbound back then (null,
@@ -6975,7 +7019,9 @@ void PipelineCache::StartGraphicsWarm(u64 title_id) {
                 }
             }
             static const GuessMissing guess{};
+            // Warm-up libraries stay discard-immediately. The 1.1 LRU is only for precompile.
             GraphicsPipelineLibraryCache::SetNoRetainOnThisThread(true);
+            GraphicsPipelineLibraryCache::SetPrecompileLruOnThisThread(false);
             ShaderPools pools;
             while (WaitForWarmTurn(stop)) {
                 FileEnvironment env;
@@ -7906,8 +7952,10 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
         t_precompile_build = true;
         Common::SetCurrentThreadName("VkPrecompile");
         std::optional<bool> placed_full;
-        // Shader libraries built here go to the driver's cache only, like the graphics warm-up.
+        // Shader libraries built here may stay in the bounded precompile LRU. Graphics warm-up
+        // sets only SetNoRetainOnThisThread and still discards immediately.
         GraphicsPipelineLibraryCache::SetNoRetainOnThisThread(true);
+        GraphicsPipelineLibraryCache::SetPrecompileLruOnThisThread(true);
         std::ifstream in(path, std::ios::binary);
         in.exceptions(std::ifstream::failbit);
         while (!stop.stop_requested() && !stop_loading.stop_requested() && !warm_cancel) {

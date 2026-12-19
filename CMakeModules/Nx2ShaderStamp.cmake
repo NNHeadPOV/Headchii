@@ -25,6 +25,10 @@
 set(SkipBlocksIn "vk_graphics_pipeline.h;vk_compute_pipeline.h")
 # v6.1, kept by 6.2: Windows (CRLF checkout), Linux (LF checkout).
 set(KnownStamps "143b6220486fb09b;3dc8b3ea00f9b392")
+# Headchii 1.1 mesh fallback, leftover-map fill, and D24 FragDepth quantization (CRLF, LF).
+# Fallback GPUs must re-prepare mesh pipelines. D24-to-D32 plus FragDepth rounding change
+# fragment SPIR-V and prepared pipelines, so this pair belongs in KnownStamps.
+list(APPEND KnownStamps "221b4814d42a5814" "2b03e66ce7093bb9")
 # 6.2, the occlusion flag extensions (FRITCHII_OCCL_FLAG=9, "Full"): emit_spirv.*,
 # emit_spirv_special.cpp, spirv_emit_context.*, runtime_info.h and vk_graphics_pipeline.cpp
 # changed. Every new SPIR-V path runs only for a module translated with

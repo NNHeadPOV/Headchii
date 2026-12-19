@@ -6622,12 +6622,9 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
     UNIMPLEMENTED_IF(False(image.flags & ImageFlagBits::Converted));
     LOG_DEBUG(HW_GPU, "Queuing async texture decode {:#x}", image.gpu_addr);
 
-    image.flags |= ImageFlagBits::IsDecoding;
-    ++async_decodes_queued;
     auto decode = std::make_unique<AsyncDecodeContext>();
     auto* decode_ptr = decode.get();
     decode->image_id = image_id;
-    async_decodes.push_back(std::move(decode));
 
     std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
@@ -6658,7 +6655,13 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         async_decode->copies = std::move(copies);
         async_decode->complete = true;
     };
+    // Publish in submission order. An entry without a worker would block every later upload.
+    async_decodes.push_back(std::move(decode));
+    auto rollback = SCOPE_GUARD { async_decodes.pop_back(); };
     texture_decode_worker.QueueWork(std::move(func));
+    rollback.Cancel();
+    image.flags |= ImageFlagBits::IsDecoding;
+    ++async_decodes_queued;
 }
 
 template <class P>
@@ -6686,8 +6689,9 @@ void TextureCache<P>::TickAsyncDecode() {
             // into freed memory (heap corruption, crashes minutes into title 1).
             std::unique_lock lock{async_decode->mutex};
             if (!async_decode->complete) {
-                ++i;
-                continue;
+                // The single decoder can finish this and a newer snapshot between two checks.
+                // Only upload the completed prefix, or next frame could restore the older one.
+                break;
             }
         }
         if (async_decode->cancelled) {

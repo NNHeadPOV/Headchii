@@ -3,7 +3,10 @@
 
 #include <exception>
 #include <limits>
+#include <optional>
 #include <random>
+#include <vector>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
@@ -18,6 +21,15 @@ namespace {
 
 class NullRasterizer final : public VideoCore::RasterizerInterface {
 public:
+    struct Notice {
+        GPUVAddr addr;
+        u64 size;
+    };
+    std::vector<Notice> type_changes;
+    std::vector<Notice> backing_changes;
+    const Tegra::MemoryManager* observed_memory{};
+    std::optional<DAddr> backing_at_notice;
+
     void Draw(bool, u32) override {}
     void DrawTexture() override {}
     void Clear(u32) override {}
@@ -47,7 +59,15 @@ public:
     }
     void InvalidateGPUCache() override {}
     void UnmapMemory(DAddr, u64) override {}
-    void ModifyGPUMemory(size_t, GPUVAddr, u64) override {}
+    void ModifyGPUMemory(size_t, GPUVAddr addr, u64 size) override {
+        type_changes.push_back({addr, size});
+    }
+    void UnmapGPUMemoryBuffers(size_t, GPUVAddr addr, u64 size) override {
+        backing_changes.push_back({addr, size});
+        if (observed_memory) {
+            backing_at_notice = observed_memory->GpuToCpuAddress(addr);
+        }
+    }
     void FlushAndInvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
     void WaitForIdle() override {}
     void FragmentBarrier() override {}
@@ -190,5 +210,68 @@ TEST_CASE("MaxContinuousRange from the mapping runs matches the page walk", "[me
     for (const u64 back : {u64{1}, u64{0x10}, big_page, 2 * big_page}) {
         check(address_space_end - back, back);
         check(address_space_end - back, back + 1);
+    }
+}
+
+TEST_CASE("MemoryManager notifies buffer virtual ranges after a Mapped backing change",
+          "[memory_manager]") {
+    const u64 big_page_bits = GENERATE(16ULL, 17ULL);
+    CAPTURE(big_page_bits);
+    for (const bool big : {false, true}) {
+        CAPTURE(big);
+        ScopedSystemTestContext context;
+        Core::System system;
+        Core::DeviceMemory physical;
+        Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+        NullRasterizer rasterizer;
+        constexpr u64 address_space_bits = 32;
+        Tegra::MemoryManager memory{system, device_memory, address_space_bits, 1ULL << 31,
+                                    big_page_bits};
+        memory.BindRasterizer(&rasterizer);
+
+        rasterizer.observed_memory = &memory;
+        const u64 page = big ? (1ULL << big_page_bits) : 0x1000;
+        constexpr GPUVAddr addr = 0x4000'0000;
+        constexpr DAddr first = 0x1000'0000;
+        constexpr DAddr second = 0x2000'0000;
+
+        memory.Map(addr, first, page * 2, Tegra::PTEKind::PITCH, big);
+        REQUIRE_FALSE(rasterizer.type_changes.empty());
+        REQUIRE(rasterizer.backing_changes.empty());
+
+        rasterizer.type_changes.clear();
+        rasterizer.backing_changes.clear();
+        memory.Map(addr, first, page * 2, Tegra::PTEKind::PITCH, big);
+        REQUIRE(rasterizer.type_changes.empty());
+        REQUIRE(rasterizer.backing_changes.empty());
+
+        memory.Map(addr + page, second, page, Tegra::PTEKind::PITCH, big);
+        REQUIRE(rasterizer.type_changes.empty());
+        REQUIRE(rasterizer.backing_changes.size() == 1);
+        REQUIRE(rasterizer.backing_changes.front().addr == addr + page);
+        REQUIRE(rasterizer.backing_changes.front().size == page);
+        REQUIRE(memory.GpuToCpuAddress(addr + page) == second);
+
+        rasterizer.backing_changes.clear();
+        memory.Map(addr + page, first + page, page, Tegra::PTEKind::PITCH, big);
+        REQUIRE(rasterizer.backing_changes.size() == 1);
+        REQUIRE(rasterizer.backing_changes.front().addr == addr + page);
+        REQUIRE(memory.GpuToCpuAddress(addr + page) == first + page);
+        REQUIRE(rasterizer.backing_at_notice == first + page);
+
+        // Even a request starting inside the page replaces its entire translation.
+        // Cached ranges covering only its prefix must see the change as well.
+        rasterizer.backing_changes.clear();
+        rasterizer.backing_at_notice.reset();
+        const u64 offset = big ? 0x1000 : 0x80;
+        memory.Map(addr + offset, second, page - offset, Tegra::PTEKind::PITCH, big);
+        REQUIRE(rasterizer.type_changes.empty());
+        REQUIRE(rasterizer.backing_changes.size() == 1);
+        REQUIRE(rasterizer.backing_changes.front().addr == addr);
+        REQUIRE(rasterizer.backing_changes.front().size == page);
+        REQUIRE(rasterizer.backing_at_notice == second);
+        REQUIRE(memory.GpuToCpuAddress(addr) == second);
+        REQUIRE(memory.GpuToCpuAddress(addr + page) == first + page);
+        rasterizer.observed_memory = nullptr;
     }
 }

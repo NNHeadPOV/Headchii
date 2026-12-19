@@ -305,6 +305,15 @@ public:
     /// Remap GPU memory range. This means underneath backing memory changed
     virtual void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) = 0;
 
+    /// Drop buffer virtual-range entries that overlap a GPU range whose Mapped backing changed.
+    /// Called after the new translations are installed. Texture caches are not notified here.
+    /// Default: this rasterizer has no buffer virtual-range cache.
+    virtual void UnmapGPUMemoryBuffers(size_t as_id, GPUVAddr addr, u64 size) {
+        (void)as_id;
+        (void)addr;
+        (void)size;
+    }
+
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     /// and invalidated
     virtual void FlushAndInvalidateRegion(

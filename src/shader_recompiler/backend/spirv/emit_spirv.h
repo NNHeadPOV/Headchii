@@ -69,17 +69,21 @@ constexpr u32 COOPERATIVE_HMMA_TEST_LANE_WORDS = 10;
 /// Mesh emulation without VK_EXT_mesh_shader. The mesh program runs as a compute shader
 /// (RuntimeInfo::mesh_as_compute) that writes one block per workgroup to a u32 storage buffer:
 /// max_vertices * vertex_lines words (vertex v, line l at v * vertex_lines + l), then
-/// max_primitives * 3 vertex indices (0 0 0 past the primitive count, a degenerate triangle),
-/// then max_primitives * primitive_lines words (primitive p, line l at p * primitive_lines + l).
-/// Points and lines keep the three index words per primitive: their one or two indices first,
-/// the last repeated, and MESH_EMULATION_CULLED past the primitive count.
+/// max_primitives * 3 vertex indices, then max_primitives * primitive_lines words (primitive p,
+/// line l at p * primitive_lines + l). Points and lines keep the three index words per
+/// primitive: their one or two indices first, the last repeated. Past the primitive count, and
+/// when a corner names an unwritten vertex or an index past max_vertices, every index word is
+/// MESH_EMULATION_CULLED. The compute prologue fills every map byte with that marker so an
+/// unwritten index cannot keep a leftover in-range value.
 [[nodiscard]] inline u32 MeshEmulationBlockWords(const MeshInfo& mesh) {
     return mesh.max_vertices * static_cast<u32>(mesh.vertex_lines.size()) +
            mesh.max_primitives * (3 + static_cast<u32>(mesh.primitive_lines.size()));
 }
 
-/// Index word of a point or line primitive past the primitive count (MeshEmulationBlockWords):
-/// the vertex shader moves it off screen.
+/// Index word of a culled mesh-emulation primitive (MeshEmulationBlockWords): past the primitive
+/// count, or a corner that names an unwritten vertex or an index past max_vertices. Unwritten
+/// map bytes start as this marker. The vertex shader tests it on the raw index and moves the
+/// primitive off screen.
 constexpr u32 MESH_EMULATION_CULLED = 0xFFFFFFFFU;
 
 /// Vertex shader drawing the emulation's output as a triangle, line or point list (the mesh

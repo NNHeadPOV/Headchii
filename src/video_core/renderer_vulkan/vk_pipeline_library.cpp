@@ -25,10 +25,15 @@ double Ms(u64 ns) {
 constexpr std::array<const char*, 2> PART_NAMES{"pre-rasterization", "fragment"};
 
 thread_local bool no_retain_on_thread = false;
+thread_local bool precompile_lru_on_thread = false;
 } // Anonymous namespace
 
 void GraphicsPipelineLibraryCache::SetNoRetainOnThisThread(bool no_retain) noexcept {
     no_retain_on_thread = no_retain;
+}
+
+void GraphicsPipelineLibraryCache::SetPrecompileLruOnThisThread(bool enable) noexcept {
+    precompile_lru_on_thread = enable;
 }
 
 bool GplOptimizeEnabled() {
@@ -43,6 +48,7 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
     GplPart part, const std::string& key, const Builder& build, u64 name) {
     const size_t index = static_cast<size_t>(part);
     const bool no_retain = no_retain_on_thread;
+    const bool retain_for_precompile = precompile_lru_on_thread;
     std::shared_ptr<Entry> entry;
     bool owner = false;
     {
@@ -120,7 +126,7 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
             const auto it = entries.find(key);
             if (it != entries.end() && it->second == entry &&
                 (!entry->runtime_referenced || !library)) {
-                if (precompile_lru_cap == 0 || !library) {
+                if (!retain_for_precompile || precompile_lru_cap == 0 || !library) {
                     evicted.push_back(std::move(it->second));
                     entries.erase(it);
                 } else if (!entry->precompile_retained) {

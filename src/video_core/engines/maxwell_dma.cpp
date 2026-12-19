@@ -434,15 +434,30 @@ void MaxwellDMA::CopyPitchToBlockLinear() {
 
     GPUVAddr src_addr = regs.offset_in;
     GPUVAddr dst_addr = regs.offset_out;
-    Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
-        memory_manager, src_addr, src_size, &read_buffer);
-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
-        tmp_write_buffer(memory_manager, dst_addr, dst_size, &write_buffer);
-
-    //  If the input is linear and the output is tiled, swizzle the input and copy it over.
-    SwizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
-                   x_offset, dst_params.origin.y, x_elements, regs.line_count, block_height,
-                   block_depth, regs.pitch_in, memory_manager.UsesNativeTiling());
+    // Lichii #3595 e485163bb3b: a partial pitch-to-block copy must flush GPU-modified
+    // destination texels before swizzling, or the unsafe read writes stale guest bytes
+    // over the untouched neighbors.
+    const bool covers_full_surface = x_offset == 0 && dst_params.origin.y == 0 &&
+                                     x_elements >= width && regs.line_count >= height && depth <= 1;
+    {
+        Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
+            tmp_read_buffer(memory_manager, src_addr, src_size, &read_buffer);
+        if (covers_full_surface) {
+            Tegra::Memory::GpuGuestMemoryScoped<
+                u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
+                tmp_write_buffer(memory_manager, dst_addr, dst_size, &write_buffer);
+            SwizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
+                           x_offset, dst_params.origin.y, x_elements, regs.line_count, block_height,
+                           block_depth, regs.pitch_in, memory_manager.UsesNativeTiling());
+        } else {
+            Tegra::Memory::GpuGuestMemoryScoped<
+                u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
+                tmp_write_buffer(memory_manager, dst_addr, dst_size, &write_buffer);
+            SwizzleSubrect(tmp_write_buffer, tmp_read_buffer, bytes_per_pixel, width, height, depth,
+                           x_offset, dst_params.origin.y, x_elements, regs.line_count, block_height,
+                           block_depth, regs.pitch_in, memory_manager.UsesNativeTiling());
+        }
+    }
 }
 
 void MaxwellDMA::CopyBlockLinearToBlockLinear() {

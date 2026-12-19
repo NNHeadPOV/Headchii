@@ -103,6 +103,10 @@ struct RuntimeInfo {
 
     bool convert_depth_mode{};
     bool force_early_z{};
+    /// Fragment stage: the guest depth buffer is 24-bit UNORM but the host stores it as a float,
+    /// so FragDepth is rounded to the 24-bit values the guest would store.
+    /// Port of zortos293/Lichii 047de9468d2f4117636c1a8dc0b3ea697ef60c2f.
+    bool quantize_frag_depth_d24{};
     /// FRITCHII_OCCL_FLAG (fragment, Vulkan): early fragment tests, and at the start of main a
     /// store of uvec2(4096, 0) through the buffer device address in push constant bytes 40..47
     /// (the open occlusion query's flag slot). Only for programs that cannot discard, write

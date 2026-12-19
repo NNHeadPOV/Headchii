@@ -10,6 +10,7 @@
 // epilogue (reached by every invocation, see structured_control_flow.cpp) hands them to Vulkan.
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <span>
 #include <vector>
@@ -241,13 +242,40 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
             copy();
         }
     }
-    // Primitive p: its three vertex indices, or 0 0 0 (a degenerate triangle) past the count.
-    // A point or line has one or two indices at map byte 4 + p * vertices (the last repeated in
-    // the three words) and MESH_EMULATION_CULLED past the count: a point at vertex 0 would draw.
-    // Its per-primitive lines follow all the indices, at p * primitive_lines + l.
+    // Primitive p: its three vertex indices. Past the count, and when a corner names a vertex
+    // the program never wrote or an index past max_vertices, every word is MESH_EMULATION_CULLED.
+    // A degenerate 0 0 0 still names vertex 0, and Vulkan leaves a NaN position's rasterization
+    // undefined: AMD's proprietary driver draws those primitives. The vertex shader clips the
+    // marker. A point or line has one or two indices at map byte 4 + p * vertices (the last
+    // repeated in the three words). Per-primitive lines follow all the indices, at
+    // p * primitive_lines + l.
     const u32 primitive_vertices{mesh.PrimitiveVertices()};
-    const Id unused_index{primitive_vertices == 3 ? ctx.u32_zero_value
-                                                  : ctx.Const(MESH_EMULATION_CULLED)};
+    const Id unused_index{ctx.Const(MESH_EMULATION_CULLED)};
+    const Id max_vertices{ctx.Const(mesh.max_vertices)};
+    std::vector<u32> position_lines;
+    for (u32 line = 0; line < vertex_lines; ++line) {
+        const auto attribute{static_cast<IR::Attribute>(mesh.vertex_lines[line])};
+        if (attribute >= IR::Attribute::PositionX && attribute <= IR::Attribute::PositionW) {
+            position_lines.push_back(line);
+        }
+    }
+    const auto has_nan_position = [&](Id index) {
+        const Id vertex{Clamped(ctx, index, mesh.max_vertices)};
+        const Id group{ctx.OpShiftRightLogical(ctx.U32[1], vertex, ctx.Const(5U))};
+        const Id slot{ctx.OpBitwiseAnd(ctx.U32[1], vertex, ctx.Const(31U))};
+        const Id first{ctx.OpIAdd(ctx.U32[1],
+                                  ctx.OpIMul(ctx.U32[1], group, ctx.Const(vertex_lines * 32)), slot)};
+        Id nan{ctx.false_value};
+        for (const u32 line : position_lines) {
+            const Id word{ctx.OpLoad(
+                ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                       ctx.OpIAdd(ctx.U32[1], first, ctx.Const(line * 32))))};
+            const Id magnitude{ctx.OpBitwiseAnd(ctx.U32[1], word, ctx.Const(0x7fffffffU))};
+            nan = ctx.OpLogicalOr(ctx.U1, nan,
+                                  ctx.OpUGreaterThan(ctx.U1, magnitude, ctx.Const(0x7f800000U)));
+        }
+        return nan;
+    };
     const Id index_base{ctx.OpIAdd(ctx.U32[1], block, ctx.Const(vertex_words))};
     const u32 primitive_lines{static_cast<u32>(mesh.primitive_lines.size())};
     const Id primitive_line_base{
@@ -255,21 +283,34 @@ void ComputeMeshEpilogue(EmitContext& ctx) {
     for (u32 first = 0; first < mesh.max_primitives; first += threads) {
         const Id primitive{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))};
         const auto write = [&] {
-            const Id used{ctx.OpULessThan(ctx.U1, primitive, count)};
+            Id used{ctx.OpULessThan(ctx.U1, primitive, count)};
             const Id byte{ctx.OpIAdd(
                 ctx.U32[1], ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(primitive_vertices)),
                 ctx.Const(4U))};
             const Id destination{ctx.OpIAdd(
                 ctx.U32[1], index_base, ctx.OpIMul(ctx.U32[1], primitive, ctx.Const(3U)))};
-            for (u32 element = 0; element < 3; ++element) {
-                const u32 source_element{(std::min)(element, primitive_vertices - 1)};
+            std::array<Id, 3> indices{};
+            for (u32 element = 0; element < primitive_vertices; ++element) {
                 const Id map_index{
-                    Clamped(ctx, ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(source_element)),
+                    Clamped(ctx, ctx.OpIAdd(ctx.U32[1], byte, ctx.Const(element)),
                             ctx.mesh_map_bytes)};
-                const Id value{ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, map_index))};
+                indices[element] =
+                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, map_index));
+                const Id in_range{ctx.OpULessThan(ctx.U1, indices[element], max_vertices)};
+                used = ctx.OpLogicalAnd(ctx.U1, used, in_range);
+                if (mesh.max_vertices != 0 && !position_lines.empty()) {
+                    used = ctx.OpLogicalAnd(
+                        ctx.U1, used,
+                        ctx.OpLogicalNot(ctx.U1, has_nan_position(indices[element])));
+                }
+            }
+            for (u32 element = primitive_vertices; element < 3; ++element) {
+                indices[element] = indices[primitive_vertices - 1];
+            }
+            for (u32 element = 0; element < 3; ++element) {
                 ctx.OpStore(
                     OutputWord(ctx, ctx.OpIAdd(ctx.U32[1], destination, ctx.Const(element))),
-                    ctx.OpSelect(ctx.U32[1], used, value, unused_index));
+                    ctx.OpSelect(ctx.U32[1], used, indices[element], unused_index));
             }
             if (primitive_lines == 0) {
                 return;
@@ -518,6 +559,29 @@ void EmitMeshPrologue(EmitContext& ctx) {
                     ctx.OpStore(SharedWord(ctx, ctx.mesh_attributes, index), nan);
                 }
             }
+            // isbe_map starts undefined. A leftover word below max_vertices can name a vertex
+            // this program wrote, and the range and NaN cull would keep that primitive. Zero is
+            // a valid vertex index, so a zero fill would not mark an unwritten corner. Fill
+            // every map byte with MESH_EMULATION_CULLED. Guest U8 writes store 0..255 over it.
+            // Each map byte has one writer: full tiles store invocation+first; a tail
+            // invocation stores a live byte or its own scratch word past mesh_map_bytes. The
+            // last map byte is not a clamp target, and this entry block stays branchless.
+            const Id culled_index{ctx.Const(MESH_EMULATION_CULLED)};
+            const u32 map_bytes{ctx.mesh_map_bytes};
+            const u32 map_full{(map_bytes / step) * step};
+            for (u32 first = 0; first < map_full; first += step) {
+                const Id byte{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(first))};
+                ctx.OpStore(SharedWord(ctx, ctx.mesh_map, byte), culled_index);
+            }
+            if (map_full < map_bytes) {
+                const Id live{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(map_full))};
+                const Id scratch{ctx.OpIAdd(ctx.U32[1], invocation, ctx.Const(map_bytes))};
+                const Id dest{ctx.OpSelect(
+                    ctx.U32[1],
+                    ctx.OpULessThan(ctx.U1, invocation, ctx.Const(map_bytes - map_full)), live,
+                    scratch)};
+                ctx.OpStore(SharedWord(ctx, ctx.mesh_map, dest), culled_index);
+            }
         }
     }
     Barrier(ctx);
@@ -593,11 +657,13 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
         module.Decorate(point_size_output, spv::Decoration::BuiltIn, spv::BuiltIn::PointSize);
         interfaces.push_back(point_size_output);
     }
-    // Points and lines past the primitive count are culled with a negative clip distance too:
-    // a position outside the view volume alone still let RADV draw some such points
-    // (zortos293/Lichii#863, which found it on an RX 5700 XT).
+    // A culled primitive (MESH_EMULATION_CULLED) is moved outside the clip volume. A negative
+    // clip distance is written too when the device has one: a position outside the view volume
+    // alone still let RADV draw some such points (zortos293/Lichii#863, which found it on an
+    // RX 5700 XT). Triangles use the same marker once an unwritten or out-of-range corner is
+    // rejected in the compute epilogue.
     Id clip_distance{};
-    if (primitive_vertices != 3 && profile.max_user_clip_distances > 0) {
+    if (profile.max_user_clip_distances > 0) {
         module.AddCapability(spv::Capability::ClipDistance);
         const Id clip_array{module.TypeArray(f32_type, constant(1))};
         clip_distance = module.AddGlobalVariable(
@@ -685,6 +751,7 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
         u32_type, module.OpIAdd(u32_type, block, constant(mesh.max_vertices * vertex_lines)),
         module.OpIAdd(u32_type, module.OpIMul(u32_type, primitive, constant(3)), corner))};
     const Id raw_vertex{load(index_word)};
+    const Id culled{module.OpIEqual(module.TypeBool(), raw_vertex, constant(MESH_EMULATION_CULLED))};
     const Id vertex{module.OpUMin(u32_type, raw_vertex,
                                   constant((std::max)(mesh.max_vertices, 1U) - 1))};
     const Id vertex_base{
@@ -742,7 +809,9 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                                 constant(IR::GenericAttributeElement(attribute))),
                            module.OpBitcast(f32_type, word));
         } else {
-            module.OpStore(primitive_targets[line], word);
+            // Even a clipped primitive must not route to an undefined layer or viewport.
+            module.OpStore(primitive_targets[line],
+                           module.OpSelect(u32_type, culled, constant(0), word));
         }
     }
     // FRITCHII_AMD_NOPERSPECTIVE: screen-linear generics times Position.w, which the pixel program
@@ -762,11 +831,9 @@ std::vector<u32> EmitMeshEmulationVertex(const Profile& profile, const MeshInfo&
                                  module.Constant(f32_type, 0.5f))};
         module.OpStore(module.OpAccessChain(output_f32, position, constant(2)), z);
     }
-    if (primitive_vertices != 3) {
-        // A point or line past the primitive count (MESH_EMULATION_CULLED): far outside the
-        // clip volume, size 1 and a negative clip distance, so it is clipped away.
-        const Id culled{module.OpIEqual(module.TypeBool(), raw_vertex,
-                                        constant(MESH_EMULATION_CULLED))};
+    {
+        // MESH_EMULATION_CULLED: far outside the clip volume, size 1 and a negative clip
+        // distance, so the primitive is clipped away. Triangles use the marker too.
         const std::array<float, 4> far_away{8.0f, 8.0f, 0.0f, 1.0f};
         for (u32 element = 0; element < 4; ++element) {
             const Id pointer{module.OpAccessChain(output_f32, position, constant(element))};

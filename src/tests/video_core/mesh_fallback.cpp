@@ -422,3 +422,85 @@ TEST_CASE("Mesh fallback pixel programs read per-primitive outputs flat",
     REQUIRE(HasDecoration(native, spv::Decoration::PerPrimitiveEXT));
     REQUIRE(HasBuiltIn(native, spv::BuiltIn::PrimitiveId));
 }
+
+TEST_CASE("Mesh fallback culls unused triangles and unwritten or out-of-range corners",
+          "[video_core][spirv][mesh_fallback]") {
+    const std::vector<u32> compute{EmitProgram(Stage::Mesh, true, false)};
+    bool saw_culled = false;
+    bool saw_nan_bound = false;
+    bool saw_nan_mask = false;
+    for (const Instruction& inst : Instructions(compute)) {
+        if (inst.op == spv::Op::OpConstant && inst.operands.size() >= 3) {
+            const u32 value{inst.operands[2]};
+            saw_culled = saw_culled || value == 0xFFFFFFFFu;
+            saw_nan_bound = saw_nan_bound || value == 0x7f800000u;
+            saw_nan_mask = saw_nan_mask || value == 0x7fffffffu;
+        }
+    }
+    REQUIRE(saw_culled);
+    REQUIRE(saw_nan_bound);
+    REQUIRE(saw_nan_mask);
+
+    const MeshInfo mesh{TriangleMesh()};
+    const std::vector<u32> vertex{
+        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
+    bool tests_marker = false;
+    for (const Instruction& inst : Instructions(vertex)) {
+        if (inst.op == spv::Op::OpConstant && inst.operands.size() >= 3 &&
+            inst.operands[2] == 0xFFFFFFFFu) {
+            tests_marker = true;
+        }
+    }
+    REQUIRE(tests_marker);
+    REQUIRE(HasBuiltIn(vertex, spv::BuiltIn::Position));
+}
+
+TEST_CASE("Mesh fallback triangle vertex shader declares clip distance when the device has it",
+          "[video_core][spirv][mesh_fallback]") {
+    Profile profile{MakeProfile()};
+    profile.max_user_clip_distances = 8;
+    const MeshInfo mesh{TriangleMesh()};
+    const std::vector<u32> vertex{
+        SPIRV::EmitMeshEmulationVertex(profile, mesh, OUTPUT_BINDING, ~0U, false)};
+    REQUIRE(HasCapability(vertex, spv::Capability::ClipDistance));
+    REQUIRE(HasBuiltIn(vertex, spv::BuiltIn::ClipDistance));
+}
+
+TEST_CASE("Mesh fallback culled primitives write defined layer and primitive id",
+          "[video_core][spirv][mesh_fallback]") {
+    const MeshInfo mesh{PerPrimitiveMesh()};
+    const std::vector<u32> vertex{SPIRV::EmitMeshEmulationVertex(
+        MakeProfile(), mesh, OUTPUT_BINDING, ARGS_BINDING, false, 1.0f, 5)};
+    REQUIRE(HasBuiltIn(vertex, spv::BuiltIn::Layer));
+    const auto layers = Decorated(vertex, spv::Decoration::BuiltIn,
+                                  static_cast<u32>(spv::BuiltIn::Layer));
+    const auto ids = Decorated(vertex, spv::Decoration::Location, 5);
+    REQUIRE(layers.size() == 1);
+    REQUIRE(ids.size() == 1);
+    const auto instructions = Instructions(vertex);
+    const auto is_constant = [&](u32 id, u32 value) {
+        return std::ranges::any_of(instructions, [&](const Instruction& inst) {
+            return inst.op == spv::Op::OpConstant && inst.operands.size() >= 3 &&
+                   inst.operands[1] == id && inst.operands[2] == value;
+        });
+    };
+    for (const u32 target : {layers.front(), ids.front()}) {
+        bool routed = false;
+        for (const auto& store : instructions) {
+            if (store.op != spv::Op::OpStore || store.operands[0] != target) {
+                continue;
+            }
+            for (const auto& select : instructions) {
+                if (select.op != spv::Op::OpSelect || select.operands[1] != store.operands[1] ||
+                    !is_constant(select.operands[3], 0)) {
+                    continue;
+                }
+                routed = std::ranges::any_of(instructions, [&](const Instruction& test) {
+                    return test.op == spv::Op::OpIEqual && test.operands[1] == select.operands[2] &&
+                           is_constant(test.operands[3], SPIRV::MESH_EMULATION_CULLED);
+                });
+            }
+        }
+        REQUIRE(routed);
+    }
+}

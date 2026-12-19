@@ -164,6 +164,7 @@ public:
     bool GatherOnStage() override;
     void UnmapMemory(DAddr addr, u64 size) override;
     void ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) override;
+    void UnmapGPUMemoryBuffers(size_t as_id, GPUVAddr addr, u64 size) override;
     void SignalFence(std::function<void()>&& func) override;
     void SyncOperation(std::function<void()>&& func) override;
     u64 SyncOperationStamped(std::function<void()>&& func) override;

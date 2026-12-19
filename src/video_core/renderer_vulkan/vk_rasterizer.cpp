@@ -8929,6 +8929,11 @@ void RasterizerVulkan::ModifyGPUMemory(size_t as_id, GPUVAddr addr, u64 size) {
     buffer_cache.UnmapGPUMemory(as_id, addr, size);
 }
 
+void RasterizerVulkan::UnmapGPUMemoryBuffers(size_t as_id, GPUVAddr addr, u64 size) {
+    // VirtualRangeCache queues this invalidation under its own mutex. No render-thread wait.
+    buffer_cache.UnmapGPUMemory(as_id, addr, size);
+}
+
 void RasterizerVulkan::OneFollowerCountFence() {
     // fable_b 12.3 fix 3's price: a fence whose cache commit has no buffer half to do on E.
     VideoCommon::OneFollower::CountLentFence(buffer_cache.MayHaveUncommittedFlushes() ||
