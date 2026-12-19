@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/vk_pipeline_library.h"
@@ -41,6 +42,7 @@ bool GplOptimizeEnabled() {
 std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
     GplPart part, const std::string& key, const Builder& build, u64 name) {
     const size_t index = static_cast<size_t>(part);
+    const bool no_retain = no_retain_on_thread;
     std::shared_ptr<Entry> entry;
     bool owner = false;
     {
@@ -51,6 +53,15 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
             owner = true;
         }
         entry = it->second;
+        if (!no_retain) {
+            entry->runtime_referenced = true;
+            if (entry->precompile_retained) {
+                precompile_lru.erase(entry->lru_it);
+                entry->precompile_retained = false;
+            }
+        } else if (!inserted && entry->precompile_retained) {
+            precompile_lru.splice(precompile_lru.end(), precompile_lru, entry->lru_it);
+        }
     }
     if (!owner) {
         std::unique_lock lock{entry->mutex};
@@ -101,15 +112,60 @@ std::shared_ptr<const GplLibrary> GraphicsPipelineLibraryCache::GetOrCreate(
         entry->done = true;
     }
     entry->condition.notify_all();
-    if (no_retain_on_thread) {
-        // Threads already waiting on the entry hold it; later lookups build again, which the
-        // driver's disk cache answers in about a millisecond.
-        std::scoped_lock lock{mutex};
-        if (const auto it = entries.find(key); it != entries.end() && it->second == entry) {
-            entries.erase(it);
+    if (no_retain) {
+        // Destroy evicted/unretained pipeline handles outside `mutex`.
+        std::vector<std::shared_ptr<Entry>> evicted;
+        {
+            std::scoped_lock lock{mutex};
+            const auto it = entries.find(key);
+            if (it != entries.end() && it->second == entry &&
+                (!entry->runtime_referenced || !library)) {
+                if (precompile_lru_cap == 0 || !library) {
+                    evicted.push_back(std::move(it->second));
+                    entries.erase(it);
+                } else if (!entry->precompile_retained) {
+                    precompile_lru.push_back(key);
+                    entry->lru_it = std::prev(precompile_lru.end());
+                    entry->precompile_retained = true;
+                    while (precompile_lru.size() > precompile_lru_cap) {
+                        const std::string victim_key = std::move(precompile_lru.front());
+                        precompile_lru.pop_front();
+                        if (const auto vit = entries.find(victim_key); vit != entries.end()) {
+                            if (vit->second->precompile_retained) {
+                                vit->second->precompile_retained = false;
+                                evicted.push_back(std::move(vit->second));
+                                entries.erase(vit);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     return library;
+}
+
+void GraphicsPipelineLibraryCache::SetPrecompileRetainCap(size_t max_entries) {
+    std::vector<std::shared_ptr<Entry>> evicted;
+    {
+        std::scoped_lock lock{mutex};
+        precompile_lru_cap = max_entries;
+        while (precompile_lru.size() > precompile_lru_cap) {
+            const std::string victim_key = std::move(precompile_lru.front());
+            precompile_lru.pop_front();
+            if (const auto it = entries.find(victim_key); it != entries.end()) {
+                if (it->second->precompile_retained) {
+                    it->second->precompile_retained = false;
+                    evicted.push_back(std::move(it->second));
+                    entries.erase(it);
+                }
+            }
+        }
+    }
+}
+
+void GraphicsPipelineLibraryCache::ClearPrecompileRetained() {
+    SetPrecompileRetainCap(0);
 }
 
 void GraphicsPipelineLibraryCache::TrimUnused(size_t max_entries) {
@@ -127,6 +183,10 @@ void GraphicsPipelineLibraryCache::TrimUnused(size_t max_entries) {
             unused = entry.done && entry.library && entry.library.use_count() == 1;
         }
         if (unused) {
+            if (entry.precompile_retained) {
+                precompile_lru.erase(entry.lru_it);
+                entry.precompile_retained = false;
+            }
             it = entries.erase(it);
             ++trimmed;
         } else {

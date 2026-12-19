@@ -2256,6 +2256,32 @@ int PrepThrottleMode() {
     return mode;
 }
 
+/// HEADCHI_PRECOMPILE_GPL_LRU=<n>: bounded LRU capacity for shader libraries built during
+/// PreparePrecompiled (0 = discard each library immediately after its build; default 2048,
+/// clamped to [0, 16384]). Retained entries are released once PreparePrecompiled finishes.
+size_t PrecompileGplLruCap() {
+    static const size_t cap = []() -> size_t {
+        constexpr size_t DefaultCap = 2048;
+        constexpr size_t MaxCap = 16384;
+        const char* const value = std::getenv("HEADCHI_PRECOMPILE_GPL_LRU");
+        if (value == nullptr || value[0] == '\0') {
+            return DefaultCap;
+        }
+        char* end = nullptr;
+        const long long parsed = std::strtoll(value, &end, 10);
+        if (end != value && *end == '\0' && parsed >= 0) {
+            return static_cast<size_t>((std::min)(static_cast<unsigned long long>(parsed),
+                                                  static_cast<unsigned long long>(MaxCap)));
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "Precompiled pipelines: HEADCHI_PRECOMPILE_GPL_LRU={} is not a "
+                    "non-negative integer, using default {}",
+                    value, DefaultCap);
+        return DefaultCap;
+    }();
+    return cap;
+}
+
 // Until when (steady clock, ns) the throttled preparation stays parked; set by TickFrame.
 std::atomic<s64> prep_quiet_until{0};
 
@@ -8156,6 +8182,10 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
         callback(VideoCore::LoadCallbackStage::Build, start_index, positions);
     }
     {
+        graphics_libraries.SetPrecompileRetainCap(PrecompileGplLruCap());
+        SCOPE_EXIT {
+            graphics_libraries.ClearPrecompileRetained();
+        };
         std::vector<std::jthread> pool;
         for (size_t i = 0; i < full_threads; ++i) {
             pool.emplace_back(work, i);

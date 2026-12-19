@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -107,9 +108,18 @@ public:
     std::shared_ptr<const GplLibrary> GetOrCreate(GplPart part, const std::string& key,
                                                   const Builder& build, u64 name);
 
-    /// While set on a thread, libraries it builds are not kept in the cache (the graphics
-    /// warm-up: only the driver's disk cache keeps them, 60,000 kept libraries would not fit).
+    /// While set on a thread, libraries it builds are not kept indefinitely in the cache (the
+    /// graphics warm-up and precompile: only up to SetPrecompileRetainCap entries are retained
+    /// in a bounded LRU, or 0 to discard immediately).
     static void SetNoRetainOnThisThread(bool no_retain) noexcept;
+
+    /// Bounded LRU capacity for libraries built on threads with SetNoRetainOnThisThread(true).
+    /// 0 (default) discards each library immediately after its build.
+    void SetPrecompileRetainCap(size_t max_entries);
+
+    /// Resets the precompile retain cap to 0 and releases all entries retained only for
+    /// precompile reuse (entries also referenced by runtime threads stay cached).
+    void ClearPrecompileRetained();
 
     /// Over `max_entries`, forgets libraries no pipeline holds any more (their pipelines were
     /// evicted), so the cache does not grow for the whole session. A forgotten one is built
@@ -129,10 +139,16 @@ private:
         std::condition_variable condition;
         bool done{};
         std::shared_ptr<const GplLibrary> library;
+        // Protected by GraphicsPipelineLibraryCache::mutex.
+        bool runtime_referenced{};
+        bool precompile_retained{};
+        std::list<std::string>::iterator lru_it{};
     };
 
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<Entry>> entries;
+    std::list<std::string> precompile_lru;
+    size_t precompile_lru_cap{};
 
     std::array<std::atomic<u32>, 2> built{};
     std::array<std::atomic<u32>, 2> failed{};
