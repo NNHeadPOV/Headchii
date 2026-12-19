@@ -284,7 +284,7 @@ TEST_CASE("GitHub digests are parsed only when they are SHA-256", "[updater]") {
 
 TEST_CASE("Headchii update repository and running build version are configured", "[updater]") {
     CHECK(Common::Net::UpdateRepository == HeadchiiRepo);
-    CHECK(UpdateChecker::RunningVersion() == Version{1, 0});
+    CHECK(UpdateChecker::RunningVersion() == Version{1, 1});
     CHECK(UpdateChecker::ParseBuildVersion("v1") == Version{1, 0});
     CHECK(UpdateChecker::ParseBuildVersion("v1.0") == Version{1, 0});
     CHECK(UpdateChecker::ParseBuildVersion("Headchii v1.2") == Version{1, 2});

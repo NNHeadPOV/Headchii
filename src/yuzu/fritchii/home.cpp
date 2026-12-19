@@ -265,7 +265,7 @@ public:
         play->setObjectName(QStringLiteral("Launch"));
         play->setFixedHeight(44);
         connect(play,&QPushButton::clicked,this,[this]{ Start(); });
-        more = Button(actions_row,QStringLiteral("â€¢â€¢â€¢"),{},tr("Game options"));
+        more = Button(actions_row,QStringLiteral("•••"),{},tr("Game options"));
         more->setObjectName(QStringLiteral("More"));
         more->setFixedSize(44,44);
         connect(more,&QPushButton::clicked,this,[this]{
@@ -292,12 +292,12 @@ public:
         search->setAccessibleName(tr("Search games"));
         search->setClearButtonEnabled(true);
         bar->addWidget(search,3);
-        sort = Button(bar,tr("Name  â†“"),{});
+        sort = Button(bar,tr("Name  ↓"),{});
         sort->setToolTip(tr("Sort games"));
         auto* library_list = Button(bar,{},QStringLiteral("list"),tr("All games"));
         connect(library_list,&QPushButton::clicked,this,std::move(show_list));
         auto* options = new QMenu(sort);
-        for (const auto& name : {tr("Name  â†“"), tr("Name  â†‘"), tr("Play time")}) {
+        for (const auto& name : {tr("Name  ↓"), tr("Name  ↑"), tr("Play time")}) {
             const int order = options->actions().size();
             options->addAction(name,this,[this,order,name]{
                 sort->setText(name);
