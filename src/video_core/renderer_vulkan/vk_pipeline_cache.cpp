@@ -9708,49 +9708,58 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
     auto& pipeline{pair->second};
     if (is_new) {
-        ReportNewPipelineKey(graphics_key);
-        // FRITCHII_RAM_PREBUILT_KEEP: a boot build destroyed unused is translated again here.
-        if (!evicted_unused_prebuilt.empty() &&
-            evicted_unused_prebuilt.erase(graphics_key.Hash()) != 0) {
-            ++prebuilt_evicted_needed;
-        }
-        pipeline = TakeBackgroundPipeline(graphics_key);
-        // A key evicted earlier (EvictUnusedPipelines) is translated binding the storage buffer
-        // pointers it bound, whatever their slots hold now: one null or unmapped around an area
-        // load would otherwise read zeros for the rest of the session (ported).
-        // Kept until a pipeline of the key is made: a queued translation may be queued again.
-        const auto* const keep_pointers = pipeline ? nullptr : KeptPointers();
-        if (keep_pointers) {
-            for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
-                if (graphics_key.unique_hashes[index] != 0) {
-                    for (const u64 slot : (*keep_pointers)[index]) {
-                        WarnKeptPointer(index, slot);
+        try {
+            ReportNewPipelineKey(graphics_key);
+            // FRITCHII_RAM_PREBUILT_KEEP: a boot build destroyed unused is translated again here.
+            if (!evicted_unused_prebuilt.empty() &&
+                evicted_unused_prebuilt.erase(graphics_key.Hash()) != 0) {
+                ++prebuilt_evicted_needed;
+            }
+            pipeline = TakeBackgroundPipeline(graphics_key);
+            // A key evicted earlier (EvictUnusedPipelines) is translated binding the storage buffer
+            // pointers it bound, whatever their slots hold now: one null or unmapped around an area
+            // load would otherwise read zeros for the rest of the session (ported).
+            // Kept until a pipeline of the key is made: a queued translation may be queued again.
+            const auto* const keep_pointers = pipeline ? nullptr : KeptPointers();
+            if (keep_pointers) {
+                for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+                    if (graphics_key.unique_hashes[index] != 0) {
+                        for (const u64 slot : (*keep_pointers)[index]) {
+                            WarnKeptPointer(index, slot);
+                        }
                     }
                 }
             }
-        }
-        bool precompiled = false;
-        if (!pipeline) {
-            // EDEN_NX2_PRECOMPILED_FAST: a precompiled pipeline whose recorded answers hold is
-            // created from its kept infos (no translation) and built from its kept SPIR-V on a
-            // worker; its draws wait or are skipped by the usual rule (BuiltPipeline).
-            pipeline = CreatePrecompiledGraphicsPipeline(keep_pointers);
-            precompiled = pipeline != nullptr;
-        }
-        if (!pipeline) {
-            // EDEN_NX2_ASYNC_TRANSLATE=1/2: a draw that may be skipped has its new pipeline
-            // translated on a translation thread, and is skipped (as for an unbuilt pipeline)
-            // until it is ready. The entry stays empty meanwhile.
-            if (translate_queue && EnqueueTranslation(keep_pointers)) {
-                NoteSkippedLookup();
-                ++translate_stats.skipped;
-                return nullptr;
+            bool precompiled = false;
+            if (!pipeline) {
+                // EDEN_NX2_PRECOMPILED_FAST: a precompiled pipeline whose recorded answers hold is
+                // created from its kept infos (no translation) and built from its kept SPIR-V on a
+                // worker; its draws wait or are skipped by the usual rule (BuiltPipeline).
+                pipeline = CreatePrecompiledGraphicsPipeline(keep_pointers);
+                precompiled = pipeline != nullptr;
             }
-            pipeline = CreateGraphicsPipeline(keep_pointers);
-        }
-        // A precompiled one's are forgotten once it builds (CheckPrecompiledBuilds)
-        if (pipeline && !precompiled && evicted_pointer_slots.Size() != 0) {
-            evicted_pointer_slots.Forget(graphics_key.Hash());
+            if (!pipeline) {
+                // EDEN_NX2_ASYNC_TRANSLATE=1/2: a draw that may be skipped has its new pipeline
+                // translated on a translation thread, and is skipped (as for an unbuilt pipeline)
+                // until it is ready. The entry stays empty meanwhile.
+                if (translate_queue && EnqueueTranslation(keep_pointers)) {
+                    NoteSkippedLookup();
+                    ++translate_stats.skipped;
+                    return nullptr;
+                }
+                pipeline = CreateGraphicsPipeline(keep_pointers);
+            }
+            // A precompiled one's are forgotten once it builds (CheckPrecompiledBuilds)
+            if (pipeline && !precompiled && evicted_pointer_slots.Size() != 0) {
+                evicted_pointer_slots.Forget(graphics_key.Hash());
+            }
+        } catch (...) {
+            // A throw after try_emplace must not leave a null slot: the next draw would skip the
+            // kept-SPIR-V path. Keep a null slot on a normal empty return (async translate).
+            if (!pipeline) {
+                graphics_cache.erase(graphics_key);
+            }
+            throw;
         }
     } else if (!pipeline && OcclQueue() && OcclQueue()->Contains(graphics_key, 0)) {
         // FRITCHII_OCCL_FLAG_ASYNC: this key is a lean sibling still on occl_queue.

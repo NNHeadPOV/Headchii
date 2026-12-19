@@ -45,6 +45,11 @@ set(SameAsReleased "096d887be421a8e2=143b6220486fb09b;6f72127d45416a88=3dc8b3ea0
 # <type_traits> and two static_asserts in vk_graphics_pipeline.cpp. They run
 # entirely at compile time and leave shader emission and pipeline creation unchanged.
 list(APPEND SameAsReleased "b801bfae1592a82d=143b6220486fb09b" "c5fe3202146e446a=3dc8b3ea00f9b392")
+# Headchii 1.1 recipe selection and shader progress (CRLF, LF). Lookup order
+# can select a different recipe, but each recipe still has its own content check.
+# Progress notifications and failed lookup retries do not change shader code
+# or pipeline creation parameters for a given key.
+list(APPEND SameAsReleased "aa3558691940bcab=143b6220486fb09b" "0cc71bbc154f5ebd=3dc8b3ea00f9b392")
 
 # The SHA-256 of a file as if its FRITCHII_STAMP_SKIP blocks weren't there, line endings as in the
 # file. file(READ) gives LF line endings on every platform, so CRLF goes back on before hashing.

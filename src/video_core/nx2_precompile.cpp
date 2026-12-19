@@ -17,6 +17,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 
@@ -110,6 +111,85 @@ std::filesystem::path RecipesDir() {
 #endif
 }
 
+std::vector<std::filesystem::path> ListRecipes(const std::filesystem::path& folder) {
+    std::error_code error;
+    std::vector<std::filesystem::path> found;
+    for (std::filesystem::directory_iterator it{folder, error}, end; !error && it != end;
+         it.increment(error)) {
+        if (it->path().extension() == ".nx2recipe") {
+            found.push_back(it->path());
+        }
+    }
+    // The same order on every boot, whatever the directory listing gives.
+    std::ranges::sort(found);
+    return found;
+}
+
+std::optional<Recipe> ReadMatchingRecipe(const std::filesystem::path& path, u64 title_id,
+                                         u32 cache_version) {
+    const auto bytes = ReadWholeFile(path);
+    if (!bytes) {
+        LOG_WARNING(Render_Vulkan, "Precompile recipe {} cannot be read",
+                    Common::FS::PathToUTF8String(path));
+        return std::nullopt;
+    }
+    const auto header = Nx2Recipe::ReadHeader(*bytes);
+    if (!header || header->title_id != title_id) {
+        return std::nullopt;
+    }
+    if (header->cache_version != cache_version) {
+        LOG_WARNING(Render_Vulkan,
+                    "Precompile recipe {} is for pipeline cache version {}, this build uses "
+                    "{}: it needs a recipe made for this build",
+                    Common::FS::PathToUTF8String(path), header->cache_version, cache_version);
+        return std::nullopt;
+    }
+    return Recipe{path, *header, bytes->size(),
+                  Common::CityHash64(reinterpret_cast<const char*>(bytes->data()), bytes->size())};
+}
+
+std::string AutomaticRecipeName(u64 title_id) {
+    return fmt::format("{:016x}.nx2recipe", title_id);
+}
+
+char AsciiLower(unsigned char value) {
+    return value >= 'A' && value <= 'Z' ? static_cast<char>(value - 'A' + 'a')
+                                        : static_cast<char>(value);
+}
+
+bool SameRecipeFileName(const std::filesystem::path& path, std::string_view name) {
+    // path::string() narrows through the ANSI code page and throws on a name outside it.
+    const auto filename = Common::FS::PathToUTF8String(path.filename());
+    if (filename.size() != name.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < filename.size(); ++i) {
+        if (AsciiLower(static_cast<unsigned char>(filename[i])) !=
+            AsciiLower(static_cast<unsigned char>(name[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsAutomaticTitleRecipe(const std::filesystem::path& path, u64 title_id) {
+    return SameRecipeFileName(path, AutomaticRecipeName(title_id));
+}
+
+void LogIgnoredAutomaticLeftover(const std::filesystem::path& title_dir, u64 title_id,
+                                 u32 cache_version, const std::filesystem::path& shipped) {
+    for (const auto& leftover : ListRecipes(title_dir)) {
+        if (!IsAutomaticTitleRecipe(leftover, title_id)) {
+            continue;
+        }
+        if (ReadMatchingRecipe(leftover, title_id, cache_version)) {
+            LOG_INFO(Render_Vulkan, "Precompile recipe leftover {} ignored; using shipped {}",
+                     Common::FS::PathToUTF8String(leftover),
+                     Common::FS::PathToUTF8String(shipped));
+        }
+    }
+}
+
 } // Anonymous namespace
 
 int Mode() {
@@ -162,45 +242,48 @@ std::filesystem::path PrecompiledPath(const std::filesystem::path& title_dir, u3
 
 std::optional<Recipe> FindRecipe(u64 title_id, const std::filesystem::path& title_dir,
                                  u32 cache_version) {
-    std::vector<std::filesystem::path> candidates;
-    if (const char* forced = std::getenv("EDEN_NX2_PRECOMPILE_RECIPE");
-        forced != nullptr && *forced != '\0') {
+    const char* forced = std::getenv("EDEN_NX2_PRECOMPILE_RECIPE");
+    const bool override_set = forced != nullptr && *forced != '\0';
+    if (override_set) {
+        std::vector<std::filesystem::path> candidates;
         candidates.emplace_back(forced);
-    }
-    for (const auto& folder : {title_dir, RecipesDir()}) {
-        std::error_code error;
-        std::vector<std::filesystem::path> found;
-        for (std::filesystem::directory_iterator it{folder, error}, end; !error && it != end;
-             it.increment(error)) {
-            if (it->path().extension() == ".nx2recipe") {
-                found.push_back(it->path());
+        const auto title_recipes = ListRecipes(title_dir);
+        const auto shipped_recipes = ListRecipes(RecipesDir());
+        candidates.insert(candidates.end(), title_recipes.begin(), title_recipes.end());
+        candidates.insert(candidates.end(), shipped_recipes.begin(), shipped_recipes.end());
+        for (const auto& path : candidates) {
+            if (auto recipe = ReadMatchingRecipe(path, title_id, cache_version)) {
+                return recipe;
             }
         }
-        // The same order on every boot, whatever the directory listing gives.
-        std::ranges::sort(found);
-        candidates.insert(candidates.end(), found.begin(), found.end());
+        return std::nullopt;
     }
-    for (const auto& path : candidates) {
-        const auto bytes = ReadWholeFile(path);
-        if (!bytes) {
-            LOG_WARNING(Render_Vulkan, "Precompile recipe {} cannot be read",
-                        Common::FS::PathToUTF8String(path));
+
+    // Custom title-folder recipes keep their old precedence. Only a stale automatic
+    // <title>.nx2recipe leftover loses to the shipped exe-dir recipe of the same title and
+    // cache version. Otherwise a matching old note keeps the v1 recipe and never assembles
+    // recipes\0400486024dec000.nx2recipe. Lookup does not replace or delete custom files.
+    for (const auto& path : ListRecipes(title_dir)) {
+        if (IsAutomaticTitleRecipe(path, title_id)) {
             continue;
         }
-        const auto header = Nx2Recipe::ReadHeader(*bytes);
-        if (!header || header->title_id != title_id) {
+        if (auto recipe = ReadMatchingRecipe(path, title_id, cache_version)) {
+            return recipe;
+        }
+    }
+    for (const auto& path : ListRecipes(RecipesDir())) {
+        if (auto recipe = ReadMatchingRecipe(path, title_id, cache_version)) {
+            LogIgnoredAutomaticLeftover(title_dir, title_id, cache_version, recipe->path);
+            return recipe;
+        }
+    }
+    for (const auto& path : ListRecipes(title_dir)) {
+        if (!IsAutomaticTitleRecipe(path, title_id)) {
             continue;
         }
-        if (header->cache_version != cache_version) {
-            LOG_WARNING(Render_Vulkan,
-                        "Precompile recipe {} is for pipeline cache version {}, this build uses "
-                        "{}: it needs a recipe made for this build",
-                        Common::FS::PathToUTF8String(path), header->cache_version, cache_version);
-            continue;
+        if (auto recipe = ReadMatchingRecipe(path, title_id, cache_version)) {
+            return recipe;
         }
-        return Recipe{path, *header, bytes->size(),
-                      Common::CityHash64(reinterpret_cast<const char*>(bytes->data()),
-                                         bytes->size())};
     }
     return std::nullopt;
 }

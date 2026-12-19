@@ -33,11 +33,8 @@
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/texture_cache/draw_template.h"
+#include "video_core/shader_notify.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
-
-namespace VideoCore {
-class ShaderNotify;
-}
 
 namespace Vulkan {
 
@@ -882,6 +879,8 @@ private:
     std::array<MeshEmulationBuffer, 4> mesh_task_buffers{};
     u32 mesh_capacity{};
 
+    // Destroyed after `build`, so PipelineBuild joins or cancels the worker first.
+    VideoCore::ShaderNotifyGuard shader_notify_guard;
     std::optional<PipelineBuild> build;
 };
 

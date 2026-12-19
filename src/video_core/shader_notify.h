@@ -153,4 +153,37 @@ private:
     int num_when_completed{};
     std::chrono::steady_clock::time_point complete_time;
 };
+
+/// Pairs MarkShaderBuilding with MarkShaderComplete. A member of this type is destroyed when a
+/// constructor throws, so Complete still runs. Complete is once-only.
+class ShaderNotifyGuard {
+public:
+    ShaderNotifyGuard() = default;
+    ~ShaderNotifyGuard() {
+        Complete();
+    }
+
+    ShaderNotifyGuard(const ShaderNotifyGuard&) = delete;
+    ShaderNotifyGuard& operator=(const ShaderNotifyGuard&) = delete;
+    ShaderNotifyGuard(ShaderNotifyGuard&&) = delete;
+    ShaderNotifyGuard& operator=(ShaderNotifyGuard&&) = delete;
+
+    void Begin(ShaderNotify* notify) noexcept {
+        notify_ = notify;
+        if (notify_) {
+            done_.store(false, std::memory_order::relaxed);
+            notify_->MarkShaderBuilding();
+        }
+    }
+
+    void Complete() noexcept {
+        if (notify_ && !done_.exchange(true, std::memory_order::acq_rel)) {
+            notify_->MarkShaderComplete();
+        }
+    }
+
+private:
+    ShaderNotify* notify_{};
+    std::atomic_bool done_{true};
+};
 } // namespace VideoCore

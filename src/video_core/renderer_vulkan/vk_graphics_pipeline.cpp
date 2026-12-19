@@ -713,9 +713,7 @@ GraphicsPipeline::GraphicsPipeline(
       worker_only_build{worker_thread && static_cast<bool>(emit_stages)},
       prepared_build{worker_only_build && library_params.prepared},
       mesh_emulation{std::move(mesh_emulation_)} {
-    if (shader_notify) {
-        shader_notify->MarkShaderBuilding();
-    }
+    shader_notify_guard.Begin(shader_notify);
     for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
         const Shader::Info* const info{infos[stage]};
         if (!info) {
@@ -881,13 +879,11 @@ GraphicsPipeline::GraphicsPipeline(
         }
     }
 
-    auto func{[this, shader_notify, &render_pass_cache, pipeline_statistics,
+    auto func{[this, &render_pass_cache, pipeline_statistics,
                 emit_stages = std::move(emit_stages)] {
         const auto begin = std::chrono::steady_clock::now();
         SCOPE_EXIT {
-            if (shader_notify) {
-                shader_notify->MarkShaderComplete();
-            }
+            shader_notify_guard.Complete();
         };
         try {
             if (emit_stages) {

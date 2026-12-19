@@ -408,9 +408,7 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
       descriptor_buffer_ring{descriptor_buffer_ring_}, info{info_},
       shader_hash{shader_hash_}, spv_module(std::move(spv_module_)),
       make_module_fn(std::move(make_module)) {
-    if (shader_notify) {
-        shader_notify->MarkShaderBuilding();
-    }
+    shader_notify_guard.Begin(shader_notify);
     std::copy_n(info.constant_buffer_used_sizes.begin(), uniform_buffer_sizes.size(),
                 uniform_buffer_sizes.begin());
     num_descriptor_entries = NumDescriptorEntries(info);
@@ -636,8 +634,8 @@ bool ComputePipeline::Publish(vk::Pipeline made, bool optimized, double compile_
         // Otherwise `made` lost the race (an unoptimized build after the optimized one): it was
         // never bound, and is destroyed when this returns.
     }
-    if (first && build_notify) {
-        build_notify->MarkShaderComplete();
+    if (first) {
+        shader_notify_guard.Complete();
     }
     if (!optimized) {
         NoteFastBuild(this, shader_hash, first, compile_ms, fast_open);

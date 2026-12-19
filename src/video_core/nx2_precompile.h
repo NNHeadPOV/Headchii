@@ -13,8 +13,16 @@
 //
 // Recipes are looked for, in order:
 //   1. EDEN_NX2_PRECOMPILE_RECIPE=<file>
-//   2. the title's shader folder, <data>/shader/<title id>/*.nx2recipe (where the file goes)
+//   2. a custom recipe in the title's shader folder, any *.nx2recipe whose name is not the
+//      automatic <title id>.nx2recipe
 //   3. a recipes folder next to the executable, <exe dir>/recipes/*.nx2recipe
+//   4. a leftover automatic <title id>.nx2recipe in the title folder, only when no shipped
+//      recipe matches
+// When EDEN_NX2_PRECOMPILE_RECIPE is unset, a matching shipped recipe wins over a stale
+// automatic title-folder copy of the same title and cache version. That leftover is logged
+// and ignored. Custom recipes and the environment override stay in place. Lookup never
+// replaces or deletes those files.
+// When the override is set, the title folder is still searched before the shipped folder.
 // A recipe is used when its header names this title and this build's pipeline cache version.
 
 #pragma once
