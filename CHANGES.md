@@ -9,6 +9,15 @@
 - Fixed rescaling data ownership when copying Vulkan descriptors, guarded texture-cache budgets on small heaps, and improved compatibility with devices missing last-vertex or color-write controls.
 - Reuse up to 2,048 graphics pipeline libraries during precompilation on supported devices. Set `HEADCHI_PRECOMPILE_GPL_LRU=0` to disable this reuse.
 - New configurations use Headchii for fallback names. Saved custom names are preserved.
+- Fixed an asynchronous CPU texture decoding bug present in Fritchii 6.5 that could let an older texture overwrite a newer one. Recoverable memory failures now trigger retries, including when a decoded texture is waiting to upload. Thanks to the Lichii contributors for [the decoder allocation fix](https://github.com/zortos293/Lichii/pull/2744).
+- Fixed the first upload of partially populated Vulkan images, preserved pending texture layers across failed uploads, and kept temporary GPU resources alive until submitted work finishes.
+- Corrected stale buffer mappings when a GPU address is reused and improved synchronization for texture uploads and clears.
+
+### Compatibility notes
+
+The [missing scenery reported on Radeon RX 570](https://github.com/NNHeadPOV/Headchii/issues/1) improved in tests on an RTX 5090 configured to reproduce several RX 570 limits. Confirmation on physical RX 570 hardware is still pending.
+
+White flashes can appear on moss and grass in Hyrule Field when mesh shaders run through the compute fallback. We reproduced this in both Fritchii 6.5 and Headchii. Leave **Mesh Shaders** on **Automatic** so Headchii can use native support where available.
 
 ## v1 changes against Fritchii v6.5
 
