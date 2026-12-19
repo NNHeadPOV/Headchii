@@ -304,6 +304,9 @@ void RestructureMenus(Ui::MainWindow& ui, QMainWindow& window, const MenuHooks& 
     ui.menu_Help->insertAction(first_help, delete_cache);
     ui.menu_Help->insertSeparator(first_help);
     ui.menu_Help->insertAction(first_help, whats_new);
+    auto* discord = new QAction(Icon(QStringLiteral("community"), 16), tr("&Discord"), &window);
+    QObject::connect(discord, &QAction::triggered, &window, [] { OpenDiscord(); });
+    ui.menu_Help->insertAction(first_help, discord);
     auto* support_headchii =
         new QAction(Icon(QStringLiteral("heart"), 16), tr("Support &Headchii"), &window);
     QObject::connect(support_headchii, &QAction::triggered, &window,
@@ -612,6 +615,10 @@ void CopyDataFromOldFolder(QMainWindow& window) {
         QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
     });
     window.close();
+}
+
+void OpenDiscord() {
+    QDesktopServices::openUrl(QUrl(QString::fromLatin1(DiscordInvite)));
 }
 
 void OpenDonate() {

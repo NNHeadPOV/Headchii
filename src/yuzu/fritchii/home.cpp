@@ -228,7 +228,7 @@ QWidget* Home::MakeRail() {
             QPoint(menu_button->width() + 8, menu_button->height() - size.height())));
     });
 
-    // Discord and Donate are on the home page itself (MakePage), with their names.
+    // Discord and the support buttons are on the home page itself (MakePage), with their names.
     layout->addWidget(library_button);
     layout->addWidget(settings);
     layout->addWidget(help);
@@ -279,6 +279,13 @@ QWidget* Home::MakePage() {
         ShowSavesWindow(window, hooks.emulation_running);
     });
     links->addWidget(saves);
+    auto* discord = new QPushButton(Icon(QStringLiteral("community"), 18), tr("Discord"), page);
+    discord->setObjectName(QStringLiteral("FritchiiLink"));
+    discord->setIconSize(QSize(18, 18));
+    discord->setCursor(Qt::PointingHandCursor);
+    discord->setFocusPolicy(Qt::NoFocus);
+    connect(discord, &QPushButton::clicked, this, [] { OpenDiscord(); });
+    links->addWidget(discord);
     // Buy Me a Coffee (owner, 2026-11-12): the support link in its own yellow, so it is seen.
     auto* coffee = new QPushButton(IconTinted(QStringLiteral("coffee"), QColor(0x1b, 0x1b, 0x1f), 18),
                                    tr("Support Frizti (Fritchii)"), page);
