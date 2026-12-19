@@ -140,6 +140,9 @@ struct ImageBase {
     /// SparseTiles images: the guest byte ranges (offset, size) written since the last upload while
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;
+    /// SparseTiles / SparseLayers: frame_tick + 1 after a transient bind or upload failure.
+    /// Refresh skips another allocation attempt until that frame. 0 means no hold.
+    u64 sparse_retry_frame = 0;
     u64 scale_tick = 0;
     bool has_scaled = false;
 

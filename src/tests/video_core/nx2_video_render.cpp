@@ -78,6 +78,35 @@ std::vector<u8> Reference(const Nx2Picture& picture, u32 width, u32 height, u32 
                       planes.data(), strides.data()) == static_cast<int>(height));
     return bytes;
 }
+
+// NV12 picture bytes: `width` luma samples and `((width + 1) / 2) * 2` chroma
+// bytes per row. Pitch tail past that width is scaler SIMD fill, not picture
+// content. Copy paths already write only those used counts.
+bool Nv12UsedEqual(const std::vector<u8>& a, const std::vector<u8>& b, u32 width, u32 height,
+                   u32 pitch, u32 chroma_offset) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    const u32 chroma_bytes = ((width + 1) / 2) * 2;
+    if (chroma_offset + pitch * ((height + 1) / 2) > a.size() || chroma_bytes > pitch) {
+        return false;
+    }
+    for (u32 y = 0; y < height; ++y) {
+        const auto a_row = a.begin() + y * pitch;
+        const auto b_row = b.begin() + y * pitch;
+        if (!std::equal(a_row, a_row + width, b_row)) {
+            return false;
+        }
+    }
+    for (u32 y = 0; y < (height + 1) / 2; ++y) {
+        const auto a_row = a.begin() + chroma_offset + y * pitch;
+        const auto b_row = b.begin() + chroma_offset + y * pitch;
+        if (!std::equal(a_row, a_row + chroma_bytes, b_row)) {
+            return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
 TEST_CASE("NX2 video interleaves planar chroma and copies complete odd NV12 rows",
@@ -148,13 +177,13 @@ TEST_CASE("NX2 video refreshes cached scaler ranges from full to limited and bac
         std::vector<u8> actual(expected.size(), 0xcd);
         decoder.Render(picture, Nx2PictureFormat::Nv12, width, height, pitch, pitch * height,
                        actual);
-        REQUIRE(actual == expected);
+        REQUIRE(Nv12UsedEqual(actual, expected, width, height, pitch, pitch * height));
         if (first_full.empty()) {
             first_full = actual;
         } else if (range == AVCOL_RANGE_MPEG) {
-            REQUIRE(actual != first_full);
+            REQUIRE_FALSE(Nv12UsedEqual(actual, first_full, width, height, pitch, pitch * height));
         } else {
-            REQUIRE(actual == first_full);
+            REQUIRE(Nv12UsedEqual(actual, first_full, width, height, pitch, pitch * height));
         }
     }
 }
@@ -207,13 +236,13 @@ TEST_CASE("NX2 full-range NV12 preserves same-size chroma and converts resized f
         expected = Reference(picture, 8, 8, pitch);
         actual.assign(expected.size(), 0xcd);
         decoder.Render(picture, Nx2PictureFormat::Nv12, 8, 8, pitch, pitch * 8, actual);
-        REQUIRE(actual == expected);
+        REQUIRE(Nv12UsedEqual(actual, expected, 8, 8, pitch, pitch * 8));
         if (first_full.empty()) {
             first_full = actual;
         } else if (range == AVCOL_RANGE_MPEG) {
-            REQUIRE(actual != first_full);
+            REQUIRE_FALSE(Nv12UsedEqual(actual, first_full, 8, 8, pitch, pitch * 8));
         } else {
-            REQUIRE(actual == first_full);
+            REQUIRE(Nv12UsedEqual(actual, first_full, 8, 8, pitch, pitch * 8));
         }
     }
 }

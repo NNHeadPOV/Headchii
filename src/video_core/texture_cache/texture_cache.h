@@ -11,8 +11,10 @@
 #include <numeric>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <new>
 #include <vector>
 #include <optional>
 #include <bit>
@@ -42,6 +44,7 @@
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/small_card.h"
+#include "video_core/texture_cache/dirty_layers.h"
 #include "video_core/texture_cache/host_memory_limit.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/conversion.h"
@@ -5627,16 +5630,41 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     }
 
     if (True(image.flags & ImageFlagBits::SparseLayers)) {
-        RefreshSparseLayers(image);
+        try {
+            if (!RefreshSparseLayers(image)) {
+                image.flags |= ImageFlagBits::CpuModified;
+            }
+        } catch (...) {
+            image.flags |= ImageFlagBits::CpuModified;
+            throw;
+        }
         return;
     }
     if (True(image.flags & ImageFlagBits::SparseTiles)) {
-        RefreshSparseTiles(image);
+        try {
+            if (!RefreshSparseTiles(image)) {
+                image.flags |= ImageFlagBits::CpuModified;
+            }
+        } catch (...) {
+            image.flags |= ImageFlagBits::CpuModified;
+            throw;
+        }
         return;
     }
-    if (!image.dirty_layers.empty() && UploadWrittenLayers(image)) {
-        runtime.InsertUploadMemoryBarrier();
-        return;
+    if (!image.dirty_layers.empty()) {
+        bool uploaded = false;
+        try {
+            uploaded = UploadWrittenLayers(image);
+        } catch (...) {
+            // TakenDirtyLayers put the written layers back. CpuModified was cleared at the
+            // start of this refresh, so restore it or the next PrepareImage skips the retry.
+            image.flags |= ImageFlagBits::CpuModified;
+            throw;
+        }
+        if (uploaded) {
+            runtime.InsertUploadMemoryBarrier();
+            return;
+        }
     }
     image.dirty_layers.clear();
 
@@ -6017,30 +6045,71 @@ void TextureCache<P>::MarkRangeWritten(Image& image, DAddr cpu_addr, size_t size
 }
 
 template <class P>
-void TextureCache<P>::RefreshSparseTiles(Image& image) {
+bool TextureCache<P>::RefreshSparseTiles(Image& image) {
     if constexpr (requires { &Image::BindTiles; }) {
-        // The ranges written since the last upload, or, for a new image, all of it that can hold
-        // data (the tiles the game maps there, or the blocks written).
-        std::vector<std::pair<u64, u64>> ranges = std::move(image.dirty_ranges);
-        image.dirty_ranges.clear();
-        if (ranges.empty()) {
-            ranges = Tegra::Nx2SparseDataRanges(image.gpu_addr, image.guest_size_bytes);
-        }
-        const std::vector<LevelRect> rects =
-            SparseTileRects(image.info, ranges, image.SparseTileWidth(), image.SparseTileHeight(),
-                            image.SparseTailLevel());
-        if (rects.empty() || !BindSparseTiles(image, rects)) {
+        // A failed bind stays eligible next frame, without allocating on every later draw.
+        if (frame_tick < image.sparse_retry_frame) {
+            // A prior throw can leave a new image UNDEFINED. Same-frame skips still need GENERAL.
             runtime.TransitionImageLayout(image);
-            return;
+            return false;
         }
-        const size_t bytes = UnswizzledRectsBytes(image.info, rects);
-        auto staging = runtime.UploadStagingBuffer(bytes);
-        const std::vector<BufferImageCopy> copies =
-            UnswizzleImageRects(*gpu_memory, image.gpu_addr, image.info, rects, staging.mapped_span);
-        image.UploadMemory(staging, copies);
-        runtime.InsertUploadMemoryBarrier();
-        ++images_uploaded;
-        uploaded_bytes += bytes;
+        // Empty dirty_ranges while this refresh runs is the whole-image marker: rediscover
+        // every mapped range. Leave the list in place so a failed partial retry keeps the
+        // original ranges, and a write during the upload can append. Restore allocates nothing.
+        const bool was_whole = image.dirty_ranges.empty();
+        const size_t taken_count = image.dirty_ranges.size();
+        const auto restore_whole = [&]() noexcept {
+            if (was_whole) {
+                image.dirty_ranges.clear();
+            }
+        };
+        const auto finish_success = [&]() noexcept {
+            image.sparse_retry_frame = 0;
+            if (!was_whole && image.dirty_ranges.size() >= taken_count) {
+                image.dirty_ranges.erase(image.dirty_ranges.begin(),
+                                         image.dirty_ranges.begin() + taken_count);
+            }
+        };
+        try {
+            std::vector<std::pair<u64, u64>> ranges;
+            if (was_whole) {
+                ranges = Tegra::Nx2SparseDataRanges(image.gpu_addr, image.guest_size_bytes);
+            } else {
+                ranges.assign(image.dirty_ranges.begin(),
+                              image.dirty_ranges.begin() + taken_count);
+            }
+            const std::vector<LevelRect> rects =
+                SparseTileRects(image.info, ranges, image.SparseTileWidth(),
+                                image.SparseTileHeight(), image.SparseTailLevel());
+            if (rects.empty()) {
+                // Nothing mapped or written: leave those pages unbacked. Do not retry.
+                runtime.TransitionImageLayout(image);
+                finish_success();
+                return true;
+            }
+            if (!BindSparseTiles(image, rects)) {
+                runtime.TransitionImageLayout(image);
+                restore_whole();
+                image.sparse_retry_frame = frame_tick + 1;
+                return false;
+            }
+            const size_t bytes = UnswizzledRectsBytes(image.info, rects);
+            auto staging = runtime.UploadStagingBuffer(bytes);
+            const std::vector<BufferImageCopy> copies = UnswizzleImageRects(
+                *gpu_memory, image.gpu_addr, image.info, rects, staging.mapped_span);
+            image.UploadMemory(staging, copies);
+            runtime.InsertUploadMemoryBarrier();
+            ++images_uploaded;
+            uploaded_bytes += bytes;
+            finish_success();
+            return true;
+        } catch (...) {
+            restore_whole();
+            image.sparse_retry_frame = frame_tick + 1;
+            throw;
+        }
+    } else {
+        return true;
     }
 }
 
@@ -6077,17 +6146,18 @@ template <class P>
 bool TextureCache<P>::UploadWrittenLayers(Image& image) {
     if constexpr (requires { &Runtime::AccelerateImageUploadLayers; }) {
         const u32 num_layers = static_cast<u32>(image.info.resources.layers);
-        std::vector<u32> layers;
-        for (u32 layer = 0; layer < num_layers; ++layer) {
-            if ((image.dirty_layers[layer / 64] >> (layer % 64)) & 1) {
-                layers.push_back(layer);
-            }
-        }
-        image.dirty_layers.clear();
+        // Out of the image while its layers upload; back if the upload throws or refuses.
+        TakenDirtyLayers written{image.dirty_layers, [&image] {
+            return True(image.flags & ImageFlagBits::CpuModified) && image.dirty_layers.empty();
+        }};
+        const std::vector<u32> layers = DirtyLayerList(written.Words(), num_layers);
         if (layers.empty() || layers.size() == num_layers) {
             return false;
         }
-        UploadLayers(image, layers);
+        if (!UploadLayers(image, layers)) {
+            written.Restore();
+            image.flags |= ImageFlagBits::CpuModified;
+        }
         return true;
     } else {
         return false;
@@ -6095,39 +6165,130 @@ bool TextureCache<P>::UploadWrittenLayers(Image& image) {
 }
 
 template <class P>
-void TextureCache<P>::RefreshSparseLayers(Image& image) {
+bool TextureCache<P>::RefreshSparseLayers(Image& image) {
     if constexpr (requires { &Image::BindLayers; }) {
-        // The layers written since the last upload, or, for a new image, every layer any of whose
-        // blocks has been written.
-        const u32 num_layers = static_cast<u32>(image.info.resources.layers);
-        const u64 stride = image.info.layer_stride;
-        std::vector<u32> layers;
-        for (u32 layer = 0; layer < num_layers; ++layer) {
-            const bool written =
-                image.dirty_layers.empty()
-                    ? !Tegra::Nx2SparseUnwritten(image.gpu_addr + layer * stride, stride)
-                    : ((image.dirty_layers[layer / 64] >> (layer % 64)) & 1) != 0;
-            if (written) {
-                layers.push_back(layer);
-            }
-        }
-        image.dirty_layers.clear();
-        const std::vector<u32> bound =
-            layers.empty() ? std::vector<u32>{} : BindSparseLayers(image, layers);
-        if (bound.empty()) {
+        if (frame_tick < image.sparse_retry_frame) {
+            // A prior throw can leave a new image UNDEFINED. Same-frame skips still need GENERAL.
             runtime.TransitionImageLayout(image);
-            return;
+            return false;
         }
-        UploadLayers(image, bound);
-        runtime.InsertUploadMemoryBarrier();
+        // Taken out so a write during the upload starts a bitmap of its own (MarkLayersWritten).
+        std::vector<u64> taken = std::move(image.dirty_layers);
+        image.dirty_layers.clear();
+        const bool was_whole = taken.empty();
+        const u32 num_layers = static_cast<u32>(image.info.resources.layers);
+        const size_t words = Common::DivCeil(num_layers, 64U);
+        const auto merge_bits = [](std::vector<u64>& into, std::vector<u64>& bits) noexcept {
+            if (bits.size() > into.size()) {
+                into.swap(bits);
+            }
+            for (size_t i = 0; i < bits.size(); ++i) {
+                into[i] |= bits[i];
+            }
+        };
+        const auto restore_partial = [&](std::vector<u64>& bits) noexcept {
+            if (True(image.flags & ImageFlagBits::CpuModified) && image.dirty_layers.empty()) {
+                return; // a write marked the whole image while this refresh ran
+            }
+            if (image.dirty_layers.empty()) {
+                image.dirty_layers.swap(bits);
+                return;
+            }
+            merge_bits(image.dirty_layers, bits);
+        };
+        try {
+            // Full bitmap before bind: a later partial retry must not grow it on the failure path.
+            std::vector<u64> retry_bits(words, 0);
+            if (!was_whole && taken.size() < words) {
+                taken.resize(words, 0);
+            }
+            const u64 stride = image.info.layer_stride;
+            std::vector<u32> layers;
+            for (u32 layer = 0; layer < num_layers; ++layer) {
+                const bool written =
+                    was_whole ? !Tegra::Nx2SparseUnwritten(image.gpu_addr + layer * stride, stride)
+                              : (layer / 64 < taken.size() &&
+                                 ((taken[layer / 64] >> (layer % 64)) & 1) != 0);
+                if (written) {
+                    layers.push_back(layer);
+                }
+            }
+            bool transient_failure = false;
+            const std::vector<u32> bound =
+                layers.empty() ? std::vector<u32>{}
+                               : BindSparseLayers(image, layers, &transient_failure);
+            if (!bound.empty()) {
+                // UploadLayers can refuse a BCn partial transcode. Bound layers then have
+                // memory but no new texels. Restore the original request so a later refresh
+                // uploads those same layers; a whole request stays the empty whole marker.
+                if (!UploadLayers(image, bound)) {
+                    runtime.InsertUploadMemoryBarrier();
+                    if (!(True(image.flags & ImageFlagBits::CpuModified) &&
+                          image.dirty_layers.empty())) {
+                        if (was_whole) {
+                            image.dirty_layers.clear();
+                        } else {
+                            restore_partial(taken);
+                        }
+                    }
+                    image.sparse_retry_frame = frame_tick + 1;
+                    return false;
+                }
+                runtime.InsertUploadMemoryBarrier();
+            } else {
+                runtime.TransitionImageLayout(image);
+            }
+            if (transient_failure) {
+                // Cap skips stay unbound on purpose. Only layers a transient OOM / bind error
+                // left out are marked again. The retry bitmap is always ceil(num_layers/64)
+                // words so a later MarkLayersWritten of a high layer stays in range.
+                if (True(image.flags & ImageFlagBits::CpuModified) &&
+                    image.dirty_layers.empty()) {
+                    image.sparse_retry_frame = frame_tick + 1;
+                    return false;
+                }
+                if (was_whole && bound.empty()) {
+                    image.dirty_layers.clear();
+                } else {
+                    size_t bound_i = 0;
+                    for (const u32 layer : layers) {
+                        if (bound_i < bound.size() && bound[bound_i] == layer) {
+                            ++bound_i;
+                            continue;
+                        }
+                        retry_bits[layer / 64] |= u64{1} << (layer % 64);
+                    }
+                    restore_partial(retry_bits);
+                }
+                image.sparse_retry_frame = frame_tick + 1;
+                return false;
+            }
+            image.sparse_retry_frame = 0;
+            return true;
+        } catch (...) {
+            if (True(image.flags & ImageFlagBits::CpuModified) && image.dirty_layers.empty()) {
+                image.sparse_retry_frame = frame_tick + 1;
+                throw;
+            }
+            if (was_whole) {
+                image.dirty_layers.clear();
+            } else {
+                restore_partial(taken);
+            }
+            image.sparse_retry_frame = frame_tick + 1;
+            throw;
+        }
+    } else {
+        return true;
     }
 }
 
 template <class P>
-std::vector<u32> TextureCache<P>::BindSparseLayers(Image& image, std::span<const u32> layers) {
+std::vector<u32> TextureCache<P>::BindSparseLayers(Image& image, std::span<const u32> layers,
+                                                   bool* transient_failure) {
     if constexpr (requires { &Image::BindLayers; }) {
         const u64 bound_bytes = ImageMemoryBytes(image);
-        std::vector<u32> bound = image.BindLayers(layers);
+        std::vector<u32> bound = image.BindLayers(layers, transient_failure);
         // RegisterImage counts what an image has bound by then; later binds are added here.
         if (True(image.flags & ImageFlagBits::Registered)) {
             total_used_memory += ImageMemoryBytes(image) - bound_bytes;
@@ -6139,7 +6300,7 @@ std::vector<u32> TextureCache<P>::BindSparseLayers(Image& image, std::span<const
 }
 
 template <class P>
-void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
+bool TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
     if constexpr (requires { &Runtime::AccelerateImageUploadLayers; }) {
         // At most 32 MiB of layers per staging buffer, as UploadInChunks: all of a sparse array's
         // bound layers at once took a 128 MiB one that an 8 GB laptop had no memory for.
@@ -6148,10 +6309,12 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
             (std::max<u64>)(1, ChunkBytes / (std::max<u64>)(image.info.layer_stride, 1)));
         if (layers.size() > chunk_layers) {
             for (size_t first = 0; first < layers.size(); first += chunk_layers) {
-                UploadLayers(image, layers.subspan(first, (std::min)(chunk_layers,
-                                                                     layers.size() - first)));
+                if (!UploadLayers(image, layers.subspan(first, (std::min)(chunk_layers,
+                                                                          layers.size() - first)))) {
+                    return false;
+                }
             }
-            return;
+            return true;
         }
         if (False(image.flags & ImageFlagBits::AcceleratedUpload)) {
             // Plain formats: each layer unswizzled on its own into its layer of the image.
@@ -6178,7 +6341,7 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
             ++images_uploaded;
             uploaded_bytes += u64{image.info.layer_stride} * layers.size();
             ++layer_uploads;
-            return;
+            return true;
         }
         // Each layer's mip chain from the first level the host keeps on (as UploadImageContents).
         auto uploads = FullUploadSwizzles(image.info);
@@ -6195,10 +6358,15 @@ void TextureCache<P>::UploadLayers(Image& image, std::span<const u32> layers) {
         for (auto& upload : uploads) {
             upload.buffer_offset -= level_offset;
         }
-        runtime.AccelerateImageUploadLayers(image, staging, uploads, layers);
+        if (!runtime.AccelerateImageUploadLayers(image, staging, uploads, layers)) {
+            return false;
+        }
         ++images_uploaded;
         uploaded_bytes += tail * layers.size();
         ++layer_uploads;
+        return true;
+    } else {
+        return false;
     }
 }
 
@@ -6622,46 +6790,94 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
     UNIMPLEMENTED_IF(False(image.flags & ImageFlagBits::Converted));
     LOG_DEBUG(HW_GPU, "Queuing async texture decode {:#x}", image.gpu_addr);
 
-    auto decode = std::make_unique<AsyncDecodeContext>();
-    auto* decode_ptr = decode.get();
-    decode->image_id = image_id;
-
-    std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
-    Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
-    auto copies = UnswizzleImage(*gpu_memory, image.gpu_addr, image.info, swizzle_data, local_unswizzle_data_buffer);
-    const size_t out_size = MapSizeBytes(image);
-    if (False(image.flags & ImageFlagBits::ZeroFilled)) {
-        // Until the decode lands (a second or more while title 1 streams ~40 textures a second)
-        // a new image showed whatever its memory last held, often other textures. Zero blocks
-        // read as opaque black (BC1) or transparent (BC3) instead.
-        image.flags |= ImageFlagBits::ZeroFilled;
-        auto zero_copies = copies;
-        ConvertedLayout(image.info, zero_copies);
-        auto staging = runtime.UploadStagingBuffer(out_size);
-        std::memset(staging.mapped_span.data(), 0, out_size);
-        image.UploadMemory(staging, zero_copies);
-        runtime.InsertUploadMemoryBarrier();
-    }
-
-    auto func = [out_size, copies, info = image.info,
-                 input = std::move(local_unswizzle_data_buffer),
-                 async_decode = decode_ptr]() mutable {
-        async_decode->decoded_data.resize_destructive(out_size);
-        std::span copies_span{copies.data(), copies.size()};
-        ConvertImage(input, info, async_decode->decoded_data, copies_span);
-
-        // TODO: Do we need this lock?
-        std::unique_lock lock{async_decode->mutex};
-        async_decode->copies = std::move(copies);
-        async_decode->complete = true;
-    };
-    // Publish in submission order. An entry without a worker would block every later upload.
-    async_decodes.push_back(std::move(decode));
-    auto rollback = SCOPE_GUARD { async_decodes.pop_back(); };
-    texture_decode_worker.QueueWork(std::move(func));
-    rollback.Cancel();
+    // Keep the image unevictable while this thread allocates and unswizzles.
     image.flags |= ImageFlagBits::IsDecoding;
-    ++async_decodes_queued;
+    try {
+        auto decode = std::make_unique<AsyncDecodeContext>();
+        auto* decode_ptr = decode.get();
+        decode->image_id = image_id;
+        decode->seq = async_decode_seq + 1;
+
+        std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
+        Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+        auto copies = UnswizzleImage(*gpu_memory, image.gpu_addr, image.info, swizzle_data, local_unswizzle_data_buffer);
+        const size_t out_size = MapSizeBytes(image);
+        if (False(image.flags & ImageFlagBits::ZeroFilled)) {
+            // Until the decode lands (a second or more while title 1 streams ~40 textures a second)
+            // a new image showed whatever its memory last held, often other textures. Zero blocks
+            // read as opaque black (BC1) or transparent (BC3) instead.
+            auto zero_copies = copies;
+            ConvertedLayout(image.info, zero_copies);
+            auto staging = [&] {
+                if constexpr (requires { runtime.UploadAsyncDecodeStagingBuffer(out_size); }) {
+                    return runtime.UploadAsyncDecodeStagingBuffer(out_size);
+                } else {
+                    return runtime.UploadStagingBuffer(out_size);
+                }
+            }();
+            std::memset(staging.mapped_span.data(), 0, out_size);
+            image.UploadMemory(staging, zero_copies);
+            runtime.InsertUploadMemoryBarrier();
+            image.flags |= ImageFlagBits::ZeroFilled;
+        }
+
+        auto func = [out_size, copies, info = image.info,
+                     input = std::move(local_unswizzle_data_buffer),
+                     async_decode = decode_ptr]() mutable {
+            try {
+                async_decode->decoded_data.resize_destructive(out_size);
+                std::span copies_span{copies.data(), copies.size()};
+                ConvertImage(input, info, async_decode->decoded_data, copies_span);
+            } catch (const std::bad_alloc&) {
+                async_decode->decoded_data.release();
+                std::unique_lock lock{async_decode->mutex};
+                async_decode->failed = true;
+                async_decode->complete = true;
+                return;
+            }
+
+            // TODO: Do we need this lock?
+            std::unique_lock lock{async_decode->mutex};
+            async_decode->copies = std::move(copies);
+            async_decode->complete = true;
+        };
+
+        // Publish in submission order. An entry without a worker would block every later upload.
+        async_decodes.push_back(std::move(decode));
+        auto rollback = SCOPE_GUARD { async_decodes.pop_back(); };
+        texture_decode_worker.QueueWork(std::move(func));
+        rollback.Cancel();
+        async_decode_seq = decode_ptr->seq;
+        ++async_decodes_queued;
+    } catch (const std::bad_alloc&) {
+        // Host OOM, and Vulkan staging/layout OOM mapped to bad_alloc. DEVICE_LOST stays
+        // a vk::Exception and is not caught here.
+        const bool live = std::any_of(async_decodes.begin(), async_decodes.end(),
+                                      [&](const auto& other) {
+                                          return other->image_id == image_id && !other->cancelled;
+                                      });
+        if (!live) {
+            image.flags &= ~ImageFlagBits::IsDecoding;
+            // Zero-fill never ran, so a new Vulkan image is still UNDEFINED. The draw that
+            // follows RefreshContents samples GENERAL. Transitioning here matches the other
+            // RefreshContents early returns. Already-initialized images and OpenGL are no-ops.
+            try {
+                if constexpr (requires { runtime.TransitionAsyncDecodeQueueLayout(image); }) {
+                    runtime.TransitionAsyncDecodeQueueLayout(image);
+                } else {
+                    runtime.TransitionImageLayout(image);
+                }
+            } catch (const std::bad_alloc&) {
+            }
+        }
+        NoteAsyncDecodeFailure(image, image_id);
+        if (frame_tick >= async_decode_fail_log_tick) {
+            LOG_ERROR(HW_GPU,
+                      "Async decode queue of image at {:#x} failed, retrying later",
+                      image.gpu_addr);
+            async_decode_fail_log_tick = frame_tick + 60;
+        }
+    }
 }
 
 template <class P>
@@ -6680,7 +6896,31 @@ void TextureCache<P>::QueueAsyncUnswizzle(Image& image, ImageId image_id) {
 
 template <class P>
 void TextureCache<P>::TickAsyncDecode() {
+    ArmDueAsyncDecodeRetries();
     bool has_uploads{};
+    bool staging_blocked{};
+    const auto delay_for = [](u32 failures) {
+        const u32 shift = (std::min)(failures - 1, 6u);
+        return (std::min)(u64{1} << shift, u64{60});
+    };
+    const auto later_ready_same = [&](auto i, ImageId image_id) {
+        for (auto j = std::next(i); j != async_decodes.end(); ++j) {
+            auto* later = j->get();
+            if (later->image_id != image_id || later->cancelled) {
+                continue;
+            }
+            std::unique_lock lock{later->mutex};
+            if (later->complete && !later->failed) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto other_live = [&](const AsyncDecodeContext* self) {
+        return std::any_of(async_decodes.begin(), async_decodes.end(), [&](const auto& other) {
+            return other.get() != self && other->image_id == self->image_id && !other->cancelled;
+        });
+    };
     auto i = async_decodes.begin();
     while (i != async_decodes.end()) {
         auto* async_decode = i->get();
@@ -6699,23 +6939,199 @@ void TextureCache<P>::TickAsyncDecode() {
             continue;
         }
         Image& image = slot_images[async_decode->image_id];
+        const auto later_same = [&](const auto& other) {
+            return other->image_id == async_decode->image_id && !other->cancelled;
+        };
+        if (async_decode->failed) {
+            // A newer decode of this image finishes it; otherwise retry after a delay.
+            // An earlier held upload of the same image is still live, so keep IsDecoding.
+            const bool superseded = other_live(async_decode);
+            if (!superseded) {
+                image.flags &= ~ImageFlagBits::IsDecoding;
+                NoteAsyncDecodeFailure(image, async_decode->image_id);
+                if (frame_tick >= async_decode_fail_log_tick) {
+                    LOG_ERROR(HW_GPU,
+                              "Async decode of image at {:#x} ran out of host memory, retrying later",
+                              image.gpu_addr);
+                    async_decode_fail_log_tick = frame_tick + 60;
+                }
+            } else if (!std::any_of(std::next(i), async_decodes.end(), later_same)) {
+                // A later job is gone, but an earlier held snapshot remains. Retry the guest
+                // bytes without dropping the completed buffer that is still waiting to upload.
+                NoteAsyncDecodeFailure(image, async_decode->image_id);
+            }
+            i = async_decodes.erase(i);
+            continue;
+        }
         if (async_decode->decoded_data.size() > MapSizeBytes(image)) {
             LOG_ERROR(HW_GPU, "Async decode of {} bytes for a {}-byte image at {:#x}, dropped",
                       async_decode->decoded_data.size(), MapSizeBytes(image), image.gpu_addr);
             i = async_decodes.erase(i);
             continue;
         }
-        auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
-        std::memcpy(staging.mapped_span.data(), async_decode->decoded_data.data(),
-                    async_decode->decoded_data.size());
-        image.UploadMemory(staging, async_decode->copies);
-        image.flags &= ~ImageFlagBits::IsDecoding;
+        // A completed successful snapshot supersedes every earlier uncancelled snapshot of the
+        // same image. later_ready_same can miss a newer job that finishes after this tick already
+        // skipped an older held upload, so drop those earlier entries here before this one waits
+        // or uploads.
+        {
+            const AsyncDecodeContext* self = async_decode;
+            const ImageId superseded_id = async_decode->image_id;
+            const u64 superseded_seq = async_decode->seq;
+            const size_t before = async_decodes.size();
+            std::erase_if(async_decodes, [&](const auto& other) {
+                return other.get() != self && other->image_id == superseded_id &&
+                       !other->cancelled && other->seq < superseded_seq;
+            });
+            if (async_decodes.size() != before) {
+                i = std::find_if(async_decodes.begin(), async_decodes.end(),
+                                 [&](const auto& other) { return other.get() == self; });
+                async_decode = i->get();
+            }
+        }
+        const bool newer_ready = later_ready_same(i, async_decode->image_id);
+        const bool waiting =
+            staging_blocked ||
+            (async_decode->staging_held && frame_tick < async_decode->staging_due_tick);
+        if (waiting) {
+            if (newer_ready) {
+                // A newer completed snapshot of this image is already decoded. Drop the older
+                // held buffer so it cannot upload after the newer one.
+                i = async_decodes.erase(i);
+                continue;
+            }
+            if (!async_decode->staging_held) {
+                async_decode->staging_held = true;
+                async_decode->staging_due_tick = frame_tick + 1;
+            }
+            ++i;
+            continue;
+        }
+        try {
+            const size_t map_size = MapSizeBytes(image);
+            auto staging = [&] {
+                if constexpr (requires { runtime.UploadAsyncDecodeStagingBuffer(map_size); }) {
+                    return runtime.UploadAsyncDecodeStagingBuffer(map_size);
+                } else {
+                    return runtime.UploadStagingBuffer(map_size);
+                }
+            }();
+            std::memcpy(staging.mapped_span.data(), async_decode->decoded_data.data(),
+                        async_decode->decoded_data.size());
+            image.UploadMemory(staging, async_decode->copies);
+        } catch (const std::bad_alloc&) {
+            if (newer_ready) {
+                i = async_decodes.erase(i);
+                staging_blocked = true;
+                continue;
+            }
+            async_decode->staging_failures += 1;
+            async_decode->staging_held = true;
+            async_decode->staging_due_tick =
+                frame_tick + delay_for(async_decode->staging_failures);
+            staging_blocked = true;
+            if (frame_tick >= async_decode_fail_log_tick) {
+                LOG_ERROR(HW_GPU,
+                          "Async decode upload of image at {:#x} ran out of staging memory, "
+                          "retrying later",
+                          image.gpu_addr);
+                async_decode_fail_log_tick = frame_tick + 60;
+            }
+            ++i;
+            continue;
+        }
+        if (!other_live(async_decode)) {
+            image.flags &= ~ImageFlagBits::IsDecoding;
+        }
+        DropAsyncDecodeRetryAfter(async_decode->image_id, async_decode->seq);
         has_uploads = true;
         i = async_decodes.erase(i);
     }
     if (has_uploads) {
         runtime.InsertUploadMemoryBarrier();
     }
+}
+
+template <class P>
+void TextureCache<P>::NoteAsyncDecodeFailure(Image& image, ImageId image_id) {
+    const auto delay_for = [](u32 failures) {
+        const u32 shift = (std::min)(failures - 1, 6u);
+        return (std::min)(u64{1} << shift, u64{60});
+    };
+    try {
+        for (AsyncDecodeRetry& retry : async_decode_retries) {
+            if (retry.image_id == image_id) {
+                retry.failures += 1;
+                retry.due_tick = frame_tick + delay_for(retry.failures);
+                retry.after_seq = async_decode_seq;
+                retry.armed = false;
+                return;
+            }
+        }
+        async_decode_retries.push_back(AsyncDecodeRetry{
+            .image_id = image_id,
+            .due_tick = frame_tick + delay_for(1),
+            .after_seq = async_decode_seq,
+            .failures = 1,
+        });
+    } catch (const std::bad_alloc&) {
+        // The delay list could not grow. Mark the image dirty now so it is not stuck.
+        image.flags |= ImageFlagBits::CpuModified;
+        image.dirty_layers.clear();
+        ++bindings_epoch;
+        if (True(image.flags & ImageFlagBits::Tracked)) {
+            UntrackImage(image, image_id);
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::ArmDueAsyncDecodeRetries() {
+    auto it = async_decode_retries.begin();
+    while (it != async_decode_retries.end()) {
+        if (it->armed || frame_tick < it->due_tick) {
+            ++it;
+            continue;
+        }
+        const bool live = std::any_of(async_decodes.begin(), async_decodes.end(),
+                                      [&](const auto& other) {
+                                          return other->image_id == it->image_id && !other->cancelled;
+                                      });
+        if (live) {
+            ++it;
+            continue;
+        }
+        Image& image = slot_images[it->image_id];
+        if (False(image.flags & ImageFlagBits::CpuModified)) {
+            image.flags |= ImageFlagBits::CpuModified;
+            image.dirty_layers.clear();
+            ++bindings_epoch;
+            if (True(image.flags & ImageFlagBits::Tracked)) {
+                UntrackImage(image, it->image_id);
+            }
+        }
+        it->armed = true;
+        ++it;
+    }
+}
+
+template <class P>
+void TextureCache<P>::DropAsyncDecodeRetry(ImageId image_id) {
+    async_decode_retries.erase(
+        std::remove_if(async_decode_retries.begin(), async_decode_retries.end(),
+                       [image_id](const AsyncDecodeRetry& retry) {
+                           return retry.image_id == image_id;
+                       }),
+        async_decode_retries.end());
+}
+
+template <class P>
+void TextureCache<P>::DropAsyncDecodeRetryAfter(ImageId image_id, u64 seq) {
+    async_decode_retries.erase(
+        std::remove_if(async_decode_retries.begin(), async_decode_retries.end(),
+                       [image_id, seq](const AsyncDecodeRetry& retry) {
+                           return retry.image_id == image_id && retry.after_seq < seq;
+                       }),
+        async_decode_retries.end());
 }
 
 template <class P>
@@ -8798,6 +9214,7 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
             async_decode->cancelled = true;
         }
     }
+    DropAsyncDecodeRetry(image_id);
     // Fritchii's free guard: an async unswizzle still queued for it (GPU unswizzle, 3D BCn) went
     // on reading and uploading through this slot in later frames, when the slot is gone or holds
     // another image: compute writes into a destroyed or wrong-sized image. Only the collector
@@ -9711,8 +10128,27 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
                 LOG_INFO(HW_GPU, "GPU write into sparse tiled image {:#x}; backing it whole",
                          image.gpu_addr);
                 if (BackSparseTilesWhole(image)) {
+                    // BackTilesWhole binds every tile and ClearTiles zeroes the image. A same-frame
+                    // retry hold from an earlier failed bind must not skip the reload, and a
+                    // CpuModified left by RefreshContents must not survive a successful reload.
+                    image.flags &= ~ImageFlagBits::CpuModified;
                     image.dirty_ranges.clear();
-                    RefreshSparseTiles(image);
+                    image.sparse_retry_frame = 0;
+                    // A previously clean sampled view can still be cached in this frame.
+                    const auto retry_whole = [&] {
+                        image.flags |= ImageFlagBits::CpuModified;
+                        ++bindings_epoch;
+                        VideoCommon::Nx2FastDrawCount::Break(
+                            VideoCommon::Nx2FastDrawCount::Reason::Invalidation);
+                    };
+                    try {
+                        if (!RefreshSparseTiles(image)) {
+                            retry_whole();
+                        }
+                    } catch (...) {
+                        retry_whole();
+                        throw;
+                    }
                 } else {
                     LOG_ERROR(HW_GPU,
                               "Sparse tiled image {:#x}: out of memory backing it whole, the GPU "

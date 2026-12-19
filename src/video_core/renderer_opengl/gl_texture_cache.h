@@ -127,6 +127,14 @@ public:
 
     void TransitionImageLayout(Image& image) {}
 
+    StagingBufferMap UploadAsyncDecodeStagingBuffer(size_t size) {
+        return UploadStagingBuffer(size);
+    }
+
+    void TransitionAsyncDecodeQueueLayout(Image& image) {
+        TransitionImageLayout(image);
+    }
+
     FormatProperties FormatInfo(VideoCommon::ImageType type, GLenum internal_format) const;
 
     bool HasNativeBgr() const noexcept {

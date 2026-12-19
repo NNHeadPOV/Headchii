@@ -84,7 +84,20 @@ struct AsyncDecodeContext {
     boost::container::small_vector<BufferImageCopy, 16> copies;
     std::mutex mutex;
     std::atomic_bool complete;
+    bool failed{};    ///< No host memory for the result: nothing to upload.
     bool cancelled{}; ///< The image was deleted meanwhile: drop the result (GPU thread only).
+    u64 seq{};        ///< Queue order; a later success retires an older retry.
+    bool staging_held{};     ///< Decode succeeded; staging allocation was refused.
+    u64 staging_due_tick{};  ///< Next TickAsyncDecode that may retry that upload.
+    u32 staging_failures{};  ///< Counted staging refusals; delay doubles to 60 frames.
+};
+
+struct AsyncDecodeRetry {
+    ImageId image_id{};
+    u64 due_tick{};
+    u64 after_seq{};
+    u32 failures{};
+    bool armed{}; ///< CpuModified already set; wait for the next queue result.
 };
 
 using TextureCacheGPUMap = ::Common::unordered_map<u64, std::vector<ImageId>, Common::IdentityHash<u64>>;
@@ -269,7 +282,8 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     void MarkRangeWritten(Image& image, DAddr cpu_addr, size_t size);
 
     /// SparseTiles images: binds and uploads the parts written since the last upload.
-    void RefreshSparseTiles(Image& image);
+    /// False when binding or the upload failed and the same tiles still need a later refresh.
+    bool RefreshSparseTiles(Image& image);
 
     /// Image::BindTiles, counting what it binds in total_used_memory.
     bool BindSparseTiles(Image& image, std::span<const LevelRect> rects);
@@ -281,13 +295,16 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     bool UploadWrittenLayers(Image& image);
 
     /// Gives the written layers of a SparseLayers image memory and uploads them.
-    void RefreshSparseLayers(Image& image);
+    /// False when a transient bind left written layers unbound, or the layer upload refused.
+    /// Cap skips stay unbound.
+    bool RefreshSparseLayers(Image& image);
 
     /// Image::BindLayers, with the memory it binds counted in total_used_memory.
-    std::vector<u32> BindSparseLayers(Image& image, std::span<const u32> layers);
+    std::vector<u32> BindSparseLayers(Image& image, std::span<const u32> layers,
+                                      bool* transient_failure = nullptr);
 
     /// Uploads `layers` of the image from guest memory.
-    void UploadLayers(Image& image, std::span<const u32> layers);
+    bool UploadLayers(Image& image, std::span<const u32> layers);
 
     struct PendingUnswizzle {
         ImageId image_id;
@@ -1509,6 +1526,10 @@ private:
 
     void QueueAsyncDecode(Image& image, ImageId image_id);
     void TickAsyncDecode();
+    void NoteAsyncDecodeFailure(Image& image, ImageId image_id);
+    void ArmDueAsyncDecodeRetries();
+    void DropAsyncDecodeRetry(ImageId image_id);
+    void DropAsyncDecodeRetryAfter(ImageId image_id, u64 seq);
 
     void QueueAsyncUnswizzle(Image& image, ImageId image_id);
     void TickAsyncUnswizzle();
@@ -1973,6 +1994,9 @@ private:
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
     std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    boost::container::small_vector<AsyncDecodeRetry, 8> async_decode_retries;
+    u64 async_decode_fail_log_tick{};
+    u64 async_decode_seq{};
     /// Guest memory images were uploaded from since the last cold hint (device address, size).
     std::vector<std::pair<DAddr, u64>> uploaded_ranges;
 

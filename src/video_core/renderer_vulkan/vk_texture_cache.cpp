@@ -13,10 +13,12 @@
 #include <span>
 #include <tuple>
 #include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #include <bit>
+#include <new>
 #include <iterator>
 #include <numeric>
 #include "common/alignment.h"
@@ -977,12 +979,25 @@ void CopyBufferToImage(vk::CommandBuffer cmdbuf, VkBuffer src_buffer, VkImage im
         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
 
-    //  Compute exact mip/layer range being written to
-    RangedBarrierRange range;
-    for (const auto& region : copies) {
-        range.AddLayers(region.imageSubresource);
+    // A new image is UNDEFINED on every mip and layer. The first copy therefore transitions the
+    // whole image: a later partial copy would otherwise name GENERAL on subresources this copy
+    // never touched. After that, only the written range needs a barrier.
+    VkImageSubresourceRange subresource_range;
+    if (is_initialized) {
+        RangedBarrierRange range;
+        for (const auto& region : copies) {
+            range.AddLayers(region.imageSubresource);
+        }
+        subresource_range = range.SubresourceRange(aspect_mask);
+    } else {
+        subresource_range = VkImageSubresourceRange{
+            .aspectMask = aspect_mask,
+            .baseMipLevel = 0,
+            .levelCount = VK_REMAINING_MIP_LEVELS,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
     }
-    const VkImageSubresourceRange subresource_range = range.SubresourceRange(aspect_mask);
 
     const VkImageMemoryBarrier read_barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -1360,6 +1375,18 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
                     MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, true, view_format);
                 view_formats[index_a].push_back(view_info.format);
             }
+        }
+        // A transcoded or recompressed image is created without sRGB (MakeImageCreateInfo asks
+        // SurfaceFormat with is_srgb=false), while its views keep sRGB. Where the view class has
+        // no linear twin (e.g. ASTC 8x6 sRGB recompressed to BC3 on small cards, or ETC2/BC1-3
+        // decoded to RGBA8), the list held only the sRGB host format: MakeImage skipped
+        // VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and the image's own sRGB view violated
+        // VUID-VkImageViewCreateInfo-image-12397 (formerly 01762). Include the create format too.
+        const VkFormat image_vk_format =
+            MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, image_format).format;
+        if (std::ranges::find(view_formats[index_a], image_vk_format) ==
+            view_formats[index_a].end()) {
+            view_formats[index_a].push_back(image_vk_format);
         }
     }
 
@@ -4118,12 +4145,16 @@ void Image::UploadMemory(VkBuffer buffer, VkDeviceSize offset,
     const VkBuffer src_buffer = buffer;
     const VkImage vk_image = *original_image;
     const VkImageAspectFlags vk_aspect_mask = aspect_mask;
-    const bool was_initialized = std::exchange(initialized, true);
+    // Mark initialized only after Record succeeds. TransformBufferImageCopies can spill past 16
+    // copies, and Record can fail to allocate a command chunk; a mark made first would leave the
+    // image UNDEFINED while later copies take GENERAL as the old layout.
+    const bool was_initialized = initialized;
 
     scheduler->Record([src_buffer, vk_image, vk_aspect_mask, was_initialized,
                        vk_copies](vk::CommandBuffer cmdbuf) {
         CopyBufferToImage(cmdbuf, src_buffer, vk_image, vk_aspect_mask, was_initialized, vk_copies);
     });
+    initialized = true;
 
     if (is_rescaled) {
         ScaleUp();
@@ -4143,7 +4174,7 @@ void Image::ClearToZero(bool current) {
     // current: the image in use (the scaled one when rescaled), for FRITCHII_STALE_ZERO.
     const VkImage vk_image = current ? Handle() : *original_image;
     const VkImageAspectFlags vk_aspect_mask = aspect_mask;
-    const bool was_initialized = std::exchange(initialized, true);
+    const bool was_initialized = initialized;
     scheduler->Record([vk_image, vk_aspect_mask, was_initialized](vk::CommandBuffer cmdbuf) {
         // CopyBufferToImage's barriers, over every level and layer (the upload's copies cover
         // all of them).
@@ -4199,6 +4230,7 @@ void Image::ClearToZero(bool current) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, to_general);
     });
+    initialized = true;
 }
 
 void Image::DownloadMemory(VkBuffer buffer, size_t offset,
@@ -4712,7 +4744,7 @@ bool Image::BindZeroBlock() {
 void Image::ClearTiles() {
     scheduler->RequestOutsideRenderPassOperationContext();
     const VkImage vk_image = *original_image;
-    const bool was_initialized = std::exchange(initialized, true);
+    const bool was_initialized = initialized;
     scheduler->Record([vk_image, was_initialized](vk::CommandBuffer cmdbuf) {
         static constexpr VkImageSubresourceRange range{
             .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -4756,6 +4788,7 @@ void Image::ClearTiles() {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
                                to_general);
     });
+    initialized = true;
 }
 
 bool Image::BackTilesWhole() {
@@ -4777,6 +4810,12 @@ bool Image::BackTilesWhole() {
     s.bound_bytes -= s.requirements.alignment;
     ClearTiles();
     return true;
+}
+
+// Sparse retries can fail every frame under pressure. Count each failure site separately.
+static bool ShouldLogSparseFailure(std::atomic<u64>& failures) noexcept {
+    const u64 count = failures.fetch_add(1, std::memory_order_relaxed) + 1;
+    return count <= 4 || std::has_single_bit(count);
 }
 
 bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
@@ -4830,8 +4869,11 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
                 VkDeviceSize offset{};
                 allocation = s.allocator->AllocateSparseMemory(tile_requirements, memory, offset);
                 if (allocation == VK_NULL_HANDLE) {
-                    LOG_WARNING(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory",
-                                gpu_addr);
+                    static std::atomic<u64> failures{};
+                    if (ShouldLogSparseFailure(failures)) {
+                        LOG_WARNING(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory",
+                                    gpu_addr);
+                    }
                     roll_back();
                     return false;
                 }
@@ -4865,9 +4907,12 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
         VkDeviceSize offset{};
         s.tail_memory = s.allocator->AllocateSparseMemory(requirements, memory, offset);
         if (s.tail_memory == VK_NULL_HANDLE) {
-            LOG_WARNING(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory for the mip "
-                                       "tail",
-                        gpu_addr);
+            static std::atomic<u64> failures{};
+            if (ShouldLogSparseFailure(failures)) {
+                LOG_WARNING(Render_Vulkan, "Sparse tiled image {:#x}: out of device memory for the mip "
+                                           "tail",
+                            gpu_addr);
+            }
             roll_back();
             return false;
         }
@@ -4909,29 +4954,48 @@ bool Image::BindTiles(std::span<const VideoCommon::LevelRect> rects) {
         .pSignalSemaphores = nullptr,
     };
     // Bound before the command buffer that uploads the blocks is submitted (as BindLayers).
-    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-    });
+    vk::Fence fence;
+    try {
+        fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        });
+    } catch (const vk::Exception& error) {
+        roll_back();
+        if (error.GetResult() != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            error.GetResult() != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw;
+        }
+        return false;
+    }
     VkResult result;
     {
         std::scoped_lock lock{scheduler->submit_mutex};
         result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
     }
     if (result != VK_SUCCESS) {
-        LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: binding failed ({})", gpu_addr,
-                  static_cast<int>(result));
+        static std::atomic<u64> failures{};
+        if (result == VK_ERROR_DEVICE_LOST || ShouldLogSparseFailure(failures)) {
+            LOG_ERROR(Render_Vulkan, "Sparse tiled image {:#x}: binding failed ({})", gpu_addr,
+                      static_cast<int>(result));
+        }
         roll_back();
+        if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw vk::Exception(result);
+        }
         return false;
     }
     fence.Wait();
     return true;
 }
 
-std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
+std::vector<u32> Image::BindLayers(std::span<const u32> layers, bool* transient_failure) {
     SparseLayerMemory& s = sparse_layers;
     std::vector<u32> bound;
+    if (transient_failure != nullptr) {
+        *transient_failure = false;
+    }
     if (s.layer_memory.empty()) {
         return bound;
     }
@@ -4980,7 +5044,13 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
         VkDeviceSize offset{};
         const VmaAllocation allocation = s.allocator->AllocateSparseMemory(requirements, memory, offset);
         if (allocation == VK_NULL_HANDLE) {
-            LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: out of device memory", gpu_addr);
+            static std::atomic<u64> failures{};
+            if (ShouldLogSparseFailure(failures)) {
+                LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: out of device memory", gpu_addr);
+            }
+            if (transient_failure != nullptr) {
+                *transient_failure = true;
+            }
             break;
         }
         s.layer_memory[layer] = allocation;
@@ -5033,9 +5103,15 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
                 .flags = 0,
             });
         } else {
-            LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: out of device memory for the "
-                                       "mip tail",
-                        gpu_addr);
+            static std::atomic<u64> failures{};
+            if (ShouldLogSparseFailure(failures)) {
+                LOG_WARNING(Render_Vulkan, "Sparse layered image {:#x}: out of device memory for the "
+                                           "mip tail",
+                            gpu_addr);
+            }
+            if (transient_failure != nullptr) {
+                *transient_failure = true;
+            }
             roll_back();
             return {};
         }
@@ -5069,20 +5145,42 @@ std::vector<u32> Image::BindLayers(std::span<const u32> layers) {
     };
     // Bound before the command buffer that uploads the layers is submitted (as the multi-range
     // buffer cache does).
-    vk::Fence fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
-        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .pNext = nullptr,
-        .flags = 0,
-    });
+    vk::Fence fence;
+    try {
+        fence = device.GetLogical().CreateFence(VkFenceCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+        });
+    } catch (const vk::Exception& error) {
+        roll_back();
+        if (error.GetResult() != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+            error.GetResult() != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw;
+        }
+        if (transient_failure != nullptr) {
+            *transient_failure = true;
+        }
+        return {};
+    }
     VkResult result;
     {
         std::scoped_lock lock{scheduler->submit_mutex};
         result = device.GetGraphicsQueue().BindSparse(bind_info, *fence);
     }
     if (result != VK_SUCCESS) {
-        LOG_ERROR(Render_Vulkan, "Sparse layered image {:#x}: binding failed ({})", gpu_addr,
-                  static_cast<int>(result));
+        static std::atomic<u64> failures{};
+        if (result == VK_ERROR_DEVICE_LOST || ShouldLogSparseFailure(failures)) {
+            LOG_ERROR(Render_Vulkan, "Sparse layered image {:#x}: binding failed ({})", gpu_addr,
+                      static_cast<int>(result));
+        }
         roll_back();
+        if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw vk::Exception(result);
+        }
+        if (transient_failure != nullptr) {
+            *transient_failure = true;
+        }
         return {};
     }
     fence.Wait();
@@ -6135,10 +6233,21 @@ void TextureCacheRuntime::AccelerateImageUpload(
     ASSERT(false);
 }
 
-void TextureCacheRuntime::AccelerateImageUploadLayers(
+bool TextureCacheRuntime::AccelerateImageUploadLayers(
     Image& image, const StagingBufferRef& map,
     std::span<const VideoCommon::SwizzleParameters> swizzles, std::span<const u32> layers) {
+    // BCn-hosted ASTC arrays cannot take an RGBA8 STORAGE view. Decode and encode only the
+    // written layers, then copy those layers into the existing BC1/BC3 image.
+    if (WillUseGpuBcnTranscode(device, image.info)) {
+        if (!bc_encoder_pass) {
+            // The caller restores the exact layer bitmap before setting CpuModified.
+            TransitionImageLayout(image);
+            return false;
+        }
+        return TranscodeAstcToBcnLayers(image, map, swizzles, layers);
+    }
     astc_decoder_pass->AssembleLayers(image, map, swizzles, layers);
+    return true;
 }
 
 void TextureCacheRuntime::TranscodeAstcToBcn(
@@ -6152,6 +6261,15 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
     // The BC encoder declares layout(rgba8). Identical byte layout is not enough:
     // its storage image view must have the matching R8G8B8A8_UNORM format.
     constexpr VkFormat DecodeFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    const auto recoverable_oom = [](const vk::Exception& exception) noexcept {
+        const VkResult result = exception.GetResult();
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+    };
+    const auto refuse = [&] {
+        // RefreshContents already cleared CpuModified. Restore it so the next use uploads again.
+        image.flags |= VideoCommon::ImageFlagBits::CpuModified;
+        TransitionImageLayout(image);
+    };
     // A decode image of the same shape the GPU is done with: title 1's title screen decodes
     // dozens of textures a frame, mostly of a few shapes. Making one took 263 us; from VMA's
     // shared blocks 90 us, but freeing them there left ~1 GB of those blocks unused.
@@ -6194,8 +6312,7 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
                           "again when it is next used",
                           image.gpu_addr, width, height, levels);
             }
-            image.flags |= VideoCommon::ImageFlagBits::CpuModified;
-            TransitionImageLayout(image);
+            refuse();
             return;
         }
         pending = PendingTranscode{
@@ -6208,72 +6325,424 @@ void TextureCacheRuntime::TranscodeAstcToBcn(
             .layers = layers,
             .unused_frames = 0,
         };
-        for (u32 level = 0; level < levels; ++level) {
-            pending.views.push_back(
-                MakeStorageView(device.GetLogical(), level, *pending.image, DecodeFormat));
+        try {
+            pending.views.reserve(levels);
+            for (u32 level = 0; level < levels; ++level) {
+                pending.views.push_back(
+                    MakeStorageView(device.GetLogical(), level, *pending.image, DecodeFormat));
+            }
+        } catch (const vk::Exception& exception) {
+            if (!recoverable_oom(exception)) {
+                throw;
+            }
+            refuse();
+            return;
+        } catch (const std::bad_alloc&) {
+            refuse();
+            return;
         }
     }
-    astc_decoder_pass->AssembleInto(
-        info, 0, image.guest_size_bytes,
-        ASTCDecoderPass::Target{
-            .image = *pending.image,
-            .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
-            .initialized = false,
-            .level_view = [&pending](s32 level) { return *pending.views[level]; },
-            .wait = true,
-        },
-        map, swizzles);
 
-    // Encode every level into one buffer, then copy it into the image.
+    // Build the copy list before AssembleInto records commands that name pending.image.
     const bool bc3 = !IsOpaqueBc1Astc(device, info) &&
                      Settings::GetAstcRecompression() != Settings::AstcRecompression::Bc1;
     const u64 block_bytes = bc3 ? 16 : 8;
     boost::container::small_vector<VideoCommon::BufferImageCopy, 16> copies;
     u64 total = 0;
-    for (u32 level = 0; level < levels; ++level) {
-        const u32 level_width = (std::max)(width >> level, 1U);
-        const u32 level_height = (std::max)(height >> level, 1U);
-        const u32 blocks_x = Common::DivCeil(level_width, 4U);
-        const u32 blocks_y = Common::DivCeil(level_height, 4U);
-        const u64 size = u64{blocks_x} * blocks_y * layers * block_bytes;
-        copies.push_back({
-            .buffer_offset = total,
-            .buffer_size = size,
-            .buffer_row_length = blocks_x * 4,
-            .buffer_image_height = blocks_y * 4,
-            .image_subresource{
-                .base_level = static_cast<s32>(level),
-                .base_layer = 0,
-                .num_layers = static_cast<s32>(layers),
-            },
-            .image_offset{0, 0, 0},
-            .image_extent{level_width, level_height, 1},
+    try {
+        copies.reserve(levels);
+        for (u32 level = 0; level < levels; ++level) {
+            const u32 level_width = (std::max)(width >> level, 1U);
+            const u32 level_height = (std::max)(height >> level, 1U);
+            const u32 blocks_x = Common::DivCeil(level_width, 4U);
+            const u32 blocks_y = Common::DivCeil(level_height, 4U);
+            const u64 size = u64{blocks_x} * blocks_y * layers * block_bytes;
+            copies.push_back({
+                .buffer_offset = total,
+                .buffer_size = size,
+                .buffer_row_length = blocks_x * 4,
+                .buffer_image_height = blocks_y * 4,
+                .image_subresource{
+                    .base_level = static_cast<s32>(level),
+                    .base_layer = 0,
+                    .num_layers = static_cast<s32>(layers),
+                },
+                .image_offset{0, 0, 0},
+                .image_extent{level_width, level_height, 1},
+            });
+            total += size;
+        }
+    } catch (const std::bad_alloc&) {
+        refuse();
+        return;
+    }
+
+    struct QueueSlot {
+        std::deque<PendingTranscode>& queue;
+        bool held{false};
+        ~QueueSlot() {
+            if (held) {
+                queue.pop_back();
+            }
+        }
+        void Keep() noexcept {
+            held = false;
+        }
+    } slot{pending_transcodes};
+    try {
+        pending_transcodes.emplace_back(PendingTranscode{
+            .tick = ~u64{0},
+            .image = {},
+            .views = {},
+            .width = 0,
+            .height = 0,
+            .levels = 0,
+            .layers = 0,
+            .unused_frames = 0,
         });
-        total += size;
+        slot.held = true;
+    } catch (const std::bad_alloc&) {
+        refuse();
+        return;
     }
-    const auto output = staging_buffer_pool.Request(total, MemoryUsage::DeviceLocal);
-    for (u32 level = 0; level < levels; ++level) {
-        bc_encoder_pass->Encode(*pending.views[level], copies[level].image_extent.width,
-                                copies[level].image_extent.height, layers, bc3, output.buffer,
-                                output.offset, total, copies[level].buffer_offset);
+
+    const auto retire = [&]() noexcept {
+        if (!pending.image) {
+            return;
+        }
+        pending.tick = scheduler.CurrentTick();
+        pending_transcodes.back() = std::move(pending);
+        slot.Keep();
+    };
+
+    bool recorded = false;
+    try {
+        recorded = true;
+        astc_decoder_pass->AssembleInto(
+            info, 0, image.guest_size_bytes,
+            ASTCDecoderPass::Target{
+                .image = *pending.image,
+                .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .initialized = false,
+                .level_view = [&pending](s32 level) { return *pending.views[level]; },
+                .wait = true,
+            },
+            map, swizzles);
+
+        // Request stays after the decode submit, matching the pin success path. A non-deferred
+        // stamp taken now is the post-submit tick; encode and copy record into that tick.
+        StagingBufferRef output{};
+        try {
+            output = staging_buffer_pool.Request(total, MemoryUsage::DeviceLocal);
+        } catch (const vk::Exception& exception) {
+            retire();
+            if (!recoverable_oom(exception)) {
+                throw;
+            }
+            static u32 logged{};
+            if (logged++ < 32) {
+                LOG_ERROR(Render_Vulkan,
+                          "No memory for ASTC transcode output {:#x} ({} bytes); uploading it "
+                          "again when it is next used",
+                          image.gpu_addr, total);
+            }
+            refuse();
+            return;
+        } catch (const std::bad_alloc&) {
+            retire();
+            refuse();
+            return;
+        }
+
+        for (u32 level = 0; level < levels; ++level) {
+            bc_encoder_pass->Encode(*pending.views[level], copies[level].image_extent.width,
+                                    copies[level].image_extent.height, layers, bc3, output.buffer,
+                                    output.offset, total, copies[level].buffer_offset);
+        }
+        scheduler.Record([](vk::CommandBuffer cmdbuf) {
+            const VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, barrier);
+        });
+        image.UploadMemory(output.buffer, output.offset, copies);
+        retire();
+    } catch (const vk::Exception& exception) {
+        if (recorded) {
+            retire();
+        }
+        if (!recoverable_oom(exception)) {
+            throw;
+        }
+        refuse();
+    } catch (const std::bad_alloc&) {
+        if (recorded) {
+            retire();
+        }
+        refuse();
+    } catch (...) {
+        if (recorded) {
+            retire();
+        }
+        throw;
     }
-    scheduler.Record([](vk::CommandBuffer cmdbuf) {
-        const VkMemoryBarrier barrier{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .pNext = nullptr,
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-        };
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               0, barrier);
+}
+
+bool TextureCacheRuntime::TranscodeAstcToBcnLayers(
+    Image& image, const StagingBufferRef& map,
+    std::span<const VideoCommon::SwizzleParameters> swizzles, std::span<const u32> layers) {
+    const ImageInfo& info = image.info;
+    const u32 width = info.size.width;
+    const u32 height = info.size.height;
+    const u32 levels = static_cast<u32>(info.resources.levels);
+    const u32 count = static_cast<u32>(layers.size());
+    constexpr VkFormat DecodeFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    const auto recoverable_oom = [](const vk::Exception& exception) noexcept {
+        const VkResult result = exception.GetResult();
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
+    };
+    const auto refuse = [&] {
+        // The caller restores the exact layer bitmap before setting CpuModified.
+        TransitionImageLayout(image);
+        return false;
+    };
+    const auto reusable = std::ranges::find_if(free_transcodes, [&](const PendingTranscode& t) {
+        return t.width == width && t.height == height && t.levels == levels && t.layers == count;
     });
-    image.UploadMemory(output.buffer, output.offset, copies);
-    pending.tick = scheduler.CurrentTick();
-    pending_transcodes.push_back(std::move(pending));
+    PendingTranscode pending;
+    if (reusable != free_transcodes.end()) {
+        pending = std::move(*reusable);
+        free_transcodes.erase(reusable);
+    } else {
+        const VkImageCreateInfo decode_ci{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = DecodeFormat,
+            .extent = {width, height, 1},
+            .mipLevels = levels,
+            .arrayLayers = count,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        vk::Image decode = memory_allocator.TryCreateImage(decode_ci, true);
+        if (!decode && !free_transcodes.empty()) {
+            free_transcodes.clear();
+            decode = memory_allocator.TryCreateImage(decode_ci, true);
+        }
+        if (!decode) {
+            static u32 logged{};
+            if (logged++ < 32) {
+                LOG_ERROR(Render_Vulkan,
+                          "No memory to decode ASTC layers {:#x} ({}x{}, {} levels, {} layers); "
+                          "uploading those layers again when the image is next used",
+                          image.gpu_addr, width, height, levels, count);
+            }
+            return refuse();
+        }
+        pending = PendingTranscode{
+            .tick = 0,
+            .image = std::move(decode),
+            .views = {},
+            .width = width,
+            .height = height,
+            .levels = levels,
+            .layers = count,
+            .unused_frames = 0,
+        };
+        try {
+            pending.views.reserve(levels);
+            for (u32 level = 0; level < levels; ++level) {
+                pending.views.push_back(
+                    MakeStorageView(device.GetLogical(), level, *pending.image, DecodeFormat));
+            }
+        } catch (const vk::Exception& exception) {
+            if (!recoverable_oom(exception)) {
+                throw;
+            }
+            return refuse();
+        } catch (const std::bad_alloc&) {
+            return refuse();
+        }
+    }
+
+    // Allocate every host object the later GPU work needs before AssembleInto records commands
+    // that name pending.image. A throw after that point would otherwise destroy the image while
+    // those commands are still in flight.
+    const bool bc3 = !IsOpaqueBc1Astc(device, info) &&
+                     Settings::GetAstcRecompression() != Settings::AstcRecompression::Bc1;
+    const u64 block_bytes = bc3 ? 16 : 8;
+    boost::container::small_vector<VideoCommon::BufferImageCopy, 16> copies;
+    u64 total = 0;
+    std::vector<u64> level_offset;
+    std::vector<u64> layer_bytes;
+    try {
+        level_offset.resize(levels);
+        layer_bytes.resize(levels);
+        copies.reserve(static_cast<size_t>(levels) * count);
+        for (u32 level = 0; level < levels; ++level) {
+            const u32 level_width = (std::max)(width >> level, 1U);
+            const u32 level_height = (std::max)(height >> level, 1U);
+            const u32 blocks_x = Common::DivCeil(level_width, 4U);
+            const u32 blocks_y = Common::DivCeil(level_height, 4U);
+            layer_bytes[level] = u64{blocks_x} * blocks_y * block_bytes;
+            level_offset[level] = total;
+            total += layer_bytes[level] * count;
+            for (u32 i = 0; i < count; ++i) {
+                copies.push_back({
+                    .buffer_offset = level_offset[level] + layer_bytes[level] * i,
+                    .buffer_size = layer_bytes[level],
+                    .buffer_row_length = blocks_x * 4,
+                    .buffer_image_height = blocks_y * 4,
+                    .image_subresource{
+                        .base_level = static_cast<s32>(level),
+                        .base_layer = static_cast<s32>(layers[i]),
+                        .num_layers = 1,
+                    },
+                    .image_offset{0, 0, 0},
+                    .image_extent{level_width, level_height, 1},
+                });
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return refuse();
+    }
+
+    StagingBufferRef output{};
+    try {
+        // Deferred: AssembleInto submits, so a stamp taken now would expire before encode/copy.
+        output = staging_buffer_pool.Request(total, MemoryUsage::DeviceLocal, true);
+    } catch (const vk::Exception& exception) {
+        if (!recoverable_oom(exception)) {
+            throw;
+        }
+        static u32 logged{};
+        if (logged++ < 32) {
+            LOG_ERROR(Render_Vulkan,
+                      "No memory for ASTC layer transcode output {:#x} ({} bytes); uploading "
+                      "those layers again when the image is next used",
+                      image.gpu_addr, total);
+        }
+        return refuse();
+    } catch (const std::bad_alloc&) {
+        return refuse();
+    }
+    struct DeferredOutputGuard {
+        StagingBufferPool& pool;
+        StagingBufferRef& ref;
+        ~DeferredOutputGuard() {
+            pool.FreeDeferred(ref);
+        }
+    } output_guard{staging_buffer_pool, output};
+
+    struct QueueSlot {
+        std::deque<PendingTranscode>& queue;
+        bool held{false};
+        ~QueueSlot() {
+            if (held) {
+                queue.pop_back();
+            }
+        }
+        void Keep() noexcept {
+            held = false;
+        }
+    } slot{pending_transcodes};
+    try {
+        pending_transcodes.emplace_back(PendingTranscode{
+            .tick = ~u64{0},
+            .image = {},
+            .views = {},
+            .width = 0,
+            .height = 0,
+            .levels = 0,
+            .layers = 0,
+            .unused_frames = 0,
+        });
+        slot.held = true;
+    } catch (const std::bad_alloc&) {
+        return refuse();
+    }
+
+    const auto retire = [&]() noexcept {
+        if (!pending.image) {
+            return;
+        }
+        pending.tick = scheduler.CurrentTick();
+        pending_transcodes.back() = std::move(pending);
+        slot.Keep();
+    };
+
+    bool recorded = false;
+    try {
+        // Packed staging holds `count` layers in order. Decode them as a compact array so the
+        // temporary image never needs a view of an unwritten neighbor.
+        ImageInfo packed_info = info;
+        packed_info.resources.layers = static_cast<s32>(count);
+        const size_t packed_guest = static_cast<size_t>(info.layer_stride) * count;
+        recorded = true;
+        astc_decoder_pass->AssembleInto(
+            packed_info, 0, packed_guest,
+            ASTCDecoderPass::Target{
+                .image = *pending.image,
+                .aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .initialized = false,
+                .level_view = [&pending](s32 level) { return *pending.views[level]; },
+                .wait = true,
+            },
+            map, swizzles);
+
+        for (u32 level = 0; level < levels; ++level) {
+            const u32 level_width = (std::max)(width >> level, 1U);
+            const u32 level_height = (std::max)(height >> level, 1U);
+            bc_encoder_pass->Encode(*pending.views[level], level_width, level_height, count, bc3,
+                                    output.buffer, output.offset, total, level_offset[level]);
+        }
+        scheduler.Record([](vk::CommandBuffer cmdbuf) {
+            const VkMemoryBarrier barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, barrier);
+        });
+        image.UploadMemory(output.buffer, output.offset, copies);
+        retire();
+        return true;
+    } catch (const vk::Exception& exception) {
+        if (recorded) {
+            retire();
+        }
+        if (!recoverable_oom(exception)) {
+            throw;
+        }
+        return refuse();
+    } catch (const std::bad_alloc&) {
+        if (recorded) {
+            retire();
+        }
+        return refuse();
+    } catch (...) {
+        if (recorded) {
+            retire();
+        }
+        throw;
+    }
 }
 
 void TextureCacheRuntime::TransitionImageLayout(Image& image) {
-    if (!image.ExchangeInitialization()) {
+    if (!image.IsInitialized()) {
         VkImageMemoryBarrier barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = nullptr,
@@ -6297,6 +6766,9 @@ void TextureCacheRuntime::TransitionImageLayout(Image& image) {
             cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE,
                                    vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, barrier);
         });
+        // Only once the barrier is recorded: Record can fail to allocate, and a mark made first
+        // would leave the image UNDEFINED while later copies take GENERAL as the old layout.
+        void(image.ExchangeInitialization());
     }
 }
 

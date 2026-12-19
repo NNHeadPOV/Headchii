@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -182,6 +183,20 @@ public:
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
+    /// Async decode zero-fill and upload. Maps a second CreateStagingBuffer OOM to std::bad_alloc.
+    /// Other vk::Exception results, including DEVICE_LOST, stay unchanged.
+    StagingBufferRef UploadAsyncDecodeStagingBuffer(size_t size) {
+        try {
+            return UploadStagingBuffer(size);
+        } catch (const vk::Exception& exception) {
+            const VkResult result = exception.GetResult();
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY && result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                throw;
+            }
+            throw std::bad_alloc{};
+        }
+    }
+
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
@@ -322,13 +337,28 @@ public:
                                u32 z_start, u32 z_count);
 
     /// Decodes only `layers` of an ASTC array; the staging buffer holds those layers in order.
-    void AccelerateImageUploadLayers(Image&, const StagingBufferRef&,
+    bool AccelerateImageUploadLayers(Image&, const StagingBufferRef&,
                                      std::span<const VideoCommon::SwizzleParameters>,
                                      std::span<const u32> layers);
 
     void InsertUploadMemoryBarrier() {}
 
     void TransitionImageLayout(Image& image);
+
+    /// QueueAsyncDecode recovery layout. Maps Vulkan host/device OOM to std::bad_alloc.
+    /// DEVICE_LOST and other vk::Exception results stay unchanged.
+    void TransitionAsyncDecodeQueueLayout(Image& image) {
+        try {
+            TransitionImageLayout(image);
+        } catch (const vk::Exception& exception) {
+            const VkResult result = exception.GetResult();
+            if (result != VK_ERROR_OUT_OF_HOST_MEMORY &&
+                result != VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+                throw;
+            }
+            throw std::bad_alloc{};
+        }
+    }
 
     bool HasBrokenTextureViewFormats() const noexcept {
         // No known Vulkan driver has broken image views
@@ -437,6 +467,12 @@ public:
     /// astc_recompression=Bc1/Bc3): decode into a temporary RGBA8 image, encode, copy.
     void TranscodeAstcToBcn(Image& image, const StagingBufferRef& map,
                             std::span<const VideoCommon::SwizzleParameters> swizzles);
+
+    /// Transcodes only `layers` of a BCn-hosted ASTC array. `map` holds those layers in order.
+    /// Neighboring host layers are left untouched. False asks the caller to retry those layers.
+    bool TranscodeAstcToBcnLayers(Image& image, const StagingBufferRef& map,
+                                  std::span<const VideoCommon::SwizzleParameters> swizzles,
+                                  std::span<const u32> layers);
 
     /// Temporary decode images, reusable once the GPU is past `tick`.
     struct PendingTranscode {
@@ -837,6 +873,11 @@ public:
     /// MemoryAllocator) and ones holding no memory of their own (ReleaseToPool took it).
     [[nodiscard]] std::optional<u64> PrepareForAsyncFree();
 
+    /// Returns true when the image is already initialized
+    [[nodiscard]] bool IsInitialized() const noexcept {
+        return initialized;
+    }
+
     /// Returns true when the image is already initialized and mark it as initialized
     [[nodiscard]] bool ExchangeInitialization() noexcept {
         return std::exchange(initialized, true);
@@ -849,7 +890,8 @@ public:
 
     /// SparseLayers images: gives `layers` device memory where they have none yet. Returns the
     /// layers that have memory afterwards (a cap per image can leave some out).
-    std::vector<u32> BindLayers(std::span<const u32> layers);
+    /// `transient_failure` is set on allocation, tail, fence, or BindSparse errors, not on the cap.
+    std::vector<u32> BindLayers(std::span<const u32> layers, bool* transient_failure = nullptr);
 
     /// SparseTiles images: gives the host sparse blocks under `rects` (and the mip tail, for
     /// levels in it) device memory where they have none yet. False if that failed.

@@ -69,6 +69,7 @@ add_executable(tests
     video_core/maxwell_numeric.cpp
     video_core/maxwell_permute_lod.cpp
     video_core/submission_policy.cpp
+    video_core/dirty_layers.cpp
     video_core/framebuffer_clear_layers.cpp
     video_core/framebuffer_limits.cpp
     video_core/unbacked_fallback.cpp
@@ -211,6 +212,11 @@ set_source_files_properties(
 target_sources(tests PRIVATE ../frontend_common/nx_archive.cpp)
 
 create_target_directory_groups(tests)
+
+if (MSVC)
+    # Large renderer fixtures exceed the default Windows executable stack.
+    target_link_options(tests PRIVATE "/STACK:33554432")
+endif()
 
 target_link_libraries(tests PRIVATE common core audio_core input_common video_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)

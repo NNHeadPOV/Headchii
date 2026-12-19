@@ -20,6 +20,14 @@ void SetOtherBuildValues(Settings::Values& values) {
     values.memory_layout_mode.SetValue(Settings::MemoryLayout::Memory_4Gb);
     values.nvdec_emulation.SetValue(Settings::NvdecEmulation::Cpu);
     values.scaling_filter.SetValue(Settings::ScalingFilter::Fsr3);
+    values.resolution_setup.SetValue(Settings::ResolutionSetup::Res2X);
+    values.anti_aliasing.SetValue(Settings::AntiAliasing::Smaa);
+    values.cpu_accuracy.SetValue(Settings::CpuAccuracy::Accurate);
+    values.use_disk_shader_cache.SetValue(!values.use_disk_shader_cache.GetDefault());
+    values.use_vulkan_driver_pipeline_cache.SetValue(
+        !values.use_vulkan_driver_pipeline_cache.GetDefault());
+    values.dyna_state.SetValue(Settings::ExtendedDynamicState::EDS1);
+    values.vertex_input_dynamic_state.SetValue(!values.vertex_input_dynamic_state.GetDefault());
 }
 
 void CheckFriztiValues(const Settings::Values& values) {
@@ -46,10 +54,12 @@ TEST_CASE("Frizti's values are the tuned settings' defaults", "[frizti_settings]
 
 TEST_CASE("A new revision sets every tuned setting", "[frizti_settings]") {
     auto values = std::make_unique<Settings::Values>();
-    SetOtherBuildValues(*values);
     const auto tuned = Frizti::TunedSettings(*values);
+    const auto defaults = Frizti::GlobalValues(tuned);
+    SetOtherBuildValues(*values);
     const auto changes = Frizti::ReconcileGlobal(tuned, {}, true);
     CHECK(changes.size() == tuned.size());
+    CHECK(Frizti::GlobalValues(tuned) == defaults);
     CheckFriztiValues(*values);
     CHECK(Frizti::ReconcileGlobal(tuned, {}, true).empty());
 }

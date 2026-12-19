@@ -674,9 +674,10 @@ void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
     const Target target{
         .image = image.Handle(),
         .aspect_mask = image.AspectMask(),
-        .initialized = image.ExchangeInitialization(),
+        .initialized = image.IsInitialized(),
         .level_view = [&image](s32 host_level) { return image.StorageImageView(host_level); },
         .wait = true,
+        .mark_initialized = &image,
     };
     AssembleInto(image.info, image.host_level_offset, image.guest_size_bytes, target, map,
                  swizzles);
@@ -688,13 +689,14 @@ void ASTCDecoderPass::AssembleLayers(Image& image, const StagingBufferRef& map,
     const Target target{
         .image = image.Handle(),
         .aspect_mask = image.AspectMask(),
-        .initialized = image.ExchangeInitialization(),
+        .initialized = image.IsInitialized(),
         .level_view = [&image](s32 host_level) { return image.StorageImageView(host_level); },
         .wait = true,
         .layers = layers,
         .layer_view = [&image](s32 host_level, u32 layer) {
             return image.StorageImageLayerView(host_level, layer);
         },
+        .mark_initialized = &image,
     };
     AssembleInto(image.info, image.host_level_offset, image.guest_size_bytes, target, map,
                  swizzles);
@@ -742,6 +744,11 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
         // FRITCHII_SLOW_GPU: one texture decode pass (one TLS load off).
         vk::NoteBoundPass(VK_PIPELINE_BIND_POINT_COMPUTE, "astc", true);
     });
+    // The layout barrier is recorded. Mark now so a later dispatch Record failure cannot leave a
+    // GENERAL image unmarked, which would make the next decode name UNDEFINED as the old layout.
+    if (target.mark_initialized) {
+        void(target.mark_initialized->ExchangeInitialization());
+    }
     // With trimmed host levels the input holds each layer's mip chain from host_level_offset on
     // (see TextureCache::UploadImageContents), so its layer stride is that tail's size.
     const u32 input_layer_stride =
