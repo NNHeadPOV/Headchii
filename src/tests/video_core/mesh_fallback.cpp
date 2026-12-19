@@ -321,6 +321,10 @@ std::vector<u32> Decorated(const std::vector<u32>& code, spv::Decoration decorat
     return ids;
 }
 
+bool HasBuiltIn(const std::vector<u32>& code, spv::BuiltIn builtin) {
+    return !Decorated(code, spv::Decoration::BuiltIn, static_cast<u32>(builtin)).empty();
+}
+
 // A pixel program after a mesh program writing Generic1X and PrimitiveId per primitive.
 std::vector<u32> EmitPixelProgram(bool emulated) {
     ObjectPool<IR::Inst> pool;

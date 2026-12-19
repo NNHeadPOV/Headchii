@@ -1832,8 +1832,14 @@ void TextureCache<P>::TickFrame() {
         if (!native_thresholds_applied && gpu_memory != nullptr && gpu_memory->UsesNativeTiling()) {
             native_thresholds_applied = true;
             const u64 device_local = runtime.GetDeviceLocalMemory();
-            critical_memory = (std::max)(critical_memory, device_local - 256_MiB);
-            expected_memory = (std::max)(expected_memory, device_local - 1280_MiB);
+            // A small or explicitly limited heap may be smaller than the reserved margin.
+            // Keep the existing threshold in that case instead of wrapping the subtraction.
+            if (device_local > 256_MiB) {
+                critical_memory = (std::max)(critical_memory, device_local - 256_MiB);
+            }
+            if (device_local > 1280_MiB) {
+                expected_memory = (std::max)(expected_memory, device_local - 1280_MiB);
+            }
             ApplyThresholdOverrides();
             native_critical_memory = critical_memory;
             native_expected_memory = expected_memory;

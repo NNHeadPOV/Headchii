@@ -99,9 +99,11 @@ The default public Windows x64 build targets a **generic x64 CPU** (SSE4.1 + CMP
 
 ## Shader precompile recipes
 
-A recipe is a list of the game's shaders. With one, Headchii builds those shaders once at the first start, instead of building each one the moment it first appears on screen. Without one, the game freezes for a moment (sometimes several seconds) every time something new shows up. The recipe moves shader building earlier to reduce first-visit stalls. We found no clear change in FPS during the three measured fountain rounds.
+A recipe lets Headchii prepare compatible graphics and compute pipelines before you play. Coverage depends on the GPU, driver and settings. On our test PC, preparation reduced first-visit stalls. We found no clear change in FPS during the three measured fountain rounds.
 
-| Recipe | Pipelines prepared | First start on our test PC | What it covers | Status |
+**Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
+
+| Recipe | Prepared on our test PC | First start on our test PC | What it covers | Status |
 |---|---:|---|---|---|
 | **Standard** | 11,266 | Driver cache left as-is: 7.3 s assembly + 21.7 s prep; cold empty driver cache: 7.3 s + 143.8 s; subsequent launches reuse prepared shaders | Everything that appeared in our recorded play | **Included in the release zip** |
 | Wide | 39,294 | Cold empty driver cache: 8.5 s assembly + 337.8 s prep | More recorded pipelines plus up to one predicted graphics variant per eligible pipeline | Planned as an optional download |

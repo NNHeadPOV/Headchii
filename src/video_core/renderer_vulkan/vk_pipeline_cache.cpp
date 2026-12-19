@@ -84,6 +84,7 @@
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/renderer_vulkan/vk_pipeline_translate_queue.h"
 #include "video_core/renderer_vulkan/vk_precompiled_kept.h"
+#include "video_core/renderer_vulkan/vk_recipe_state.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
@@ -7220,10 +7221,10 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
     const std::string scale_part =
         scale.active ? fmt::format(" scale {}/{}", scale.up_scale, 1U << scale.down_shift)
                      : std::string{};
-    const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}\n", file_size, modified,
+    const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}{}\n", file_size, modified,
                                           device.GetDriverVersion(), NX2_SHADER_STAMP,
                                           device.GetModelName(), PipelineBinary::StampSuffix(),
-                                          scale_part);
+                                          scale_part, RecipeState::StampSuffix(dynamic_features));
     // EDEN_NX2_PRECOMPILED_FAST: the preparation keeps each pipeline's infos and SPIR-V too
     // (vk_precompiled_kept.h), for this release, its settings and GPU. Whether this build
     // translates them the same is checked on a sample at boot (CheckKeptSample), not stamped.
@@ -7682,8 +7683,8 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
         std::atomic<size_t> other_device{};
         /// Of other_device, per dynamic state the record and this device disagree on (recorded
         /// dynamic / this device dynamic): EDS, EDS2, EDS2 logic op, EDS3 blend, EDS3 enables,
-        /// color write enable, vertex input, provoking vertex last.
-        std::array<std::atomic<size_t>, 16> other_device_by{};
+        /// color write enable, vertex input.
+        std::array<std::atomic<size_t>, 2 * RecipeState::Flags{}.size()> other_device_by{};
         std::atomic<size_t> known{};     ///< graphics keys the disk cache holds
         std::atomic<size_t> finished{};
         /// Read extents of the kept translations (Shader::Info::storage_read_extents): storage
@@ -7894,49 +7895,16 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
                 } else {
                     in.read(reinterpret_cast<char*>(&record_key), sizeof(record_key));
                     RecordedKeyForThisDevice(record_key);
-                    const auto& key_state = record_key.state;
-                    const bool other_device =
-                        (key_state.extended_dynamic_state != 0) !=
-                            dynamic_features.has_extended_dynamic_state ||
-                        (key_state.extended_dynamic_state_2 != 0) !=
-                            dynamic_features.has_extended_dynamic_state_2 ||
-                        (key_state.extended_dynamic_state_2_logic_op != 0) !=
-                            dynamic_features.has_extended_dynamic_state_2_logic_op ||
-                        (key_state.extended_dynamic_state_3_blend != 0) !=
-                            dynamic_features.has_extended_dynamic_state_3_blend ||
-                        (key_state.extended_dynamic_state_3_enables != 0) !=
-                            dynamic_features.has_extended_dynamic_state_3_enables ||
-                        (key_state.color_write_enable_dynamic != 0) !=
-                            dynamic_features.has_color_write_enable ||
-                        (key_state.dynamic_vertex_input != 0) !=
-                            dynamic_features.has_dynamic_vertex_input ||
-                        (key_state.provoking_vertex_last != 0 &&
-                         !dynamic_features.has_provoking_vertex_last_mode);
+                    const auto flags = RecipeState::DynamicStates(record_key.state, dynamic_features);
+                    const bool other_device = std::any_of(flags.begin(), flags.end(), [](auto flag) {
+                        return flag.first != flag.second;
+                    });
                     // Made for a device with other dynamic state, or in the disk cache, which
                     // builds it at boot or when a draw needs it (from the driver's cache then).
                     // Kept like the others when keeping: a draw of one the boot and background
                     // builds have not reached would translate it on the GPU thread.
                     if (other_device) {
                         ++state.other_device;
-                        const std::array<std::pair<bool, bool>, 8> flags{{
-                            {key_state.extended_dynamic_state != 0,
-                             dynamic_features.has_extended_dynamic_state},
-                            {key_state.extended_dynamic_state_2 != 0,
-                             dynamic_features.has_extended_dynamic_state_2},
-                            {key_state.extended_dynamic_state_2_logic_op != 0,
-                             dynamic_features.has_extended_dynamic_state_2_logic_op},
-                            {key_state.extended_dynamic_state_3_blend != 0,
-                             dynamic_features.has_extended_dynamic_state_3_blend},
-                            {key_state.extended_dynamic_state_3_enables != 0,
-                             dynamic_features.has_extended_dynamic_state_3_enables},
-                            {key_state.color_write_enable_dynamic != 0,
-                             dynamic_features.has_color_write_enable},
-                            {key_state.dynamic_vertex_input != 0,
-                             dynamic_features.has_dynamic_vertex_input},
-                            {key_state.provoking_vertex_last != 0,
-                             key_state.provoking_vertex_last == 0 ||
-                                 dynamic_features.has_provoking_vertex_last_mode},
-                        }};
                         for (size_t flag = 0; flag < flags.size(); ++flag) {
                             if (flags[flag].first != flags[flag].second) {
                                 ++state.other_device_by[flag * 2 + (flags[flag].first ? 0 : 1)];
@@ -8208,9 +8176,9 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
         // Which dynamic states made records "for another device" (recorded on a GPU that has
         // them dynamic and this one static, or the reverse): AMD players skipped most of the
         // NVIDIA-recorded recipe (2026-11-09).
-        static constexpr std::array<const char*, 8> names{
+        static constexpr std::array<const char*, RecipeState::Flags{}.size()> names{
             "EDS", "EDS2", "EDS2 logic op", "EDS3 blend", "EDS3 enables",
-            "color write enable", "vertex input", "provoking vertex last"};
+            "color write enable", "vertex input"};
         std::string by;
         for (size_t flag = 0; flag < names.size(); ++flag) {
             const size_t recorded_dynamic = state.other_device_by[flag * 2].load();
@@ -8222,6 +8190,10 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
         }
         LOG_WARNING(Render_Vulkan, "Precompiled pipelines for another device: {} ({})",
                     state.other_device.load(), by);
+        LOG_WARNING(Render_Vulkan,
+                    "This preparation pass built {} graphics and {} compute pipelines. "
+                    "Skipped graphics states may cause pauses on first use.",
+                    state.built.load() - state.compute_built.load(), state.compute_built.load());
     }
     const bool finished = !stop_loading.stop_requested() && !warm_cancel && reached >= positions;
     if (keeping && !finished) {
@@ -8293,6 +8265,7 @@ void PipelineCache::RecordedKeyForThisDevice(GraphicsPipelineCacheKey& key) cons
     // Records made before a driver update are built for this driver, as draws will key them.
     key_state.driver_id = dynamic_features.driver_id;
     key_state.driver_version = dynamic_features.driver_version;
+    RecipeState::Adapt(key_state, dynamic_features);
     // Recorded with a dynamic logic op (NVIDIA: the OoT recipe), built where it is static (AMD's
     // Windows driver, 116373 of the recipe's 120461 records skipped, 2026-11-09): with logic op
     // off the operation does not count (CanonicalizeKeyState clears it), so the record is the

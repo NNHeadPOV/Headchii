@@ -46,6 +46,7 @@ add_executable(tests
     video_core/fast_fusion_byte_store.cpp
     video_core/vk_byte_addressed_shadow.cpp
     video_core/canonical_native_key.cpp
+    video_core/vk_recipe_state.cpp
     video_core/global_memory_coherence.cpp
     video_core/storage_buffer_pointer_tracking.cpp
     video_core/storage_write_extent.cpp
@@ -197,10 +198,9 @@ add_executable(tests
 )
 
 # Headchii: these v6.5 test files do not compile against the v6.5 sources (stale tests: missing
-# HasBuiltIn, StreamEpoch, a duplicate Header, an incomplete PageWatch; release CI builds with
+# StreamEpoch, a duplicate Header, an incomplete PageWatch; release CI builds with
 # YUZU_TESTS=OFF). They stay in the list but are not compiled. Test only: the exe is unaffected.
 set_source_files_properties(
-    video_core/mesh_fallback.cpp
     video_core/maxwell_fast_method.cpp
     video_core/pipeline_cache_files.cpp
     video_core/uniform_stream_reuse.cpp

@@ -15,6 +15,18 @@ The recipe moves shader building earlier to reduce first-visit stalls. We found 
 - **Planned larger recipes**: Larger clean-room recipes (**Wide**, `39,294` pipelines prepared, and **Full**, `59,616` pipelines prepared) are planned as optional downloads later.
 - **Fritchii's recipe is NOT included**: Fritchii 6.5's own shader precompile recipe is larger (about 120,000 prepared) and is **not included** (all rights reserved under [LICENSES/Fritchii-Recipe.txt](../LICENSES/Fritchii-Recipe.txt)).
 
+## Checking shader preparation
+
+Wait for the preparation window to close on its own. **Play now** continues preparation in the background. Pressing Escape or closing the window has the same effect. The first visit to an area can then pause for several seconds or longer.
+
+In the log for that launch, search for `Precompiled pipelines:` and the line containing `prepared`, `failed` and `skipped`. Progress counts the entries checked. A completed pass can still leave graphics pipelines to build during play.
+
+- **In the disk cache** means Headchii already knows that key.
+- **For another device** means the recorded graphics state differs from what this device can use. Keep the entire `Precompiled pipelines for another device` line, including the feature names in parentheses. A single record can have several differences.
+- **Not reached** counts entries the pass did not get to.
+
+If scenery is still missing after preparation finishes, please [report the problem](https://github.com/NNHeadPOV/Headchii/issues) with the build, GPU and driver, game version, location, resolution and a screenshot. Attach the log from that launch with personal paths redacted. Include any `VRAM budget control`, `Lost contents` and GPU breadcrumb messages. Keep your caches for comparison. You do not need to upload them, a save file or game data.
+
 ## How to switch between Standard and None
 
 1. **Use Standard (default)**: Already placed at `recipes\0400486024dec000.nx2recipe` beside `headchii.exe` in the release zip.
