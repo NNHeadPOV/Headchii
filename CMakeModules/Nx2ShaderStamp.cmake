@@ -41,6 +41,10 @@ set(KnownStamps "143b6220486fb09b;3dc8b3ea00f9b392")
 # of the push constants (ConfigureImpl) and ConfigureAfterOcclPrepass: no create info changed.
 # So the prepared pipelines are 6.1's, with Full on or off.
 set(SameAsReleased "096d887be421a8e2=143b6220486fb09b;6f72127d45416a88=3dc8b3ea00f9b392")
+# Headchii rescaling ownership checks (CRLF, LF). The only hashed change is
+# <type_traits> and two static_asserts in vk_graphics_pipeline.cpp. They run
+# entirely at compile time and leave shader emission and pipeline creation unchanged.
+list(APPEND SameAsReleased "b801bfae1592a82d=143b6220486fb09b" "c5fe3202146e446a=3dc8b3ea00f9b392")
 
 # The SHA-256 of a file as if its FRITCHII_STAMP_SKIP blocks weren't there, line endings as in the
 # file. file(READ) gives LF line endings on every platform, so CRLF goes back on before hashing.
