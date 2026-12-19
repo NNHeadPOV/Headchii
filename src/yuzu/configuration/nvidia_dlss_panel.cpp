@@ -741,6 +741,12 @@ public:
                 waiting = nullptr;
             }
         }
+        timer.stop();
+        if (finished && Active() && !job->transfer.stop && !progress.wasCanceled()) {
+            // Drain any Cancel click, Escape key, or teardown queued behind watcher::finished
+            // before leaving the modal dialog and committing staged files.
+            QCoreApplication::processEvents();
+        }
         current = nullptr;
         if (!finished || !Active() || job->transfer.stop || progress.wasCanceled()) {
             job->transfer.stop = true;
@@ -1021,8 +1027,14 @@ void NvidiaDlssPanel::Download() {
         return;
     }
 
-    QProgressDialog progress(Tr("Downloading NVIDIA's DLSS files..."), Tr("Cancel"), 0, 1000);
-    if (!run(progress, false) || !session.Active()) {
+    {
+        QProgressDialog progress(Tr("Downloading NVIDIA's DLSS files..."), Tr("Cancel"), 0, 1000);
+        if (!run(progress, false)) {
+            return;
+        }
+        progress.close();
+    }
+    if (!session.Active() || job->transfer.stop) {
         return;
     }
     QTemporaryDir& staging = *job->staging;
@@ -1036,7 +1048,6 @@ void NvidiaDlssPanel::Download() {
         if (keep_staging) {
             staging.setAutoRemove(false);
         }
-        progress.close();
         fail(error);
         return;
     }
@@ -1044,7 +1055,6 @@ void NvidiaDlssPanel::Download() {
         LOG_INFO(Frontend, "Downloaded {} from NVIDIA's Streamline {} release",
                  Common::FS::PathToUTF8String(target), RELEASE_VERSION);
     }
-    progress.close();
     session.Refresh();
     session.Message(QMessageBox::Information,
                     Tr("DLSS files installed. To use DLSS in supported games, enable NVIDIA DLSS "
