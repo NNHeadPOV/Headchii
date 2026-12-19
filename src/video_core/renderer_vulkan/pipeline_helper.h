@@ -414,9 +414,24 @@ private:
 
 class RescalingPushConstant {
 public:
-    explicit RescalingPushConstant() noexcept {}
+    constexpr explicit RescalingPushConstant() noexcept = default;
 
-    void PushTexture(bool is_rescaled) noexcept {
+    // Both cursors point inside this object's words. A memberwise copy would alias the source.
+    RescalingPushConstant(const RescalingPushConstant&) = delete;
+    RescalingPushConstant& operator=(const RescalingPushConstant&) = delete;
+
+    constexpr void CopyForVerify(RescalingPushConstant& dst) const noexcept {
+        if (&dst == this) {
+            return;
+        }
+        dst.words = words;
+        dst.texture_ptr = dst.words.data() + (texture_ptr - words.data());
+        dst.image_ptr = dst.words.data() + (image_ptr - words.data());
+        dst.texture_bit = texture_bit;
+        dst.image_bit = image_bit;
+    }
+
+    constexpr void PushTexture(bool is_rescaled) noexcept {
         *texture_ptr |= is_rescaled ? texture_bit : 0u;
         texture_bit <<= 1u;
         if (texture_bit == 0u) {
@@ -425,7 +440,7 @@ public:
         }
     }
 
-    void PushImage(bool is_rescaled) noexcept {
+    constexpr void PushImage(bool is_rescaled) noexcept {
         *image_ptr |= is_rescaled ? image_bit : 0u;
         image_bit <<= 1u;
         if (image_bit == 0u) {
@@ -436,7 +451,7 @@ public:
 
     /// Graphics pipeline libraries: the next texture and image bits are these (the fragment stage
     /// starts at fixed ones, GPL_FRAGMENT_*_SCALING_BASE).
-    void Seek(u32 texture_index, u32 image_index) noexcept {
+    constexpr void Seek(u32 texture_index, u32 image_index) noexcept {
         texture_ptr = words.data() + texture_index / 32;
         texture_bit = 1u << (texture_index % 32);
         image_ptr = words.data() + Shader::Backend::SPIRV::NUM_TEXTURE_SCALING_WORDS +
@@ -444,7 +459,7 @@ public:
         image_bit = 1u << (image_index % 32);
     }
 
-    const std::array<u32, NUM_TEXTURE_AND_IMAGE_SCALING_WORDS>& Data() const noexcept {
+    constexpr const std::array<u32, NUM_TEXTURE_AND_IMAGE_SCALING_WORDS>& Data() const noexcept {
         return words;
     }
 

@@ -14,6 +14,7 @@
 #include <iostream>
 #include <set>
 #include <span>
+#include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
 
@@ -63,6 +64,31 @@
 
 namespace Vulkan {
 namespace {
+// Check the real pipeline header on every Vulkan build, including builds without unit tests.
+static_assert(!std::is_copy_constructible_v<RescalingPushConstant> &&
+              !std::is_copy_assignable_v<RescalingPushConstant> &&
+              !std::is_move_constructible_v<RescalingPushConstant> &&
+              !std::is_move_assignable_v<RescalingPushConstant>);
+static_assert([] {
+    constexpr auto images = Shader::Backend::SPIRV::NUM_TEXTURE_SCALING_WORDS;
+    RescalingPushConstant copy;
+    {
+        RescalingPushConstant source;
+        source.PushTexture(true);
+        source.PushImage(true);
+        source.Seek(33, 34);
+        source.CopyForVerify(copy);
+    }
+    // Both cursors must point into the destination after the source dies.
+    copy.PushTexture(true);
+    copy.PushImage(true);
+    std::array<u32, NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> expected{};
+    expected[0] = expected[images] = 1;
+    expected[1] = 1u << 1;
+    expected[images + 1] = 1u << 2;
+    return copy.Data() == expected;
+}(), "Rescaling verification must preserve the words and rebase both cursors");
+
 // EDEN_NX2_DRAW_REUSE_PROBE=1: how often a draw's setup (pipeline, texture handles and samplers,
 // constant buffer addresses, vertex streams, render targets) repeats, from frame to frame and
 // from the previous draw of the same pipeline: whether caching it can pay. Logged every 120 frames.
