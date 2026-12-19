@@ -3363,9 +3363,16 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                 UpdateDynamicStates(pipeline);
             }
         }
-        // The vertex bindings the fill left out as clean, in a command buffer they are not
-        // bound in yet (one follower's R starts command buffers E cannot see).
-        mem_player.EnsureVertexBindings();
+        // The mesh fallback binds a vertex pipeline with static, empty input. It invalidates
+        // dynamic binding strides even when the next draw reuses the same buffers. Native
+        // mesh pipelines omit vertex input entirely and leave those strides intact.
+        if (emulated_mesh && pipeline->Key().state.extended_dynamic_state &&
+            !pipeline->HasDynamicVertexInput()) {
+            scheduler.DisturbVertexBindings();
+        } else {
+            // Restore clean streams omitted by the fill when R started a new command buffer.
+            mem_player.EnsureVertexBindings();
+        }
         scheduler.TraceGraphicsPipeline(pipeline->ShaderHashes());
         trace_draw_hashes = {pipeline->ShaderHashes()[1], pipeline->ShaderHashes()[5]};
         if (VideoCommon::MemStageShadow::g_on.load(std::memory_order_relaxed)) [[unlikely]] {
