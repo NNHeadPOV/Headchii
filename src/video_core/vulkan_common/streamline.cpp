@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,6 +38,15 @@ constexpr const wchar_t* INTERPOSER = L"sl.interposer.dll";
 constexpr const wchar_t* MODEL = L"nvngx_dlss.dll";
 // The first DLSS with preset K.
 constexpr u32 MIN_DLSS_MAJOR = 310;
+// Super Resolution plugin set from Lichii #1753 (80ff5ed7a6), Zortos and contributors.
+constexpr std::array<const char*, 2> DLSS_PLUGIN_FILES{"sl.common.dll", "sl.dlss.dll"};
+// Serialize installation with first load. Never unload a hooked interposer for an update.
+std::mutex runtime_mutex;
+
+bool RuntimeMapped() {
+    return GetModuleHandleW(INTERPOSER) || GetModuleHandleW(MODEL) ||
+           GetModuleHandleW(L"sl.common.dll") || GetModuleHandleW(L"sl.dlss.dll");
+}
 
 using Version = std::array<u32, 4>;
 
@@ -85,7 +95,7 @@ void LogFromStreamline(sl::LogType type, const char* message) {
 /// folder, then a "streamline" folder next to the executable.
 std::vector<std::filesystem::path> SearchDirs() {
     std::vector<std::filesystem::path> dirs;
-    if (const char* const dir = std::getenv("EDEN_STREAMLINE_DIR"); dir && *dir) {
+    if (const wchar_t* const dir = _wgetenv(L"EDEN_STREAMLINE_DIR"); dir && *dir) {
         dirs.emplace_back(dir);
     }
     dirs.push_back(UserFolder());
@@ -105,14 +115,15 @@ bool Resolve(HMODULE module, const char* name, T*& function) {
 std::optional<Version> ReadVersion(const std::filesystem::path& path) {
     DWORD handle = 0;
     const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
-    if (size == 0) {
+    if (size == 0 || size > 1024 * 1024) {
         return std::nullopt;
     }
     std::vector<u8> data(size);
     VS_FIXEDFILEINFO* info{};
     UINT length = 0;
     if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data()) ||
-        !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &length) || !info) {
+        !VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &length) || !info ||
+        length < sizeof(*info) || info->dwSignature != VS_FFI_SIGNATURE) {
         return std::nullopt;
     }
     return Version{HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
@@ -140,15 +151,19 @@ std::filesystem::path FindAppModel() {
     std::filesystem::path best_path;
     Version best{};
     std::error_code ec;
-    for (const auto& version_dir : std::filesystem::directory_iterator(root, ec)) {
+    for (std::filesystem::directory_iterator it{root, ec}, end; !ec && it != end;
+         it.increment(ec)) {
+        const auto& version_dir = *it;
         std::error_code files_ec;
-        for (const auto& file :
-             std::filesystem::directory_iterator(version_dir.path() / L"files", files_ec)) {
+        for (std::filesystem::directory_iterator item{version_dir.path() / L"files", files_ec};
+             !files_ec && item != end; item.increment(files_ec)) {
+            const auto& file = *item;
             if (file.path().extension() != L".bin") {
                 continue;
             }
             const std::optional<Version> version = ReadVersion(file.path());
-            if (version && (*version)[0] >= MIN_DLSS_MAJOR && *version > best) {
+            if (version && (*version)[0] >= MIN_DLSS_MAJOR && *version > best &&
+                IsSignedByNvidia(file.path())) {
                 best = *version;
                 best_path = file.path();
             }
@@ -162,10 +177,14 @@ std::filesystem::path UseAppModel(const DlssFiles& files) {
     const std::filesystem::path dir = UserFolder() / L"nvidia-app";
     const std::filesystem::path target = dir / MODEL;
     std::error_code ec;
+    const auto app_version = ReadVersion(files.app_model);
+    const auto app_size = std::filesystem::file_size(files.app_model, ec);
+    if (ec || !app_version) {
+        return {};
+    }
     const bool current = std::filesystem::is_regular_file(target, ec) &&
-                         std::filesystem::file_size(target, ec) ==
-                             std::filesystem::file_size(files.app_model, ec) &&
-                         ReadVersion(target) == ReadVersion(files.app_model);
+                         std::filesystem::file_size(target, ec) == app_size && !ec &&
+                         ReadVersion(target) == app_version && IsSignedByNvidia(target);
     if (!current) {
         if (!IsSignedByNvidia(files.app_model)) {
             LOG_WARNING(Render_Vulkan, "The NVIDIA app's DLSS {} is not signed by NVIDIA",
@@ -173,6 +192,9 @@ std::filesystem::path UseAppModel(const DlssFiles& files) {
             return {};
         }
         std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            return {};
+        }
         std::filesystem::copy_file(files.app_model, target,
                                    std::filesystem::copy_options::overwrite_existing, ec);
         if (ec) {
@@ -181,7 +203,7 @@ std::filesystem::path UseAppModel(const DlssFiles& files) {
             return {};
         }
     }
-    if (!IsSignedByNvidia(target)) {
+    if (!current && !IsSignedByNvidia(target)) {
         LOG_WARNING(Render_Vulkan, "Cached DLSS {} is not signed by NVIDIA",
                     Common::FS::PathToUTF8String(target));
         return {};
@@ -195,7 +217,14 @@ bool Load(State& state, const std::filesystem::path& path) {
                   Common::FS::PathToUTF8String(path));
         return false;
     }
-    state.module = LoadLibraryW(path.c_str());
+    std::error_code ec;
+    const auto full_path = std::filesystem::absolute(path, ec);
+    if (ec || GetModuleHandleW(INTERPOSER)) {
+        LOG_ERROR(Render_Vulkan, "Cannot safely load Streamline. Restart Headchii and retry");
+        return false;
+    }
+    state.module = LoadLibraryExW(full_path.c_str(), nullptr,
+                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!state.module) {
         LOG_ERROR(Render_Vulkan, "Could not load {} (error {})", Common::FS::PathToUTF8String(path),
                   GetLastError());
@@ -240,7 +269,11 @@ bool IsStreamlineModule(const std::filesystem::path& path) {
 }
 
 bool IsSignedByNvidia(const std::filesystem::path& path) {
-    const std::wstring file_path = std::filesystem::absolute(path).wstring();
+    std::error_code ec;
+    const auto file_path = std::filesystem::absolute(path, ec);
+    if (ec || file_path.empty()) {
+        return false;
+    }
     WINTRUST_FILE_INFO file{};
     file.cbStruct = sizeof(file);
     file.pcwszFilePath = file_path.c_str();
@@ -270,16 +303,24 @@ bool IsSignedByNvidia(const std::filesystem::path& path) {
     return valid;
 }
 
-DlssFiles FindDlssFiles() {
-    DlssFiles files;
-    files.folder = UserFolder();
+std::filesystem::path EffectiveFolder() {
     std::error_code ec;
-    for (const std::filesystem::path& dir : SearchDirs()) {
+    for (const auto& dir : SearchDirs()) {
         if (std::filesystem::is_regular_file(dir / INTERPOSER, ec)) {
-            files.folder = dir;
-            files.interposer = dir / INTERPOSER;
-            break;
+            return dir;
         }
+    }
+    return UserFolder();
+}
+
+namespace {
+
+DlssFiles LocateDlssFiles(bool user_only) {
+    DlssFiles files;
+    files.folder = user_only ? UserFolder() : EffectiveFolder();
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(files.folder / INTERPOSER, ec)) {
+        files.interposer = files.folder / INTERPOSER;
     }
     if (std::filesystem::is_regular_file(files.folder / MODEL, ec)) {
         files.model = files.folder / MODEL;
@@ -291,7 +332,120 @@ DlssFiles FindDlssFiles() {
     return files;
 }
 
+} // Anonymous namespace
+
+std::span<const char* const> DlssPluginFiles() {
+    return DLSS_PLUGIN_FILES;
+}
+
+DlssFiles FindDlssFiles(bool user_only) {
+    DlssFiles files = LocateDlssFiles(user_only);
+    std::error_code ec;
+    if (files.interposer_version.empty() || !IsStreamlineModule(files.interposer)) {
+        files.dlss_missing.emplace_back("sl.interposer.dll");
+    }
+    auto release = files.interposer_version;
+    for (const char* name : DLSS_PLUGIN_FILES) {
+        const auto path = files.folder / name;
+        const auto version = std::filesystem::is_regular_file(path, ec) ? VersionText(path) : "";
+        if (version.empty() || !IsStreamlineModule(path)) {
+            files.dlss_missing.emplace_back(name);
+        } else if (release.empty()) {
+            release = version;
+        } else if (version != release) {
+            files.dlss_mixed = true;
+        }
+    }
+    // A bad local model masks the app model in Start. Offer to replace it.
+    if (!files.model.empty()) {
+        if (files.model_version.empty() || !IsSignedByNvidia(files.model)) {
+            files.model.clear();
+            files.app_model.clear();
+        }
+    } else if (!files.app_model.empty() &&
+               (files.app_model_version.empty() || !IsSignedByNvidia(files.app_model))) {
+        files.app_model.clear();
+    }
+    return files;
+}
+
+bool CanInstallDlss() {
+    std::unique_lock lock{runtime_mutex, std::try_to_lock};
+    return lock && !RuntimeMapped();
+}
+
+std::string InstallDlss(const std::filesystem::path& staged,
+                        std::span<const std::filesystem::path> targets, bool& keep_staging) {
+    namespace fs = std::filesystem;
+    keep_staging = false;
+    std::unique_lock lock{runtime_mutex, std::try_to_lock};
+    if (!lock || RuntimeMapped()) {
+        return "restart Headchii and retry before starting a game";
+    }
+
+    // Build the complete plan before moving any file. MoveFileW never replaces a target
+    // that appeared after our directory check. Only undo operations that actually succeeded.
+    struct Change {
+        fs::path target;
+        fs::path partial;
+        fs::path backup;
+        bool saved{};
+        bool installed{};
+    };
+    std::vector<Change> plan;
+    const auto folder = UserFolder();
+    for (const auto& target : targets) {
+        if (target.parent_path() != folder || target.filename().empty()) {
+            return "invalid Streamline destination";
+        }
+        const auto partial = staged / target.filename();
+        plan.push_back({target, partial, fs::path{partial.native() + L".old"}});
+    }
+    const auto rollback = [&](std::string error) {
+        for (auto it = plan.rbegin(); it != plan.rend(); ++it) {
+            if (it->installed && !MoveFileW(it->target.c_str(), it->partial.c_str())) {
+                keep_staging = true;
+            }
+            if (it->saved && !MoveFileW(it->backup.c_str(), it->target.c_str())) {
+                keep_staging = true;
+            }
+        }
+        if (keep_staging) {
+            error += ". Could not fully restore the previous files. Recovery folder: " +
+                     Common::FS::PathToUTF8String(staged);
+        }
+        return error;
+    };
+    for (auto& change : plan) {
+        std::error_code ec;
+        const auto status = fs::symlink_status(change.target, ec);
+        if (ec && !(status.type() == fs::file_type::not_found &&
+                    ec == std::errc::no_such_file_or_directory)) {
+            return rollback("cannot inspect " + Common::FS::PathToUTF8String(change.target));
+        }
+        if (status.type() != fs::file_type::not_found) {
+            if (!fs::is_regular_file(status) ||
+                !MoveFileW(change.target.c_str(), change.backup.c_str())) {
+                return rollback("cannot replace " + Common::FS::PathToUTF8String(change.target));
+            }
+            change.saved = true;
+        }
+        if (!MoveFileW(change.partial.c_str(), change.target.c_str())) {
+            return rollback("could not save " + Common::FS::PathToUTF8String(change.target));
+        }
+        change.installed = true;
+    }
+    const auto installed = FindDlssFiles();
+    std::error_code ec;
+    if (!installed.HasStreamline() || !installed.HasModel() ||
+        (installed.folder != folder && !fs::equivalent(installed.folder, folder, ec))) {
+        return rollback("the active NVIDIA DLSS files failed verification");
+    }
+    return {};
+}
+
 bool Start() {
+    std::unique_lock lock{runtime_mutex};
     State& state = GetState();
     if (state.started) {
         return true;
@@ -300,7 +454,7 @@ bool Start() {
         return false;
     }
     if (!state.module) {
-        const DlssFiles files = FindDlssFiles();
+        const DlssFiles files = LocateDlssFiles(false);
         if (!files.model.empty() && !IsSignedByNvidia(files.model)) {
             LOG_WARNING(Render_Vulkan, "DLSS model {} is not signed by NVIDIA; using FSR 3.1",
                         Common::FS::PathToUTF8String(files.model));
@@ -328,6 +482,8 @@ bool Start() {
                         Common::FS::PathToUTF8String(files.folder));
         }
     }
+
+    lock.unlock();
 
     // Streamline's plugins come from the loader's folder or the NVIDIA app's downloads (OTA); the
     // DLSS model from the loader's folder, else the NVIDIA app's copy.
@@ -358,8 +514,9 @@ bool Start() {
     if (const sl::Result result = api.get_feature_requirements(sl::kFeatureDLSS, requirements);
         result != sl::Result::eOk) {
         LOG_WARNING(Render_Vulkan,
-                    "Streamline found no DLSS plugin (result {}); put sl.dlss.dll next to "
-                    "sl.interposer.dll or install the NVIDIA app. Using FSR 3.1",
+                    "Streamline found no DLSS plugin (result {}); put sl.common.dll and "
+                    "sl.dlss.dll next to sl.interposer.dll (the Graphics settings can download "
+                    "them) or install the NVIDIA app. Using FSR 3.1",
                     static_cast<int>(result));
         api.shutdown();
         return false;

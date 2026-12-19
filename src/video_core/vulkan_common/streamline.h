@@ -8,6 +8,7 @@
 #pragma once
 
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -25,9 +26,30 @@ struct DlssFiles {
     std::string interposer_version;
     std::string model_version;
     std::string app_model_version;
+    std::vector<std::string> dlss_missing; ///< Missing or invalid loader and plugin files
+    bool dlss_mixed{};                    ///< Streamline file versions disagree
+
+    [[nodiscard]] bool HasStreamline() const {
+        return !interposer.empty() && dlss_missing.empty() && !dlss_mixed;
+    }
+
+    [[nodiscard]] bool HasModel() const {
+        return !model.empty() || !app_model.empty();
+    }
 };
 
-[[nodiscard]] DlssFiles FindDlssFiles();
+/// Inspect the effective runtime, or the user folder alone when planning a local installation.
+[[nodiscard]] DlssFiles FindDlssFiles(bool user_only = false);
+[[nodiscard]] std::span<const char* const> DlssPluginFiles();
+
+/// Resolve the active loader directory without signature or model checks.
+[[nodiscard]] std::filesystem::path EffectiveFolder();
+
+/// Installation requires an idle runtime. Stop intentionally keeps the loader mapped.
+[[nodiscard]] bool CanInstallDlss();
+[[nodiscard]] std::string InstallDlss(const std::filesystem::path& staged,
+                                      std::span<const std::filesystem::path> targets,
+                                      bool& keep_staging);
 
 /// The user folder's "streamline" folder.
 [[nodiscard]] std::filesystem::path UserFolder();
