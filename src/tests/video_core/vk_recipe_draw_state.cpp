@@ -155,10 +155,7 @@ TEST_CASE("Refresh stores the enabled-variant mask before Adapt sees the record"
     REQUIRE(MaskBits(recorded_on.attachments[0]) == kRgba);
     REQUIRE(SameKey(recorded_off, recorded_on));
 
-    SetTargetMask(engine.maxwell3d.regs, 0, true, false, true, false);
-    for (size_t index = 1; index < Regs::NumRenderTargets; ++index) {
-        SetTargetMask(engine.maxwell3d.regs, index, true, false, true, false);
-    }
+    SetAllMasks(engine.maxwell3d.regs, true, false, true, false);
     const auto recorded_partial = DrawKey(engine.maxwell3d, recipe);
     REQUIRE(MaskBits(recorded_partial.attachments[0]) == kPartialRb);
     REQUIRE_FALSE(SameKey(recorded_partial, recorded_on));
@@ -207,10 +204,7 @@ TEST_CASE("Static writes-off Refresh stays a distinct zero-mask key",
     const auto draw_on = DrawKey(engine.maxwell3d, static_device);
     REQUIRE_FALSE(SameKey(draw_on, draw_off));
 
-    SetTargetMask(engine.maxwell3d.regs, 0, true, false, true, false);
-    for (size_t index = 1; index < Regs::NumRenderTargets; ++index) {
-        SetTargetMask(engine.maxwell3d.regs, index, true, false, true, false);
-    }
+    SetAllMasks(engine.maxwell3d.regs, true, false, true, false);
     const auto adapted_partial = AdaptedRecord(engine.maxwell3d, recipe, static_device);
     const auto draw_partial = DrawKey(engine.maxwell3d, static_device);
     REQUIRE(MaskBits(adapted_partial.attachments[0]) == kPartialRb);
@@ -274,6 +268,9 @@ TEST_CASE("RefreshBlending writes the same attachments Refresh stores",
 
     const auto refreshed = DrawKey(engine.maxwell3d, recipe);
     FixedPipelineState blending = refreshed;
+    // Require RefreshBlending to rebuild the mask even if the old key was stale.
+    blending.attachments[0].raw = 0;
+    REQUIRE(MaskBits(blending.attachments[0]) != MaskBits(refreshed.attachments[0]));
     engine.maxwell3d.dirty.flags.set();
     blending.RefreshBlending(engine.maxwell3d);
     blending.CanonicalizeNative(~0U);
