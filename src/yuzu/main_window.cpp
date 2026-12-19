@@ -5727,7 +5727,8 @@ void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view
     // after it, as before (keep the useful diagnostic information).
     // Profiling mode: the title says so too (taskbar, window list).
     const auto window_title =
-        fmt::format("{}Headchii v1", ProfilingMode::Active() ? "[PROFILING] " : "");
+        fmt::format("{}Headchii {}", ProfilingMode::Active() ? "[PROFILING] " : "",
+                    Common::g_build_label);
     std::string title = window_title;
     if (!title_name.empty()) {
         title += fmt::format(" | {}", title_name);

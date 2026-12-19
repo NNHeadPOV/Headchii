@@ -113,4 +113,3 @@ inline void Backdrop(QPainter& p, const QRect& bounds, const QPixmap& image, boo
     p.fillRect(bounds,edge);
 }
 } // namespace FritchiiUi::Launch
-
