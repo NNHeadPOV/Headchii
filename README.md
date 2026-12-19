@@ -9,7 +9,7 @@
   <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
-# Headchii v1
+# Headchii v1.1
 
 **Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
@@ -26,6 +26,15 @@ Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.co
 Discord: [Headchii Discord](https://discord.gg/sFf7ZY8BvD) for questions and chat (bugs still go to the issue tracker).
 
 Support: Headchii https://buymeacoffee.com/nnheadpov · Frizti (Fritchii, the base emulator) https://buymeacoffee.com/frizti
+
+## New in 1.1
+
+- The library now puts the selected game, Play, search and sorting together. Saves and Settings stay one click away. Set `HEADCHII_CLASSIC_HOME=1` before starting Headchii to use the previous home and loading screens.
+- Vulkan HDR is optional and starts **Off**. Before launching a game, choose **HDR output** in Graphics. **Auto** follows Windows HDR on the current display. **On** requests HDR on a supported surface. You can choose HDR10 or scRGB and adjust reference white and peak brightness.
+- The NVIDIA installer supports DLSS Super Resolution. Follow its prompts and restart Headchii after installation. NVIDIA components are downloaded separately.
+- For missing scenery on GPUs without dynamic vertex input, update the **whole folder**, including `recipes/`, then let preparation finish. The updated recipe covers more of Castle Town and Hyrule Field. Keep your existing cache. See [preparation and troubleshooting](docs/RECIPES.md#checking-shader-preparation).
+
+See [the change log](CHANGES.md) for rendering fixes and credits.
 
 ## What Headchii changes
 
@@ -103,14 +112,18 @@ A recipe lets Headchii prepare compatible graphics and compute pipelines before 
 
 **Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
 
+**Standard in v1.1** contains 13,514 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
+
+### Earlier v1 measurements
+
 | Recipe | Prepared on our test PC | First start on our test PC | What it covers | Status |
 |---|---:|---|---|---|
-| **Standard** | 11,266 | Driver cache left as-is: 7.3 s assembly + 21.7 s prep; cold empty driver cache: 7.3 s + 143.8 s; subsequent launches reuse prepared shaders | Everything that appeared in our recorded play | **Included in the release zip** |
+| **Standard** | 11,266 | Driver cache left as-is: 7.3 s assembly + 21.7 s prep; cold empty driver cache: 7.3 s + 143.8 s; subsequent launches reuse prepared shaders | Original recorded play | Included in v1 |
 | Wide | 39,294 | Cold empty driver cache: 8.5 s assembly + 337.8 s prep | More recorded pipelines plus up to one predicted graphics variant per eligible pipeline | Planned as an optional download |
 | Full | 59,616 | Cold empty driver cache: 17.7 s assembly + about 343 s prep across two attempts (crash and resume at 33,056) | More recorded pipelines plus up to two predicted graphics variants per eligible non-mesh pipeline and up to one for mesh (about half of Fritchii 6.5's ~120,000 prepared pipelines) | Planned as an optional download |
 | None | 0 | No recipe preparation. | Shaders build while you play, like regular Lichii. Expect stutter and freezes the first time through each area | Delete the file in `recipes` |
 
-**Why Standard is the one we ship:** In one Castle Town fountain first-launch comparison on Headchii v1, the worst load-in GPU frame was 1.4 s with Standard and 3.4 s without. The recipe run avoided the 2.75 s foliage compute wait seen in the bare run, and Standard prepares in a fraction of the time of the larger ones.
+**Why we chose Standard.** In one Castle Town fountain first-launch comparison on Headchii v1, the worst load-in GPU frame was 1.4 s with Standard and 3.4 s without. The recipe run avoided the 2.75 s foliage compute wait seen in the bare run, and Standard prepares in a fraction of the time of the larger ones.
 
 To use none: delete `recipes\0400486024dec000.nx2recipe` next to `headchii.exe`. Changing or removing the recipe prepares shaders again once.
 

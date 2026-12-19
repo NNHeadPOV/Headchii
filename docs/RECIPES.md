@@ -1,8 +1,23 @@
 # Shader precompile recipes
 
-Notes and measured results for Headchii v1's independent clean-room shader precompile recipe for *The Legend of Zelda: Ocarina of Time* (title ID `0400486024DEC000`, version `v131072`, Vulkan pipeline cache version `54`).
+Headchii uses an independent clean-room shader precompile recipe for *The Legend of Zelda: Ocarina of Time* (title ID `0400486024DEC000`, version `v131072`, Vulkan pipeline cache version `54`).
 
 The recipe moves shader building earlier to reduce first-visit stalls. We found no clear change in FPS during the three measured fountain rounds.
+
+## Headchii v1.1 Standard
+
+Install `recipes/0400486024dec000.nx2recipe` alongside the updated executable. The file is 721,960 bytes and its SHA-256 is `e8d3444811588fd67f79075f4ce21e9ba4cf0ba37da20fa617eea39dcc3fcc32`. The cache version remains 54. The bundled recipe keeps all 11,266 original records and adds 2,246 graphics records with recorded static vertex layouts and two compute records. An audit against 68,755 programs found zero pieces of game code in the file.
+
+The 13,514 entries include alternatives. On a clean cache, these two configurations produced the following results with the updated recipe and rendering fixes.
+
+| Vulkan configuration | Graphics prepared | Compute prepared | Skipped for another device | Failed |
+|---|---:|---:|---:|---:|
+| RTX 5090, native capabilities | 8,870 | 2,398 | 2,246 | 0 |
+| RTX 5090, restricted capabilities including static vertex input and emulated mesh | 2,591 | 2,398 | 8,525 | 0 |
+
+The restricted test exercised a 3,219 MiB budget. It cannot reproduce an AMD driver, physical memory pressure or wave size. Its 2,591 graphics records include 345 task and mesh records that require no vertex layout. Ordinary vertex shaders need real layouts, so Headchii skips incompatible records instead of guessing. Areas outside the recorded routes can still stutter or show missing objects while new shaders compile.
+
+Replace the recipe in the same location when upgrading. A custom recipe or a manually installed prepared file can take precedence. Let the first preparation finish before judging coverage.
 
 ## Headchii v1 recipe options
 

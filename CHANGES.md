@@ -1,4 +1,16 @@
-# CHANGES: Headchii v1 changes against Fritchii v6.5
+# Headchii changes
+
+## v1.1
+
+- Added a searchable library, refreshed loading and shader preparation screens, and kept the performance strip and classic home option. The layout takes inspiration from Lichii Spotlight. Tools & help includes the Headchii Discord link.
+- Added optional Vulkan HDR10 and scRGB output with monitor detection, calibration and SDR fallback. HDR defaults to Off. Based on Lichii [#1326](https://github.com/zortos293/Lichii/pull/1326), [#2176](https://github.com/zortos293/Lichii/pull/2176), [#2533](https://github.com/zortos293/Lichii/pull/2533) and [#2679](https://github.com/zortos293/Lichii/pull/2679). Thanks to Zortos, Carlos Lopez, Julius Bairaktaris, Amir Tarbiyat, ForgottenNomad31, Takoroka, duck912 and the upstream contributors for the presentation, conversion and display service work.
+- Updated DLSS Super Resolution installation and restart handling based on Lichii [#1753](https://github.com/zortos293/Lichii/pull/1753) by Zortos and contributors, reported by marcochiusso-lgtm. Frame generation remains outside this installer.
+- Expanded the [OoT recipe](docs/RECIPES.md) for static vertex input. Vulkan can now prepare compatible mesh records on these devices and restores vertex strides after emulated mesh draws.
+- Fixed rescaling data ownership when copying Vulkan descriptors, guarded texture-cache budgets on small heaps, and improved compatibility with devices missing last-vertex or color-write controls.
+- Reuse up to 2,048 graphics pipeline libraries during precompilation on supported devices. Set `HEADCHI_PRECOMPILE_GPL_LRU=0` to disable this reuse.
+- New configurations use Headchii for fallback names. Saved custom names are preserved.
+
+## v1 changes against Fritchii v6.5
 
 Public release **Headchii v1**.
 
