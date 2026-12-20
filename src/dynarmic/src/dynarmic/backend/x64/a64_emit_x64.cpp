@@ -84,6 +84,82 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
 
 A64EmitX64::~A64EmitX64() = default;
 
+// Match only the final pair. A later instruction could overwrite the host flags.
+static const IR::Inst* TerminalFPCompare(IR::Block& block, const A64::UserConfig& conf) {
+    const auto* branch = std::get_if<IR::Term::If>(&block.terminal);
+    if (!conf.reuse_host_flags || conf.enable_cycle_counting || conf.very_verbose_debugging_output ||
+        !branch || branch->if_ == IR::Cond::AL || branch->if_ == IR::Cond::NV) {
+        return nullptr;
+    }
+    auto it = block.instructions.rbegin();
+    if (it == block.instructions.rend() || it->GetOpcode() != IR::Opcode::A64SetNZCV ||
+        it->GetArg(0).IsImmediate()) {
+        return nullptr;
+    }
+    const auto* producer = it->GetArg(0).GetInst();
+    ++it;
+    if (it == block.instructions.rend() || &*it != producer || producer->UseCount() != 1) {
+        return nullptr;
+    }
+    const auto op = producer->GetOpcode();
+    return op == IR::Opcode::FPCompare32 || op == IR::Opcode::FPCompare64 ? producer : nullptr;
+}
+
+static void EmitBranchCompare(BlockOfCode& code, A64EmitContext& ctx, IR::Inst* inst, IR::Cond cond) {
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto a = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto b = ctx.reg_alloc.UseXmm(code, args[1]);
+    const auto flags = ctx.reg_alloc.ScratchGpr(code);
+    const auto tmp = ctx.reg_alloc.ScratchGpr(code).cvt32();
+    // Swapping lets JA test ordered less-than and JB test greater-than or unordered.
+    const bool swap = cond == IR::Cond::MI || cond == IR::Cond::PL || cond == IR::Cond::CC ||
+                      cond == IR::Cond::CS || cond == IR::Cond::HI || cond == IR::Cond::LS;
+    const auto lhs = swap ? b : a;
+    const auto rhs = swap ? a : b;
+    const bool signal = args[2].GetImmediateU1();
+    if (inst->GetOpcode() == IR::Opcode::FPCompare32) {
+        if (signal) code.comiss(lhs, rhs);
+        else code.ucomiss(lhs, rhs);
+    } else {
+        if (signal) code.comisd(lhs, rhs);
+        else code.ucomisd(lhs, rhs);
+    }
+
+    // Store the original guest NZCV on either edge. MOV and CMOV preserve the comparison.
+    code.mov(flags.cvt32(), swap ? 0x8000u : 0x0100u);
+    code.mov(tmp, swap ? 0x0100u : 0x8000u);
+    code.cmovb(flags.cvt32(), tmp);
+    code.mov(tmp, 0x4100u);
+    code.cmove(flags.cvt32(), tmp);
+    code.mov(tmp, 0x0101u);
+    code.cmovp(flags.cvt32(), tmp);
+    ctx.reg_alloc.DefineValue(code, inst, flags);
+}
+
+static void JumpOnFPCompare(BlockOfCode& code, IR::Cond cond, Xbyak::Label& pass) {
+    using enum IR::Cond;
+    switch (cond) {
+    case EQ: {
+        Xbyak::Label unordered;
+        code.jp(unordered);
+        code.je(pass);
+        code.L(unordered);
+        break;
+    }
+    case NE:
+        code.jp(pass);
+        code.jne(pass);
+        break;
+    case VS: code.jp(pass); break;
+    case VC: code.jnp(pass); break;
+    case MI: case CC: case GT: code.ja(pass); break;
+    case PL: case CS: case LE: code.jbe(pass); break;
+    case HI: case LT: code.jb(pass); break;
+    case LS: case GE: code.jae(pass); break;
+    default: UNREACHABLE();
+    }
+}
+
 A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* entered) noexcept {
     if (conf.very_verbose_debugging_output) [[unlikely]] {
         std::puts(IR::DumpBlock(block).c_str());
@@ -189,6 +265,7 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
 #undef A64OPC
     };
 
+    const auto* fp_compare = TerminalFPCompare(block, conf);
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
         // Call the relevant Emit* member function.
@@ -204,6 +281,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
             UNREACHABLE();
         }
 opcode_branch:
+        if (&inst == fp_compare) {
+            EmitBranchCompare(code, ctx, &inst, std::get<IR::Term::If>(block.terminal).if_);
+            goto finish_this_inst;
+        }
         // PushRSB has an A64 version (the opcode table holds EmitX64's).
         if (opcode == IR::Opcode::PushRSB) {
             EmitPushRSB(ctx, &inst);
@@ -233,11 +314,22 @@ finish_this_inst:
         if (flags_live)
             code.nzcv_live_pos = code.getCurr();
     }
-    if (call_return_target && !ctx.IsSingleStep()) {
+    const bool host_call = call_return_target && !ctx.IsSingleStep();
+    if (host_call) {
         EmitHostCall(*call_return_target);
     }
     call_return_target.reset();
-    EmitTerminal(block.terminal, ctx.Location().SetSingleStepping(false), ctx.IsSingleStep());
+    const auto location = ctx.Location().SetSingleStepping(false);
+    if (fp_compare && !host_call) {
+        const auto& branch = std::get<IR::Term::If>(block.terminal);
+        Xbyak::Label pass;
+        JumpOnFPCompare(code, branch.if_, pass);
+        EmitLeafTerminal(branch.else_, location, ctx.IsSingleStep());
+        code.L(pass);
+        EmitLeafTerminal(branch.then_, location, ctx.IsSingleStep());
+    } else {
+        EmitTerminal(block.terminal, location, ctx.IsSingleStep());
+    }
     code.folded_address_adds.clear();
     code.nzcv_flags_pos = nullptr;
     code.nzcv_live_pos = nullptr;
