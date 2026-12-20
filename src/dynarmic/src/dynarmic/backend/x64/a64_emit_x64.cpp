@@ -162,6 +162,10 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
     call_return_target.reset();
     emitting_block = true;
     pending_exit_stubs.clear();
+    const bool pair_math = !ctx.IsSingleStep() && !conf.very_verbose_debugging_output &&
+                           ctx.FPCR().FZ() && !ctx.FPCR().DN() && code.HasHostFeature(HostFeature::AVX) &&
+                           !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN);
+    IR::Inst* paired_end = nullptr;
     if (!conf.omit_block_frame) {
         code.mov(code.qword[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer)], rbp);
         code.lea(rbp, code.ptr[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer) - 8]);
@@ -208,6 +212,33 @@ opcode_branch:
         if (opcode == IR::Opcode::PushRSB) {
             EmitPushRSB(ctx, &inst);
         } else {
+            // A pair accounts for both operations and any intervening VectorZeroUpper
+            // in the first allocation scope. Skip only the instructions it consumed.
+            if (paired_end) {
+                if (paired_end == &inst) {
+                    paired_end = nullptr;
+                }
+                continue;
+            }
+            if (pair_math && inst.UseCount() == 1) {
+                switch (opcode) {
+                case IR::Opcode::FPVectorAdd32:
+                case IR::Opcode::FPVectorSub32:
+                case IR::Opcode::FPVectorMul32:
+                case IR::Opcode::FPVectorDiv32:
+                case IR::Opcode::FPVectorAdd64:
+                case IR::Opcode::FPVectorSub64:
+                case IR::Opcode::FPVectorMul64:
+                case IR::Opcode::FPVectorDiv64:
+                    paired_end = TryEmitVectorArithmeticPair(ctx, inst);
+                    if (paired_end) {
+                        goto finish_this_inst;
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
             (this->*opcode_handlers[size_t(opcode)])(ctx, &inst);
         }
         goto finish_this_inst;

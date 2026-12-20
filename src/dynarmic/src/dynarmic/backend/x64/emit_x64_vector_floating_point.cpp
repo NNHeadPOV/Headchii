@@ -619,6 +619,147 @@ void EmitX64::EmitFPVectorAbs64(EmitContext& ctx, IR::Inst* inst) {
     FPVectorAbs<64>(code, ctx, inst);
 }
 
+namespace {
+unsigned VectorArithmeticWidth(IR::Opcode op) {
+    switch (op) {
+    case IR::Opcode::FPVectorAdd32:
+    case IR::Opcode::FPVectorSub32:
+    case IR::Opcode::FPVectorMul32:
+    case IR::Opcode::FPVectorDiv32:
+        return 32;
+    case IR::Opcode::FPVectorAdd64:
+    case IR::Opcode::FPVectorSub64:
+    case IR::Opcode::FPVectorMul64:
+    case IR::Opcode::FPVectorDiv64:
+        return 64;
+    default:
+        return 0;
+    }
+}
+
+void PairOperation(BlockOfCode& code, IR::Opcode op, Xbyak::Xmm dst, Xbyak::Xmm a, Xbyak::Xmm b) {
+    switch (op) {
+    case IR::Opcode::FPVectorAdd32:
+        code.vaddps(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorSub32:
+        code.vsubps(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorMul32:
+        code.vmulps(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorDiv32:
+        code.vdivps(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorAdd64:
+        code.vaddpd(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorSub64:
+        code.vsubpd(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorMul64:
+        code.vmulpd(dst, a, b);
+        break;
+    case IR::Opcode::FPVectorDiv64:
+        code.vdivpd(dst, a, b);
+        break;
+    default:
+        UNREACHABLE();
+    }
+}
+
+template<size_t fsize>
+void EmitArithmeticPair(BlockOfCode& code, EmitContext& ctx, IR::Inst* first, IR::Inst* second,
+                        IR::Inst* upper, bool right) {
+    const bool clear_upper = upper != nullptr;
+    auto args = ctx.reg_alloc.GetArgumentInfo(first);
+
+    const auto a = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto b = ctx.reg_alloc.UseXmm(code, args[1]);
+
+    const auto mid = ctx.reg_alloc.ScratchXmm(code);
+    // Account for the intermediate uses in one allocation scope. Keep all
+    // three source registers locked until the cold path has captured them.
+    ctx.reg_alloc.DefineValue(code, first, mid);
+    if (upper) {
+        ctx.reg_alloc.GetArgumentInfo(upper);
+        ctx.reg_alloc.DefineValue(code, upper, mid);
+    }
+    auto inputs = ctx.reg_alloc.GetArgumentInfo(second);
+    const auto other = ctx.reg_alloc.UseXmm(code, inputs[right ? 0 : 1]);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+    const auto lhs = right ? other : mid;
+    const auto rhs = right ? mid : other;
+    const auto op = second->GetOpcode();
+
+    // A NaN propagates in its own lane through both operations. Live lanes need
+    // one test. A discarded high lane still contributes its FP exceptions.
+    PairOperation(code, first->GetOpcode(), mid, a, b);
+    if (clear_upper) {
+        code.vmovq(mid, mid);
+    }
+    PairOperation(code, op, result, lhs, rhs);
+    FCODE(vcmpunordp)(xmm0, result, result);
+    code.vptest(xmm0, xmm0);
+    SharedLabel end = ctx.GenSharedLabel(), nan = ctx.GenSharedLabel();
+    code.jnz(*nan, code.T_NEAR);
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, &code] {
+        code.L(*nan);
+        FCODE(vcmpunordp)(xmm0, mid, mid);
+        EmitInlineVectorNaNFixup<fsize>(code, mid, a, b);
+        if (clear_upper) {
+            code.vmovq(mid, mid);
+        }
+        // Only the NaN sign/payload can change. Repeating the operation sets
+        // the same sticky exceptions, and preserves operand priority.
+        PairOperation(code, op, result, lhs, rhs);
+        FCODE(vcmpunordp)(xmm0, result, result);
+        EmitInlineVectorNaNFixup<fsize>(code, result, lhs, rhs);
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(code, second, result);
+}
+} // namespace
+
+IR::Inst* EmitX64::TryEmitVectorArithmeticPair(EmitContext& ctx, IR::Inst& first) {
+    auto next = IR::Block::iterator{first};
+    const auto end = ctx.block.instructions.end();
+    ++next;
+    IR::Inst* upper = nullptr;
+    if (next != end && next->GetOpcode() == IR::Opcode::VectorZeroUpper) {
+        upper = &*next;
+        ++next;
+    }
+    if (next == end) {
+        return nullptr;
+    }
+    auto* second = &*next;
+    const unsigned width = VectorArithmeticWidth(first.GetOpcode());
+    if (!width || width != VectorArithmeticWidth(second->GetOpcode()) ||
+        !first.GetArg(2).GetU1() || !second->GetArg(2).GetU1() ||
+        first.HasAssociatedPseudoOperation() || second->HasAssociatedPseudoOperation()) {
+        return nullptr;
+    }
+    const auto uses = [](IR::Inst* inst, size_t i, IR::Inst* src) {
+        return !inst->GetArg(i).IsImmediate() && inst->GetArg(i).GetInst() == src;
+    };
+    if (upper && (upper->UseCount() != 1 || !uses(upper, 0, &first))) {
+        return nullptr;
+    }
+    auto* input = upper ? upper : &first;
+    const bool right = uses(second, 1, input);
+    if (right == uses(second, 0, input) || second->GetArg(right ? 0 : 1).IsImmediate()) {
+        return nullptr;
+    }
+    if (width == 32) {
+        EmitArithmeticPair<32>(code, ctx, &first, second, upper, right);
+    } else {
+        EmitArithmeticPair<64>(code, ctx, &first, second, upper, right);
+    }
+    return second;
+}
+
 template<size_t fsize, typename VexFn, typename SseFn>
 void EmitThreeOpVectorArith(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, VexFn vex_fn, SseFn sse_fn) {
     const bool fpcr_controlled = inst->GetArg(2).GetU1();

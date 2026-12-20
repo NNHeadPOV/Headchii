@@ -498,3 +498,48 @@ TEST_CASE(FaultTestName, "[jit_codegen_options]") {
 }
 
 #endif
+
+#if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+TEST_CASE("Dependent vector arithmetic preserves NaN priority and sticky flags",
+          "[jit_codegen_options][vector_pair]") {
+    RandomBlockEnv env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig cfg{};
+    cfg.callbacks = &env;
+    cfg.global_monitor = &monitor;
+    cfg.enable_cycle_counting = false;
+    A64::Jit jit{cfg};
+    env.jit = &jit;
+    for (const u32 shape : {0U, 0x40000000U, 0x40400000U}) {
+        const bool wide = (shape & 0x400000U) != 0;
+        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+        const u64 qnan = wide ? 0x7ff8000000000123ULL : 0x7fc00123ULL;
+        const u64 snan = wide ? 0xfff0000000000045ULL : 0xff800045ULL;
+        const u64 quiet = wide ? 1ULL << 51 : 1ULL << 22;
+        for (const u32 first : {0x0e20d400U, 0x0ea0d400U, 0x2e20dc00U, 0x2e20fc00U}) {
+            for (const u32 last : {0x0e20d400U, 0x0ea0d400U, 0x2e20dc00U, 0x2e20fc00U}) {
+                for (const bool right : {false, true}) {
+                    env.code_start += 0x100;
+                    // V0 = V1 op V2, then V0 = V0 op V1 or V1 op V0.
+                    env.code = {first | shape | 0x20020U, last | shape | (right ? 32U : 65536U), Svc0};
+                    for (const bool flush : {false, true}) {
+                        CAPTURE(shape, first, last, right, flush);
+                        jit.SetPC(env.code_start);
+                        jit.SetFpcr(u32(flush) << 24);
+                        jit.SetFpsr(0x10);
+                        jit.SetVector(1, Vector{qnan, one});
+                        jit.SetVector(2, Vector{snan, one});
+                        jit.Run();
+                        const u64 expected = right ? qnan : snan | quiet;
+                        CHECK((jit.GetVector(0)[0] & (wide ? ~u64{0} : 0xffffffffULL)) == expected);
+                        CHECK((jit.GetFpsr() & 0x11) == 0x11);
+                        if (shape == 0) {
+                            CHECK(jit.GetVector(0)[1] == 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
