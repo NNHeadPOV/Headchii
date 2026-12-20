@@ -284,6 +284,69 @@ TEST_CASE("JIT codegen options: random blocks", "[jit_codegen_options]") {
 }
 #endif
 
+#if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+TEST_CASE("Vector floating-point comparisons respect flush-to-zero and NaNs",
+          "[jit_codegen_options][vector_compare]") {
+    RandomBlockEnv env;
+    ExclusiveMonitor monitor{1};
+    A64::UserConfig cfg{};
+    cfg.callbacks = &env;
+    cfg.global_monitor = &monitor;
+    cfg.enable_cycle_counting = false;
+    A64::Jit jit{cfg};
+    env.jit = &jit;
+
+    // FCMEQ, FCMGT and FCMGE Vd, V1, V2 in 2S, 4S and 2D forms.
+    constexpr u32 ops[] = {0x0e20e400U, 0x2ea0e400U, 0x2e20e400U};
+    for (const u32 shape : {0U, 0x40000000U, 0x40400000U}) {
+        const bool wide = shape == 0x40400000U;
+        const u64 sign = wide ? 1ULL << 63 : 1ULL << 31;
+        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+        const u64 snan = wide ? 0x7ff0000000000001ULL : 0x7f800001ULL;
+        const u64 qnan = snan | (wide ? 1ULL << 51 : 1ULL << 22);
+        const auto lanes = [=](u64 a, u64 b) -> Vector {
+            if (wide) {
+                return {a, b};
+            }
+            return {a | (b << 32), shape == 0 ? 0 : b | (a << 32)};
+        };
+        for (u32 op = 0; op < 3; ++op) {
+            for (const u32 dest : {0U, 1U, 2U}) {
+                env.code_start += 0x100;
+                env.code = {ops[op] | shape | 0x20020U | dest, Svc0};
+                for (const bool flush : {false, true}) {
+                    CAPTURE(shape, op, dest, flush);
+                    const auto check = [&](Vector a, Vector b, bool first, bool second, bool invalid) {
+                        jit.SetPC(env.code_start);
+                        jit.SetFpcr(u32(flush) << 24);
+                        jit.SetFpsr(0x10);
+                        jit.SetVector(0, Vector{~u64{0}, ~u64{0}});
+                        jit.SetVector(1, a);
+                        jit.SetVector(2, b);
+                        jit.Run();
+                        const u64 mask = wide ? ~u64{0} : 0xffffffffULL;
+                        CHECK(jit.GetVector(dest) == lanes(first ? mask : 0, second ? mask : 0));
+                        CHECK((jit.GetFpsr() & 0x11) == (0x10U | u32(invalid)));
+                        if (dest != 1) {
+                            CHECK(jit.GetVector(1) == a);
+                        }
+                        if (dest != 2) {
+                            CHECK(jit.GetVector(2) == b);
+                        }
+                    };
+                    // Positive and negative subnormals compared with signed zeros.
+                    check(lanes(1, sign | 1), lanes(sign, 0), op == 0 ? flush : op == 2 || !flush,
+                          op != 1 && flush, false);
+                    check(lanes(one, sign), lanes(sign | one, 0), op != 0, op != 1, false);
+                    check(lanes(qnan, one), lanes(one, qnan), false, false, op != 0);
+                    check(lanes(one, snan), lanes(one, one), op != 1, false, true);
+                }
+            }
+        }
+    }
+}
+#endif
+
 #if defined(__linux__) && defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
 
 namespace {

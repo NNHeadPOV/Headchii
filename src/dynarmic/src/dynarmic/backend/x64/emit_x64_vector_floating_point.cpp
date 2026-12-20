@@ -553,6 +553,23 @@ void EmitFourOpFallback(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Lam
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+template<typename Compare>
+bool TryEmitVectorCompare(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Compare compare) {
+    // For guest-controlled FP operations with FZ set, MXCSR.DAZ already treats
+    // subnormal inputs as zero. A comparison never returns an input lane.
+    if (!code.HasHostFeature(HostFeature::AVX) || !inst->GetArg(2).GetU1() || !ctx.FPCR().FZ()) {
+        return false;
+    }
+
+    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto a = ctx.reg_alloc.UseXmm(code, args[0]);
+    const auto b = ctx.reg_alloc.UseXmm(code, args[1]);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+    compare(result, a, b);
+    ctx.reg_alloc.DefineValue(code, inst, result);
+    return true;
+}
+
 }  // anonymous namespace
 
 template<size_t fsize>
@@ -600,6 +617,12 @@ void EmitX64::EmitFPVectorEqual16(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpeqps(result, a, b);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -614,6 +637,12 @@ void EmitX64::EmitFPVectorEqual32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorEqual64(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpeqpd(result, a, b);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.reg_alloc.UseScratchXmm(code, args[0]);
@@ -857,6 +886,12 @@ void EmitX64::EmitFPVectorFromUnsignedFixed64(EmitContext& ctx, IR::Inst* inst) 
 }
 
 void EmitX64::EmitFPVectorGreater32(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpltps(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -871,6 +906,12 @@ void EmitX64::EmitFPVectorGreater32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorGreater64(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpltpd(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -885,6 +926,12 @@ void EmitX64::EmitFPVectorGreater64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorGreaterEqual32(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmpleps(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
@@ -899,6 +946,12 @@ void EmitX64::EmitFPVectorGreaterEqual32(EmitContext& ctx, IR::Inst* inst) {
 }
 
 void EmitX64::EmitFPVectorGreaterEqual64(EmitContext& ctx, IR::Inst* inst) {
+    if (TryEmitVectorCompare(code, ctx, inst, [&](auto result, auto a, auto b) {
+            code.vcmplepd(result, b, a);
+        })) {
+        return;
+    }
+
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const bool fpcr_controlled = args[2].GetImmediateU1();
     const Xbyak::Xmm a = ctx.FPCR(fpcr_controlled).FZ() ? ctx.reg_alloc.UseScratchXmm(code, args[0]) : ctx.reg_alloc.UseXmm(code, args[0]);
