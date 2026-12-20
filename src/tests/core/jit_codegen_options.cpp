@@ -282,6 +282,89 @@ TEST_CASE("JIT codegen options: random blocks", "[jit_codegen_options]") {
         REQUIRE(states[0] == states[1]);
     }
 }
+
+TEST_CASE("Floating-point selects preserve scalar bits and observable NZCV",
+          "[jit_codegen_options][fp_select]") {
+    // Adjacent ARM conditions are inverses. Select the even condition, then invert for odd.
+    const auto passes = [](u32 nzcv, u32 cond) {
+        const bool n = nzcv & 8;
+        const bool z = nzcv & 4;
+        const bool c = nzcv & 2;
+        const bool v = nzcv & 1;
+        const bool tests[] = {z, c, n, v, c && !z, n == v, !z && (n == v)};
+        return tests[cond / 2] != bool(cond & 1);
+    };
+    for (const bool reuse : {false, true}) {
+        for (const bool overwrite : {false, true}) {
+            RandomBlockEnv env;
+            ExclusiveMonitor monitor{1};
+            A64::UserConfig cfg{};
+            cfg.callbacks = &env;
+            cfg.global_monitor = &monitor;
+            cfg.enable_cycle_counting = false;
+            EnableCodegenOptions(cfg);
+            cfg.reuse_host_flags = reuse;
+            cfg.omit_block_frame = false;
+            A64::Jit jit{cfg};
+            env.jit = &jit;
+            for (u32 wide : {0U, 1U}) {
+                for (u32 signaling : {0U, 1U}) {
+                    for (u32 cond = 0; cond < 14; ++cond) {
+                        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+                        const u64 sign = wide ? 1ULL << 63 : 1ULL << 31;
+                        const u64 inf = wide ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+                        const u64 qnan = inf | (wide ? 1ULL << 51 : 1ULL << 22);
+                        env.code_start += 0x100;
+                        // FCMP(E) V0,V1 and FCSEL V2,V2,V3 (S or D). A second
+                        // compare overwrites NZCV, or CSET reads the original flags.
+                        env.code = {0x1e212000U | (wide << 22) | (signaling << 4),
+                                    0x1e230c42U | (wide << 22) | (cond << 12),
+                                    overwrite ? 0x1e242080U : 0x9a9f17e2U, Svc0};
+                        struct Pair {
+                            u64 a, b;
+                            u32 flags;
+                        };
+                        const Pair inputs[] = {
+                            {one, one, 6},      {0, sign, 6},         {one, 0, 2},
+                            {0, one, 8},        {one | sign, one, 8}, {inf, one, 2},
+                            {inf | sign, 0, 8}, {inf, inf, 6},        {one, qnan, 3},
+                            {qnan, one, 3},     {inf | 1, one, 3},    {one, inf | 1, 3},
+                            {qnan, inf | 1, 3}};
+                        for (const auto [a, b, nzcv] : inputs) {
+                            CAPTURE(reuse, overwrite, wide, signaling, cond, a, b, nzcv);
+                            jit.SetPC(env.code_start);
+                            jit.SetPstate(0xf0000000);
+                            jit.SetFpsr(0);
+                            jit.SetRegister(2, 3);
+                            jit.SetVector(0, Vector{a, ~u64{0}});
+                            jit.SetVector(1, Vector{b, ~u64{0}});
+                            const u64 payload = qnan | 0x1234;
+                            jit.SetVector(2, Vector{payload, ~u64{0}});
+                            jit.SetVector(3, Vector{sign, ~u64{0}});
+                            jit.SetVector(4, Vector{0, 0});
+                            jit.Run();
+                            const u64 expected = passes(nzcv, cond) ? payload : sign;
+                            REQUIRE(jit.GetVector(2)[0] == expected);
+                            REQUIRE(jit.GetVector(2)[1] == 0);
+                            REQUIRE(jit.GetVector(3)[0] == sign);
+                            if (!overwrite) {
+                                REQUIRE(jit.GetRegister(2) == u64(nzcv == 6));
+                            }
+                            REQUIRE((jit.GetPstate() >> 28) == (overwrite ? 6U : nzcv));
+                            REQUIRE(jit.GetVector(0)[0] == a);
+                            REQUIRE(jit.GetVector(1)[0] == b);
+                            const bool invalid =
+                                (signaling && nzcv == 3) || a == (inf | 1) || b == (inf | 1);
+                            CHECK((jit.GetFpsr() & 1) == u32(invalid));
+                            CHECK(jit.GetVector(0)[1] == ~u64{0});
+                            CHECK(jit.GetVector(1)[1] == ~u64{0});
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 #endif
 
 #if defined(__linux__) && defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)

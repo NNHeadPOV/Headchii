@@ -61,6 +61,84 @@ FP::FPCR A64EmitContext::FPCR(bool fpcr_controlled) const {
     return fpcr_controlled ? Location().FPCR() : Location().FPCR().ASIMDStandardValue();
 }
 
+// Delay FCMP only across vector reads. Drop its NZCV store only if a later store
+// overwrites the flags before any other consumer, memory access or possible exit.
+static IR::Inst* FindFPSelect(IR::Block::iterator it, IR::Block::iterator end) {
+    using enum IR::Opcode;
+    const auto* compare = &*it;
+    if (compare->UseCount() != 1 || ++it == end || it->GetOpcode() != A64SetNZCV ||
+        it->GetArg(0).IsImmediate() || it->GetArg(0).GetInst() != compare) {
+        return nullptr;
+    }
+    const bool wide = compare->GetOpcode() == FPCompare64;
+    const auto lane = wide ? VectorGetElement64 : VectorGetElement32;
+    const auto select = wide ? ConditionalSelect64 : ConditionalSelect32;
+    while (++it != end && (it->GetOpcode() == A64GetQ || it->GetOpcode() == lane)) {
+    }
+    if (it == end || it->GetOpcode() != select || it->GetArg(0).GetCond() == IR::Cond::AL ||
+        it->GetArg(0).GetCond() == IR::Cond::NV) {
+        return nullptr;
+    }
+    for (size_t i = 1; i <= 2; ++i) {
+        const auto value = it->GetArg(i);
+        if (value.IsImmediate() || value.GetInst()->GetOpcode() != lane ||
+            value.GetInst()->GetArg(1).GetU8() != 0) {
+            return nullptr;
+        }
+    }
+    auto* result = &*it;
+    while (++it != end) {
+        switch (it->GetOpcode()) {
+        case A64SetNZCV:
+            return result;
+        case ZeroExtendWordToLong:
+        case ZeroExtendLongToQuad:
+        case A64SetQ:
+        case A64GetQ:
+        case VectorGetElement32:
+        case VectorGetElement64:
+        case FPCompare32:
+        case FPCompare64:
+        case Sub32:
+        case Sub64:
+        case Add32:
+        case Add64:
+        case GetNZCVFromOp:
+            break;
+        default:
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+static void EmitFPSelect(BlockOfCode& code, A64EmitContext& ctx, IR::Inst* compare, IR::Inst* select) {
+    auto cmp = ctx.reg_alloc.GetArgumentInfo(compare);
+    auto args = ctx.reg_alloc.GetArgumentInfo(select);
+    const auto lhs = ctx.reg_alloc.UseXmm(code, cmp[0]);
+    const auto rhs = ctx.reg_alloc.UseXmm(code, cmp[1]);
+    const auto yes = ctx.reg_alloc.UseXmm(code, args[1]);
+    const auto no = ctx.reg_alloc.UseXmm(code, args[2]);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+
+    // Quiet VCMP predicates in ARM condition order. Toggling bit 4 selects the
+    // signaling form for FCMPE without changing the unordered truth table.
+    //                          EQ    NE    CS    CC    MI    PL    VS    VC
+    constexpr u8 predicates[]{0x00, 0x04, 0x15, 0x11, 0x11, 0x15, 0x03, 0x07,
+                              // HI    LS    GE    LT    GT    LE
+                              0x16, 0x12, 0x1d, 0x19, 0x1e, 0x1a};
+    const u8 pred = predicates[static_cast<size_t>(args[0].GetImmediateCond())] ^
+                    (cmp[2].GetImmediateU1() ? 0x10 : 0);
+    if (compare->GetOpcode() == IR::Opcode::FPCompare64) {
+        code.vcmpsd(result, lhs, rhs, pred);
+        code.vblendvpd(result, no, yes, result);
+    } else {
+        code.vcmpss(result, lhs, rhs, pred);
+        code.vblendvps(result, no, yes, result);
+    }
+    ctx.reg_alloc.DefineValue(code, select, result);
+}
+
 A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
         : EmitX64(code), conf(conf), jit_interface{jit_interface} {
     exit_stubs.reserve(8192);
@@ -168,6 +246,11 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
     }
 
     DEBUG_ASSERT(block.GetCondition() == IR::Cond::AL);
+    const bool fuse_select = conf.reuse_host_flags && !conf.very_verbose_debugging_output &&
+                             code.HasHostFeature(HostFeature::AVX);
+    IR::Inst* pending_compare = nullptr;
+    IR::Inst* pending_select = nullptr;
+
     typedef void (EmitX64::*EmitHandlerFn)(EmitContext& context, IR::Inst* inst);
     constexpr EmitHandlerFn opcode_handlers[] = {
 #define OPCODE(name, type, ...) &EmitX64::Emit##name,
@@ -191,6 +274,23 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
 
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
+        if (pending_select) {
+            if (&inst == pending_select) {
+                EmitFPSelect(code, ctx, pending_compare, pending_select);
+                pending_select = nullptr;
+                goto finish_this_inst;
+            }
+            if (opcode == IR::Opcode::A64SetNZCV) {
+                continue; // Its only consumer is the pending select.
+            }
+        } else if (fuse_select &&
+                   (opcode == IR::Opcode::FPCompare32 || opcode == IR::Opcode::FPCompare64)) {
+            pending_select = FindFPSelect(IR::Block::iterator{inst}, block.instructions.end());
+            if (pending_select) {
+                pending_compare = &inst;
+                continue; // Keep the operands live until the select.
+            }
+        }
         // Call the relevant Emit* member function.
         switch (opcode) {
 #define OPCODE(name, type, ...) case IR::Opcode::name: goto opcode_branch;
