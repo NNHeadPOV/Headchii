@@ -913,6 +913,57 @@ void EmitX64::EmitFPVectorGreaterEqual64(EmitContext& ctx, IR::Inst* inst) {
 }
 
 template<size_t fsize, bool is_max>
+static void EmitAVXVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
+    using FPT = mcl::unsigned_integer_of_size<fsize>;
+    auto inputs = ctx.reg_alloc.GetArgumentInfo(inst);
+    const auto a = ctx.reg_alloc.UseXmm(code, inputs[0]);
+    const auto b = ctx.reg_alloc.UseXmm(code, inputs[1]);
+    const auto result = ctx.reg_alloc.ScratchXmm(code);
+    const auto reverse = ctx.reg_alloc.ScratchXmm(code);
+    const auto temp = ctx.reg_alloc.ScratchXmm(code);
+
+    // On a tie x86 returns the second operand. Combine both orders so
+    // (-0, +0) gives -0 for min and +0 for max. MXCSR.DAZ handles FZ.
+    if constexpr (is_max) {
+        FCODE(vmaxp)(result, a, b);
+        FCODE(vmaxp)(reverse, b, a);
+        FCODE(vandp)(result, result, reverse);
+    } else {
+        FCODE(vminp)(result, a, b);
+        FCODE(vminp)(reverse, b, a);
+        FCODE(vorp)(result, result, reverse);
+    }
+    FCODE(vcmpunordp)(xmm0, a, b);
+    code.vptest(xmm0, xmm0);
+
+    SharedLabel end = ctx.GenSharedLabel(), nan = ctx.GenSharedLabel();
+    code.jnz(*nan, code.T_NEAR);
+    code.L(*end);
+    ctx.deferred_emits.emplace_back([=, &code] {
+        code.L(*nan);
+        // Prefer the first NaN, except for a quiet NaN followed by a signaling NaN.
+        // Use the original inputs to preserve signs and payloads.
+        const auto quiet_bit = GetVectorOf<fsize, FP::FPInfo<FPT>::mantissa_msb>(code);
+        FCODE(vcmpunordp)(reverse, b, b);
+        FCODE(vorp)(temp, b, quiet_bit);
+        FCODE(vblendvp)(result, result, temp, reverse);
+        FCODE(vcmpunordp)(xmm0, a, a);
+        FCODE(vorp)(temp, a, quiet_bit);
+        FCODE(vblendvp)(result, result, temp, xmm0);
+
+        FCODE(vandp)(reverse, reverse, xmm0);
+        FCODE(vandnp)(xmm0, b, a);
+        FCODE(vandp)(reverse, reverse, xmm0);
+        // Move the quiet bit to the sign bit used by the blend.
+        ICODE(vpsll)(reverse, reverse, fsize == 32 ? 9 : 12);
+        FCODE(vorp)(temp, b, quiet_bit);
+        FCODE(vblendvp)(result, result, temp, reverse);
+        code.jmp(*end, code.T_NEAR);
+    });
+    ctx.reg_alloc.DefineValue(code, inst, result);
+}
+
+template<size_t fsize, bool is_max>
 static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst) {
     const bool fpcr_controlled = inst->GetArg(2).GetU1();
 
@@ -972,6 +1023,12 @@ static void EmitFPVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* in
 
         ctx.reg_alloc.DefineValue(code, inst, result);
 
+        return;
+    }
+
+    if (fpcr_controlled && code.HasHostFeature(HostFeature::AVX) &&
+        !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)) {
+        EmitAVXVectorMinMax<fsize, is_max>(code, ctx, inst);
         return;
     }
 

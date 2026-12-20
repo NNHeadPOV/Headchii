@@ -495,6 +495,8 @@ if (TARGET dynarmic::dynarmic)
 
     # The shared code cache is x64 only.
     if (ARCHITECTURE_x86_64)
+        target_sources(tests PRIVATE core/jit_vector_min_max.cpp)
+
         set(a64_cache_tests
             core/jit_shared_cache.cpp
             core/static_bench.cpp
