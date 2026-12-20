@@ -195,6 +195,91 @@ bool ShouldTest(u32 instruction, u64 pc, bool is_last) {
     });
 }
 
+TEST_CASE("Integer selects after floating-point compares respect unordered inputs",
+          "[jit_codegen_options][fp_integer_select]") {
+    // Adjacent ARM conditions are inverses. Select the even condition, then invert for odd.
+    const auto passes = [](u32 nzcv, u32 cond) {
+        const bool n = nzcv & 8;
+        const bool z = nzcv & 4;
+        const bool c = nzcv & 2;
+        const bool v = nzcv & 1;
+        const bool tests[] = {z, c, n, v, c && !z, n == v, !z && (n == v)};
+        return tests[cond / 2] != bool(cond & 1);
+    };
+    for (const bool reuse : {false, true}) {
+        for (const bool overwrite : {false, true}) {
+            RandomBlockEnv env;
+            ExclusiveMonitor monitor{1};
+            A64::UserConfig cfg{};
+            cfg.callbacks = &env;
+            cfg.global_monitor = &monitor;
+            cfg.enable_cycle_counting = false;
+            EnableCodegenOptions(cfg);
+            cfg.reuse_host_flags = reuse;
+            cfg.omit_block_frame = false;
+            A64::Jit jit{cfg};
+            env.jit = &jit;
+            for (u32 wide : {0U, 1U}) {
+                for (u32 signaling : {0U, 1U}) {
+                    for (u32 cond = 0; cond < 14; ++cond) {
+                        const u64 one = wide ? 0x3ff0000000000000ULL : 0x3f800000ULL;
+                        const u64 sign = wide ? 1ULL << 63 : 1ULL << 31;
+                        const u64 inf = wide ? 0x7ff0000000000000ULL : 0x7f800000ULL;
+                        const u64 qnan = inf | (wide ? 1ULL << 51 : 1ULL << 22);
+                        // FCMP(E) followed by CSET or CSEL. A second FCMP
+                        // overwrites NZCV, or a CSET reads it again.
+                        const u32 select = wide ? 0x9a830042U : 0x1a830042U;
+                        const u32 set = wide ? 0x9a9f07e2U : 0x1a9f07e2U;
+                        struct Pair {
+                            u64 a, b;
+                            u32 flags;
+                        };
+                        const Pair inputs[] = {
+                            {one, one, 6},      {0, sign, 6},         {one, 0, 2},
+                            {0, one, 8},        {one | sign, one, 8}, {inf, one, 2},
+                            {inf | sign, 0, 8}, {inf, inf, 6},        {one, qnan, 3},
+                            {qnan, one, 3},     {inf | 1, one, 3},    {one, inf | 1, 3},
+                            {qnan, inf | 1, 3}};
+                        for (const bool cset : {false, true}) {
+                            env.code_start += 0x100;
+                            env.code = {0x1e212000U | (wide << 22) | (signaling << 4),
+                                        cset ? set | ((cond ^ 1U) << 12) : select | (cond << 12),
+                                        overwrite ? 0x1e242080U : 0x9a9f17e5U, Svc0};
+                            for (const auto [a, b, nzcv] : inputs) {
+                                CAPTURE(reuse, overwrite, wide, signaling, cond, cset, a, b);
+                                constexpr u64 yes = 0xdeadbeef01234567ULL;
+                                constexpr u64 no = 0xcafebabe89abcdefULL;
+                                jit.SetPC(env.code_start);
+                                jit.SetPstate(0xf0000000);
+                                jit.SetFpsr(0);
+                                jit.SetRegister(2, yes);
+                                jit.SetRegister(3, no);
+                                jit.SetVector(0, Vector{a, ~u64{0}});
+                                jit.SetVector(1, Vector{b, ~u64{0}});
+                                jit.SetVector(4, Vector{0, 0});
+                                jit.Run();
+                                const bool pass = passes(nzcv, cond);
+                                const u64 expected = cset ? u64(pass) : (pass ? yes : no);
+                                REQUIRE(jit.GetRegister(2) == (wide ? expected : u32(expected)));
+                                REQUIRE(jit.GetRegister(3) == no);
+                                if (!overwrite) {
+                                    REQUIRE(jit.GetRegister(5) == u64(nzcv == 6));
+                                }
+                                REQUIRE((jit.GetPstate() >> 28) == (overwrite ? 6U : nzcv));
+                                const bool invalid =
+                                    (signaling && nzcv == 3) || a == (inf | 1) || b == (inf | 1);
+                                CHECK((jit.GetFpsr() & 1) == u32(invalid));
+                                CHECK(jit.GetVector(0)[1] == ~u64{0});
+                                CHECK(jit.GetVector(1)[1] == ~u64{0});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A branch back into the block would loop forever without a cycle counter.
 bool BranchesIntoBlock(u32 inst, u64 pc, u64 start, u64 end) {
     const auto target = [&](u32 imm, int bits) {

@@ -49,6 +49,98 @@ A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc,
     , conf(conf)
 {}
 
+// Delay the compare across integer reads only. Its flags must be overwritten
+// before a second consumer, fault or block exit can observe them.
+static IR::Inst* FindFPIntegerSelect(IR::Block::iterator it, IR::Block::iterator end) {
+    using enum IR::Opcode;
+    const auto* compare = &*it;
+    if (compare->UseCount() != 1 || ++it == end || it->GetOpcode() != A64SetNZCV ||
+        it->GetArg(0).IsImmediate() || it->GetArg(0).GetInst() != compare) {
+        return nullptr;
+    }
+    while (++it != end && (it->GetOpcode() == A64GetW || it->GetOpcode() == A64GetX ||
+                           it->GetOpcode() == LeastSignificantWord)) {
+    }
+    if (it == end || (it->GetOpcode() != ConditionalSelect32 && it->GetOpcode() != ConditionalSelect64) ||
+        it->GetArg(0).GetCond() == IR::Cond::AL || it->GetArg(0).GetCond() == IR::Cond::NV) {
+        return nullptr;
+    }
+    auto* select = &*it;
+    if (++it == end || (it->GetOpcode() != A64SetW && it->GetOpcode() != A64SetX) ||
+        it->GetArg(1).IsImmediate() || it->GetArg(1).GetInst() != select) {
+        return nullptr;
+    }
+    while (++it != end && (it->GetOpcode() == A64GetQ || it->GetOpcode() == VectorGetElement32 ||
+                           it->GetOpcode() == VectorGetElement64)) {
+    }
+    if (it == end || (it->GetOpcode() != FPCompare32 && it->GetOpcode() != FPCompare64)) {
+        return nullptr;
+    }
+    return ++it != end && it->GetOpcode() == A64SetNZCV ? select : nullptr;
+}
+
+static void EmitFPIntegerSelect(BlockOfCode& code, A64EmitContext& ctx, IR::Inst* compare,
+                                IR::Inst* select) {
+    using enum IR::Cond;
+    auto cmp = ctx.reg_alloc.GetArgumentInfo(compare);
+    auto args = ctx.reg_alloc.GetArgumentInfo(select);
+    const auto cond = args[0].GetImmediateCond();
+    // Swap the comparison for unsigned relations so unordered takes the ARM edge.
+    const bool swap = cond == MI || cond == PL || cond == CC || cond == CS || cond == HI || cond == LS;
+    const auto lhs = ctx.reg_alloc.UseXmm(code, cmp[swap ? 1 : 0]);
+    const auto rhs = ctx.reg_alloc.UseXmm(code, cmp[swap ? 0 : 1]);
+    const int bits = select->GetOpcode() == IR::Opcode::ConditionalSelect32 ? 32 : 64;
+    // Load both inputs before the compare. EQ uses the inverse of NE, including unordered.
+    const auto source = ctx.reg_alloc.UseGpr(code, args[cond == EQ ? 2 : 1]).changeBit(bits);
+    const auto result = ctx.reg_alloc.UseScratchGpr(code, args[cond == EQ ? 1 : 2]).changeBit(bits);
+    const bool signaling = cmp[2].GetImmediateU1();
+    if (compare->GetOpcode() == IR::Opcode::FPCompare32) {
+        if (signaling) {
+            code.comiss(lhs, rhs);
+        } else {
+            code.ucomiss(lhs, rhs);
+        }
+    } else if (signaling) {
+        code.comisd(lhs, rhs);
+    } else {
+        code.ucomisd(lhs, rhs);
+    }
+    switch (cond) {
+    case EQ:
+    case NE:
+        code.cmovne(result, source);
+        code.cmovp(result, source);
+        break;
+    case MI:
+    case CC:
+    case GT:
+        code.cmova(result, source);
+        break;
+    case PL:
+    case CS:
+    case LE:
+        code.cmovbe(result, source);
+        break;
+    case LS:
+    case GE:
+        code.cmovae(result, source);
+        break;
+    case HI:
+    case LT:
+        code.cmovb(result, source);
+        break;
+    case VS:
+        code.cmovp(result, source);
+        break;
+    case VC:
+        code.cmovnp(result, source);
+        break;
+    default:
+        UNREACHABLE();
+    }
+    ctx.reg_alloc.DefineValue(code, select, result);
+}
+
 A64::LocationDescriptor A64EmitContext::Location() const {
     return A64::LocationDescriptor{block.Location()};
 }
@@ -167,6 +259,9 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
         code.lea(rbp, code.ptr[rsp + ABI_SHADOW_SPACE + offsetof(StackLayout, abi_base_pointer) - 8]);
     }
 
+    IR::Inst* integer_select = nullptr;
+    IR::Inst* integer_compare = nullptr;
+
     DEBUG_ASSERT(block.GetCondition() == IR::Cond::AL);
     typedef void (EmitX64::*EmitHandlerFn)(EmitContext& context, IR::Inst* inst);
     constexpr EmitHandlerFn opcode_handlers[] = {
@@ -192,6 +287,24 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
         // Call the relevant Emit* member function.
+        if (integer_select) {
+            if (&inst == integer_select) {
+                EmitFPIntegerSelect(code, ctx, integer_compare, integer_select);
+                integer_select = nullptr;
+                goto finish_this_inst;
+            }
+            if (opcode == IR::Opcode::A64SetNZCV) {
+                continue; // Only the pending select reads these flags.
+            }
+        } else if (conf.reuse_host_flags && !conf.very_verbose_debugging_output &&
+                   (opcode == IR::Opcode::FPCompare32 || opcode == IR::Opcode::FPCompare64)) {
+            integer_select = FindFPIntegerSelect(IR::Block::iterator{inst}, block.instructions.end());
+            if (integer_select) {
+                integer_compare = &inst;
+                continue;
+            }
+        }
+
         switch (opcode) {
 #define OPCODE(name, type, ...) case IR::Opcode::name: goto opcode_branch;
 #define A32OPC(name, type, ...)
