@@ -361,12 +361,10 @@ struct CodeEngine {
         : shared_code(shared ? std::make_unique<SharedCode>() : nullptr)
         , code(GenRunCodeCallbacks(conf.callbacks, lookup, jit_impl, conf), JitStateInfo{state, A64EmitX64::RsbPtrMask()}, conf.code_cache_size, GenRCP(conf),
                A64EmitX64::PinSetup(conf), A64EmitX64::StateRefSetup(conf, jit_impl))
-        , emitter(code, conf, jit)
+        , emitter(code, conf, jit, shared_code.get())
         , polyfill_options(GenPolyfillOptions(code))
         , creator(jit_impl)
-        , creator_conf(conf) {
-        emitter.shared_code = shared_code.get();
-    }
+        , creator_conf(conf) {}
 
     std::unique_ptr<SharedCode> shared_code;  ///< null = one cache per core
     BlockOfCode code;

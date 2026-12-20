@@ -9,7 +9,7 @@
   <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
-# Headchii v1.1
+# Headchii v1.2
 
 **Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
@@ -27,7 +27,12 @@ Discord: [Headchii Discord](https://discord.gg/sFf7ZY8BvD) for questions and cha
 
 Support: Headchii https://buymeacoffee.com/nnheadpov · Frizti (Fritchii, the base emulator) https://buymeacoffee.com/frizti
 
-## New in 1.1
+## New in 1.2
+
+- Reduced the risk of long pauses from shared CPU code cache clears during combat in Hyrule Field. The x64 JIT also uses shorter instructions for some comparisons.
+- Added 610 shader preparation records for Ocarina of Time. Update the whole folder, including `recipes/`, and keep your existing shader cache.
+
+## Changes in 1.1
 
 - The library now puts the selected game, Play, search and sorting together. Saves and Settings stay one click away. Set `HEADCHII_CLASSIC_HOME=1` before starting Headchii to use the previous home and loading screens.
 - Vulkan HDR is optional and starts **Off**. Before launching a game, choose **HDR output** in Graphics. **Auto** follows Windows HDR on the current display. **On** requests HDR on a supported surface. You can choose HDR10 or scRGB and adjust reference white and peak brightness.
@@ -112,7 +117,7 @@ A recipe lets Headchii prepare compatible graphics and compute pipelines before 
 
 **Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
 
-**Standard in v1.1** contains 13,514 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
+**Standard in v1.2** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
 
 ### Earlier v1 measurements
 

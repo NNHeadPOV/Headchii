@@ -1266,9 +1266,9 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
     bool invert_output_carry = true;
 
     if (is_cmp) {
-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
-            const u32 op_arg = args[1].GetImmediateU32();
-            code.cmp(result, op_arg);
+        // CMP r64, imm32 sign-extends the immediate. A 32-bit compare accepts any u32.
+        if (bitsize == 64 ? args[1].FitsInImmediateS32() : args[1].FitsInImmediateU32()) {
+            code.cmp(result, u32(args[1].GetImmediateU64()));
         } else {
             OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);
             op_arg.setBit(bitsize);

@@ -1,5 +1,11 @@
 # Headchii changes
 
+## v1.2
+
+- Rebalanced the shared x64 A64 JIT cache for compact links at 512 MiB and above. The default cache now reserves 384 MiB for far code and 128 MiB for near code. This leaves more room for recovery code and exit stubs before every core has to recompile. The total reservation stays the same, though keeping more translated code can increase physical memory use.
+- Emit a single x64 comparison when its 64-bit constant fits a signed 32-bit immediate. Wider constants still use a temporary register.
+- Expanded the Ocarina of Time shader recipe from 13,514 to 14,124 records. Replace the recipe when updating. Existing caches remain usable.
+
 ## v1.1
 
 - Added a searchable library, refreshed loading and shader preparation screens, and kept the performance strip and classic home option. The layout takes inspiration from Lichii Spotlight. Tools & help includes the Headchii Discord link.

@@ -323,7 +323,7 @@ bool A64EmitX64::FarCodeEnabled() {
     static const bool enabled = [] {
         const bool value = EnvSwitch("FRITCHII_JIT_FAR_CODE") != 0;
         if (value) {
-            LOG_INFO(Core_ARM, "FRITCHII_JIT_FAR_CODE=1: slow paths in a far region (3/8 of the code cache)");
+            LOG_INFO(Core_ARM, "FRITCHII_JIT_FAR_CODE=1: slow paths in a far region");
         }
         return value;
     }();
@@ -943,9 +943,20 @@ bool FlagsOptEnabled() {
     return enabled;
 }
 
+// Compact links put their stubs in far code. Shared Field runs used about four
+// bytes there per byte of near code. Leave room for the shared clear reserve in
+// both regions. Keep the original split for smaller caches and other link modes.
+constexpr size_t FarRegionSize(size_t total, bool shared_compact) {
+    return shared_compact && total >= (size_t{512} << 20) ? total / 4 * 3 : total / 8 * 3;
+}
+
+static_assert(FarRegionSize(512ull << 20, true) == (384ull << 20));
+static_assert(FarRegionSize(512ull << 20, false) == (192ull << 20));
+static_assert(FarRegionSize(128ull << 20, true) == (48ull << 20));
+
 }  // namespace
 
-A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface)
+A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_interface, SharedCode* shared)
         : EmitX64(code), conf(conf)
         , fast_dispatch_set_size{Dispatch4WayBits() != 0 ? fast_dispatch_ways : 1}
         , fast_dispatch_table_size{size_t{1} << (Dispatch4WayBits() != 0
@@ -1021,9 +1032,11 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     GenSdkFaultRetStub();
     GenCntpctFallback();
     GenTerminalHandlers();
-    // Fritchii (FRITCHII_JIT_FAR_CODE): 5/8 of the space for blocks, 3/8 for their slow paths.
+    shared_code = shared;
     if (FarCodeEnabled() && code.GetTotalCodeSize() >= (size_t{64} << 20)) {
-        code.EnableFarCode(code.GetTotalCodeSize() / 8 * 3);
+        // SharedCodeRefusal requires compact links when block linking is enabled.
+        const bool shared_compact = shared_code && conf.HasOptimization(OptimizationFlag::BlockLinking);
+        code.EnableFarCode(FarRegionSize(code.GetTotalCodeSize(), shared_compact));
         far_code = true;
     }
     // Fritchii (FRITCHII_JIT_CHAIN): the halt checks it moves stand in for cycle counting's
