@@ -513,6 +513,7 @@ if (TARGET dynarmic::dynarmic)
         add_executable(jit_shared_cache_tests EXCLUDE_FROM_ALL ${a64_cache_tests})
         target_link_libraries(jit_shared_cache_tests PRIVATE common dynarmic::dynarmic
             Catch2::Catch2WithMain Threads::Threads)
+        target_sources(tests PRIVATE core/jit_fccmp.cpp)
     endif()
 endif()
 
