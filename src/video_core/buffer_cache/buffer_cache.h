@@ -7433,11 +7433,6 @@ void BufferCache<P>::UpdateVertexBuffers() {
     }
     flags[Dirty::VertexBuffers] = false;
 
-    // One copy of the inputs for the loop (nothing in it changes the override, the engine or the
-    // flags' view). A switched-off stream's dirty bit is never cleared (BindHostVertexBuffers
-    // clears only enabled streams), so every pass met ~30 sticky-dirty disabled streams and
-    // resolved each to NULL_BINDING: they take that binding directly now, with the same two
-    // stores, and the flags are still tested live per stream (a mark raised mid-loop is seen).
     const CacheInputs inputs = Inputs();
     namespace GeomSame = VideoCommon::HeadchiGeomSame;
     const int geom_same = GeomSame::Mode(); // HEADCHI_GEOM_SAME
@@ -7449,10 +7444,15 @@ void BufferCache<P>::UpdateVertexBuffers() {
         return binding.device_addr == NULL_BINDING.device_addr &&
                binding.size == NULL_BINDING.size && binding.buffer_id == NULL_BINDING.buffer_id;
     };
-    for (u32 index = 0; index < NUM_VERTEX_BUFFERS; ++index) {
-        if (!flags[Dirty::VertexBuffer0 + index]) {
-            continue;
-        }
+    // Walk just the stream bits, in register order. Mask before converting so unrelated
+    // dirty state above bit 63 cannot overflow to_ullong().
+    constexpr u32 first = Dirty::VertexBuffer0;
+    static_assert(NUM_VERTEX_BUFFERS == 32 && first + NUM_VERTEX_BUFFERS <= 64);
+    constexpr CacheInputs::DirtyFlags streams{0xffffffffULL << first};
+    u32 pending = static_cast<u32>((flags & streams).to_ullong() >> first);
+    while (pending != 0) {
+        const u32 index = static_cast<u32>(std::countr_zero(pending));
+        pending &= pending - 1;
         if (geom_same != 0) [[unlikely]] {
             GeomSame::Add(GeomSame::g_slots);
         }
@@ -7496,9 +7496,22 @@ void BufferCache<P>::UpdateVertexBuffers() {
             }
             channel_state->vertex_buffers[index] = NULL_BINDING;
             UpdateVertexBufferSlot(index, NULL_BINDING);
+#ifndef __ANDROID__
+            // Desktop Vulkan binds enabled streams only. The null transition above has
+            // already queued any required host forget. A new stream write dirties it again.
+            if constexpr (requires { runtime.ForgetVertexBinding(u32{}); }) {
+                if (geom_same == 0) {
+                    flags[first + index] = false;
+                }
+            }
+#endif
             continue;
         }
         UpdateVertexBuffer(index, inputs);
+        // Resolving an enabled stream can delete a buffer and dirty other streams. As in
+        // the forward scan, pick up later slots now and leave earlier ones for the next pass.
+        const u32 live = static_cast<u32>((flags & streams).to_ullong() >> first);
+        pending = live & ((~u32{1}) << index);
     }
 }
 

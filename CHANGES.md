@@ -1,21 +1,50 @@
 # Headchii changes
 
+<!-- Before each release, check each linked PR on zortos293/Lichii, including older open PRs.
+Update the date and status in this log and the README. Link each new submission.
+Only mark a PR merged when GitHub confirms the merge. Distinguish related implementations. -->
+
+## v1.3
+
+The Windows x64 build uses a new profile trained on loading, Castle Town, the fountain, Hyrule Field and combat. The shader recipe and cache version are unchanged from 1.2.
+
+### Graphics processing
+
+- **Testing in Headchii.** GPUBack validates a batch of constant-buffer writes and sends it directly to the graphics engine. When optional tracking is off, GPUBack chooses a shorter replay loop once per batch.
+- **Adapted from Lichii.** Desktop Vulkan stops checking a disabled vertex stream after dropping its binding. The scan still picks up later slots marked during the same pass. This combines [DuskDarf1’s merged PR #2215](https://github.com/zortos293/Lichii/pull/2215) with [Zortos’s stream scan](https://github.com/zortos293/Lichii/commit/c96f32983a01f2b0f8b29eacec6200fc61e6a54f).
+
+### CPU recompiler
+
+All nine changes below are included in Headchii 1.3. We checked the Lichii pull requests on December 21, 2026. “Merged” means the change reached Lichii’s `nx2` branch. It may take longer to appear in a release.
+
+| Change in Headchii | Lichii PR |
+| --- | --- |
+| Encode signed 32-bit constants directly in 64-bit additions and subtractions. | [Open #3680](https://github.com/zortos293/Lichii/pull/3680) |
+| Reuse arithmetic flags when setting a register to zero or one with `CSET`. | [Open #3681](https://github.com/zortos293/Lichii/pull/3681) |
+| Skip redundant clearing of upper vector lanes in default-NaN mode. | [Open #3683](https://github.com/zortos293/Lichii/pull/3683) |
+| Use shorter instructions for bit masks that fit in the low 32 bits. | [Open #3699](https://github.com/zortos293/Lichii/pull/3699) |
+| Prevent unused lanes from reporting an invalid operation during two-lane division. | [Open #3693](https://github.com/zortos293/Lichii/pull/3693) |
+| Keep skipped conditional comparisons from raising floating-point exceptions. | [Open #3694](https://github.com/zortos293/Lichii/pull/3694) |
+| Prevent unused lanes from reporting division by zero during reciprocal and reciprocal square root estimates. | [Open #3697](https://github.com/zortos293/Lichii/pull/3697) |
+| Use the reciprocal table directly when the input and estimate are normal numbers. | [Open #3695](https://github.com/zortos293/Lichii/pull/3695) |
+| Use the reciprocal square root table directly for positive normal inputs. | [Open #3698](https://github.com/zortos293/Lichii/pull/3698) |
+
 ## v1.2
 
-- Rebalanced the shared x64 A64 JIT cache for compact links at 512 MiB and above. The default cache now reserves 384 MiB for far code and 128 MiB for near code. This leaves more room for recovery code and exit stubs before every core has to recompile. The total reservation stays the same, though keeping more translated code can increase physical memory use.
-- Emit a single x64 comparison when its 64-bit constant fits a signed 32-bit immediate. Wider constants still use a temporary register.
+- Rebalanced the shared x64 A64 JIT cache for compact links at 512 MiB and above. The default cache now reserves 384 MiB for far code and 128 MiB for near code. This leaves more room for recovery code and exit stubs before every core has to recompile. The total reservation stays the same, though keeping more translated code can increase physical memory use. Lichii took a different approach in [#3658](https://github.com/zortos293/Lichii/pull/3658), merged on 2026-12-20. When only the far region fills, it keeps existing blocks and places new recovery code in the near region.
+- Emit a single x64 comparison when its 64-bit constant fits a signed 32-bit immediate. Wider constants still use a temporary register. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 21, 2026.
 - Expanded the Ocarina of Time shader recipe from 13,514 to 14,124 records. Replace the recipe when updating. Existing caches remain usable.
 
 ## v1.1
 
 - Added a searchable library, refreshed loading and shader preparation screens, and kept the performance strip and classic home option. The layout takes inspiration from Lichii Spotlight. Tools & help includes the Headchii Discord link.
-- Added optional Vulkan HDR10 and scRGB output with monitor detection, calibration and SDR fallback. HDR defaults to Off. Based on Lichii [#1326](https://github.com/zortos293/Lichii/pull/1326), [#2176](https://github.com/zortos293/Lichii/pull/2176), [#2533](https://github.com/zortos293/Lichii/pull/2533) and [#2679](https://github.com/zortos293/Lichii/pull/2679). Thanks to Zortos, Carlos Lopez, Julius Bairaktaris, Amir Tarbiyat, ForgottenNomad31, Takoroka, duck912 and the upstream contributors for the presentation, conversion and display service work.
-- Updated DLSS Super Resolution installation and restart handling based on Lichii [#1753](https://github.com/zortos293/Lichii/pull/1753) by Zortos and contributors, reported by marcochiusso-lgtm. Frame generation remains outside this installer.
+- Added optional Vulkan HDR10 and scRGB output with monitor detection, calibration and SDR fallback. HDR defaults to Off. Based on Lichii [Merged #1326](https://github.com/zortos293/Lichii/pull/1326), [Merged #2176](https://github.com/zortos293/Lichii/pull/2176), [Merged #2533](https://github.com/zortos293/Lichii/pull/2533) and [Merged #2679](https://github.com/zortos293/Lichii/pull/2679). Thanks to Zortos, Carlos Lopez, Julius Bairaktaris, Amir Tarbiyat, ForgottenNomad31, Takoroka, duck912 and the upstream contributors for the presentation, conversion and display service work.
+- Updated DLSS Super Resolution installation and restart handling based on Lichii [Merged #1753](https://github.com/zortos293/Lichii/pull/1753) by Zortos and contributors, reported by marcochiusso-lgtm. Frame generation remains outside this installer.
 - Expanded the [OoT recipe](docs/RECIPES.md) for static vertex input. Vulkan can now prepare compatible mesh records on these devices and restores vertex strides after emulated mesh draws.
 - Fixed rescaling data ownership when copying Vulkan descriptors, guarded texture-cache budgets on small heaps, and improved compatibility with devices missing last-vertex or color-write controls.
 - Reuse up to 2,048 graphics pipeline libraries during precompilation on supported devices. Set `HEADCHI_PRECOMPILE_GPL_LRU=0` to disable this reuse.
 - New configurations use Headchii for fallback names. Saved custom names are preserved.
-- Fixed an asynchronous CPU texture decoding bug present in Fritchii 6.5 that could let an older texture overwrite a newer one. Recoverable memory failures now trigger retries, including when a decoded texture is waiting to upload. Thanks to the Lichii contributors for [the decoder allocation fix](https://github.com/zortos293/Lichii/pull/2744).
+- Fixed an asynchronous CPU texture decoding bug present in Fritchii 6.5 that could let an older texture overwrite a newer one. Recoverable memory failures now trigger retries, including when a decoded texture is waiting to upload. Thanks to the Lichii contributors for [the merged decoder allocation fix #2744](https://github.com/zortos293/Lichii/pull/2744).
 - Fixed the first upload of partially populated Vulkan images, preserved pending texture layers across failed uploads, and kept temporary GPU resources alive until submitted work finishes.
 - Corrected stale buffer mappings when a GPU address is reused and improved synchronization for texture uploads and clears.
 

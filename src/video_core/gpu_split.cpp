@@ -45,6 +45,7 @@
 #include "video_core/gpu.h"
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/gpu_split.h"
+#include "video_core/gpu_split_cb.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/memory_stage_link.h"
 #include "video_core/nx2_split_stats.h"
@@ -4036,13 +4037,10 @@ void GpuSplit::ExecuteCbWords(const u64* words, u32 count, const u64* verify_add
     // register, without a segment or the sink tag), or a block longer than CbWord makes one.
     using Tegra::Engines::Maxwell3D;
     constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
-    bool well_formed = count != 0 && count <= MaxCbWords;
-    for (u32 i = 0; i < count && well_formed; ++i) {
-        const u64 word = words[i];
-        well_formed = static_cast<Kind>(word & 0xf) == Kind::Method &&
-                      (word & (HasSegment | Sink)) == 0 &&
-                      static_cast<u32>((word >> 8) & 0xffff) - cb_data < 16;
-    }
+    static_assert(MaxCbWords == CbWordBatch::Capacity);
+    CbWordBatch batch;
+    const bool well_formed = batch.Decode(words, count, cb_data, static_cast<u64>(Kind::Method),
+                                          HasSegment | Sink);
     CbBump(cb_back.blocks);
     CbBump(cb_back.words, count);
     if (!well_formed) [[unlikely]] {
@@ -4066,9 +4064,20 @@ void GpuSplit::ExecuteCbWords(const u64* words, u32 count, const u64* verify_add
         VerifyCbWords(words, count, *verify_address);
         return;
     }
-    // As the entries in a row ran: Execute's Method case takes the constant buffer words that
-    // follow it (up to 64, the block's limit) in one CallConstBufferWords, or runs each alone
-    // where that gather is off (Nx2Perf cb_batch, not fast_maxwell3d).
+    // The complete block fits one gather. Reuse the decoded words instead of re-entering
+    // Execute and scanning them again. No method runs until the last word has been checked.
+    if (back_engine->fast_maxwell3d && Nx2Perf::On(Nx2Perf::Opt::CbBatch)) {
+        // Match Execute's Method case, including the single-word policy.
+        auto* const engine = static_cast<Maxwell3D*>(back_engine);
+        engine->ConsumeSink(*system);
+        if (count == 1 && (!OneFollower::OnEngineThread() || (OneFollower::CbLean() & 1) == 0)) {
+            engine->CallMethod(*system, batch.methods[0], batch.arguments[0], true);
+        } else {
+            engine->CallConstBufferWords(*system, batch.methods.data(), batch.arguments.data(),
+                                         count);
+        }
+        return;
+    }
     for (u32 done = 0; done < count;) {
         done += static_cast<u32>(Execute(words + done, count - done));
     }
@@ -5182,147 +5191,157 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             });
             return true;
         };
-        while (read_position != available) {
-            const size_t index = read_position & RingMask;
-            if (esplit_thread) [[unlikely]] {
-                ESplit::SafePoint(); // S2: E1 holds here while E2 lends
-            }
-            if (ring_prefetch) {
-                const u64 ahead = (std::min)(read_position + RingPrefetchWords,
-                                             available > 8 ? available - 8 : u64{0});
-                prefetched = (std::max)(prefetched, read_position);
-                while (prefetched + 8 <= ahead) {
-                    prefetched += 8;
-                    PrefetchRingLine(&ring[prefetched & RingMask]);
+        // These modes are fixed for this published batch. Keep their bookkeeping out of
+        // ordinary replay, but sample live requests and run-ahead writes at every entry.
+        const auto replay_batch = [&]<bool Plain>() {
+            while (read_position != available) {
+                const size_t index = read_position & RingMask;
+                if (!Plain && esplit_thread) [[unlikely]] {
+                    ESplit::SafePoint(); // S2: E1 holds here while E2 lends
                 }
-            }
-            back_entry_position = read_position;
-            // EDEN_NX2_RUNAHEAD: chunks of CPU writes due before this entry (nx2_runahead.h).
-            if (read_position >= Runahead::g_apply_at.load(std::memory_order_relaxed))
-                [[unlikely]] {
-                const ESplit::JoinScope join{ESplit::Join::Entry}; // game memory writes: E2's
-                Runahead::ApplyDue(read_position);
-            }
-            // The entries Execute may take with this one (constant buffer words) stop at a level
-            // run's edge, so each entry runs lent or served as a whole.
-            u64 end = available;
-            if (ring_edges) {
-                if (read_position >= ring_next_edge) [[unlikely]] {
+                if (ring_prefetch) {
+                    const u64 ahead = (std::min)(read_position + RingPrefetchWords,
+                                                 available > 8 ? available - 8 : u64{0});
+                    prefetched = (std::max)(prefetched, read_position);
+                    while (prefetched + 8 <= ahead) {
+                        prefetched += 8;
+                        PrefetchRingLine(&ring[prefetched & RingMask]);
+                    }
+                }
+                back_entry_position = read_position;
+                // EDEN_NX2_RUNAHEAD: chunks of CPU writes due before this entry (nx2_runahead.h).
+                if (read_position >= Runahead::g_apply_at.load(std::memory_order_relaxed))
+                    [[unlikely]] {
+                    const ESplit::JoinScope join{ESplit::Join::Entry}; // game memory writes: E2's
+                    Runahead::ApplyDue(read_position);
+                }
+                // The entries Execute may take with this one (constant buffer words) stop at a level
+                // run's edge, so each entry runs lent or served as a whole.
+                u64 end = available;
+                if (!Plain && ring_edges) {
+                    if (read_position >= ring_next_edge) [[unlikely]] {
+                        link.BackEntry(read_position, limits);
+                        ring_run = MemoryStageLink::BackInRun();
+                        ring_next_edge = read_position < limits.lent_from    ? limits.lent_from
+                                         : read_position < limits.lent_until ? limits.lent_until
+                                                                             : ~u64{0};
+                    }
+                    end = (std::min)(end, ring_next_edge);
+                } else if (!Plain && ring_on) [[unlikely]] {
                     link.BackEntry(read_position, limits);
-                    ring_run = MemoryStageLink::BackInRun();
-                    ring_next_edge = read_position < limits.lent_from    ? limits.lent_from
-                                     : read_position < limits.lent_until ? limits.lent_until
-                                                                         : ~u64{0};
+                    if (read_position < limits.lent_from) {
+                        end = (std::min)(end, limits.lent_from);
+                    } else if (read_position < limits.lent_until) {
+                        end = (std::min)(end, limits.lent_until);
+                    }
+                } else if (MemStageShadow::g_on.load(std::memory_order_relaxed)) [[unlikely]] {
+                    // FRITCHII_MEMSTAGE_SHADOW: the memory stage's inputs for this entry, compared at
+                    // the back's draws (memstage_shadow.cpp). Off: this one test per entry.
+                    MemStageShadow::Before(read_position);
                 }
-                end = (std::min)(end, ring_next_edge);
-            } else if (ring_on) [[unlikely]] {
-                link.BackEntry(read_position, limits);
-                if (read_position < limits.lent_from) {
-                    end = (std::min)(end, limits.lent_from);
-                } else if (read_position < limits.lent_until) {
-                    end = (std::min)(end, limits.lent_until);
-                }
-            } else if (MemStageShadow::g_on.load(std::memory_order_relaxed)) [[unlikely]] {
-                // FRITCHII_MEMSTAGE_SHADOW: the memory stage's inputs for this entry, compared at
-                // the back's draws (memstage_shadow.cpp). Off: this one test per entry.
-                MemStageShadow::Before(read_position);
-            }
-            u64 method_before = 0;
-            size_t sink_before = 0;
-            if (entry_price) [[unlikely]] {
-                method_before = Nx2Profile::t_data
-                                    .exclusive_ns[static_cast<size_t>(Nx2Profile::Zone::Method)];
-                // Row 4b: the state writes a 3D method entry finds sunk (it consumes them first).
-                if (static_cast<Kind>(ring[index] & 0xf) == Kind::Method &&
-                    back_engine != nullptr && back_engine->fast_maxwell3d) {
-                    sink_before = static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
-                                      ->method_sink.size();
-                }
-            }
-            ESplit::EntryInfo esplit_info{};
-            if (esplit != 0 || esplit_thread) [[unlikely]] {
-                esplit_info = esplit_decode(ring[index]);
-            }
-            if (esplit != 0) [[unlikely]] {
-                const ESplit::EntryInfo& info = esplit_info;
-                // At 2 and 3 E1 applies the sunk register writes before it forwards an E2 entry,
-                // as the split would; Execute consumes the sink first thing for these entries, so
-                // the order and the values stay the same.
-                if (esplit >= 2 && info.sink_first && back_engine != nullptr) {
-                    back_engine->ConsumeSink(*system);
-                }
-                ESplit::BeforeEntry(info);
-            }
-            const size_t entry_words = std::min<u64>(end - read_position, RingWords - index);
-            const size_t size = esplit_thread
-                                    ? esplit_execute(esplit_info, &ring[index], entry_words)
-                                    : Execute(&ring[index], entry_words);
-            if (esplit != 0) [[unlikely]] {
-                ESplit::AfterEntry(size);
-            }
-            if (entry_hook) [[unlikely]] {
-                const u64 head = ring[index];
-                if (entry_price) {
-                    u32 entries = 1;
-                    const FritchiiPrice::Entry kind = entry_kind(head, size, entries);
-                    const u64 added =
-                        Nx2Profile::t_data
-                            .exclusive_ns[static_cast<size_t>(Nx2Profile::Zone::Method)] -
-                        method_before;
-                    FritchiiPrice::g_entries.Note(static_cast<size_t>(kind), entries, added);
-                    if (kind == FritchiiPrice::Entry::Method3D) {
-                        const size_t sink_after =
-                            static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
-                                ->method_sink.size();
-                        FritchiiPrice::NoteMethod3D(static_cast<u32>((head >> 8) & 0xffff), added,
-                                                    sink_after < sink_before ? sink_before : 0);
+                u64 method_before = 0;
+                size_t sink_before = 0;
+                if (!Plain && entry_price) [[unlikely]] {
+                    method_before = Nx2Profile::t_data
+                                        .exclusive_ns[static_cast<size_t>(Nx2Profile::Zone::Method)];
+                    // Row 4b: the state writes a 3D method entry finds sunk (it consumes them first).
+                    if (static_cast<Kind>(ring[index] & 0xf) == Kind::Method &&
+                        back_engine != nullptr && back_engine->fast_maxwell3d) {
+                        sink_before = static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+                                          ->method_sink.size();
                     }
                 }
-                if (entry_delay) {
-                    if (const u32 entries = method_entries(head, size); entries != 0) {
-                        DelayBackIf(BackDelayKind::Methods, entries);
+                ESplit::EntryInfo esplit_info{};
+                if (!Plain && (esplit != 0 || esplit_thread)) [[unlikely]] {
+                    esplit_info = esplit_decode(ring[index]);
+                }
+                if (!Plain && esplit != 0) [[unlikely]] {
+                    const ESplit::EntryInfo& info = esplit_info;
+                    // At 2 and 3 E1 applies the sunk register writes before it forwards an E2 entry,
+                    // as the split would; Execute consumes the sink first thing for these entries, so
+                    // the order and the values stay the same.
+                    if (esplit >= 2 && info.sink_first && back_engine != nullptr) {
+                        back_engine->ConsumeSink(*system);
+                    }
+                    ESplit::BeforeEntry(info);
+                }
+                const size_t entry_words = std::min<u64>(end - read_position, RingWords - index);
+                const size_t size = !Plain && esplit_thread
+                                        ? esplit_execute(esplit_info, &ring[index], entry_words)
+                                        : Execute(&ring[index], entry_words);
+                if (!Plain && esplit != 0) [[unlikely]] {
+                    ESplit::AfterEntry(size);
+                }
+                if (!Plain && entry_hook) [[unlikely]] {
+                    const u64 head = ring[index];
+                    if (!Plain && entry_price) {
+                        u32 entries = 1;
+                        const FritchiiPrice::Entry kind = entry_kind(head, size, entries);
+                        const u64 added =
+                            Nx2Profile::t_data
+                                .exclusive_ns[static_cast<size_t>(Nx2Profile::Zone::Method)] -
+                            method_before;
+                        FritchiiPrice::g_entries.Note(static_cast<size_t>(kind), entries, added);
+                        if (kind == FritchiiPrice::Entry::Method3D) {
+                            const size_t sink_after =
+                                static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+                                    ->method_sink.size();
+                            FritchiiPrice::NoteMethod3D(static_cast<u32>((head >> 8) & 0xffff), added,
+                                                        sink_after < sink_before ? sink_before : 0);
+                        }
+                    }
+                    if (entry_delay) {
+                        if (const u32 entries = method_entries(head, size); entries != 0) {
+                            DelayBackIf(BackDelayKind::Methods, entries);
+                        }
                     }
                 }
-            }
-            read_position += size != 0 ? size : RingWords - index;
-            if (ring_on && (!ring_edges || (ring_run && read_position >= limits.lent_until)) &&
-                link.BackAfter(read_position, limits)) [[unlikely]] {
-                ring_run = false;
-                // The run's last entry ran (spec 1.5, plan 5.2): no register write still waits in
-                // the sink, then the run's collected ranges; then `consumed` below.
-                if (back_engine != nullptr) {
-                    back_engine->ConsumeSink(*system);
+                read_position += size != 0 ? size : RingWords - index;
+                if (!Plain && ring_on &&
+                    (!ring_edges || (ring_run && read_position >= limits.lent_until)) &&
+                    link.BackAfter(read_position, limits)) [[unlikely]] {
+                    ring_run = false;
+                    // The run's last entry ran (spec 1.5, plan 5.2): no register write still waits in
+                    // the sink, then the run's collected ranges; then `consumed` below.
+                    if (back_engine != nullptr) {
+                        back_engine->ConsumeSink(*system);
+                    }
+                    link.BackEndRun();
                 }
-                link.BackEndRun();
-            }
-            if (hook_requested.load(std::memory_order_relaxed) &&
-                idle_hook != nullptr) [[unlikely]] {
-                hook_requested.store(false, std::memory_order_seq_cst);
-                ForgetFencesQuiet();
-                {
-                    const ESplit::JoinScope esplit_join{ESplit::Join::Idle}; // E's idle work
-                    idle_hook(idle_argument);
+                if (hook_requested.load(std::memory_order_relaxed) &&
+                    idle_hook != nullptr) [[unlikely]] {
+                    hook_requested.store(false, std::memory_order_seq_cst);
+                    ForgetFencesQuiet();
+                    {
+                        const ESplit::JoinScope esplit_join{ESplit::Join::Idle}; // E's idle work
+                        idle_hook(idle_argument);
+                    }
+                }
+                // Hand ring space back now and then while working through a long batch, and at once
+                // when the front waits for this position (WaitForWriters).
+                if ((read_position - last_store >= 4096 ||
+                     read_position >= wait_target.load(std::memory_order_relaxed)) &&
+                    read_position != available) {
+                    if (!Plain && entry_price) [[unlikely]] {
+                        FritchiiPrice::BackReached(read_position);
+                    }
+                    if (Plain || !esplit_store(read_position)) {
+                        StoreConsumed(read_position);
+                    }
+                    last_store = read_position;
+                    if (!Plain && ring_on) {
+                        link.NoteConsumed(read_position);
+                    }
+                }
+                if ((Plain || !ring_on) && link.BackRingStartWanted()) [[unlikely]] {
+                    break; // THREAD=2 starts at the loop top
                 }
             }
-            // Hand ring space back now and then while working through a long batch, and at once
-            // when the front waits for this position (WaitForWriters).
-            if ((read_position - last_store >= 4096 ||
-                 read_position >= wait_target.load(std::memory_order_relaxed)) &&
-                read_position != available) {
-                if (entry_price) [[unlikely]] {
-                    FritchiiPrice::BackReached(read_position);
-                }
-                if (!esplit_store(read_position)) {
-                    StoreConsumed(read_position);
-                }
-                last_store = read_position;
-                if (ring_on) {
-                    link.NoteConsumed(read_position);
-                }
-            }
-            if (!ring_on && link.BackRingStartWanted()) [[unlikely]] {
-                break; // THREAD=2 starts at the loop top
-            }
+        };
+        if (!ring_on && !esplit_thread && esplit == 0 && !entry_hook) {
+            replay_batch.template operator()<true>();
+        } else {
+            replay_batch.template operator()<false>();
         }
         // FRITCHII_ESPLIT_IDLE: the batch's end (the fence quiet check and the `consumed` store
         // at this place) goes to E2 as a record: no drain. Else E2 drains (a join) and E1 runs it.

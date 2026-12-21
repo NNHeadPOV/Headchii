@@ -175,6 +175,61 @@ void EmitX64::EmitTestBit(EmitContext& ctx, IR::Inst* inst) {
     ctx.reg_alloc.DefineValue(code, inst, result);
 }
 
+// CSET is a select of zero or one with the inverse condition. Both MOV and
+// SETcc preserve the live flags. HI and LS need the opposite carry convention.
+static void EmitCSet(BlockOfCode& code, IR::Cond cond, Xbyak::Reg64 result) {
+    code.mov(result.cvt32(), 0);
+    const auto bit = result.cvt8();
+    switch (cond) {
+    case IR::Cond::EQ:
+        code.setnz(bit);
+        break;
+    case IR::Cond::NE:
+        code.setz(bit);
+        break;
+    case IR::Cond::CS:
+        code.setnc(bit);
+        break;
+    case IR::Cond::CC:
+        code.setc(bit);
+        break;
+    case IR::Cond::MI:
+        code.setns(bit);
+        break;
+    case IR::Cond::PL:
+        code.sets(bit);
+        break;
+    case IR::Cond::VS:
+        code.setno(bit);
+        break;
+    case IR::Cond::VC:
+        code.seto(bit);
+        break;
+    case IR::Cond::HI:
+        code.cmc();
+        code.setbe(bit);
+        break;
+    case IR::Cond::LS:
+        code.cmc();
+        code.seta(bit);
+        break;
+    case IR::Cond::GE:
+        code.setl(bit);
+        break;
+    case IR::Cond::LT:
+        code.setge(bit);
+        break;
+    case IR::Cond::GT:
+        code.setle(bit);
+        break;
+    case IR::Cond::LE:
+        code.setg(bit);
+        break;
+    default:
+        UNREACHABLE();
+    }
+}
+
 static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bitsize) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     const IR::Cond cond = args[0].GetImmediateCond();
@@ -375,6 +430,18 @@ static void EmitConditionalSelect(BlockOfCode& code, EmitContext& ctx, IR::Inst*
     };
 
     if (use_live_flags) {
+        if (inst->GetOpcode() != IR::Opcode::ConditionalSelectNZCV &&
+            cond != IR::Cond::AL && cond != IR::Cond::NV &&
+            args[1].IsImmediate() && inst->GetArg(1).GetImmediateAsU64() == 0 &&
+            args[2].IsImmediate() && inst->GetArg(2).GetImmediateAsU64() == 1) {
+            const auto result = ctx.reg_alloc.ScratchGpr(code);
+            EmitCSet(code, cond, result);
+            ctx.reg_alloc.DefineValue(code, inst, result);
+            if (cond != IR::Cond::HI && cond != IR::Cond::LS) {
+                ctx.host_flags_set_here = true;
+            }
+            return;
+        }
         const auto load_preserve_flags = [&](size_t arg_idx, bool scratch) -> Xbyak::Reg {
             if (args[arg_idx].IsImmediate() && inst->GetArg(arg_idx).GetImmediateAsU64() == 0) {
                 const Xbyak::Reg64 reg = ctx.reg_alloc.ScratchGpr(code);
@@ -1172,7 +1239,10 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
     const Xbyak::Reg8 carry = DoCarry(code, ctx.reg_alloc, carry_in, carry_inst);
     const Xbyak::Reg8 overflow = overflow_inst ? ctx.reg_alloc.ScratchGpr(code).cvt8() : Xbyak::Reg8{-1};
 
-    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
+    if (bitsize == 64 && carry_in.IsImmediate() && !carry_in.GetImmediateU1() &&
+        args[1].FitsInImmediateS32()) {
+        code.add(result, static_cast<u32>(args[1].GetImmediateS32()));
+    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
         const u64 op_arg = args[1].GetImmediateU64();
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
@@ -1274,6 +1344,9 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
             op_arg.setBit(bitsize);
             code.cmp(result, *op_arg);
         }
+    } else if (bitsize == 64 && carry_in.IsImmediate() && carry_in.GetImmediateU1() &&
+               args[1].FitsInImmediateS32()) {
+        code.sub(result, static_cast<u32>(args[1].GetImmediateS32()));
     } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
         const u32 op_arg = args[1].GetImmediateU32();
         if (carry_in.IsImmediate()) {
@@ -1500,7 +1573,15 @@ void EmitX64::EmitAnd64(EmitContext& ctx, IR::Inst* inst) {
 
     const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);
 
-    if (args[1].FitsInImmediateS32()) {
+    if (args[1].FitsInImmediateU32()) {
+        // A 32-bit write clears the high half, just like AND with a zero-extended mask.
+        const u32 mask = args[1].GetImmediateU32();
+        if (mask == 0xffffffffU) {
+            code.mov(result.cvt32(), result.cvt32());
+        } else {
+            code.and_(result.cvt32(), mask);
+        }
+    } else if (args[1].FitsInImmediateS32()) {
         const u32 op_arg = u32(args[1].GetImmediateS32());
 
         code.and_(result, op_arg);
@@ -1837,9 +1918,41 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
     EmitZeroExtendHalfToWord(ctx, inst);
 }
 
+static bool IsLowWordOfScalar(const IR::Value& input) {
+    using enum IR::Opcode;
+    if (input.IsImmediate() || input.GetInst()->GetOpcode() != VectorGetElement32 ||
+        input.GetInst()->GetArg(1).GetU8() != 0) {
+        return false;
+    }
+    const auto vector = input.GetInst()->GetArg(0);
+    if (vector.IsImmediate() || vector.GetInst()->GetOpcode() != ZeroExtendLongToQuad) {
+        return false;
+    }
+    const auto scalar = vector.GetInst()->GetArg(0);
+    return !scalar.IsImmediate() && scalar.GetInst()->GetOpcode() == ZeroExtendWordToLong;
+}
+
+static bool HasZeroUpperLanes(const IR::Inst* producer) {
+    using enum IR::Opcode;
+    switch (producer->GetOpcode()) {
+    case FPAdd32:
+    case FPSub32:
+    case FPMul32:
+    case FPDiv32:
+        // In default NaN mode FPThreeOp preserves the first operand's upper lanes.
+        return IsLowWordOfScalar(producer->GetArg(0));
+    default:
+        return false;
+    }
+}
+
 void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
     auto args = ctx.reg_alloc.GetArgumentInfo(inst);
     if (ScalarFpXmmEnabled() && code.HasHostFeature(HostFeature::AVX) && args[0].IsInXmm(ctx.reg_alloc)) {
+        if (ctx.zext_opt && ctx.FPCR().DN() && HasZeroUpperLanes(inst->GetArg(0).GetInst())) {
+            ctx.reg_alloc.DefineValue(code, inst, args[0]);
+            return;
+        }
         const Xbyak::Xmm src = ctx.reg_alloc.UseXmm(code, args[0]);
         const Xbyak::Xmm result = ctx.reg_alloc.ScratchXmm(code);
         code.vinsertps(result, src, src, 0x0E);  // keep lane 0, zero bits [127:32]

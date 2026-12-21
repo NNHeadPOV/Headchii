@@ -4,6 +4,10 @@ Headchii uses an independent clean-room shader precompile recipe for *The Legend
 
 The recipe moves shader building earlier to reduce first-visit stalls. We found no clear change in FPS during the three measured fountain rounds.
 
+## Headchii v1.3 Standard
+
+The 14,124 records and cache version are unchanged from v1.2. Keep your existing shader cache.
+
 ## Headchii v1.2 Standard
 
 Replace `recipes/0400486024dec000.nx2recipe` when updating. The 751,110-byte file has SHA-256 `605d040838ceb9d10446680e1e293f65771e76045b13129a309ea2a067f2f694`. It adds 598 graphics and 12 compute records to v1.1, bringing the total to 14,124. The cache version stays at 54. Different devices use different subsets of these records.

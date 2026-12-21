@@ -9,7 +9,7 @@
   <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
-# Headchii v1.2
+# Headchii v1.3
 
 **Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
@@ -27,9 +27,21 @@ Discord: [Headchii Discord](https://discord.gg/sFf7ZY8BvD) for questions and cha
 
 Support: Headchii https://buymeacoffee.com/nnheadpov · Frizti (Fritchii, the base emulator) https://buymeacoffee.com/frizti
 
-## New in 1.2
+## New in 1.3
 
-- Reduced the risk of long pauses from shared CPU code cache clears during combat in Hyrule Field. The x64 JIT also uses shorter instructions for some comparisons.
+- The x64 CPU recompiler uses shorter instructions for common arithmetic and bit masks. It also avoids floating-point exceptions from operations the game skipped or vector lanes it did not use.
+- GPUBack processes groups of constant-buffer writes in one pass and skips repeated checks when optional tracking is off. Desktop Vulkan avoids checking disabled vertex streams again until their bindings change.
+- The Windows build uses a new optimization profile trained on startup, Castle Town, the fountain, Hyrule Field and combat in *Ocarina of Time*.
+- The shader recipe still contains 14,124 records. Keep your existing shader cache.
+
+### What reached Lichii
+
+Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. As of December 21, 2026, all nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler) are open. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
+
+## Changes in 1.2
+
+- Rebalanced the shared CPU code cache to reduce the risk of long pauses during combat in Hyrule Field. Lichii merged a [related fix in #3658](https://github.com/zortos293/Lichii/pull/3658) that keeps compiled code when only the far region fills.
+- The x64 JIT uses shorter instructions for some comparisons. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 21, 2026.
 - Added 610 shader preparation records for Ocarina of Time. Update the whole folder, including `recipes/`, and keep your existing shader cache.
 
 ## Changes in 1.1
@@ -117,7 +129,7 @@ A recipe lets Headchii prepare compatible graphics and compute pipelines before 
 
 **Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
 
-**Standard in v1.2** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
+**Standard in v1.3** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
 
 ### Earlier v1 measurements
 
