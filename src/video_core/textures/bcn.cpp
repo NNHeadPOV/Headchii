@@ -10,7 +10,7 @@
 
 #include <stb_dxt.h>
 #include <string.h>
-// Windows x86_64 builds always have SSE4.1; elsewhere it depends on the compiler flags.
+// MSVC has no __SSE4_1__, so the CPU is also checked before the code is used.
 #if defined(ARCHITECTURE_x86_64) &&                                                                \
     (defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__)))
 #define BCN_SSE41 1
@@ -18,6 +18,7 @@
 #endif
 
 #include "common/alignment.h"
+#include "common/cpu_features.h"
 #include "common/scope_exit.h"
 #include "video_core/textures/bcn.h"
 #include "video_core/textures/workers.h"
@@ -417,7 +418,7 @@ void CompressBCN(std::span<const uint8_t> data, uint32_t width, uint32_t height,
                     u8* const block_output = output.data() + z * bytes_per_plane +
                                              (y / 4) * bytes_per_row + (x / 4) * BytesPerBlock;
 #ifdef BCN_SSE41
-                    if (width - x >= 4 && height - y >= 4) {
+                    if (Common::g_cpu_caps.sse4_1 && width - x >= 4 && height - y >= 4) {
                         const size_t coord = (z * plane_dim + y * width + x) * bytes_per_px;
                         if (FastBC::Compress<ThresholdAlpha>(block_output, &data[coord],
                                                              size_t{width} * bytes_per_px)) {
