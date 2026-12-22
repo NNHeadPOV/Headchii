@@ -29,7 +29,7 @@ On December 22, 2026, Lichii merged four changes that Headchii already included.
 - [#3656](https://github.com/zortos293/Lichii/pull/3656) avoids waking the host timer when a callback reschedules itself.
 - [#3655](https://github.com/zortos293/Lichii/pull/3655) skips address lookups when compute diagnostics are off.
 
-Two related pull requests remain open as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
+Later that day, Lichii also merged our changes to [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
 
 ## v1.3
 
