@@ -40,15 +40,21 @@ See [Choosing an ASTC texture decoder](#choosing-an-astc-texture-decoder) for a 
 
 ### What reached Lichii
 
-Two related changes are open in Lichii as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
+On December 22, 2026, Lichii merged four changes that Headchii already included.
 
-Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. As of December 22, 2026, all nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler) are open. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
+- [#3695](https://github.com/zortos293/Lichii/pull/3695) and [#3698](https://github.com/zortos293/Lichii/pull/3698) speed up reciprocal and reciprocal square root estimates in the CPU recompiler.
+- [#3656](https://github.com/zortos293/Lichii/pull/3656) avoids waking the host timer when a callback reschedules itself.
+- [#3655](https://github.com/zortos293/Lichii/pull/3655) skips address lookups when compute diagnostics are off.
+
+Two related pull requests remain open as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723). Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler), two have merged and seven remain open.
+
+Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
 
 ## Changes in 1.3
 
 - The x64 CPU recompiler uses shorter instructions for common arithmetic and bit masks. It also avoids floating-point exceptions from operations the game skipped or vector lanes it did not use.
 - GPUBack processes groups of constant-buffer writes in one pass and skips repeated checks when optional tracking is off. Desktop Vulkan avoids checking disabled vertex streams again until their bindings change.
-- The Windows release uses a profile trained on startup, Castle Town, the fountain, Hyrule Field and combat with GPU, CPU and CPU Asynchronous V2.
+- The Windows release uses a profile trained on startup, Castle Town, the fountain, Hyrule Field and combat with GPU decoding.
 - The shader recipe still contains 14,124 records. Keep your existing shader cache.
 
 ## Changes in 1.2

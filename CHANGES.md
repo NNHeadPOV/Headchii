@@ -23,7 +23,13 @@ Only mark a PR merged when GitHub confirms the merge. Distinguish related implem
 - When Headchii closes, the texture decode thread stops before its work data is freed.
 - OpenGL texture uploads flush the bytes that were written.
 
-Two related changes are open in Lichii as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
+On December 22, 2026, Lichii merged four changes that Headchii already included.
+
+- [#3695](https://github.com/zortos293/Lichii/pull/3695) and [#3698](https://github.com/zortos293/Lichii/pull/3698) speed up reciprocal and reciprocal square root estimates in the CPU recompiler.
+- [#3656](https://github.com/zortos293/Lichii/pull/3656) avoids waking the host timer when a callback reschedules itself.
+- [#3655](https://github.com/zortos293/Lichii/pull/3655) skips address lookups when compute diagnostics are off.
+
+Two related pull requests remain open as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
 
 ## v1.3
 
@@ -47,8 +53,8 @@ All nine changes below are included in Headchii 1.3. We checked the Lichii pull 
 | Prevent unused lanes from reporting an invalid operation during two-lane division. | [Open #3693](https://github.com/zortos293/Lichii/pull/3693) |
 | Keep skipped conditional comparisons from raising floating-point exceptions. | [Open #3694](https://github.com/zortos293/Lichii/pull/3694) |
 | Prevent unused lanes from reporting division by zero during reciprocal and reciprocal square root estimates. | [Open #3697](https://github.com/zortos293/Lichii/pull/3697) |
-| Use the reciprocal table directly when the input and estimate are normal numbers. | [Open #3695](https://github.com/zortos293/Lichii/pull/3695) |
-| Use the reciprocal square root table directly for positive normal inputs. | [Open #3698](https://github.com/zortos293/Lichii/pull/3698) |
+| Use the reciprocal table directly when the input and estimate are normal numbers. | [Merged #3695](https://github.com/zortos293/Lichii/pull/3695) |
+| Use the reciprocal square root table directly for positive normal inputs. | [Merged #3698](https://github.com/zortos293/Lichii/pull/3698) |
 
 ## v1.2
 
