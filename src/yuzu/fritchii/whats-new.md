@@ -1,14 +1,10 @@
-## Headchii v1
+## Headchii v1.4
 
-Changes over Fritchii v6.5:
-
-- Faster translation of the game's code (ARM to x86)
-- Less waiting between the game's threads (scheduler and timers)
-- Lighter graphics thread
-- Stability fixes ported from Lichii
-- Own clean-room shader precompile recipe
-- Blue theme
-- Measured about +14% fps on one PC (Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA; not tested on other hardware)
+- New ASTC decoding method: CPU Asynchronous V2. It finishes a texture before showing it, to prevent characters appearing black while their textures load, and it spreads the work over your CPU's threads. GPU stays the default and your current choice is kept
+- To try it: with the game closed, open Settings > Graphics > Advanced > ASTC Decoding Method
+- Zelda Ocarina of Time: more pipelines are prepared before they are needed, including one behind a long freeze in combat
+- Fixes for 3D textures, OpenGL texture uploads and closing the emulator
+- Your shader cache stays valid
 
 Based on Fritchii v6.5 by Frizti. Shader precompile system by Frizti (Fritchii). Dynamic FPS by Dark.
 

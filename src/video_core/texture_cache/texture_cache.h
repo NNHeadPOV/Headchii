@@ -6,6 +6,9 @@
 #pragma once
 
 #include <algorithm>
+#include <mutex>
+#include "video_core/renderer_vulkan/vk_scheduler.h"
+#include "video_core/textures/astc_v2.h"
 #include <atomic>
 #include <chrono>
 #include <numeric>
@@ -51,6 +54,7 @@
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/texture_cache/relocation_memory.h"
+#include "video_core/texture_cache/opacity_inplace.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/nx2.h"
 #include "video_core/churn_counters.h"
@@ -76,6 +80,26 @@ using VideoCore::Surface::GetFormatType;
 using VideoCore::Surface::PixelFormat;
 using VideoCore::Surface::SurfaceType;
 using namespace Common::Literals;
+
+[[nodiscard]] inline bool HeadchiCollectQueueCheck() noexcept {
+    static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_COLLECT_QUEUE_CHECK") != 0;
+    return on;
+}
+
+[[nodiscard]] inline bool HeadchiCollectOversize() noexcept {
+    static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_COLLECT_OVERSIZE") == 1;
+    return on;
+}
+
+[[nodiscard]] inline bool HeadchiPaddedSquare() noexcept {
+    static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_PADDED_SQUARE") == 1;
+    return on;
+}
+
+[[nodiscard]] inline bool HeadchiPaddedSquareCheck() noexcept {
+    static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_PADDED_SQUARE_CHECK") != 0;
+    return on;
+}
 
 /// Nanoseconds since `start` (the render target statistics of the slow clear log).
 [[nodiscard]] inline u64 NsSince(std::chrono::steady_clock::time_point start) {
@@ -303,6 +327,11 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
         if (must_download && VideoCore::Nx2Debug::Experiment(121) != 0) {
             if (out_of_memory) {
                 ++collect_stats.fallback_oom;
+                if (HeadchiCollectQueueCheck() && image.unswizzled_size_bytes > 256_MiB) {
+                    ++collect_queue_check.oom;
+                    collect_queue_check.last_bytes = image.unswizzled_size_bytes;
+                    collect_queue_check.last_why = "out of memory, waited";
+                }
             } else {
                 queued = QueueCollectDownload(image_id);
             }
@@ -314,10 +343,22 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
         if (!queued && must_download && !out_of_memory &&
             VideoCore::Nx2Debug::Experiment(57) != 0 && gc_waited_frame == frame_tick) {
             ++gc_downloads_deferred;
+            if (HeadchiCollectQueueCheck() && collect_queue_check.cap_refused) {
+                ++collect_queue_check.deferred;
+                collect_queue_check.last_bytes = image.unswizzled_size_bytes;
+                collect_queue_check.last_why = "deferred";
+                collect_queue_check.cap_refused = false;
+            }
             return false;
         }
         if (!queued) {
             if (must_download) {
+                if (HeadchiCollectQueueCheck() && collect_queue_check.cap_refused) {
+                    ++collect_queue_check.waited;
+                    collect_queue_check.last_bytes = image.unswizzled_size_bytes;
+                    collect_queue_check.last_why = "waited";
+                    collect_queue_check.cap_refused = false;
+                }
                 gc_waited_frame = frame_tick;
                 auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
                 const auto copies = FullDownloadCopies(image.info);
@@ -456,15 +497,49 @@ bool TextureCache<P>::QueueCollectDownload(ImageId image_id) {
         // Caps on what is held at once; past them the collector waits as before.
         constexpr size_t MaxQueued = 64;
         constexpr u64 MaxStaging = 256_MiB;
+        constexpr u64 MaxOversizeStaging = 512_MiB;
         Image& image = slot_images[image_id];
         if (True(image.flags & ImageFlagBits::Sparse)) {
             return false;
         }
         const u64 staging_bytes = image.unswizzled_size_bytes;
-        if (collect_downloads.size() >= MaxQueued ||
-            collect_download_staging + staging_bytes > MaxStaging) {
+        if (HeadchiCollectQueueCheck()) {
+            ++collect_queue_check.requests;
+            collect_queue_check.largest_request =
+                (std::max)(collect_queue_check.largest_request, staging_bytes);
+        }
+        const bool count_full = collect_downloads.size() >= MaxQueued;
+        const bool staging_full = collect_download_staging + staging_bytes > MaxStaging;
+        // One download larger than the 256 MiB hold, up to 512 MiB, may enter an empty queue.
+        const bool oversize_admit = HeadchiCollectOversize() && collect_downloads.empty() &&
+                                    !count_full && staging_bytes > MaxStaging &&
+                                    staging_bytes <= MaxOversizeStaging;
+        if (count_full || (staging_full && !oversize_admit)) {
             ++collect_stats.fallback_cap;
+            if (HeadchiCollectQueueCheck()) {
+                ++collect_queue_check.cap_hits;
+                collect_queue_check.size_hits += staging_full ? 1 : 0;
+                collect_queue_check.count_hits += count_full ? 1 : 0;
+                collect_queue_check.largest_cap =
+                    (std::max)(collect_queue_check.largest_cap, staging_bytes);
+                collect_queue_check.last_bytes = staging_bytes;
+                collect_queue_check.last_why = "cap";
+                collect_queue_check.cap_refused = true;
+                if (collect_queue_check.cap_hits <= 16) {
+                    LOG_INFO(HW_GPU,
+                             "Collector queue cap (HEADCHI_COLLECT_QUEUE_CHECK): request {} bytes, "
+                             "held {} bytes in {} downloads, limit {} bytes / {} downloads",
+                             staging_bytes, collect_download_staging, collect_downloads.size(),
+                             MaxStaging, MaxQueued);
+                }
+            }
             return false;
+        }
+        if (oversize_admit && HeadchiCollectQueueCheck()) {
+            ++collect_queue_check.cap_hits;
+            ++collect_queue_check.size_hits;
+            collect_queue_check.largest_cap =
+                (std::max)(collect_queue_check.largest_cap, staging_bytes);
         }
         // Deferred: the pool must not hand the buffer to anyone else until it is freed here.
         auto map = runtime.DownloadStagingBuffer(staging_bytes, true);
@@ -491,6 +566,12 @@ bool TextureCache<P>::QueueCollectDownload(ImageId image_id) {
         collect_download_memory += memory_bytes;
         total_used_memory -= (std::min)(total_used_memory, memory_bytes);
         ++collect_stats.made;
+        if (HeadchiCollectQueueCheck()) {
+            ++collect_queue_check.queued;
+            collect_queue_check.queued_oversize += oversize_admit ? 1 : 0;
+            collect_queue_check.last_bytes = staging_bytes;
+            collect_queue_check.last_why = oversize_admit ? "queued oversize" : "queued";
+        }
         return true;
     } else {
         (void)image_id;
@@ -1215,6 +1296,12 @@ auto TextureCache<P>::QueueLostWriteback(ImageId image_id, Image& image, u8 path
         if (!QueueCollectDownload(image_id)) {
             lost_keep_tokens += budget_taken; // not spent
             ++s.wb_kept[path];
+            if (HeadchiCollectQueueCheck() && collect_queue_check.cap_refused) {
+                ++collect_queue_check.kept;
+                collect_queue_check.last_bytes = image.unswizzled_size_bytes;
+                collect_queue_check.last_why = "kept";
+                collect_queue_check.cap_refused = false;
+            }
             return LostWriteback::Keep;
         }
         collect_downloads.back().lost_path = path;
@@ -2184,6 +2271,30 @@ void TextureCache<P>::TickFrame() {
         }
         s = {};
     }
+    if (HeadchiCollectQueueCheck() && frame_tick % 600 == 0) {
+        auto& q = collect_queue_check;
+        if (q.requests != 0 || q.cap_hits != 0) {
+            LOG_INFO(HW_GPU,
+                     "Collector queue check (HEADCHI_COLLECT_QUEUE_CHECK) last 600 frames: {} "
+                     "requests, largest {} bytes, {} cap hits ({} size, {} count), largest cap {} "
+                     "bytes; queued {} ({} oversize), kept {}, deferred {}, waited {}, out of "
+                     "memory {}; last {} bytes, {}",
+                     q.requests, q.largest_request, q.cap_hits, q.size_hits, q.count_hits,
+                     q.largest_cap, q.queued, q.queued_oversize, q.kept, q.deferred, q.waited,
+                     q.oom, q.last_bytes, q.last_why != nullptr ? q.last_why : "none");
+        }
+        q = {};
+    }
+    if ((HeadchiPaddedSquare() || HeadchiPaddedSquareCheck()) && frame_tick % 600 == 0 &&
+        (padded_square_seen != 0 || padded_square_used != 0)) {
+        LOG_INFO(HW_GPU,
+                 "Padded square (HEADCHI_PADDED_SQUARE={} HEADCHI_PADDED_SQUARE_CHECK={}) last 600 "
+                 "frames: {} padded depth lookups, {} with the clip inside the square, {} looked "
+                 "up as the square",
+                 HeadchiPaddedSquare() ? 1 : 0, HeadchiPaddedSquareCheck() ? 1 : 0,
+                 padded_square_seen, padded_square_clip_inside, padded_square_used);
+        padded_square_seen = padded_square_clip_inside = padded_square_used = 0;
+    }
     // FRITCHII_TC_COLLECT_OVER and FRITCHII_TC_COLLECT_EVICTABLE: what they did, every 600 frames.
     if (frame_tick % 600 == 0) {
         auto& s = collect_port_stats;
@@ -2277,7 +2388,37 @@ void TextureCache<P>::TickFrame() {
         }
     }
     // Prepared render targets skip the LRU touch of their images: keep them to one frame.
-    ++bindings_epoch;
+    // HEADCHI_VIEWS_ACROSS_FRAMES keeps the lean view-set cache across frames while that skip
+    // is off; every real view, image, descriptor, scale or mapping change still raises the epoch.
+    {
+        const int across = VideoCommon::HeadchiR::ViewsAcrossFramesMode();
+        const bool rt_skip = VideoCore::Nx2Debug::Experiment(31) != 0 ||
+                             VideoCommon::HeadchiR::LeanStateOn();
+        if (VideoCommon::HeadchiR::ViewsAcrossFramesBumpBindingsEpoch(across, rt_skip)) {
+            ++bindings_epoch;
+        }
+        if (across != 0) {
+            auto& s = views_across_stats;
+            const auto now = std::chrono::steady_clock::now();
+            if (s.window_start == std::chrono::steady_clock::time_point{}) {
+                s.window_start = now;
+            } else if (now - s.window_start >= std::chrono::seconds{5}) {
+                const double seconds = std::chrono::duration<double>(now - s.window_start).count();
+                LOG_INFO(Render_Vulkan,
+                         "HEADCHI_VIEWS_ACROSS_FRAMES={} {:.1f} s: sets looked up {}, hits within "
+                         "a frame {}, hits across frames {}, touches saved {}, mismatches {}",
+                         across, seconds, s.lookups, s.hits_within, s.hits_across, s.touches_saved,
+                         s.mismatches);
+                s.lookups = 0;
+                s.hits_within = 0;
+                s.hits_across = 0;
+                s.touches_saved = 0;
+                s.mismatches = 0;
+                s.checked = 0;
+                s.window_start = now;
+            }
+        }
+    }
     if (VideoCore::Nx2Debug::Experiment(31) != 0 && frame_tick % 600 == 0) {
         LOG_INFO(HW_GPU,
                  "RT_FAST (EXP31) last 600 frames: {} of {} clean render target updates skipped; "
@@ -3342,9 +3483,13 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
 
     // HEADCHI_R_LEAN_VIEWS: memoised graphics view-set fast path.
     const bool lean_views = VideoCommon::HeadchiR::LeanViewsOn() && !compute;
+    const int views_across = lean_views ? VideoCommon::HeadchiR::ViewsAcrossFramesMode() : 0;
+    const bool lean_check =
+        VideoCommon::HeadchiR::LeanViewsCheck() || views_across == 2;
     const bool lean_eligible = lean_views && !blacklist && tombstone_born.empty() &&
                                !views.empty() && views.size() <= HEADCHI_VIEW_SET_MAX_VIEWS;
     bool lean_hit = false;
+    bool lean_hit_across = false;
     std::array<ImageViewId, HEADCHI_VIEW_SET_MAX_VIEWS> lean_hit_ids{};
     u64 lean_hash = 0;
     size_t lean_set_base = 0;
@@ -3377,8 +3522,11 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
             lean_hash = h;
             lean_set_base = static_cast<size_t>((h ^ (h >> 17)) & (HEADCHI_VIEW_SET_SETS - 1)) * 2;
             VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_lookups);
+            if (views_across != 0) {
+                ++views_across_stats.lookups;
+            }
             for (size_t w = 0; w < 2; ++w) {
-                const HeadchiViewSetEntry& e = headchi_view_sets[lean_set_base + w];
+                HeadchiViewSetEntry& e = headchi_view_sets[lean_set_base + w];
                 if (e.valid == 0 || e.hash != h || e.count != n ||
                     e.bindings_epoch != bindings_epoch || e.memo_epoch != texture_memo_epoch ||
                     e.scale_epoch != scale_epoch || e.host_ptr_serial != lean_host_serial ||
@@ -3400,14 +3548,36 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                 }
                 if (match) {
                     lean_hit = true;
+                    lean_hit_across = views_across != 0 && e.born_frame != frame_tick;
                     VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::ViewsStats().view_set_hits);
-                    if (!VideoCommon::HeadchiR::LeanViewsCheck()) {
+                    if (views_across != 0) {
+                        if (lean_hit_across) {
+                            ++views_across_stats.hits_across;
+                        } else {
+                            ++views_across_stats.hits_within;
+                        }
+                    }
+                    if (!lean_check) {
                         for (size_t i = 0; i < n; ++i) {
                             views[i].id = e.ids[i];
-                            // A guest frame boundary can fall inside one LRU tick.
+                        }
+                        // A guest frame boundary can fall inside one LRU tick.
+                        if (views_across == 0) {
                             if (render_clock_live) {
+                                for (size_t i = 0; i < n; ++i) {
+                                    TouchTextureMemoView(e.ids[i]);
+                                }
+                            }
+                        } else if (VideoCommon::HeadchiR::ViewsAcrossFramesTouchOnHit(
+                                       views_across, render_clock_live, e.touch_render,
+                                       e.touch_host, RenderFrame(), frame_tick)) {
+                            e.touch_render = RenderFrame();
+                            e.touch_host = frame_tick;
+                            for (size_t i = 0; i < n; ++i) {
                                 TouchTextureMemoView(e.ids[i]);
                             }
+                        } else {
+                            views_across_stats.touches_saved += n;
                         }
                         return;
                     }
@@ -3469,11 +3639,23 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                        modification_tick != lean_mod_before ||
                        bindings_epoch != lean_epoch_before;
             size_t bad_slot = n;
+            const char* cause = "side effect";
+            if (images_uploaded != lean_uploaded_before) {
+                cause = "upload";
+            } else if (modification_tick != lean_mod_before) {
+                cause = "modification_tick";
+            } else if (bindings_epoch != lean_epoch_before) {
+                cause = "bindings_epoch";
+            }
             for (size_t i = 0; !bad && i < n; ++i) {
                 if (views[i].id != lean_hit_ids[i]) {
                     bad = true;
                     bad_slot = i;
+                    cause = "view id";
                 }
+            }
+            if (views_across != 0) {
+                ++views_across_stats.checked;
             }
             if (bad) [[unlikely]] {
                 VideoCommon::HeadchiR::Add(
@@ -3485,6 +3667,18 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                               "uploaded={}/{} mod={}/{} epoch={}/{}",
                               bad_slot, n, lean_uploaded_before, images_uploaded, lean_mod_before,
                               modification_tick, lean_epoch_before, bindings_epoch);
+                }
+                if (views_across != 0) {
+                    ++views_across_stats.mismatches;
+                    LOG_ERROR(Render_Vulkan,
+                              "HEADCHI_VIEWS_ACROSS_FRAMES={} mismatch: cause={} slot={}/{} "
+                              "across_frames={} uploaded={}/{} mod={}/{} epoch={}/{} "
+                              "cached_id={} resolved_id={}",
+                              views_across, cause, bad_slot, n, lean_hit_across ? 1 : 0,
+                              lean_uploaded_before, images_uploaded, lean_mod_before,
+                              modification_tick, lean_epoch_before, bindings_epoch,
+                              bad_slot < n ? lean_hit_ids[bad_slot].index : 0,
+                              bad_slot < n ? views[bad_slot].id.index : 0);
                 }
             }
         } else {
@@ -3523,6 +3717,9 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                     next.count = static_cast<u16>(n);
                     next.native_tiling = lean_native;
                     next.valid = 1;
+                    next.born_frame = frame_tick;
+                    next.touch_render = RenderFrame();
+                    next.touch_host = frame_tick;
                     for (size_t i = 0; i < n; ++i) {
                         next.handles[i] = views[i].index;
                         next.ids[i] = views[i].id;
@@ -4023,7 +4220,8 @@ bool TextureCache<P>::RescaleRenderTargets() {
             }
             check_rescale(color_buffer_id, tmp_color_images[index]);
         }
-        if (flags[Dirty::ZetaBuffer] || force) {
+        // The surface clip, which a padded depth target's size depends on, has no flag of its own.
+        if (flags[Dirty::ZetaBuffer] || force || depth_target_padded) {
             flags[Dirty::ZetaBuffer] = false;
             BindRenderTarget(&render_targets.depth_buffer_id, FindDepthBuffer());
         }
@@ -6394,6 +6592,7 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
         runtime.AccelerateImageUpload(image, staging, uploads, 0, 0);
         return;
     }
+    PrefaultGuestMemory(*gpu_memory, gpu_addr, image.guest_size_bytes);
     if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
         gpu_memory->ReadBlock(gpu_addr, mapped_span.data(), mapped_span.size_bytes(),
                               VideoCommon::CacheType::NoTextureCache);
@@ -6631,6 +6830,13 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
     if (!image.info.rescaleable) {
         return false;
     }
+    if constexpr (requires { runtime.HostImageIsBlockCompressed(image.info); }) {
+        // HEADCHI_NO_BC_SCALE (default 0): a host BC or ASTC image has no colour-attachment
+        // usage, and ScaleUp cannot fill it. Aliases of this image then stay native too.
+        if (runtime.RefuseCompressedHostScale() && runtime.HostImageIsBlockCompressed(image.info)) {
+            return false;
+        }
+    }
     if constexpr (requires { runtime.GetMaxScaledExtent(); }) {
         // FRITCHII_SCALED_EXTENT_CAP (default 1): past the device's limits the scaled image is
         // invalid. OoT's 12288x12288 sun shadow map is 18432 wide at 1.5x and 24576 at 2x, over
@@ -6799,10 +7005,100 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         decode->seq = async_decode_seq + 1;
 
         std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
+        // Later uploads only: the opacity check (JoinImages) just read a first upload's pages.
+        if (True(image.flags & ImageFlagBits::ZeroFilled)) {
+            PrefaultGuestMemory(*gpu_memory, image.gpu_addr, image.guest_size_bytes);
+        }
         Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
         auto copies = UnswizzleImage(*gpu_memory, image.gpu_addr, image.info, swizzle_data, local_unswizzle_data_buffer);
         const size_t out_size = MapSizeBytes(image);
         if (False(image.flags & ImageFlagBits::ZeroFilled)) {
+            if (Settings::values.accelerate_astc.GetValue() ==
+                Settings::AstcDecodeMode::CpuAsynchronousV2) {
+                // Never expose a blank first upload. Finish this conversion before the
+                // first consumer. Later refreshes may keep sampling the previous contents.
+                auto staging = [&] {
+                    if constexpr (requires { runtime.UploadAsyncDecodeStagingBuffer(out_size); }) {
+                        return runtime.UploadAsyncDecodeStagingBuffer(out_size);
+                    } else {
+                        return runtime.UploadStagingBuffer(out_size);
+                    }
+                }();
+                bool queued = false;
+                if constexpr (requires { runtime.scheduler.Record([](auto) {}); }) {
+                    const auto mode = Settings::GetAstcRecompression();
+                    if (IsPixelFormatASTC(image.info.format) && out_size >= 16384 &&
+                        mode != Settings::AstcRecompression::Uncompressed) {
+                        using Upload = Tegra::Texture::ASTC::BCUpload;
+                        using Clock = std::chrono::steady_clock;
+                        auto layout = copies;
+                        ConvertedLayout(image.info, layout);
+                        std::vector<Upload::Mip> levels;
+                        levels.reserve(copies.size());
+                        for (size_t i = 0; i < copies.size(); ++i) {
+                            const auto& c = copies[i];
+                            const auto& e = c.image_extent;
+                            const u64 layers = u64{e.depth} * c.image_subresource.num_layers;
+                            if (layers > std::numeric_limits<u32>::max()) {
+                                throw std::bad_alloc{};
+                            }
+                            levels.push_back({c.buffer_offset, layout[i].buffer_offset,
+                                              layout[i].buffer_size, e.width, e.height,
+                                              static_cast<u32>(layers)});
+                        }
+                        if (staging.mapped_span.size() < out_size) {
+                            throw std::bad_alloc{};
+                        }
+                        auto work = std::make_shared<Upload>(
+                            std::move(local_unswizzle_data_buffer), out_size, std::move(levels),
+                            DefaultBlockWidth(image.info.format), DefaultBlockHeight(image.info.format),
+                            image.info.astc_opaque || mode == Settings::AstcRecompression::Bc1);
+                        copies = std::move(layout);
+                        const size_t total = work->Pending();
+                        const auto offered = Clock::now();
+                        Upload::Offer(work);
+                        runtime.scheduler.Record([work, dst = staging.mapped_span, offered,
+                                                  total](auto) {
+                            const auto enter = Clock::now();
+                            const size_t pending = work->Pending();
+                            const size_t helped = pending ? Upload::Drain(work) : 0;
+                            const auto drained = Clock::now();
+                            const auto result = work->Result();
+                            const auto ready = Clock::now();
+                            std::memcpy(dst.data(), result.data(), result.size());
+                            const auto copied = Clock::now();
+                            const auto us = [](auto delta) {
+                                return std::chrono::duration_cast<std::chrono::microseconds>(delta).count();
+                            };
+                            if (us(copied - enter) >= 500 || us(ready - offered) >= 2000) {
+                                LOG_INFO(HW_GPU, "ASTC early bytes={} total={} pending={} helped={} "
+                                         "lead_us={} help_us={} wait_us={} copy_us={}",
+                                         result.size(), total, pending, helped, us(enter - offered),
+                                         us(drained - enter), us(ready - drained), us(copied - ready));
+                            }
+                        });
+                        queued = true;
+                    }
+                }
+                if (!queued) {
+                    const auto start = std::chrono::steady_clock::now();
+                    ConvertImage(local_unswizzle_data_buffer, image.info, staging.mapped_span, copies);
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start).count();
+                    if (elapsed >= 500) {
+                        LOG_INFO(HW_GPU, "ASTC inline bytes={} decode_us={}", out_size, elapsed);
+                    }
+                }
+                image.UploadMemory(staging, copies);
+                runtime.InsertUploadMemoryBarrier();
+                // The existing bit is the one-time initialization latch. Only set it
+                // after a successful upload, so allocation failures retry this path.
+                image.flags |= ImageFlagBits::ZeroFilled;
+                image.flags &= ~ImageFlagBits::IsDecoding;
+                async_decode_seq = decode->seq;
+                DropAsyncDecodeRetryAfter(image_id, async_decode_seq);
+                return;
+            }
             // Until the decode lands (a second or more while title 1 streams ~40 textures a second)
             // a new image showed whatever its memory last held, often other textures. Zero blocks
             // read as opaque black (BC1) or transparent (BC3) instead.
@@ -7630,9 +7926,16 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         if (IsPixelFormatASTC(new_info.format) && runtime.UseOpaqueAstcFormat()) {
             const size_t scan_bytes = CalculateGuestSizeInBytes(new_info);
             if (scan_bytes <= MaxScanBytes) {
-                astc_scan_buffer.resize(scan_bytes);
-                gpu_memory->ReadBlockUnsafe(gpu_addr, astc_scan_buffer.data(), scan_bytes);
-                new_info.astc_opaque = AstcDataLooksOpaque(astc_scan_buffer);
+                if (OpacityInPlaceEnabled()) {
+                    PrefaultGuestMemory(*gpu_memory, gpu_addr, scan_bytes);
+                    new_info.astc_opaque = AstcGpuDataLooksOpaque(
+                        *gpu_memory, gpu_addr, scan_bytes, astc_scan_buffer);
+                } else {
+                    astc_scan_buffer.resize(scan_bytes);
+                    PrefaultGuestMemory(*gpu_memory, gpu_addr, scan_bytes);
+                    gpu_memory->ReadBlockUnsafe(gpu_addr, astc_scan_buffer.data(), scan_bytes);
+                    new_info.astc_opaque = AstcDataLooksOpaque(astc_scan_buffer);
+                }
                 ++(new_info.astc_opaque ? astc_opaque_images : astc_alpha_images);
             }
         }
@@ -8654,6 +8957,7 @@ ImageViewId TextureCache<P>::FindColorBuffer(size_t index) {
 template <class P>
 ImageViewId TextureCache<P>::FindDepthBuffer() {
     const auto& regs = maxwell3d->regs;
+    depth_target_padded = false;
     if (!regs.zeta_enable) {
         return ImageViewId{};
     }
@@ -8662,6 +8966,8 @@ ImageViewId TextureCache<P>::FindDepthBuffer() {
         return ImageViewId{};
     }
     ImageInfo info(regs.zeta, regs.zeta_size, regs.anti_alias_samples_mode);
+    const u32 zeta_width = info.size.width;
+    const u32 zeta_height = info.size.height;
     if (!clearing_render_targets && !clear_exact_pending.empty()) {
         // EXP68 bit 1 check: the first depth bind at an address after its clear uses the exact
         // size the clear went to (several NPC targets are cleared before their draws).
@@ -8697,6 +9003,22 @@ ImageViewId TextureCache<P>::FindDepthBuffer() {
             info.size.width = scissor_width;
             clear_exact_pending[gpu_addr] = {info.size.width, info.size.height};
             ++clear_exact_used;
+        }
+    }
+    if (HeadchiPaddedSquare() || HeadchiPaddedSquareCheck()) {
+        ImageInfo zeta_info = info;
+        zeta_info.size.width = zeta_width;
+        zeta_info.size.height = zeta_height;
+        if (IsPaddedSquare(zeta_info)) {
+            const u32 clip_right = regs.surface_clip.x.Value() + regs.surface_clip.width.Value();
+            const bool clip_inside = clip_right <= zeta_height;
+            ++padded_square_seen;
+            padded_square_clip_inside += clip_inside ? 1 : 0;
+            if (HeadchiPaddedSquare() && clip_inside) {
+                info.size.width = zeta_height;
+                depth_target_padded = true;
+                ++padded_square_used;
+            }
         }
     }
     return FindRenderTargetView(info, gpu_addr);

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <deque>
 #include <memory>
@@ -39,6 +40,7 @@
 #include "video_core/one_follower_hooks.h"
 #include "video_core/query_cache/query_stream.h"
 #include "video_core/query_cache/types.h"
+#include "video_core/headchi_query_order.h"
 
 namespace VideoCommon {
 
@@ -378,7 +380,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
         RunOperation& operator=(RunOperation&&) = delete;
         ~RunOperation() {
             if (run != nullptr) {
-                DropRun(run);
+                DropRun(state, run);
             }
         }
 
@@ -393,10 +395,13 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     };
     static_assert(std::is_nothrow_move_constructible_v<RunOperation>);
 
-    static void DropRun(Run* run) noexcept {
+    static void DropRun(QueryCacheBaseImpl* state, Run* run) noexcept {
         for (const RunEntry& entry : run->entries) {
             if (entry.kind == EntryKind::Report) {
                 Tegra::Nx2CompleteAsyncReport(entry.cpu_addr);
+                if (HeadchiQuery::OrderTracking()) {
+                    state->pending_occlusion_reports.fetch_sub(1, std::memory_order_release);
+                }
             }
         }
         FritchiiReportRuns::g_run_counters.dropped_runs.fetch_add(1, std::memory_order_relaxed);
@@ -415,6 +420,9 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
                 WriteReport(entry.query, entry.cpu_addr, entry.addr, entry.location,
                             QueryType::ZPassPixelCount64, false, entry.asid);
                 Tegra::Nx2CompleteAsyncReport(entry.cpu_addr);
+                if (HeadchiQuery::OrderTracking()) {
+                    pending_occlusion_reports.fetch_sub(1, std::memory_order_release);
+                }
                 break;
             case EntryKind::Reset:
                 streamers[entry.location.stream_id.Value()]->ResetAmend();
@@ -546,6 +554,11 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
     std::mutex flush_guard;
     std::deque<u64> flushes_pending;
     std::vector<QueryCacheBase<Traits>::QueryLocation> pending_unregister;
+    // Eden #4736: occlusion reports and ordered payload fences not yet published.
+    std::atomic<int> pending_occlusion_reports{};
+    std::atomic<int> pending_visibility_completions{};
+    // Eden #4759: a SyncOperation report that no fence has picked up.
+    std::atomic<bool> has_unfenced_reports{};
 
     // EXP119 (fritchii_report_runs.h). Back thread: the open run, the stamp that names its
     // operation, the stats.
@@ -788,6 +801,10 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
         return;
     }
     DAddr cpu_addr = *cpu_addr_opt;
+    const bool is_occlusion = counter_type == QueryType::ZPassPixelCount64;
+    if (HeadchiQuery::OrderTracking() && is_occlusion) {
+        impl->pending_occlusion_reports.fetch_add(1, std::memory_order_relaxed);
+    }
     const size_t new_query_id = streamer->WriteCounter(cpu_addr, has_timestamp, payload, subreport);
     auto* query = streamer->GetQuery(new_query_id);
     if (is_fence) {
@@ -816,6 +833,9 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
             // The completion it owes is settled by the run (or when the run is dropped).
             Tegra::Nx2IssueAsyncReport(cpu_addr);
             impl->AddToRun(entry, 1);
+            if (HeadchiQuery::FenceTracking()) {
+                impl->has_unfenced_reports.store(true, std::memory_order_release);
+            }
             // Listed as today (the split's front, guest reads and render enable look here),
             // with one hash fewer: one try_emplace where a find and an insert were.
             auto [cont_addr, base] = gen_caching_indexing(cpu_addr);
@@ -854,6 +874,19 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
                                 : !Settings::IsGPUFenceBehaviorBalanced() &&
                                       !Settings::IsGPUFenceBehaviorAccurate()) &&
                            is_fence;
+    const bool order_payload =
+        HeadchiQuery::OrderTracking() &&
+        HeadchiQuery::ShouldOrderPayload(
+            is_synced, counter_type,
+            impl->pending_occlusion_reports.load(std::memory_order_acquire),
+            impl->pending_visibility_completions.load(std::memory_order_acquire));
+    if (order_payload) {
+        HeadchiQuery::NoteOrderHit();
+        if (HeadchiQuery::OrderLive()) {
+            impl->pending_visibility_completions.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const bool order_live = order_payload && HeadchiQuery::OrderLive();
     // The report's operation, small enough for std::function to hold without allocating (a report
     // per draw allocated one each, as a ported change found): at most 48 bytes and a nothrow move,
     // or MSVC's std::function allocates whatever the size. Built only once the report is issued.
@@ -863,7 +896,7 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
     // running (fences discarded when emulation stops), or the slot stays unequal and a later wait
     // on it never ends. A copy or move takes the debt from its source: exactly one completes it.
     struct ReportOperation {
-        enum : u8 { Synced = 1, Owed = 2 };
+        enum : u8 { Synced = 1, Owed = 2, Occlusion = 4, Ordered = 8 };
 
         QueryCacheBase* cache;
         QueryBase* query_base;
@@ -871,16 +904,18 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
         GPUVAddr addr;
         QueryLocation query_location;
         u8 type;         ///< QueryType
-        mutable u8 bits; ///< Synced, Owed
+        mutable u8 bits; ///< Synced, Owed, Occlusion, Ordered
         u16 asid;        ///< For traces only
         u32 verify_seq;  ///< EXP119=2: its run's record, 0 = none
 
         ReportOperation(QueryCacheBase* cache_, QueryBase* query_base_, DAddr cpu_addr_,
                         GPUVAddr addr_, QueryLocation query_location_, QueryType type_,
-                        bool synced_, size_t asid_, u32 verify_seq_) noexcept
+                        bool synced_, size_t asid_, u32 verify_seq_, bool occlusion_,
+                        bool ordered_) noexcept
             : cache{cache_}, query_base{query_base_}, cpu_addr{cpu_addr_}, addr{addr_},
               query_location{query_location_}, type{static_cast<u8>(type_)},
-              bits{static_cast<u8>((synced_ ? Synced : 0) | Owed)},
+              bits{static_cast<u8>((synced_ ? Synced : 0) | Owed | (occlusion_ ? Occlusion : 0) |
+                                   (ordered_ ? Ordered : 0))},
               asid{static_cast<u16>(asid_)}, verify_seq{verify_seq_} {}
         ReportOperation(const ReportOperation& other) noexcept
             : cache{other.cache}, query_base{other.query_base}, cpu_addr{other.cpu_addr},
@@ -900,6 +935,16 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
             if ((bits & Owed) != 0) {
                 bits &= static_cast<u8>(~Owed);
                 Tegra::Nx2CompleteAsyncReport(cpu_addr);
+                auto& state = *cache->impl;
+                if ((bits & Occlusion) != 0) {
+                    state.pending_occlusion_reports.fetch_sub(1, std::memory_order_release);
+                }
+                if ((bits & Ordered) != 0) {
+                    auto* const ordered_streamer =
+                        state.streamers[query_location.stream_id.Value()];
+                    ordered_streamer->Free(query_location.query_id.Value());
+                    state.pending_visibility_completions.fetch_sub(1, std::memory_order_release);
+                }
             }
         }
 
@@ -924,12 +969,18 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
     // Issues the report, then builds its operation (which completes it).
     const auto issue_operation = [&] {
         Tegra::Nx2IssueAsyncReport(cpu_addr);
-        return std::function<void()>(ReportOperation{this, query, cpu_addr, addr, query_location,
-                                                     counter_type, is_synced,
-                                                     gpu_memory->GetID(), verify_seq});
+        return std::function<void()>(ReportOperation{
+            this, query, cpu_addr, addr, query_location, counter_type, is_synced,
+            gpu_memory->GetID(), verify_seq, HeadchiQuery::OrderTracking() && is_occlusion,
+            order_live});
     };
     if (is_fence) {
         std::function<void()> operation = issue_operation();
+        if (order_live) {
+            impl->rasterizer.SyncOperation(std::move(operation));
+            impl->rasterizer.SignalReference();
+            return;
+        }
         VideoCore::g_signaling_query_report_fence = keep_fence_report;
         impl->rasterizer.SignalFence(std::move(operation));
         VideoCore::g_signaling_query_report_fence = false;
@@ -975,6 +1026,9 @@ void QueryCacheBase<Traits>::CounterReportAt(GPUVAddr addr, std::optional<DAddr>
             impl->rasterizer.SyncOperationKeepStamp(issue_operation());
         } else {
             impl->rasterizer.SyncOperation(issue_operation());
+        }
+        if (HeadchiQuery::FenceTracking()) {
+            impl->has_unfenced_reports.store(true, std::memory_order_release);
         }
     }
     if (is_synced) {
@@ -1225,6 +1279,7 @@ template <typename Traits>
 void QueryCacheBase<Traits>::CommitAsyncFlushes() {
     // Make sure to have the results synced in Host.
     NotifyWFI();
+    impl->has_unfenced_reports.store(false, std::memory_order_release);
 
     u64 mask{};
     {
@@ -1255,6 +1310,11 @@ void QueryCacheBase<Traits>::CommitAsyncFlushes() {
             streamer->PushUnsyncedQueries();
         });
     }
+}
+
+template <typename Traits>
+bool QueryCacheBase<Traits>::HasUnfencedReports() const {
+    return impl->has_unfenced_reports.load(std::memory_order_acquire);
 }
 
 template <typename Traits>

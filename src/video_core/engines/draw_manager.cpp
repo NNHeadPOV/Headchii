@@ -3,12 +3,16 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
+#include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -28,6 +32,42 @@ namespace {
 // draw is issued (the rasterizer, or the stage's StageDraw) and in the back's counters.
 template <typename Engine>
 constexpr bool IsBack = std::is_same_v<Engine, Maxwell3D>;
+
+// HEADCHI_ARRAY_INSTANCE (boot, default 0):
+//   0 = leave an instanced vertex-array draw in Instance mode (1.3)
+//   1 = check: count leftover deferred draws, change nothing
+//   2 = set General after the instance is drawn, so nothing is left deferred
+[[nodiscard]] int ArrayInstanceMode() noexcept {
+    static const int mode = [] {
+        const char* const value = std::getenv("HEADCHI_ARRAY_INSTANCE");
+        if (value == nullptr || value[0] == '\0') {
+            return 0;
+        }
+        const int parsed = std::atoi(value);
+        if (parsed != 0) {
+            LOG_INFO(HW_GPU, "HEADCHI_ARRAY_INSTANCE={}: {}", parsed,
+                     parsed == 1 ? "check mode (count leftover draws, picture unchanged)"
+                                 : "instanced vertex-array draw leaves no deferred draw");
+        }
+        return parsed;
+    }();
+    return mode;
+}
+
+void NoteArrayInstanceLeftover() {
+    static std::atomic<u64> leftovers{};
+    static std::atomic<u64> last_log_ns{};
+    const u64 total = leftovers.fetch_add(1, std::memory_order_relaxed) + 1;
+    const u64 now = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    u64 last = last_log_ns.load(std::memory_order_relaxed);
+    if (now - last >= 10'000'000'000ULL &&
+        last_log_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+        LOG_INFO(HW_GPU, "Instanced vertex-array leftover draws last session: {}", total);
+    }
+}
 
 void TraceSuppressedDraw(const Maxwell3D& maxwell3d, bool indirect) {
     if (!VideoCommon::RenderTrace::Enabled()) {
@@ -117,6 +157,12 @@ void Maxwell3D::DrawManager::Clear(Engine& maxwell3d, u32 layer_count) {
 
 template <typename Engine>
 void Maxwell3D::DrawManager::DrawDeferred(Engine& maxwell3d, bool loop_continues) {
+    if (array_instance_leftover) {
+        if (draw_state.draw_mode == DrawMode::Instance && draw_state.instance_count != 0) {
+            NoteArrayInstanceLeftover();
+        }
+        array_instance_leftover = false;
+    }
     if (draw_state.draw_mode != DrawMode::Instance || draw_state.instance_count == 0) {
         if (first_folded) [[unlikely]] {
             // The loop a folded first instance began never came: draw it on its own after all
@@ -191,6 +237,15 @@ void Maxwell3D::DrawManager::DrawArrayInstanced(Engine& maxwell3d, Maxwell3D::Re
     draw_state.draw_mode = DrawMode::Instance;
     draw_state.instance_count++;
     ProcessDraw(maxwell3d, false, 1);
+    const int mode = ArrayInstanceMode();
+    if (mode == 2) {
+        // The instance was drawn here: leaving Instance on made the next draw begin draw again
+        // with the instances counted so far.
+        draw_state.draw_mode = DrawMode::General;
+        array_instance_leftover = false;
+    } else if (mode == 1) {
+        array_instance_leftover = true;
+    }
 }
 
 template <typename Engine>

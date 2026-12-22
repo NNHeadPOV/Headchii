@@ -479,6 +479,9 @@ private:
     void UpdateColorWriteEnable(Tegra::Engines::Maxwell3D::Regs& regs);
 
     void UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs);
+    [[nodiscard]] bool VertexInputStridesDiffer(
+        const Tegra::Engines::Maxwell3D::Regs& regs) const;
+    void RememberVertexInputStrides(const Tegra::Engines::Maxwell3D::Regs& regs);
 
     /// HEADCHI_R_DRY=1: dry repetition + stream-order consecutive run-length histogram on R.
     struct HeadchiDryState {
@@ -682,6 +685,9 @@ private:
     u64 vertex_input_bindings_referenced{};
     u64 vertex_input_attributes_described{};
     u64 vertex_input_command_bytes{};
+    std::array<u32, 32> vertex_input_last_strides{};
+    bool vertex_input_last_strides_valid{};
+    u64 vertex_input_stride_only{};
 
     /// Clears a 3D color target whose slices the framebuffer can't reach. Returns true when handled.
     bool ClearVolumeSlices(const Framebuffer* framebuffer, u32 first_slice, u32 slice_count);

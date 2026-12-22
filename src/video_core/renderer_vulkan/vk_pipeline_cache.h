@@ -37,6 +37,7 @@
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_prime_slot.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/shader_cache.h"
@@ -1014,6 +1015,14 @@ private:
     u64 compute_slot_rebuilds{};          ///< Rebuilds because an unbound slot filled (session)
     u32 compute_unbound_logged{};         ///< NoteUnboundPointerSlots lines this session
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
+
+    void PrimeForPlay(const std::shared_ptr<const PrecompiledKept::Index>& index,
+                      std::stop_token stop);
+    // Snapshot at the end of disk loading, before the precompile thread starts.
+    std::array<bool, PrimeCompute.size() + 1> primed_by_disk{};
+    using ComputePrimes = PrimeVariants<ComputePipelineCacheKey, ComputePipeline>;
+    std::array<ComputePrimes, PrimeCompute.size()> compute_primes{};
+    PrimeSlot<GraphicsPipelineCacheKey, GraphicsPipeline> graphics_prime{};
 
     ShaderPools main_pools;
     /// EDEN_NX2_ASYNC_TRANSLATE=2: the GPU thread's reference translation at enqueue uses these

@@ -32,6 +32,7 @@
 #include <fmt/format.h>
 
 #include "video_core/fritchii_occl_flag.h"
+#include "video_core/headchi_query_order.h"
 #include "video_core/headchi_r_lean.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 
@@ -59,6 +60,7 @@
 #include "video_core/indirect_reset.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/kepler_compute.h"
+#include "video_core/vertex_input_stride.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/renderer_vulkan/blit_image.h"
@@ -3301,6 +3303,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                 if (lean_dyn_tick) {
                     state_tracker.InvalidateCommandBufferState();
                     vertex_input_memo_valid = false;
+                    vertex_input_last_strides_valid = false;
                 }
             }
             lean_dyn_cache.valid_mask = 0;
@@ -3317,6 +3320,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
                     if (lean_dyn_tick) {
                         state_tracker.InvalidateCommandBufferState();
                         vertex_input_memo_valid = false;
+                        vertex_input_last_strides_valid = false;
                     }
                     expect_draw(R3Audit::Worker::Role::Direct, *pipeline);
                     NotePlayedSplit(true, split_hash);
@@ -3399,6 +3403,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
             if (lean_dyn_tick) {
                 state_tracker.InvalidateCommandBufferState();
                 vertex_input_memo_valid = false;
+                vertex_input_last_strides_valid = false;
                 if (is_indexed && mem_player.IndexPlays() != index_plays_before) {
                     mem_player.EnsureIndexBinding();
                 }
@@ -9038,9 +9043,17 @@ void RasterizerVulkan::ReleaseFences(bool force) {
     // FRITCHII_ONEF_SOFT_RELEASE_E (fable_b 22.3): a non-forced release (GPU::OnCommandListEnd,
     // 1,400 a second, the lent "ReleaseFences" site) only waits for fences without a fencing
     // thread; with one (Vulkan) WaitPendingFences(false) does nothing, so E answers it.
+    // HEADCHI_QUERY_FENCE: leftover reports still need that call, or the fence is never made.
     if (!force && VideoCommon::OneFollower::ShouldLend() &&
         VideoCommon::OneFollower::SoftReleaseOnE()) [[unlikely]] {
-        return;
+        if (VideoCommon::HeadchiQuery::FenceTracking() && query_cache.HasUnfencedReports()) {
+            VideoCommon::HeadchiQuery::NoteFenceHit();
+            if (!VideoCommon::HeadchiQuery::FenceLive()) {
+                return;
+            }
+        } else {
+            return;
+        }
     }
     if (VideoCommon::OneFollower::ShouldLend() && force) [[unlikely]] {
         if (OneFollowerPostKind(4) && OneFollowerFenceClean()) {
@@ -11720,6 +11733,7 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         } else if (gp) {
             // EXP83: binding a pipeline without dynamic vertex input leaves that state undefined.
             vertex_input_memo_valid = false;
+            vertex_input_last_strides_valid = false;
         }
     }
 }
@@ -11944,12 +11958,16 @@ void RasterizerVulkan::UpdateDynamicStatesLean(const GraphicsPipeline* pipeline,
         flags[Dirty::PrimitiveRestartEnable] = true;
     }
 
-    if ((flags & headchi_dry_dyn_mask).none() && !host_topology_changed) {
+    const bool stride_watch = VideoCommon::HeadchiVertexStrideOn() ||
+                              VideoCommon::HeadchiVertexStrideCountOn();
+    const bool stride_changed = stride_watch && VertexInputStridesDiffer(regs);
+    if ((flags & headchi_dry_dyn_mask).none() && !host_topology_changed && !stride_changed) {
         if (device.IsExtVertexInputDynamicStateSupported() && !emulated_mesh) {
             const GraphicsPipeline* const gp =
                 pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
             if (gp && !gp->HasDynamicVertexInput()) {
                 vertex_input_memo_valid = false;
+                vertex_input_last_strides_valid = false;
             }
         }
         VideoCommon::HeadchiR::Add(VideoCommon::HeadchiR::StateStats().dyn_clean_skips);
@@ -12358,7 +12376,9 @@ void RasterizerVulkan::UpdateDynamicStatesLean(const GraphicsPipeline* pipeline,
         const GraphicsPipeline* const gp =
             pipeline != nullptr ? pipeline : pipeline_cache.CurrentGraphicsPipeline();
         if (gp && gp->HasDynamicVertexInput()) {
-            if (flags[Dirty::VertexInput] || flags[VideoCommon::Dirty::VertexBuffers]) {
+            if (flags[Dirty::VertexInput] || flags[VideoCommon::Dirty::VertexBuffers] ||
+                VideoCommon::HeadchiVertexStrideOn() ||
+                VideoCommon::HeadchiVertexStrideCountOn()) {
                 if (dry_capture) {
                     const bool vb_dirty = flags[VideoCommon::Dirty::VertexBuffers];
                     flags[Dirty::VertexInput] = false;
@@ -12373,6 +12393,7 @@ void RasterizerVulkan::UpdateDynamicStatesLean(const GraphicsPipeline* pipeline,
             }
         } else if (gp) {
             vertex_input_memo_valid = false;
+            vertex_input_last_strides_valid = false;
         }
     }
 }
@@ -13958,12 +13979,47 @@ void RecordCompactVertexInput(Scheduler& scheduler,
 }
 } // Anonymous namespace
 
+bool RasterizerVulkan::VertexInputStridesDiffer(
+    const Tegra::Engines::Maxwell3D::Regs& regs) const {
+    if (!vertex_input_last_strides_valid) {
+        return true;
+    }
+    const u32 max_bindings =
+        static_cast<u32>(std::min<size_t>(Maxwell::NumVertexArrays,
+                                          device.GetMaxVertexInputBindings()));
+    return VideoCommon::VertexInputStrideChanged(
+        vertex_input_last_strides, max_bindings, [&](u32 stream) {
+            return VideoCommon::EffectiveVertexStride(regs.vertex_streams[stream].stride.Value(),
+                                                      stream, back_repack_mask);
+        });
+}
+
+void RasterizerVulkan::RememberVertexInputStrides(
+    const Tegra::Engines::Maxwell3D::Regs& regs) {
+    const u32 max_bindings =
+        static_cast<u32>(std::min<size_t>(Maxwell::NumVertexArrays,
+                                          device.GetMaxVertexInputBindings()));
+    for (u32 stream = 0; stream < max_bindings; ++stream) {
+        vertex_input_last_strides[stream] = VideoCommon::EffectiveVertexStride(
+            regs.vertex_streams[stream].stride.Value(), stream, back_repack_mask);
+    }
+    vertex_input_last_strides_valid = true;
+}
+
 void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) {
     auto& dirty{maxwell3d->dirty.flags};
     const bool vertex_input_dirty = dirty[Dirty::VertexInput];
     const bool vertex_buffers_dirty = dirty[VideoCommon::Dirty::VertexBuffers];
     if (!vertex_input_dirty && !vertex_buffers_dirty) {
-        return;
+        const bool watch = VideoCommon::HeadchiVertexStrideOn() ||
+                           VideoCommon::HeadchiVertexStrideCountOn();
+        const bool stride_changed = watch && VertexInputStridesDiffer(regs);
+        if (stride_changed && VideoCommon::HeadchiVertexStrideCountOn()) {
+            ++vertex_input_stride_only;
+        }
+        if (!stride_changed || !VideoCommon::HeadchiVertexStrideOn()) {
+            return;
+        }
     }
     dirty[Dirty::VertexInput] = false;
     // Step 7 (fps fix 2), a served draw with the window open: the back's VertexBuffers flag is
@@ -14039,6 +14095,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
             push_binding(binding);
         }
     }
+    RememberVertexInputStrides(regs);
 
     if (VideoCommon::HeadchiR::LeanStateOn() && !R3Audit::capturing) {
         InitHeadchiVtxMask();
@@ -14137,6 +14194,11 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
                  "Vertex input (EXP83={}) last 10 s: {} sends, {} the same as the last one ({})",
                  memo_mode, vertex_input_sent, vertex_input_repeats,
                  memo_mode != 0 ? "skipped" : "sent anyway");
+        if (VideoCommon::HeadchiVertexStrideCountOn()) {
+            LOG_INFO(Render_Vulkan,
+                     "Vertex input stride-only draws last 10 s: {} (HEADCHI_VERTEX_STRIDE_COUNT=1)",
+                     vertex_input_stride_only);
+        }
         const double recorded = static_cast<double>(std::max<u64>(vertex_input_recorded, 1));
         LOG_INFO(Render_Vulkan,
                  "Vertex input compact (FRITCHII_VERTEX_INPUT_COMPACT={}) last 10 s: {} recorded, "
@@ -14151,6 +14213,7 @@ void RasterizerVulkan::UpdateVertexInput(Tegra::Engines::Maxwell3D::Regs& regs) 
         vertex_input_recorded = vertex_input_bindings_described = 0;
         vertex_input_bindings_referenced = vertex_input_attributes_described = 0;
         vertex_input_command_bytes = 0;
+        vertex_input_stride_only = 0;
         last_log = now;
     }
 }

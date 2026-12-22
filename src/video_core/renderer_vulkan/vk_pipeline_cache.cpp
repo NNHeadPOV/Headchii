@@ -5829,6 +5829,13 @@ ComputePipeline* PipelineCache::OneFollowerComputePipeline() {
     return entry.pipeline.get();
 }
 
+namespace {
+// Local diagnostic shortlist from captured combat and fountain stalls. These are
+// full pipeline key hashes, not program addresses. No changes to cache serialization.
+constexpr u64 PrimeTitle = 0x0400486024dec000ULL;
+constexpr u64 PrimeGraphics = 0x22ae904295abdc9cULL;
+} // namespace
+
 void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                                       const VideoCore::DiskResourceLoadCallback& callback) {
     // Read here, after nx2_switches.txt, and kept for the draws' lookups.
@@ -6534,6 +6541,24 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
                 warm_cancel = true;
                 background_stop.store(true, std::memory_order_relaxed);
             }});
+        if (title_id == PrimeTitle) {
+            for (const auto& [key, entry] : compute_cache) {
+                for (size_t i = 0; i < PrimeCompute.size(); ++i) {
+                    if (key.Hash() == PrimeCompute[i] && entry.pipeline &&
+                        entry.pipeline->IsBuilt() && !entry.pipeline->BuildFailed()) {
+                        primed_by_disk[i] = true;
+                        LOG_INFO(Render_Vulkan, "Prime disk compute {:016x} ready", key.unique_hash);
+                    }
+                }
+            }
+            for (const auto& [key, entry] : graphics_cache) {
+                if (key.Hash() == PrimeGraphics && entry && entry->IsBuilt() && !entry->Failed()) {
+                    primed_by_disk.back() = true;
+                    LOG_INFO(Render_Vulkan, "Prime disk graphics {:016x} ready", key.Hash());
+                    break;
+                }
+            }
+        }
         StartComputeWarm(title_id);
         StartGraphicsWarm(title_id);
         StartPrecompiled(title_id, base_dir);
@@ -7390,6 +7415,9 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
                 LOG_INFO(Render_Vulkan, "Precompiled pipelines already prepared for this driver");
                 const int check_mode = PrepComputeCheckMode();
                 const auto index = keep ? KeptIndex() : nullptr;
+                if (title_id == PrimeTitle && index && PrecompiledFastMode() != 0) {
+                    PrimeForPlay(index, stop_loading);
+                }
                 if (check_mode == 0 || !index || index->ComputeCount() == 0) {
                     return;
                 }
@@ -8485,6 +8513,8 @@ bool PipelineCache::LoadKept(const std::filesystem::path& kept, const std::files
              used.filename().string(), file_bytes >> 20);
     {
         std::scoped_lock lock{kept_mutex};
+        compute_primes = {};
+        graphics_prime = {};
         kept_index = std::move(index);
         kept_available = true;
     }
@@ -8503,6 +8533,138 @@ bool PipelineCache::LoadKept(const std::filesystem::path& kept, const std::files
         kept_warmer = std::move(warmer);
     }
     return true;
+}
+
+// Prepare only the missing drivers' objects. The GPU thread never waits for this
+// work. An early draw, a different environment, or a rejected build uses the normal path.
+void PipelineCache::PrimeForPlay(const std::shared_ptr<const PrecompiledKept::Index>& index,
+                                 std::stop_token stop) {
+    const auto read_key = [&](bool compute, const PrecompiledKept::Record& record, auto& key) {
+        const auto records = compute ? index->AllCompute() : index->AllGraphics();
+        const auto position = static_cast<size_t>(&record - records.data());
+        u64 offset{};
+        std::array<u8, 4> head{};
+        std::array<u32, 5> ids{};
+        const auto n = record.env_count;
+        return n && n <= ids.size() && index->RecordOffset(compute, position, offset) &&
+               index->ReadPrecompiled(offset, head) && head[0] == compute && head[1] == n &&
+               index->ReadPrecompiled(offset + 4, {reinterpret_cast<u8*>(ids.data()), n * sizeof(u32)}) &&
+               std::equal(ids.begin(), ids.begin() + n, record.envs.begin()) &&
+               index->ReadPrecompiled(offset + 4 + n * sizeof(u32),
+                                      {reinterpret_cast<u8*>(&key), sizeof(key)});
+    };
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](auto start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
+    for (size_t i = 0; i < PrimeCompute.size(); ++i) {
+        if (stop.stop_requested() || warm_cancel) {
+            return;
+        }
+        const auto records = index->Compute(PrimeCompute[i]);
+        if (!ComputePrimes::Eligible(records.size(), primed_by_disk[i])) {
+            continue;
+        }
+        for (size_t variant = 0; variant < records.size(); ++variant) {
+            if (stop.stop_requested() || warm_cancel) {
+                return;
+            }
+            try {
+                const auto begin = Clock::now();
+                const auto& record = records[variant];
+                ComputePipelineCacheKey key{};
+                auto info = std::make_unique<Shader::Info>();
+                std::vector<u32> words;
+                if (record.env_count != 1 || !read_key(true, record, key) ||
+                    key.Hash() != record.key_hash || !index->ReadInfo(record.infos[0], *info) ||
+                    !index->ReadSpirv(record.spirv[0], words)) {
+                    continue;
+                }
+                SelfCheckSpirv(words, key.unique_hash, "compute");
+                auto pipeline = std::make_unique<ComputePipeline>(
+                    device, scheduler, WarmPipelineCache(), descriptor_pool, guest_descriptor_queue,
+                    descriptor_buffer_ring, nullptr, nullptr, nullptr, *info, BuildShader(device, words),
+                    key.unique_hash);
+                if (!pipeline->IsBuilt() || pipeline->BuildFailed()) {
+                    continue;
+                }
+                {
+                    std::scoped_lock lock{kept_mutex};
+                    if (index != kept_index || stop.stop_requested() || warm_cancel) {
+                        return;
+                    }
+                    compute_primes[i].slots[variant] = {key, &record, std::move(pipeline)};
+                }
+                LOG_INFO(Render_Vulkan, "Prime kept compute {:016x} ready in {:.2f} ms (env {})",
+                         key.unique_hash, ms(begin), record.envs[0]);
+            } catch (const std::exception& e) {
+                LOG_WARNING(Render_Vulkan, "Prime compute {:016x} variant {} unavailable: {}",
+                            PrimeCompute[i], variant, e.what());
+            }
+        }
+    }
+    const auto records = index->Graphics(PrimeGraphics);
+    if (primed_by_disk.back() || records.size() != 1 || stop.stop_requested() || warm_cancel) {
+        return;
+    }
+    try {
+        const auto begin = Clock::now();
+        const auto& record = records.front();
+        GraphicsPipelineCacheKey key{};
+        if ((record.flags & PrecompiledKept::FlagLibraries) || !read_key(false, record, key) ||
+            key.unique_hashes[0]) {
+            return;
+        }
+        RecordedKeyForThisDevice(key);
+        if (key.Hash() != record.key_hash) {
+            return;
+        }
+        auto infos = std::make_unique<std::array<Shader::Info, Maxwell::MaxShaderStage>>();
+        std::array<const Shader::Info*, Maxwell::MaxShaderStage> ptrs{};
+        std::array<vk::ShaderModule, Maxwell::MaxShaderStage> modules;
+        std::vector<u32> words;
+        size_t count = 0;
+        for (size_t i = 0; i < modules.size(); ++i) {
+            const auto hash = key.unique_hashes[i + 1];
+            if ((hash != 0) != (record.infos[i] != PrecompiledKept::NoBlob) ||
+                (hash != 0) != (record.spirv[i] != PrecompiledKept::NoBlob)) {
+                return;
+            }
+            if (!hash) {
+                continue;
+            }
+            auto& info = (*infos)[i];
+            if (!index->ReadInfo(record.infos[i], info) || info.requires_layer_emulation ||
+                ((info.is_mesh || info.is_task) && !device.IsExtMeshShaderSupported()) ||
+                !index->ReadSpirv(record.spirv[i], words)) {
+                return;
+            }
+            ptrs[i] = &info;
+            modules[i] = BuildStageModule(device, words, hash, i, nullptr);
+            ++count;
+        }
+        if (count != record.env_count || stop.stop_requested() || warm_cancel) {
+            return;
+        }
+        auto pipeline = std::make_unique<GraphicsPipeline>(
+            scheduler, buffer_cache, texture_cache, WarmPipelineCache(), nullptr, device,
+            descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, draw_templates,
+            nullptr, nullptr, render_pass_cache, key, std::move(modules), ptrs,
+            GraphicsPipeline::EmitStagesFunc{}, GraphicsPipeline::LibraryParams{});
+        if (!pipeline->IsBuilt() || pipeline->Failed()) {
+            return;
+        }
+        {
+            std::scoped_lock lock{kept_mutex};
+            if (index != kept_index || stop.stop_requested() || warm_cancel) {
+                return;
+            }
+            graphics_prime = {key, &record, std::move(pipeline)};
+        }
+        LOG_INFO(Render_Vulkan, "Prime kept graphics {:016x} ready in {:.2f} ms", key.Hash(), ms(begin));
+    } catch (const std::exception& e) {
+        LOG_WARNING(Render_Vulkan, "Prime graphics {:016x} unavailable: {}", PrimeGraphics, e.what());
+    }
 }
 
 void PipelineCache::NotePrecompiledMiss(const char* reason) {
@@ -9174,12 +9336,23 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeli
         .library_cache = libraries ? &graphics_libraries : nullptr,
         .prepared = true,
     };
-    auto pipeline = std::make_unique<GraphicsPipeline>(
-        scheduler, buffer_cache, texture_cache, PlayPipelineCache(), &shader_notify, device,
-        descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, draw_templates, &workers,
-        nullptr, render_pass_cache, graphics_key,
-        std::array<vk::ShaderModule, Maxwell::MaxShaderStage>{}, info_ptrs, std::move(emit_stages),
-        library_params);
+    std::unique_ptr<GraphicsPipeline> pipeline;
+    if (hash == PrimeGraphics) {
+        std::scoped_lock lock{kept_mutex};
+        if (index == kept_index) {
+            pipeline = graphics_prime.Take(graphics_key, matched);
+        }
+    }
+    if (pipeline) {
+        LOG_INFO(Render_Vulkan, "Prime reused graphics {:016x}", hash);
+    } else {
+        pipeline = std::make_unique<GraphicsPipeline>(
+            scheduler, buffer_cache, texture_cache, PlayPipelineCache(), &shader_notify, device,
+            descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring, draw_templates, &workers,
+            nullptr, render_pass_cache, graphics_key,
+            std::array<vk::ShaderModule, Maxwell::MaxShaderStage>{}, info_ptrs, std::move(emit_stages),
+            library_params);
+    }
     // As a translation's (the live environments answered the same questions): kept if evicted.
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
@@ -9302,11 +9475,27 @@ ComputePipelineCacheEntry PipelineCache::CreatePrecompiledComputePipeline(
         NoteRuntimeComputeModule(*module, shader, true);
         return module;
     };
-    ComputePipelineCacheEntry entry{
-        .pipeline = std::make_unique<ComputePipeline>(
+    std::unique_ptr<ComputePipeline> pipeline;
+    for (size_t i = 0; i < PrimeCompute.size(); ++i) {
+        if (hash == PrimeCompute[i]) {
+            std::scoped_lock lock{kept_mutex};
+            if (index == kept_index) {
+                pipeline = compute_primes[i].Take(key, matched);
+            }
+            break;
+        }
+    }
+    if (pipeline) {
+        LOG_INFO(Render_Vulkan, "Prime reused compute {:016x} (env {})", key.unique_hash,
+                 matched->envs[0]);
+    } else {
+        pipeline = std::make_unique<ComputePipeline>(
             device, scheduler, PlayPipelineCache(), descriptor_pool, guest_descriptor_queue,
             descriptor_buffer_ring, &workers, nullptr, &shader_notify, *info, vk::ShaderModule{},
-            key.unique_hash, std::move(make_module)),
+            key.unique_hash, std::move(make_module));
+    }
+    ComputePipelineCacheEntry entry{
+        .pipeline = std::move(pipeline),
         // The live environment answered the same questions, as the translation would have.
         .unbound_pointer_slots = env.IsNativeProgram()
                                      ? env.UnboundStoragePointerSlots()

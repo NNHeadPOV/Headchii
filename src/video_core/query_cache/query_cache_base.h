@@ -145,6 +145,9 @@ public:
 
     bool HasUncommittedFlushes() const;
 
+    /// Returns true when counter reports are queued that no fence has picked up yet
+    bool HasUnfencedReports() const;
+
     /// Whether a new fence has queries to flush or host writes to sync for this cache.
     /// `ignore_payload_sync` (EDEN_NX2_EXP28 & 1, the original's FENCE_TRIM): payload
     /// releases' host buffer syncs don't count; they wait for a later fence or wait for idle.

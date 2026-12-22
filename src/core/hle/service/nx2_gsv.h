@@ -1772,6 +1772,16 @@ inline bool Nx2VideoPtsSyncEnabled() {
     return enabled;
 }
 
+// HEADCHI_VIDEO_WAKE=1: after a pop that drops the input queue below the ready
+// watermark, the decode thread signals the ready event. Off: the 4 ms timer is the wake.
+inline bool Nx2VideoWakeEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HEADCHI_VIDEO_WAKE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 // EDEN_NX2_VIDEO_RELEASE_WAIT_MS (experiment, default 100): the longest the decode thread waits
 // for the game's GPU reads of an output image it gave back before writing the next frame into
 // it. 0 writes at once: the game can then show a frame early.
@@ -3686,6 +3696,9 @@ private:
     // images, in order.
     void DecodeLoop() {
         Common::SetCurrentThreadName("nx2:vdec");
+        if (Nx2VideoWakeEnabled()) {
+            system.RegisterHostThread();
+        }
         std::unique_ptr<Tegra::Host1x::Nx2VideoDecoder> decoder;
         std::vector<Tegra::Host1x::Nx2Picture> pictures;
         std::vector<u8> bytes;
@@ -3799,8 +3812,13 @@ private:
                 continue;
             }
             Input input = m_inputs.Pop();
+            bool notify_ready = false;
             if (!m_stream_ended && !m_end_queued) {
-                m_ready->room.store(m_inputs.BelowReadyWatermark(), std::memory_order_relaxed);
+                if (Nx2VideoWakeEnabled()) {
+                    notify_ready = m_ready->UpdateRoom(m_inputs.BelowReadyWatermark());
+                } else {
+                    m_ready->room.store(m_inputs.BelowReadyWatermark(), std::memory_order_relaxed);
+                }
             }
             std::string codec = m_codec;
             if (codec.empty() && Tegra::Host1x::IsH264Stream(input.data)) {
@@ -3810,6 +3828,9 @@ private:
                          GetServiceName(), codec);
             }
             lk.unlock();
+            if (notify_ready) {
+                m_ready->Signal(system.Kernel());
+            }
             if (!decoder || decoder->Name() != codec) {
                 if (codec.empty()) {
                     LOG_WARNING(Service,

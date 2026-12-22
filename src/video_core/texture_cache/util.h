@@ -48,6 +48,19 @@ struct OverlapResult {
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
 
+/// HEADCHI_TEXTURE_PREFAULT=1 (experiment, boot, default 0, Windows).
+[[nodiscard]] bool TexturePrefaultEnabled() noexcept;
+
+/// Reads one byte of every page of a mapped range, shared with one helper thread. False, having
+/// read nothing, while the helper is busy. When it returns nobody reads the range any more.
+bool PrefaultHostPages(const u8* data, size_t size);
+
+/// Call right before the CPU reads a texture's guest memory. The texture cache reads through a
+/// second view of that memory, and Windows takes one page fault per 4 KiB the first time a page
+/// is read there. A helper thread takes part of them. Changes no data and may do nothing.
+void PrefaultGuestMemory(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                         size_t size) noexcept;
+
 [[nodiscard]] u32 CalculateLayerStride(const ImageInfo& info) noexcept;
 
 [[nodiscard]] u32 CalculateLayerSize(const ImageInfo& info) noexcept;
@@ -164,6 +177,10 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
 [[nodiscard]] bool IsBlockLinearSizeCompatible(const ImageInfo& new_info,
                                                const ImageInfo& overlap_info, u32 new_level,
                                                u32 overlap_level, bool strict_size) noexcept;
+
+/// Whether a block-linear 2D image is wider than tall by padding only: made as wide as it is
+/// tall, it takes the same guest memory with the same layout.
+[[nodiscard]] bool IsPaddedSquare(const ImageInfo& info) noexcept;
 
 /// Whether an image scaled by the resolution setting is at most max_extent texels wide and tall
 /// on the host (MSAA images have their sample grid in info.size). Always true for a scale that

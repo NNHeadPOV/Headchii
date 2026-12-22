@@ -6,6 +6,11 @@
 add_executable(tests
     video_core/vulkan_overlay_filter.cpp
     video_core/gpu_split_cb.cpp
+    video_core/views_across_frames.cpp
+    video_core/vertex_stride_dirty.cpp
+    video_core/query_order.cpp
+    video_core/astc_regression.cpp
+    video_core/array_instance_draw.cpp
     video_core/unswizzle_workers.cpp
     video_core/block_linear_swizzle.cpp
     video_core/instance_fold.cpp

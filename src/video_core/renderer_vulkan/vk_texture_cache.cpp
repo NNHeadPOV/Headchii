@@ -3045,6 +3045,47 @@ bool TextureCacheRuntime::UseOpaqueAstcFormat() const {
            Settings::GetAstcRecompression() == Settings::AstcRecompression::Bc3;
 }
 
+bool TextureCacheRuntime::HostImageIsBlockCompressed(const VideoCommon::ImageInfo& info) const {
+    if (IsHugeAstcArray(device, info) || IsUnevenMipRgba8Astc(device, info)) {
+        return false;
+    }
+    if (IsPixelFormatASTC(info.format)) {
+        if (device.IsOptimalAstcSupported()) {
+            return true;
+        }
+        return Settings::GetAstcRecompression() != Settings::AstcRecompression::Uncompressed;
+    }
+    if (IsPixelFormatBCn(info.format)) {
+        return device.IsOptimalBcnSupported();
+    }
+    return false;
+}
+
+bool TextureCacheRuntime::RefuseCompressedHostScale() const {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HEADCHI_NO_BC_SCALE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+void TextureCacheRuntime::NoteCompressedHostScale(const VideoCommon::ImageInfo& info) const {
+    static const bool enabled = [] {
+        const char* value = std::getenv("HEADCHI_BC_SCALE_LOG");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
+    static std::atomic<u32> compressed_host_scales{0};
+    const u32 n = ++compressed_host_scales;
+    if (n <= 16 || (n & (n - 1)) == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Block-compressed host image {}x{} guest format {} reached scale (HEADCHI_BC_SCALE_LOG, {} so far)",
+                 info.size.width, info.size.height, static_cast<u32>(info.format), n);
+    }
+}
+
 void TextureCacheRuntime::FlushDeferredClear() {
     scheduler.FlushDeferredClear();
 }
@@ -3908,6 +3949,7 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
             }
             break;
         case Settings::AstcDecodeMode::CpuAsynchronous:
+        case Settings::AstcDecodeMode::CpuAsynchronousV2:
             flags |= VideoCommon::ImageFlagBits::AsynchronousDecode;
             break;
         default:
@@ -5211,6 +5253,9 @@ bool Image::ScaleUp(bool ignore) {
     }
     if (True(flags & ImageFlagBits::Rescaled)) {
         return false;
+    }
+    if (runtime->HostImageIsBlockCompressed(info)) {
+        runtime->NoteCompressedHostScale(info);
     }
     ASSERT(info.type != ImageType::Linear);
     flags |= ImageFlagBits::Rescaled;

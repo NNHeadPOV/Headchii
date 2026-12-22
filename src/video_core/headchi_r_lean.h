@@ -299,6 +299,59 @@ inline void MaybeLogLeanState() {
     return LeanViewsMode() == 2;
 }
 
+/// Boot switch HEADCHI_VIEWS_ACROSS_FRAMES (default 0 = off):
+///   0 = TickFrame still raises bindings_epoch, and a lean hit touches every sampled image
+///       on every draw while the render clock is live
+///   1 = keep the lean view-set cache across frames while the render-target skip is off;
+///       on a hit, touch each sampled image once per host frame and once per render frame
+///   2 = check: full lookup as today, compare with what the cache would have answered
+[[nodiscard]] inline int ViewsAcrossFramesMode() noexcept {
+    static const int mode = [] {
+        const char* const v = std::getenv("HEADCHI_VIEWS_ACROSS_FRAMES");
+        if (v == nullptr || v[0] == '\0') {
+            return 0;
+        }
+        const int parsed = std::atoi(v);
+        if (parsed != 0) {
+            LOG_INFO(Render_Vulkan, "HEADCHI_VIEWS_ACROSS_FRAMES={}: {}", parsed,
+                     parsed == 2 ? "check mode (full lookup, must-be-0 line)"
+                                 : "lean view-set cache kept across frames");
+        }
+        return parsed;
+    }();
+    return mode;
+}
+
+[[nodiscard]] inline bool ViewsAcrossFramesOn() noexcept {
+    return ViewsAcrossFramesMode() != 0;
+}
+
+[[nodiscard]] inline bool ViewsAcrossFramesCheck() noexcept {
+    return ViewsAcrossFramesMode() == 2;
+}
+
+/// Mode 0 always raises the epoch. Modes 1 and 2 raise it only while the render-target skip
+/// that needed the once-a-frame bump is on.
+[[nodiscard]] inline bool ViewsAcrossFramesBumpBindingsEpoch(int mode,
+                                                             bool render_target_skip_on) noexcept {
+    return mode == 0 || render_target_skip_on;
+}
+
+/// Mode 0: touch every draw while the render clock is live (today's lean hit).
+/// Mode 1: touch when the host frame or the render frame has moved since this set was touched.
+/// Mode 2: the full lookup prepares the views; the cache answer is not applied.
+[[nodiscard]] inline bool ViewsAcrossFramesTouchOnHit(int mode, bool render_clock_live,
+                                                      u64 stamped_render, u64 stamped_host,
+                                                      u64 render_frame, u64 host_frame) noexcept {
+    if (mode == 2) {
+        return false;
+    }
+    if (mode == 0) {
+        return render_clock_live;
+    }
+    return stamped_render != render_frame || stamped_host != host_frame;
+}
+
 struct LeanViewsStats {
     std::atomic<u64> view_set_lookups{};
     std::atomic<u64> view_set_hits{};

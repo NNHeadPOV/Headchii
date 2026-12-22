@@ -38,6 +38,7 @@
 #include "video_core/nx2.h"
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/headchi_query_order.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace VideoCommon {
@@ -352,6 +353,17 @@ public:
     }
 
     void WaitPendingFences([[maybe_unused]] bool force) {
+        // Counter reports only reach guest memory once a later fence is signalled, but the guest
+        // may wait for them before it submits anything else. Fence the ones a command list
+        // leaves behind so they cannot wait forever. Eden #4759.
+        if (VideoCommon::HeadchiQuery::FenceTracking() &&
+            VideoCommon::HeadchiQuery::ShouldFenceUnfencedReports(force,
+                                                                  query_cache.HasUnfencedReports())) {
+            VideoCommon::HeadchiQuery::NoteFenceHit();
+            if (VideoCommon::HeadchiQuery::FenceLive()) {
+                SignalReference();
+            }
+        }
         if constexpr (!can_async_check) {
             TryReleasePendingFences<true>();
         } else {

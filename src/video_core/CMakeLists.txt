@@ -344,6 +344,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_swapchain.h
     renderer_vulkan/vk_texture_cache.cpp
     renderer_vulkan/vk_texture_cache.h
+    renderer_vulkan/vk_prime_slot.h
     renderer_vulkan/vk_texture_cache_base.cpp
     renderer_vulkan/vk_turbo_mode.cpp
     renderer_vulkan/vk_turbo_mode.h
@@ -426,7 +427,13 @@ add_library(video_core STATIC
     texture_cache/types.h
     texture_cache/util.cpp
     texture_cache/util.h
+    texture_cache/prefault_pages.h
+    texture_cache/opacity_inplace.h
     textures/astc.h
+    textures/astc_v2.cpp
+    textures/astc_v2.h
+    vertex_input_stride.h
+    headchi_query_order.h
     textures/astc.cpp
     textures/bcn.cpp
     textures/bcn.h

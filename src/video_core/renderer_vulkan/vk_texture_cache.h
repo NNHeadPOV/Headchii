@@ -277,6 +277,15 @@ public:
     /// True when ASTC is re-compressed to BC3 and opaque images may use BC1 instead.
     bool UseOpaqueAstcFormat() const;
 
+    /// True when the Vulkan image for `info` is stored as BC or native ASTC.
+    [[nodiscard]] bool HostImageIsBlockCompressed(const VideoCommon::ImageInfo& info) const;
+
+    /// HEADCHI_NO_BC_SCALE=1: do not scale a block-compressed host image. Off by default.
+    [[nodiscard]] bool RefuseCompressedHostScale() const;
+
+    /// HEADCHI_BC_SCALE_LOG=1: count and log ScaleUp of a block-compressed host image.
+    void NoteCompressedHostScale(const VideoCommon::ImageInfo& info) const;
+
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
 
     [[nodiscard]] VkImage AcquireMsaaScratchImage(const VkImageCreateInfo& image_ci);

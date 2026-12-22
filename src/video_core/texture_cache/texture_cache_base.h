@@ -1153,6 +1153,11 @@ private:
     u64 clear_exact_missed{};
     u64 clear_exact_unchecked{};
     u64 no_pool_marked{}; ///< EXP68 bit 4: new images at size-varying addresses (skip the pool)
+    /// HEADCHI_PADDED_SQUARE: the bound depth target is wider than tall by padding only.
+    bool depth_target_padded = false;
+    u64 padded_square_seen{};
+    u64 padded_square_clip_inside{};
+    u64 padded_square_used{};
     u64 pad_depth_lookups{};   ///< New depth targets EXP67 looked at (render target lookups)
     u64 pad_not_varying{};     ///< ... at an address with no other-dims predecessor yet
     u64 pad_skipped_other{};   ///< ... refused: rescaling, not plain 2D, sampled address
@@ -1609,8 +1614,24 @@ private:
         std::array<ImageViewId, HEADCHI_VIEW_SET_MAX_VIEWS> ids{};
         std::array<const u8*, HEADCHI_VIEW_SET_MAX_VIEWS> tic_ptrs{};
         std::array<TICEntry, HEADCHI_VIEW_SET_MAX_VIEWS> tics{};
+        /// HEADCHI_VIEWS_ACROSS_FRAMES: host frame that stored this set, and the stamps of the
+        /// last hit touch. Unused while that switch is 0.
+        u64 born_frame{};
+        u64 touch_render{};
+        u64 touch_host{};
     };
     std::unique_ptr<HeadchiViewSetEntry[]> headchi_view_sets;
+    /// HEADCHI_VIEWS_ACROSS_FRAMES counts. Draw path and TickFrame share one thread, so these
+    /// are plain integers.
+    struct ViewsAcrossFramesStats {
+        u64 lookups{};
+        u64 hits_within{};
+        u64 hits_across{};
+        u64 touches_saved{};
+        u64 mismatches{};
+        u64 checked{};
+        std::chrono::steady_clock::time_point window_start{};
+    } views_across_stats;
 
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
@@ -1965,6 +1986,24 @@ private:
         u64 dropped_under;  ///< of dropped_written: an overlap the GPU wrote since
         u64 landed_under;   ///< landed although such an overlap is still GPU-only (LAND_UNDER)
     } collect_stats{};
+    /// HEADCHI_COLLECT_QUEUE_CHECK: queue-limit hits, since the last report.
+    struct CollectQueueCheckStats {
+        u64 requests{};
+        u64 cap_hits{};
+        u64 size_hits{};
+        u64 count_hits{};
+        u64 largest_request{};
+        u64 largest_cap{};
+        u64 queued{};
+        u64 queued_oversize{};
+        u64 kept{};
+        u64 deferred{};
+        u64 waited{};
+        u64 oom{};
+        u64 last_bytes{};
+        const char* last_why{};
+        bool cap_refused{};
+    } collect_queue_check{};
 
     /// FRITCHII_TC_COLLECT_OVER and FRITCHII_TC_COLLECT_EVICTABLE, since the last report.
     struct CollectPortStats {
@@ -1991,9 +2030,10 @@ private:
     u64 modification_tick = 0;
     u64 frame_tick = 0;
 
+    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    // Destroyed before async_decodes: the worker writes into those contexts until it joins.
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
-    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
     boost::container::small_vector<AsyncDecodeRetry, 8> async_decode_retries;
     u64 async_decode_fail_log_tick{};
     u64 async_decode_seq{};

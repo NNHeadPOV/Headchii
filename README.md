@@ -9,7 +9,7 @@
   <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
-# Headchii v1.3
+# Headchii v1.4
 
 **Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
@@ -27,21 +27,34 @@ Discord: [Headchii Discord](https://discord.gg/sFf7ZY8BvD) for questions and cha
 
 Support: Headchii https://buymeacoffee.com/nnheadpov · Frizti (Fritchii, the base emulator) https://buymeacoffee.com/frizti
 
-## New in 1.3
+## New in 1.4
 
-- The x64 CPU recompiler uses shorter instructions for common arithmetic and bit masks. It also avoids floating-point exceptions from operations the game skipped or vector lanes it did not use.
-- GPUBack processes groups of constant-buffer writes in one pass and skips repeated checks when optional tracking is off. Desktop Vulkan avoids checking disabled vertex streams again until their bindings change.
-- The Windows build uses a new optimization profile trained on startup, Castle Town, the fountain, Hyrule Field and combat in *Ocarina of Time*.
-- The shader recipe still contains 14,124 records. Keep your existing shader cache.
+- With the game stopped, open **Settings > Graphics > Advanced > ASTC Decoding Method**. Choose **CPU**, **GPU**, **CPU Asynchronous** or **CPU Asynchronous V2**. GPU remains the default. Existing settings keep their meaning.
+- **CPU Asynchronous V2** finishes each new texture before displaying it to prevent characters appearing black while textures load. The worker count scales with your CPU. Try **BC3** under **ASTC Recompression Method**.
+- V2 speeds up solid-colour blocks and 5x5 ASTC textures on supported CPUs. The workers share one queue and process textures in the order the graphics thread needs them.
+- For *Ocarina of Time*, Headchii prepares selected graphics and compute programs during startup. A later request reuses a prepared program when the live request matches. A listed compute program can keep up to three prepared versions. A missing or mismatched program still builds in the usual way.
+- When Headchii closes, the texture decode thread stops before its work data is freed. OpenGL texture uploads flush the bytes that were written.
+- When Headchii converts a 3D texture with more than one mip level, each mip keeps every depth slice.
+
+See [Choosing an ASTC texture decoder](#choosing-an-astc-texture-decoder) for a starting point on your PC.
 
 ### What reached Lichii
 
-Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. As of December 21, 2026, all nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler) are open. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
+Two related changes are open in Lichii as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
+
+Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. As of December 22, 2026, all nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler) are open. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
+
+## Changes in 1.3
+
+- The x64 CPU recompiler uses shorter instructions for common arithmetic and bit masks. It also avoids floating-point exceptions from operations the game skipped or vector lanes it did not use.
+- GPUBack processes groups of constant-buffer writes in one pass and skips repeated checks when optional tracking is off. Desktop Vulkan avoids checking disabled vertex streams again until their bindings change.
+- The Windows release uses a profile trained on startup, Castle Town, the fountain, Hyrule Field and combat with GPU, CPU and CPU Asynchronous V2.
+- The shader recipe still contains 14,124 records. Keep your existing shader cache.
 
 ## Changes in 1.2
 
 - Rebalanced the shared CPU code cache to reduce the risk of long pauses during combat in Hyrule Field. Lichii merged a [related fix in #3658](https://github.com/zortos293/Lichii/pull/3658) that keeps compiled code when only the far region fills.
-- The x64 JIT uses shorter instructions for some comparisons. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 21, 2026.
+- The x64 JIT uses shorter instructions for some comparisons. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 22, 2026.
 - Added 610 shader preparation records for Ocarina of Time. Update the whole folder, including `recipes/`, and keep your existing shader cache.
 
 ## Changes in 1.1
@@ -67,9 +80,32 @@ Compared to Fritchii v6.5, Headchii adds:
 - **Graphics and Vulkan**
   - Batched GPU buffer copies (`HEADCHI_CARD_COPIES=2`), grouped compute dispatch barriers (`HEADCHI_CARD_DISPATCH=2`), leaner render-thread command and view handling (`HEADCHI_R_LEAN_CMD=1`, `HEADCHI_R_LEAN_VIEWS=1`), leaner queue submissions (`HEADCHI_SUBMIT_LEAN=2`), and reduced constant-buffer counting overhead on the engine thread.
   - Windows `SegmentHeap` enabled via process manifest (`dist/yuzu.manifest` embedded as `RT_MANIFEST` ID 1) to eliminate shader-compiler heap-lock contention, and Steam's Fossilize Vulkan layer disabled by default in `dist/nx2_switches.txt`.
+  - Four ASTC decoding methods, a faster CPU Asynchronous V2 path, startup preparation of selected Ocarina of Time programs, and the 1.4 texture and shutdown fixes listed above.
 - **Defaults and UI**
   - Headchii branding and isolated user data directory (`%APPDATA%\headchii` on Windows, `$XDG_*_HOME/headchii` on Linux/macOS; portable `user/` still takes priority).
   - Blue UI theme, PNG toolbar icons for static Qt builds without QtSvg, and 21 verified performance switches enabled in `dist/nx2_switches.txt`.
+
+## Choosing an ASTC texture decoder
+
+Start with **GPU** under **ASTC Decoding Method** in the advanced graphics settings. If turning the camera or entering a new area causes stutter, try **CPU Asynchronous V2** with **BC3** under **ASTC Recompression Method**.
+
+| Your PC | Try first | What to watch for |
+| --- | --- | --- |
+| Older CPU and a capable graphics card | **GPU** | Leaves more CPU time for running the game. |
+| Newer CPU and an older graphics card that struggles with rendering | **CPU Asynchronous V2** | Can shift texture work to spare CPU threads. Switch back if movement becomes less smooth. |
+| Older CPU and older graphics card | **GPU** | Compare V2 on the same route if new scenery causes pauses. |
+| Integrated graphics | **GPU**, then compare V2 | The CPU and GPU share resources. Try both at the same resolution. |
+| Limited video memory | **BC3** with either decoder | Recompression reduces texture memory use and can affect image quality. |
+
+These are starting points. They have not been measured on each kind of PC.
+
+**CPU Asynchronous** is the original background decoder. If characters appear black or textures arrive late with it, try **CPU Asynchronous V2** or **GPU**. V2 uses CPU workers and can wait for a new texture to finish before drawing it.
+
+### Compare on your PC
+
+1. Keep the resolution, recompression and other graphics settings the same. Change only **ASTC Decoding Method**.
+2. Restart the game for each method. Load the same save, turn toward the same scenery, then repeat the turn.
+3. Compare the first turn and the repeat separately. Watch for pauses, uneven movement and missing textures, even when the average frame rate looks good.
 
 ## Measured performance
 
@@ -129,7 +165,7 @@ A recipe lets Headchii prepare compatible graphics and compute pipelines before 
 
 **Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
 
-**Standard in v1.3** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
+**Standard in v1.4** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
 
 ### Earlier v1 measurements
 

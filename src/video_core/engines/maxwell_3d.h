@@ -3137,6 +3137,8 @@ public:
         bool fold_first_instance{};
         /// A folded first instance whose loop's deferred draw hasn't come yet.
         bool first_folded{};
+        /// HEADCHI_ARRAY_INSTANCE=1: an instanced vertex-array draw left Instance mode on.
+        bool array_instance_leftover{};
         /// Methods an instance loop writes between its draws; any other write ends the loop.
         [[nodiscard]] static bool IsInstanceLoopMethod(u32 method) noexcept;
         template <typename Engine>

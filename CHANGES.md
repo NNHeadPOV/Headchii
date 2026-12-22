@@ -4,6 +4,27 @@
 Update the date and status in this log and the README. Link each new submission.
 Only mark a PR merged when GitHub confirms the merge. Distinguish related implementations. -->
 
+## v1.4
+
+### Texture decoding
+
+- With the game stopped, open **Settings > Graphics > Advanced > ASTC Decoding Method**. Choose **CPU**, **GPU**, **CPU Asynchronous** or **CPU Asynchronous V2**. GPU remains the default. Existing settings keep their meaning.
+- **CPU Asynchronous V2** finishes each new texture before displaying it to prevent characters appearing black while textures load. The worker count scales with your CPU. Try **BC3** under **ASTC Recompression Method**.
+- V2 speeds up solid-colour blocks and 5x5 ASTC textures on supported CPUs. The workers share one queue and process textures in the order the graphics thread needs them.
+- See [Choosing an ASTC texture decoder](README.md#choosing-an-astc-texture-decoder) for a starting point on your PC.
+
+### Graphics programs and picture fixes
+
+- For *Ocarina of Time*, Headchii prepares selected graphics and compute programs during startup. A later request reuses a prepared program when the live request matches. A listed compute program can keep up to three prepared versions. A missing or mismatched program still builds in the usual way.
+- When Headchii converts a 3D texture with more than one mip level, each mip keeps every depth slice. This applies when ASTC is converted with recompression off, and when a compressed texture is converted on the CPU.
+
+### Shutdown and OpenGL
+
+- When Headchii closes, the texture decode thread stops before its work data is freed.
+- OpenGL texture uploads flush the bytes that were written.
+
+Two related changes are open in Lichii as of December 22, 2026. They cover [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723).
+
 ## v1.3
 
 The Windows x64 build uses a new profile trained on loading, Castle Town, the fountain, Hyrule Field and combat. The shader recipe and cache version are unchanged from 1.2.
@@ -15,7 +36,7 @@ The Windows x64 build uses a new profile trained on loading, Castle Town, the fo
 
 ### CPU recompiler
 
-All nine changes below are included in Headchii 1.3. We checked the Lichii pull requests on December 21, 2026. “Merged” means the change reached Lichii’s `nx2` branch. It may take longer to appear in a release.
+All nine changes below are included in Headchii 1.3. We checked the Lichii pull requests on December 22, 2026. “Merged” means the change reached Lichii’s `nx2` branch. It may take longer to appear in a release.
 
 | Change in Headchii | Lichii PR |
 | --- | --- |
@@ -32,7 +53,7 @@ All nine changes below are included in Headchii 1.3. We checked the Lichii pull 
 ## v1.2
 
 - Rebalanced the shared x64 A64 JIT cache for compact links at 512 MiB and above. The default cache now reserves 384 MiB for far code and 128 MiB for near code. This leaves more room for recovery code and exit stubs before every core has to recompile. The total reservation stays the same, though keeping more translated code can increase physical memory use. Lichii took a different approach in [#3658](https://github.com/zortos293/Lichii/pull/3658), merged on 2026-12-20. When only the far region fills, it keeps existing blocks and places new recovery code in the near region.
-- Emit a single x64 comparison when its 64-bit constant fits a signed 32-bit immediate. Wider constants still use a temporary register. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 21, 2026.
+- Emit a single x64 comparison when its 64-bit constant fits a signed 32-bit immediate. Wider constants still use a temporary register. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 22, 2026.
 - Expanded the Ocarina of Time shader recipe from 13,514 to 14,124 records. Replace the recipe when updating. Existing caches remain usable.
 
 ## v1.1

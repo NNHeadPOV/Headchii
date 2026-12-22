@@ -12,10 +12,16 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <latch>
+#include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <system_error>
 #include <vector>
 
 #include "common/alignment.h"
@@ -25,6 +31,7 @@
 #include "common/div_ceil.h"
 #include "common/scratch_buffer.h"
 #include "common/settings.h"
+#include "common/thread_worker.h"
 #include "video_core/buffer_cache/mem_read_log.h"
 #include "video_core/compatible_formats.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -36,9 +43,13 @@
 #include "video_core/texture_cache/decode_bc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
+#include "video_core/texture_cache/prefault_pages.h"
 #include "video_core/texture_cache/samples_helper.h"
+#include "video_core/texture_cache/opacity_inplace.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/textures/astc.h"
+#include "video_core/textures/workers.h"
+#include "video_core/textures/astc_v2.h"
 #include "video_core/textures/bcn.h"
 #include "video_core/textures/decoders.h"
 #include "video_core/textures/unswizzle_worker.h"
@@ -611,6 +622,308 @@ u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
 
 bool AstcDataLooksOpaque(std::span<const u8> data) noexcept {
     return Tegra::Texture::ASTC::IsOpaque(data);
+}
+
+bool OpacityInPlaceEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("HEADCHI_OPACITY_INPLACE");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+bool AstcSpansAreBlockAligned(std::span<const std::span<const u8>> spans) noexcept {
+    for (const auto& span : spans) {
+        if ((span.size() & 15) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+namespace {
+
+constexpr size_t OpacityPageSize = 4096;
+constexpr size_t OpacityParallelMinBytes = 128 * 1024;
+constexpr size_t OpacityChunkBytes = 64 * 1024;
+constexpr size_t OpacityMaxHelpers = 7;
+
+void AppendHostSpan(std::vector<std::span<const u8>>& spans, const u8* data, size_t size) {
+    if (size == 0) {
+        return;
+    }
+    if (!spans.empty() && spans.back().data() + spans.back().size() == data) {
+        spans.back() = std::span<const u8>{spans.back().data(), spans.back().size() + size};
+        return;
+    }
+    spans.emplace_back(data, size);
+}
+
+bool CollectReadableAstcSpans(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                              size_t scan_bytes, std::vector<std::span<const u8>>& spans) {
+    spans.clear();
+    if (scan_bytes == 0) {
+        return true;
+    }
+    if (!gpu_memory.IsWithinGPUAddressRange(gpu_addr) ||
+        scan_bytes - 1 > (std::numeric_limits<GPUVAddr>::max)() - gpu_addr ||
+        !gpu_memory.IsWithinGPUAddressRange(gpu_addr + scan_bytes - 1)) {
+        return false;
+    }
+    if (const u8* const direct = gpu_memory.GetSpan(gpu_addr, scan_bytes)) {
+        spans.emplace_back(direct, scan_bytes);
+        return true;
+    }
+    if ((gpu_addr & 15) != 0 || (scan_bytes & 15) != 0) {
+        return false;
+    }
+
+    const auto mapped = gpu_memory.GetSubmappedRange(gpu_addr, scan_bytes);
+    GPUVAddr cursor = gpu_addr;
+    const GPUVAddr end = gpu_addr + scan_bytes;
+    size_t mapped_index = 0;
+    while (cursor < end) {
+        if (mapped_index < mapped.size() && mapped[mapped_index].first < cursor) {
+            return false;
+        }
+        if (mapped_index < mapped.size() && mapped[mapped_index].first == cursor) {
+            const GPUVAddr piece_addr = mapped[mapped_index].first;
+            const size_t piece_bytes = mapped[mapped_index].second;
+            ++mapped_index;
+            if (piece_bytes == 0 || piece_bytes > end - piece_addr || (piece_bytes & 15) != 0) {
+                return false;
+            }
+            if (const u8* const piece = gpu_memory.GetSpan(piece_addr, piece_bytes)) {
+                AppendHostSpan(spans, piece, piece_bytes);
+            } else {
+                GPUVAddr page_addr = piece_addr;
+                size_t left = piece_bytes;
+                while (left != 0) {
+                    const size_t page_left =
+                        OpacityPageSize - static_cast<size_t>(page_addr & (OpacityPageSize - 1));
+                    const size_t chunk = (std::min)(left, page_left);
+                    if ((page_addr & 15) != 0 || (chunk & 15) != 0) {
+                        return false;
+                    }
+                    if (const u8* const host = gpu_memory.GetPointer(page_addr)) {
+                        AppendHostSpan(spans, host, chunk);
+                    }
+                    page_addr += chunk;
+                    left -= chunk;
+                }
+            }
+            cursor = piece_addr + piece_bytes;
+            continue;
+        }
+        const GPUVAddr gap_end =
+            mapped_index < mapped.size() ? mapped[mapped_index].first : end;
+        if (gap_end <= cursor || gap_end > end || ((gap_end - cursor) & 15) != 0) {
+            return false;
+        }
+        // Unmapped bytes read as zeros. Zero ASTC blocks decode as the opaque error colour.
+        cursor = gap_end;
+    }
+    return mapped_index == mapped.size() && AstcSpansAreBlockAligned(spans);
+}
+
+bool ScanAstcSpansSerial(std::span<const std::span<const u8>> spans) {
+    for (const auto& span : spans) {
+        if (!AstcDataLooksOpaque(span)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // Anonymous namespace
+
+bool AstcSpansLookOpaque(std::span<const std::span<const u8>> spans) {
+    size_t total_bytes = 0;
+    for (const auto& span : spans) {
+        total_bytes += span.size() & ~size_t{15};
+    }
+    if (total_bytes < 16) {
+        return true;
+    }
+    if (total_bytes < OpacityParallelMinBytes) {
+        return ScanAstcSpansSerial(spans);
+    }
+
+    for (const auto& span : spans) {
+        const size_t aligned = span.size() & ~size_t{15};
+        if (aligned != 0) {
+            if (!AstcDataLooksOpaque(span.first((std::min)(aligned, size_t{256})))) {
+                return false;
+            }
+            break;
+        }
+    }
+    const size_t total_blocks = total_bytes / 16;
+    for (size_t probe = 1; probe < 8; ++probe) {
+        const size_t target_byte = ((probe * total_blocks) / 8) * 16;
+        size_t acc = 0;
+        for (const auto& span : spans) {
+            const size_t aligned = span.size() & ~size_t{15};
+            if (target_byte < acc + aligned) {
+                if (!AstcDataLooksOpaque(span.subspan(target_byte - acc, 16))) {
+                    return false;
+                }
+                break;
+            }
+            acc += aligned;
+        }
+    }
+
+    std::vector<std::span<const u8>> chunks;
+    try {
+        chunks.reserve(total_bytes / OpacityChunkBytes + spans.size() + 1);
+        for (const auto& span : spans) {
+            const size_t aligned = span.size() & ~size_t{15};
+            for (size_t off = 0; off < aligned; off += OpacityChunkBytes) {
+                chunks.push_back(span.subspan(off, (std::min)(OpacityChunkBytes, aligned - off)));
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return ScanAstcSpansSerial(spans);
+    }
+    if (chunks.size() <= 1) {
+        return chunks.empty() || AstcDataLooksOpaque(chunks[0]);
+    }
+
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<bool> found_alpha{false};
+    const auto scan = [&] {
+        for (;;) {
+            if (found_alpha.load(std::memory_order_relaxed)) {
+                return;
+            }
+            const size_t idx = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= chunks.size()) {
+                return;
+            }
+            if (!AstcDataLooksOpaque(chunks[idx])) {
+                found_alpha.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    };
+
+    std::latch helpers{static_cast<std::ptrdiff_t>(OpacityMaxHelpers)};
+    size_t queued = 0;
+    try {
+        auto& workers = Tegra::Texture::GetThreadWorkers();
+        while (queued < OpacityMaxHelpers && queued + 1 < chunks.size() &&
+               workers.TryQueueWork([&] {
+                   scan();
+                   helpers.count_down();
+               })) {
+            ++queued;
+        }
+    } catch (const std::bad_alloc&) {
+        // Accepted helpers still hold this stack. Join below.
+    } catch (const std::system_error&) {
+        // The pool could not start. This thread scans alone.
+    }
+    helpers.count_down(static_cast<std::ptrdiff_t>(OpacityMaxHelpers - queued));
+    try {
+        scan();
+    } catch (...) {
+        helpers.wait();
+        throw;
+    }
+    helpers.wait();
+    return !found_alpha.load(std::memory_order_relaxed);
+}
+
+bool AstcGpuDataLooksOpaque(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                            size_t scan_bytes, std::vector<u8>& fallback_buffer) {
+    const auto fallback = [&] {
+        fallback_buffer.resize(scan_bytes);
+        gpu_memory.ReadBlockUnsafe(gpu_addr, fallback_buffer.data(), scan_bytes);
+        return AstcDataLooksOpaque(fallback_buffer);
+    };
+    if (scan_bytes < 16) {
+        return true;
+    }
+    const auto mapping = gpu_memory.BeginMapRead();
+    const u64 serial = gpu_memory.HostPointerSerial();
+    if (mapping.busy) {
+        return fallback();
+    }
+    std::vector<std::span<const u8>> spans;
+    bool collected = false;
+    try {
+        collected = CollectReadableAstcSpans(gpu_memory, gpu_addr, scan_bytes, spans);
+    } catch (const std::bad_alloc&) {
+        collected = false;
+    }
+    if (!collected) {
+        return fallback();
+    }
+    bool opaque = true;
+    try {
+        opaque = AstcSpansLookOpaque(spans);
+    } catch (const std::bad_alloc&) {
+        return fallback();
+    }
+    if (!gpu_memory.MapReadStable(mapping) || gpu_memory.HostPointerSerial() != serial) {
+        return fallback();
+    }
+    return opaque;
+}
+
+
+bool TexturePrefaultEnabled() noexcept {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* const value = std::getenv("HEADCHI_TEXTURE_PREFAULT");
+        return value != nullptr && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool PrefaultHostPages(const u8* data, size_t size) {
+    // One helper of its own: the transcode workers are busy in a texture burst, which is when
+    // this matters, and more helpers gained nothing (Windows serialises much of a fault).
+    static Common::ThreadWorker helper{1, "TexturePrefault"};
+    const uintptr_t address = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t begin = Common::AlignDown(address, PrefaultPages::PageSize);
+    const size_t pages = Common::DivCeil(address + size - begin, PrefaultPages::PageSize);
+    const auto work = std::make_shared<PrefaultPages>(reinterpret_cast<const u8*>(begin), pages);
+    if (!helper.TryQueueWork([work] { work->Touch(); })) {
+        return false; // still on the last range: the caller's own read takes the faults, as before
+    }
+    work->Touch();
+    work->Wait();
+    return true;
+}
+
+void PrefaultGuestMemory(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                         size_t size) noexcept {
+    // Below this, waking the helper costs what it saves (64 KiB: no gain, 128 KiB: a quarter).
+    constexpr size_t MinBytes = 128 * 1024;
+    if (!TexturePrefaultEnabled() || size < MinBytes) {
+        return;
+    }
+    try {
+        if (const u8* const data = gpu_memory.GetSpan(gpu_addr, size)) {
+            PrefaultHostPages(data, size);
+            return;
+        }
+        for (const auto& [address, bytes] : gpu_memory.GetSubmappedRange(gpu_addr, size)) {
+            if (bytes < MinBytes) {
+                continue;
+            }
+            if (const u8* const data = gpu_memory.GetSpan(address, bytes)) {
+                PrefaultHostPages(data, bytes);
+            }
+        }
+    } catch (const std::exception&) {
+        // Only a head start: the read that follows does not depend on it.
+    }
 }
 
 u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
@@ -1437,15 +1750,19 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
 
         const auto recompression_setting = Settings::GetAstcRecompression();
         const bool astc = IsPixelFormatASTC(info.format);
+        const bool v2 = Settings::values.accelerate_astc.GetValue() ==
+                        Settings::AstcDecodeMode::CpuAsynchronousV2;
 
         if (astc && recompression_setting == Settings::AstcRecompression::Uncompressed) {
-            Tegra::Texture::ASTC::Decompress(
+            const auto decompress =
+                v2 ? Tegra::Texture::ASTC::DecompressV2 : Tegra::Texture::ASTC::Decompress;
+            decompress(
                 input_offset, copy.image_extent.width, copy.image_extent.height,
                 copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
                 tile_size.height, output.subspan(output_offset));
 
             output_offset += copy.image_extent.width * copy.image_extent.height *
-                             copy.image_subresource.num_layers *
+                             copy.image_subresource.num_layers * copy.image_extent.depth *
                              BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
         } else if (astc) {
             // BC1 uses 0.5 bytes per texel
@@ -1456,20 +1773,27 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
                 bc1 ? Tegra::Texture::BCN::CompressBC1 : Tegra::Texture::BCN::CompressBC3;
             const auto bpp_div = bc1 ? 2 : 1;
 
-            const u32 plane_dim = copy.image_extent.width * copy.image_extent.height;
-            const u32 level_size = plane_dim * copy.image_extent.depth *
-                                   copy.image_subresource.num_layers *
-                                   BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
-            decode_scratch.resize_destructive(level_size);
+            if (v2) {
+                Tegra::Texture::ASTC::TranscodeBC(
+                    input_offset, copy.image_extent.width, copy.image_extent.height,
+                    copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
+                    tile_size.height, bc1, output.subspan(output_offset));
+            } else {
+                const u32 plane_dim = copy.image_extent.width * copy.image_extent.height;
+                const u32 level_size = plane_dim * copy.image_extent.depth *
+                                       copy.image_subresource.num_layers *
+                                       BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
+                decode_scratch.resize_destructive(level_size);
 
-            Tegra::Texture::ASTC::Decompress(
-                input_offset, copy.image_extent.width, copy.image_extent.height,
-                copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
-                tile_size.height, decode_scratch);
+                Tegra::Texture::ASTC::Decompress(
+                    input_offset, copy.image_extent.width, copy.image_extent.height,
+                    copy.image_subresource.num_layers * copy.image_extent.depth, tile_size.width,
+                    tile_size.height, decode_scratch);
 
-            compress(decode_scratch, copy.image_extent.width, copy.image_extent.height,
-                     copy.image_subresource.num_layers * copy.image_extent.depth,
-                     output.subspan(output_offset));
+                compress(decode_scratch, copy.image_extent.width, copy.image_extent.height,
+                         copy.image_subresource.num_layers * copy.image_extent.depth,
+                         output.subspan(output_offset));
+            }
 
             const u32 aligned_plane_dim = Common::AlignUp(copy.image_extent.width, 4) *
                                           Common::AlignUp(copy.image_extent.height, 4);
@@ -1481,7 +1805,7 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
         } else {
             DecompressBCn(input_offset, output.subspan(output_offset), copy, info.format);
             output_offset += copy.image_extent.width * copy.image_extent.height *
-                             copy.image_subresource.num_layers *
+                             copy.image_subresource.num_layers * copy.image_extent.depth *
                              ConvertedBytesPerBlock(info.format);
         }
 
@@ -1675,6 +1999,16 @@ bool IsBlockLinearSizeCompatible(const ImageInfo& lhs, const ImageInfo& rhs, u32
         const Extent3D rhs_size = BlockLinearAlignedSize(rhs, rhs_level);
         return lhs_size.width == rhs_size.width && lhs_size.height == rhs_size.height;
     }
+}
+
+bool IsPaddedSquare(const ImageInfo& info) noexcept {
+    if (info.type != ImageType::e2D || info.num_samples != 1 || info.resources.levels != 1 ||
+        info.resources.layers != 1 || info.size.width <= info.size.height) {
+        return false;
+    }
+    ImageInfo square = info;
+    square.size.width = info.size.height;
+    return IsBlockLinearSizeCompatible(info, square, 0, 0, false);
 }
 
 bool IsBlockLinearSizeCompatibleBPPRelaxed(const ImageInfo& lhs, const ImageInfo& rhs,
