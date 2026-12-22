@@ -45,7 +45,8 @@ u64 DecodedHash(u32 block_width, u32 block_height, bool single_partition) {
 }
 
 // FNV-1a of the RGBA output for all 2048 block modes, 16 pseudo-random blocks each, from the same
-// implementation as above. Every second group of 2048 blocks has one partition. This reaches the
+// implementation as above. The generator clears the partition bits of alternating groups of 2048
+// blocks (i / 2048 % 2 != 0), so every block in those groups has one partition. This reaches the
 // fast path for LDR blocks with every weight grid, encoding and dual plane layout, and every form
 // it leaves out.
 u64 BlockModesHash(u32 block_width, u32 block_height) {
