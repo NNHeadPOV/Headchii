@@ -45,8 +45,9 @@ u64 DecodedHash(u32 block_width, u32 block_height, bool single_partition) {
 }
 
 // FNV-1a of the RGBA output for all 2048 block modes, 16 pseudo-random blocks each, from the same
-// implementation as above. Odd blocks have one partition. This reaches the fast path for LDR
-// blocks with every weight grid, encoding and dual plane layout, and every form it leaves out.
+// implementation as above. Every second group of 2048 blocks has one partition. This reaches the
+// fast path for LDR blocks with every weight grid, encoding and dual plane layout, and every form
+// it leaves out.
 u64 BlockModesHash(u32 block_width, u32 block_height) {
     std::mt19937_64 rng(0x4D4F444500ULL + block_width * 16 + block_height);
     std::vector<u8> blocks(2048 * 16 * 16);

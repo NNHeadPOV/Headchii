@@ -16,7 +16,7 @@
 #include <span>
 #include <vector>
 
-// Windows x86_64 builds always have SSE4.1; elsewhere it depends on the compiler flags.
+// MSVC has no __SSE4_1__, so the CPU is also checked before the code is used.
 #if defined(ARCHITECTURE_x86_64) &&                                                                \
     (defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__)))
 #define ASTC_SSE41 1
@@ -27,6 +27,7 @@
 
 #include "common/alignment.h"
 #include "common/common_types.h"
+#include "common/cpu_features.h"
 #include "common/scope_exit.h"
 #include <ranges>
 #include "video_core/textures/astc.h"
@@ -2631,7 +2632,7 @@ static void DecompressBlockFast(std::span<const u8, 16> in, u32 bw, u32 bh,
         return;
     }
 #ifdef ASTC_SSE41
-    if (FastLDR::Decode(in, bw, bh, out)) {
+    if (Common::g_cpu_caps.sse4_1 && FastLDR::Decode(in, bw, bh, out)) {
         return;
     }
 #endif
