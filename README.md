@@ -48,6 +48,8 @@ On December 22, 2026, Lichii merged four changes that Headchii already included.
 
 Later that day, Lichii also merged our changes to [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723). Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler), two have merged and seven remain open.
 
+Lichii also merged five related CPU recompiler changes on December 22. [#3675](https://github.com/zortos293/Lichii/pull/3675), [#3679](https://github.com/zortos293/Lichii/pull/3679) and [#3682](https://github.com/zortos293/Lichii/pull/3682) reuse floating-point comparisons for branches and selections. [#3687](https://github.com/zortos293/Lichii/pull/3687) and [#3688](https://github.com/zortos293/Lichii/pull/3688) cover vector comparisons and how vector minimum and maximum operations handle NaNs on x64. Headchii has its own implementations.
+
 Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
 
 ## Changes in 1.3
