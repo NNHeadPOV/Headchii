@@ -681,6 +681,10 @@ struct TextureCacheTestAccess {
         CHECK(cache.async_decodes.empty());
     }
     template <class C>
+    static void TickDecodes(C& cache) {
+        cache.TickAsyncDecode();
+    }
+    template <class C>
     static ImageViewId View(C& cache, ImageId id, ImageViewType type = ImageViewType::e2D) {
         const auto& info = cache.slot_images[id].info;
         return cache.FindOrEmplaceImageView(id, ImageViewInfo{type, info.format});
@@ -4155,6 +4159,44 @@ TEST_CASE("A later V2 ASTC refresh stays on the decode worker",
     Access::WaitForDecodes(cache);
     Access::ApplyDecodes(cache);
     CHECK(f.runtime.uploaded.size() == 2);
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+}
+
+TEST_CASE("A finished background decode that cannot be uploaded is kept for the next tick",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 2);
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(f.runtime.uploaded.size() == 1);
+
+    FillGuest(f, 0x10000, image.guest_size_bytes, 3);
+    image.flags |= ImageFlagBits::CpuModified;
+    const auto expected = ExpectedConverted(f, image);
+    Access::QueueRefresh(cache, id);
+    Access::WaitForDecodes(cache);
+
+    // No staging for the finished decode: nothing escapes and it is not lost.
+    f.runtime.staging_throws = true;
+    CHECK_NOTHROW(Access::TickDecodes(cache));
+    CHECK(f.runtime.uploaded.size() == 1);
+    CHECK(Access::PendingDecodes(cache) == 1);
+    CHECK(True(image.flags & ImageFlagBits::IsDecoding));
+
+    f.runtime.staging_throws = false;
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded.size() == 2);
+    CHECK(Access::PendingDecodes(cache) == 0);
+    CHECK(False(image.flags & ImageFlagBits::IsDecoding));
     REQUIRE(f.runtime.staging.size() >= expected.size());
     CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
 }

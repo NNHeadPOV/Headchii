@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -1572,7 +1573,17 @@ void TextureCacheRuntime::Finish() {
 }
 
 StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
-    return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+    try {
+        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+    } catch (const vk::Exception& exception) {
+        // The texture cache keeps an upload for a later try when its staging cannot be had,
+        // and knows that as bad_alloc.
+        if (exception.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+            exception.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            throw std::bad_alloc{};
+        }
+        throw;
+    }
 }
 
 StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {

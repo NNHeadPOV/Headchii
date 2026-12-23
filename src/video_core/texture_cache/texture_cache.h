@@ -6137,10 +6137,30 @@ void TextureCache<P>::TickAsyncDecode() {
             i = async_decodes.erase(i);
             continue;
         }
-        auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
-        std::memcpy(staging.mapped_span.data(), async_decode->decoded_data.data(),
-                    async_decode->decoded_data.size());
-        image.UploadMemory(staging, async_decode->copies);
+        try {
+            auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
+            std::memcpy(staging.mapped_span.data(), async_decode->decoded_data.data(),
+                        async_decode->decoded_data.size());
+            image.UploadMemory(staging, async_decode->copies);
+        } catch (const std::bad_alloc&) {
+            NoteHostOutOfMemory("upload the decode of", image);
+            // A newer decode of this image replaces it. Kept, it would be uploaded after that
+            // one and put the older contents back.
+            const bool superseded = std::any_of(std::next(i), async_decodes.end(),
+                                                [&](const auto& other) {
+                                                    return other->image_id ==
+                                                               async_decode->image_id &&
+                                                           !other->cancelled;
+                                                });
+            if (superseded) {
+                i = async_decodes.erase(i);
+            } else {
+                // The finished decode stays in the list for the next tick; the image shows
+                // what it has until then.
+                ++i;
+            }
+            continue;
+        }
         image.flags &= ~ImageFlagBits::IsDecoding;
         has_uploads = true;
         i = async_decodes.erase(i);
