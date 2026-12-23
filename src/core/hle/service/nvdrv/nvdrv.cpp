@@ -28,6 +28,7 @@
 #include "core/hle/service/nvdrv/nvmemp.h"
 #include "core/hle/service/nvnflinger/nvnflinger.h"
 #include "core/hle/service/server_manager.h"
+#include "core/nx2_protect_stats.h"
 #include "frontend_common/firmware_manager.h"
 #include "video_core/front_qmd.h"
 #include "video_core/gpu.h"
@@ -141,6 +142,7 @@ Module::Module(Core::System& system)
     Tegra::g_nx2_ampere = false;
     Tegra::g_nx2_guest_frame_interval_ns = 0;
     Core::g_nx2_present_count = 0;
+    Core::Nx2ProtectStats::OnPresentCountRestart();
     nx2_stub_builder = [this, &system](DeviceFD fd, const std::string& name) {
         auto device = std::make_shared<Devices::nx2_stub_device>(system, name);
         open_files.emplace(fd, device);

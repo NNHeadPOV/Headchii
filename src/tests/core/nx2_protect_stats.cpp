@@ -93,6 +93,39 @@ TEST_CASE("Protect stats count cache, uncache and a repeated cache", "[core]") {
     REQUIRE(sum(&Stats::RoleCounts::no_host_protect) == 1 - expected_repeat_host_delta);
 }
 
+TEST_CASE("Protect stats report a second session from its own first present", "[core]") {
+    const bool previous_enabled = Stats::Enabled();
+    const u64 previous_presents = Core::g_nx2_present_count.load();
+    SCOPE_EXIT {
+        Core::g_nx2_present_count = previous_presents;
+        Stats::SetEnabledForTest(previous_enabled);
+        Stats::ResetForTest();
+    };
+    const auto& last_report = Stats::Get().last_report_frame;
+    const auto& counts = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)];
+
+    // A long and a short first game: the second one may reach either count before its first report.
+    for (const u64 first_game : {u64{5000}, u64{400}}) {
+        Core::g_nx2_present_count = first_game;
+        Stats::ReadSwitch(); // CreateGPU, before the service restarts the count
+        Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+        Stats::MaybeReport(); // a composite before the restart
+        CHECK(counts.protect_calls.load() == 1);
+
+        Core::g_nx2_present_count = 0;
+        Stats::OnPresentCountRestart();
+        REQUIRE(last_report.load() == 0);
+        Core::g_nx2_present_count = 599;
+        Stats::MaybeReport();
+        CHECK(last_report.load() == 0);
+        CHECK(counts.protect_calls.load() == 1);
+        Core::g_nx2_present_count = 600;
+        Stats::MaybeReport();
+        CHECK(last_report.load() == 600);
+        CHECK(counts.protect_calls.load() == 0);
+    }
+}
+
 TEST_CASE("Protect stats name a call with no kernel thread as other", "[core]") {
     const bool previous_enabled = Stats::Enabled();
     Stats::ResetForTest();

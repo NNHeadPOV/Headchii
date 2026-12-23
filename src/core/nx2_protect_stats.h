@@ -138,6 +138,12 @@ inline void ReadSwitch() {
     g_enabled.store(SwitchSet(), std::memory_order_relaxed);
 }
 
+/// Called where the Nvidia service restarts the present count for a new session. ReadSwitch runs
+/// before that and still sees the count of the previous session.
+inline void OnPresentCountRestart() {
+    Get().last_report_frame.store(0, std::memory_order_relaxed);
+}
+
 inline void SetEnabledForTest(bool enabled) {
     g_enabled.store(enabled, std::memory_order_relaxed);
 }
