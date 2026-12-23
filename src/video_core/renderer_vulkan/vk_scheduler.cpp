@@ -486,33 +486,33 @@ void Scheduler::RecordTranscode(std::shared_ptr<Tegra::Texture::ASTC::TranscodeJ
     });
 }
 
+void Scheduler::SubmitNow(HeldSubmission& submission) {
+    if (on_submit) {
+        on_submit();
+    }
+
+    std::scoped_lock lock{submit_mutex};
+    switch (const VkResult result = master_semaphore->SubmitQueue(
+                submission.cmdbuf, submission.upload_cmdbuf, submission.signal_semaphore,
+                submission.wait_semaphore, submission.tick)) {
+    case VK_SUCCESS:
+        // Log successful queue submission
+        if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
+            GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit", "", VK_SUCCESS);
+        }
+        break;
+    case VK_ERROR_DEVICE_LOST:
+        device.ReportLoss();
+    default:
+        vk::Check(result);
+        break;
+    }
+}
+
 void Scheduler::SubmitHeld(bool finish_jobs) {
     for (;;) {
         while (!held_submissions.empty() && held_submissions.front().jobs <= transcode_finished) {
-            HeldSubmission& held = held_submissions.front();
-            if (on_submit) {
-                on_submit();
-            }
-            {
-                std::scoped_lock lock{submit_mutex};
-                switch (const VkResult result = master_semaphore->SubmitQueue(
-                            held.cmdbuf, held.upload_cmdbuf, held.signal_semaphore,
-                            held.wait_semaphore, held.tick)) {
-                case VK_SUCCESS:
-                    // Log successful queue submission
-                    if (GPU::Logging::IsActive() &&
-                        Settings::values.gpu_log_vulkan_calls.GetValue()) {
-                        GPU::Logging::GPULogger::GetInstance().LogVulkanCall(
-                            "vkQueueSubmit", "", VK_SUCCESS);
-                    }
-                    break;
-                case VK_ERROR_DEVICE_LOST:
-                    device.ReportLoss();
-                default:
-                    vk::Check(result);
-                    break;
-                }
-            }
+            SubmitNow(held_submissions.front());
             held_submissions.pop_front();
         }
         if (transcode_jobs.empty() || (!finish_jobs && !transcode_jobs.front()->Done())) {
@@ -1440,10 +1440,15 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
         cmdbuf.End();
 
-        held_submissions.push_back({cmdbuf, upload_handle, signal_semaphore, wait_semaphore,
-                                    signal_value, transcode_added});
-        // A present needs its semaphore's submission made, so nothing with one is held back.
-        SubmitHeld(signal_semaphore != VK_NULL_HANDLE || wait_semaphore != VK_NULL_HANDLE);
+        HeldSubmission submission{cmdbuf,         upload_handle, signal_semaphore,
+                                  wait_semaphore, signal_value,  transcode_added};
+        if (transcode_jobs.empty() && held_submissions.empty()) {
+            SubmitNow(submission);
+        } else {
+            held_submissions.push_back(submission);
+            // A present needs its semaphore's submission made, so nothing with one is held back.
+            SubmitHeld(signal_semaphore != VK_NULL_HANDLE || wait_semaphore != VK_NULL_HANDLE);
+        }
 
         if (trace_frame_end != 0) {
             if (trace_gpu_sampling) {

@@ -316,6 +316,10 @@ void TranscodeJob::FillTile(const Fill& fill, const u8* texels, size_t pitch, u3
             const u32 rgb565 = scale(0, 31) << 11 | scale(1, 63) << 5 | scale(2, 31);
             color[0] = color[2] = static_cast<u8>(rgb565);
             color[1] = color[3] = static_cast<u8>(rgb565 >> 8);
+            if (bc1 && scale(3, 255) < 128) {
+                // Transparent, at the threshold CompressBC1 uses
+                std::memset(color + 4, 0xFF, 4);
+            }
             std::memcpy(out, block.data(), block_bytes);
         }
     }

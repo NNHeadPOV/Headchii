@@ -783,6 +783,7 @@ private:
 
     void WorkerThread(std::stop_token stop_token);
 
+    void SubmitNow(HeldSubmission& submission);
     /// Submits, in order, what waits for no job any more. finish_jobs finishes the jobs, so that
     /// nothing is held back afterwards. Call it with execution_mutex locked.
     void SubmitHeld(bool finish_jobs);

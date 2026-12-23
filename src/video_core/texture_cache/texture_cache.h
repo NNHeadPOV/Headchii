@@ -5991,12 +5991,9 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
     UNIMPLEMENTED_IF(False(image.flags & ImageFlagBits::Converted));
     LOG_DEBUG(HW_GPU, "Queuing async texture decode {:#x}", image.gpu_addr);
 
-    image.flags |= ImageFlagBits::IsDecoding;
-    ++async_decodes_queued;
     auto decode = std::make_unique<AsyncDecodeContext>();
     auto* decode_ptr = decode.get();
     decode->image_id = image_id;
-    async_decodes.push_back(std::move(decode));
 
     std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
@@ -6015,8 +6012,18 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         runtime.InsertUploadMemoryBarrier();
     }
 
-    ScheduleAsyncDecode(decode_ptr, out_size, copies, image.info,
-                        std::move(local_unswizzle_data_buffer));
+    // Everything above can run out of memory. A decode no worker finishes would never leave the
+    // list, so it only stays there once the worker has it.
+    async_decodes.push_back(std::move(decode));
+    try {
+        ScheduleAsyncDecode(decode_ptr, out_size, copies, image.info,
+                            std::move(local_unswizzle_data_buffer));
+    } catch (...) {
+        async_decodes.pop_back();
+        throw;
+    }
+    image.flags |= ImageFlagBits::IsDecoding;
+    ++async_decodes_queued;
 }
 
 template <class P>

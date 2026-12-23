@@ -649,6 +649,13 @@ struct TextureCacheTestAccess {
         cache.QueueAsyncDecode(image, id);
     }
     template <class C>
+    static void QueueZeroFilledDecode(C& cache, ImageId id) {
+        auto& image = cache.slot_images[id];
+        image.flags |= ImageFlagBits::Converted;
+        image.flags &= ~ImageFlagBits::ZeroFilled;
+        cache.QueueAsyncDecode(image, id);
+    }
+    template <class C>
     static void QueueFirstDecode(C& cache, ImageId id) {
         auto& image = cache.slot_images[id];
         image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Converted |
@@ -3969,9 +3976,11 @@ VideoCommon::ImageInfo MakeAstcInfo(u32 width = 4, u32 height = 4, s32 levels = 
 void FillGuest(auto& f, DAddr cpu_addr, size_t size, u8 salt) {
     REQUIRE(cpu_addr >= 0x10000);
     REQUIRE(cpu_addr - 0x10000 + size <= f.mapped_size);
+    // Blocks of one color: the decoder asserts on invalid ones.
+    constexpr std::array<u8, 8> header{0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     u8* dest = f.bytes + (cpu_addr - 0x10000);
     for (size_t i = 0; i < size; ++i) {
-        dest[i] = static_cast<u8>(0xA5 ^ salt ^ static_cast<u8>(i));
+        dest[i] = i % 16 < 8 ? header[i % 16] : static_cast<u8>(0xA5 ^ salt ^ (i + i / 16));
     }
 }
 
@@ -4069,6 +4078,33 @@ TEST_CASE("A first V2 ASTC upload that runs out of memory is tried again",
     CheckFirstUpload(f, id, expected);
     CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
     CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
+}
+
+TEST_CASE("A background decode that runs out of memory before it is queued leaves nothing behind",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 13);
+    {
+        g_upload_throws = true;
+        SCOPE_EXIT { g_upload_throws = false; };
+        // Its first upload is zeros, for which there is no staging memory.
+        CHECK_THROWS_AS(Access::QueueZeroFilledDecode(cache, id), std::bad_alloc);
+    }
+    CHECK(Access::PendingDecodes(cache) == 0);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::IsDecoding));
+
+    Access::QueueZeroFilledDecode(cache, id);
+    CHECK(Access::PendingDecodes(cache) == 1);
+    CHECK(True(image.flags & ImageFlagBits::IsDecoding));
+    Access::WaitForDecodes(cache);
+    Access::ApplyDecodes(cache);
+    CHECK(Access::PendingDecodes(cache) == 0);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::IsDecoding));
 }
 
 TEST_CASE("A later V2 ASTC refresh stays on the decode worker",

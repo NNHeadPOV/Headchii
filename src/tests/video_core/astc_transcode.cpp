@@ -557,7 +557,12 @@ TEST_CASE("ASTC transcode fills larger mips from the first one", "[astc_transcod
                     const bool right =
                         near(c0 >> 11, 31, color[1]) && near(c0 >> 5 & 63, 63, color[3]) &&
                         near(c0 & 31, 31, color[5]) && std::memcmp(rgb, rgb + 2, 2) == 0 &&
-                        std::all_of(rgb + 4, rgb + 8, [](u8 byte) { return byte == 0; }) &&
+                        std::all_of(rgb + 4, rgb + 8,
+                                    [&](u8 byte) {
+                                        // BC1 has no alpha but a transparent selector.
+                                        const bool clear = bc1 && color[7] < 128;
+                                        return byte == (clear ? 0xFF : 0);
+                                    }) &&
                         (bc1 || (near(block[0], 255, color[7]) && block[0] == block[1] &&
                                  std::all_of(block + 2, block + 8,
                                              [](u8 byte) { return byte == 0; })));
