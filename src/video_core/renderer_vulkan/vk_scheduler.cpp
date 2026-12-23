@@ -192,7 +192,8 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                  trace_timestamp_bits, trace_timestamp_period);
     }
 
-    AcquireNewChunk();
+    chunk = AcquireNewChunk();
+    ++recording_chunk;
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
 }
@@ -465,6 +466,9 @@ void Scheduler::DispatchWork() {
         FlushUploads();
     }
     if (chunk && !chunk->Empty()) {
+        // Taken first: without the memory for it, or to queue this one, this one stays the
+        // recording chunk.
+        std::unique_ptr<CommandChunk> next_chunk = AcquireNewChunk();
         // Waking the worker is a system call (~2% of the GPU thread at one dispatch per 8
         // draws): skip it while the worker is still busy, it pops the queue before waiting.
         bool wake;
@@ -473,10 +477,11 @@ void Scheduler::DispatchWork() {
             work_queue.push(std::move(chunk));
             wake = worker_waiting;
         }
+        chunk = std::move(next_chunk);
+        ++recording_chunk;
         if (wake) {
             work_cv.notify_one();
         }
-        AcquireNewChunk();
     }
 }
 
@@ -505,7 +510,12 @@ void Scheduler::SubmitNow(HeldSubmission& submission) {
     case VK_SUCCESS:
         // Log successful queue submission
         if (GPU::Logging::IsActive() && Settings::values.gpu_log_vulkan_calls.GetValue()) {
-            GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit", "", VK_SUCCESS);
+            try {
+                GPU::Logging::GPULogger::GetInstance().LogVulkanCall("vkQueueSubmit", "",
+                                                                     VK_SUCCESS);
+            } catch (const std::bad_alloc&) {
+                // The queue has it: leaving from here, a held submission would be made again.
+            }
         }
         break;
     case VK_ERROR_DEVICE_LOST:
@@ -561,14 +571,20 @@ void Scheduler::FlushUploads(std::source_location location) {
     // A batch is recorded at the first command after its uploads: on MoltenVK one blit encoder.
     CountProfileSite("Upload batches recorded before", location.file_name(), location.line());
     uploads_pending = false;
-    RecordWithTwoArrays<VkBufferCopy, UploadBatch::Group>(
-        upload_batch->copies, upload_batch->groups,
-        [](std::span<const VkBufferCopy> copies, std::span<const UploadBatch::Group> groups) {
-            return [copies, groups](vk::CommandBuffer cmdbuf) {
-                UploadBatch::Record(cmdbuf, copies, groups);
-            };
-        },
-        location);
+    try {
+        RecordWithTwoArrays<VkBufferCopy, UploadBatch::Group>(
+            upload_batch->copies, upload_batch->groups,
+            [](std::span<const VkBufferCopy> copies, std::span<const UploadBatch::Group> groups) {
+                return [copies, groups](vk::CommandBuffer cmdbuf) {
+                    UploadBatch::Record(cmdbuf, copies, groups);
+                };
+            },
+            location);
+    } catch (...) {
+        // Not recorded: the batch still goes before the next command.
+        uploads_pending = true;
+        throw;
+    }
     upload_batch->copies.clear();
     upload_batch->groups.clear();
 }
@@ -1610,18 +1626,17 @@ void Scheduler::EndRenderPass()
     }
 
 
-void Scheduler::AcquireNewChunk() {
+std::unique_ptr<Scheduler::CommandChunk> Scheduler::AcquireNewChunk() {
     std::scoped_lock rl{reserve_mutex};
-    ++recording_chunk;
 
     if (chunk_reserve.empty()) {
         // If we don't have anything reserved, we need to make a new chunk.
-        chunk = std::make_unique<CommandChunk>();
-    } else {
-        // Otherwise, we can just take from the reserve.
-        chunk = std::move(chunk_reserve.back());
-        chunk_reserve.pop_back();
+        return std::make_unique<CommandChunk>();
     }
+    // Otherwise, we can just take from the reserve.
+    std::unique_ptr<CommandChunk> reserved = std::move(chunk_reserve.back());
+    chunk_reserve.pop_back();
+    return reserved;
 }
 
 } // namespace Vulkan

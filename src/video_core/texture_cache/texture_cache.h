@@ -6003,7 +6003,17 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
     decode->image_id = image_id;
 
     std::vector<u8> local_unswizzle_data_buffer(image.unswizzled_size_bytes, 0);
-    Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(*gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+    // Not through GpuGuestMemory: its read is noexcept, so a copy it has no memory for ends the
+    // process instead of reaching the caller.
+    std::span<const u8> swizzle_data;
+    if (const u8* direct = gpu_memory->GetSpan(image.gpu_addr, image.guest_size_bytes)) {
+        swizzle_data = {direct, image.guest_size_bytes};
+    } else {
+        swizzle_data_buffer.resize_destructive(image.guest_size_bytes);
+        gpu_memory->ReadBlockUnsafe(image.gpu_addr, swizzle_data_buffer.data(),
+                                    image.guest_size_bytes);
+        swizzle_data = {swizzle_data_buffer.data(), swizzle_data_buffer.size()};
+    }
     auto copies = UnswizzleImage(*gpu_memory, image.gpu_addr, image.info, swizzle_data, local_unswizzle_data_buffer);
     const size_t out_size = MapSizeBytes(image);
     if (False(image.flags & ImageFlagBits::ZeroFilled)) {
@@ -6143,7 +6153,11 @@ void TextureCache<P>::TickAsyncDecode() {
                         async_decode->decoded_data.size());
             image.UploadMemory(staging, async_decode->copies);
         } catch (const std::bad_alloc&) {
+            // Tried again every tick: renewing the uploads' retry frame from here would hold the
+            // large ones back for as long as this fails.
+            const u64 retry_frame = host_oom_retry_frame;
             NoteHostOutOfMemory("upload the decode of", image);
+            host_oom_retry_frame = retry_frame;
             // A newer decode of this image replaces it. Kept, it would be uploaded after that
             // one and put the older contents back.
             const bool superseded = std::any_of(std::next(i), async_decodes.end(),
@@ -6156,7 +6170,9 @@ void TextureCache<P>::TickAsyncDecode() {
                 i = async_decodes.erase(i);
             } else {
                 // The finished decode stays in the list for the next tick; the image shows
-                // what it has until then.
+                // what it has until then. Nothing decodes it any more, so the collector may
+                // take the image: deleting it drops this decode.
+                image.flags &= ~ImageFlagBits::IsDecoding;
                 ++i;
             }
             continue;

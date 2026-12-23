@@ -825,7 +825,8 @@ private:
 
     void EndRenderPass();
 
-    void AcquireNewChunk();
+    /// A chunk from the reserve, or a new one. Changes nothing when there is no memory for it.
+    [[nodiscard]] std::unique_ptr<CommandChunk> AcquireNewChunk();
 
     static void JoinActiveRecorders(std::source_location site);
 

@@ -510,6 +510,10 @@ struct TextureCacheTestAccess {
     static void BackOffUploads(C& cache) {
         cache.host_oom_retry_frame = cache.frame_tick + 100;
     }
+    template <class C>
+    static bool UploadsBackedOff(const C& cache) {
+        return cache.frame_tick < cache.host_oom_retry_frame;
+    }
     template <class P>
     static bool UploadsByLayer(const ImageBase& image) {
         return TextureCache<P>::UploadsByLayer(image);
@@ -4190,7 +4194,10 @@ TEST_CASE("A finished background decode that cannot be uploaded is kept for the 
     CHECK_NOTHROW(Access::TickDecodes(cache));
     CHECK(f.runtime.uploaded.size() == 1);
     CHECK(Access::PendingDecodes(cache) == 1);
-    CHECK(True(image.flags & ImageFlagBits::IsDecoding));
+    // Decoded, so the collector may take the image; and tried again every tick, so the large
+    // uploads are not held back for it.
+    CHECK(False(image.flags & ImageFlagBits::IsDecoding));
+    CHECK_FALSE(Access::UploadsBackedOff(cache));
 
     f.runtime.staging_throws = false;
     Access::ApplyDecodes(cache);
@@ -4199,6 +4206,79 @@ TEST_CASE("A finished background decode that cannot be uploaded is kept for the 
     CHECK(False(image.flags & ImageFlagBits::IsDecoding));
     REQUIRE(f.runtime.staging.size() >= expected.size());
     CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+}
+
+TEST_CASE("The collector takes an unused image whose finished decode waits for its upload",
+          "[video_core][texture_cache][async_decode_v2]") {
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    const size_t guest_size = Access::Image(cache, id).guest_size_bytes;
+    FillGuest(f, 0x10000, guest_size, 2);
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(f.runtime.uploaded.size() == 1);
+
+    FillGuest(f, 0x10000, guest_size, 3);
+    Access::QueueRefresh(cache, id);
+    Access::WaitForDecodes(cache);
+    f.runtime.staging_throws = true;
+    Access::TickDecodes(cache);
+    REQUIRE(Access::PendingDecodes(cache) == 1);
+    REQUIRE(Access::ImagesIn(cache, 0x10000, guest_size) == 1);
+
+    // Out of memory and long unused: the image goes, and its decode with it at the next tick.
+    Access::CollectOutOfMemory(cache);
+    CHECK(Access::ImagesIn(cache, 0x10000, guest_size) == 0);
+    f.runtime.staging_throws = false;
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded.size() == 1);
+}
+
+TEST_CASE("A background decode reads an image whose memory is mapped in pieces",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto mode = GENERATE(Settings::AstcDecodeMode::CpuAsynchronous,
+                               Settings::AstcDecodeMode::CpuAsynchronousV2);
+    CAPTURE(static_cast<u32>(mode));
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(mode);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    // Two pages in the other order: no span covers the image, so the decode reads a copy of it.
+    constexpr GPUVAddr gpu = 0x300000;
+    constexpr size_t piece = 0x1000;
+    f.memory->Map(gpu, 0x11000, piece, Tegra::PTEKind::PITCH, false);
+    f.memory->Map(gpu + piece, 0x10000, piece, Tegra::PTEKind::PITCH, false);
+    const auto id = Access::Insert(cache, MakeAstcInfo(64, 128), gpu, 0x11000);
+    auto& image = Access::Image(cache, id);
+    REQUIRE(image.guest_size_bytes > piece);
+    REQUIRE(image.guest_size_bytes <= 2 * piece);
+    REQUIRE(f.memory->GetSpan(gpu, image.guest_size_bytes) == nullptr);
+
+    FillGuest(f, 0x10000, 2 * piece, 14);
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(f.runtime.uploaded.size() == 1);
+    if (mode == Settings::AstcDecodeMode::CpuAsynchronousV2) {
+        // Its first upload converts on this thread; the next one goes to the decode worker.
+        FillGuest(f, 0x10000, 2 * piece, 15);
+        Access::QueueRefresh(cache, id);
+    }
+    const auto expected = ExpectedConverted(f, image);
+    CHECK(Access::PendingDecodes(cache) == 1);
+    Access::WaitForDecodes(cache);
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded.size() == 2);
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+    CHECK(False(image.flags & ImageFlagBits::IsDecoding));
 }
 
 TEST_CASE("A first V2 ASTC upload does not wait behind an older decode of another image",
