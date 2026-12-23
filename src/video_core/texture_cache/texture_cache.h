@@ -4930,12 +4930,29 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         runtime.TransitionImageLayout(image);
         return;
     }
+    const auto leave_for_retry = [&](const char* what) {
+        image.flags |= ImageFlagBits::CpuModified;
+        NoteSamplingChange();
+        image.load_tick = previous_load_tick;
+        image.storage_written_levels = previous_storage_written_levels;
+        if (False(image.flags & ImageFlagBits::Sparse) ||
+            True(image.flags & ImageFlagBits::Registered)) {
+            UntrackImage(image, image_id);
+        }
+        NoteHostOutOfMemory(what, image);
+        // Sampled as it is until it is uploaded again.
+        LeaveWithoutContents(image, recycled, RecycledCase::UploadNoMemory, false);
+    };
     // V2 has nothing to show yet at the first upload, so that one takes the path below.
     if (True(image.flags & ImageFlagBits::AsynchronousDecode) &&
         (True(image.flags & ImageFlagBits::ZeroFilled) ||
          Settings::values.accelerate_astc.GetValue() !=
              Settings::AstcDecodeMode::CpuAsynchronousV2)) {
-        QueueAsyncDecode(image, image_id);
+        try {
+            QueueAsyncDecode(image, image_id);
+        } catch (const std::bad_alloc&) {
+            leave_for_retry("decode");
+        }
         return;
     }
 
@@ -5019,17 +5036,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             }
         }
     } catch (const std::bad_alloc&) {
-        image.flags |= ImageFlagBits::CpuModified;
-        NoteSamplingChange();
-        image.load_tick = previous_load_tick;
-        image.storage_written_levels = previous_storage_written_levels;
-        if (False(image.flags & ImageFlagBits::Sparse) ||
-            True(image.flags & ImageFlagBits::Registered)) {
-            UntrackImage(image, image_id);
-        }
-        NoteHostOutOfMemory(whole_upload ? "upload" : "upload in chunks", image);
-        // Sampled as it is until it is uploaded again.
-        LeaveWithoutContents(image, recycled, RecycledCase::UploadNoMemory, false);
+        leave_for_retry(whole_upload ? "upload" : "upload in chunks");
         return;
     }
     ++images_uploaded;
@@ -6003,13 +6010,13 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
         // Until the decode lands (a second or more while title 1 streams ~40 textures a second)
         // a new image showed whatever its memory last held, often other textures. Zero blocks
         // read as opaque black (BC1) or transparent (BC3) instead.
-        image.flags |= ImageFlagBits::ZeroFilled;
         auto zero_copies = copies;
         ConvertedLayout(image.info, zero_copies);
         auto staging = runtime.UploadStagingBuffer(out_size);
         std::memset(staging.mapped_span.data(), 0, out_size);
         image.UploadMemory(staging, zero_copies);
         runtime.InsertUploadMemoryBarrier();
+        image.flags |= ImageFlagBits::ZeroFilled;
     }
 
     // Everything above can run out of memory. A decode no worker finishes would never leave the

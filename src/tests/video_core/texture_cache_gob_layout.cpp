@@ -649,13 +649,6 @@ struct TextureCacheTestAccess {
         cache.QueueAsyncDecode(image, id);
     }
     template <class C>
-    static void QueueZeroFilledDecode(C& cache, ImageId id) {
-        auto& image = cache.slot_images[id];
-        image.flags |= ImageFlagBits::Converted;
-        image.flags &= ~ImageFlagBits::ZeroFilled;
-        cache.QueueAsyncDecode(image, id);
-    }
-    template <class C>
     static void QueueFirstDecode(C& cache, ImageId id) {
         auto& image = cache.slot_images[id];
         image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Converted |
@@ -4080,9 +4073,13 @@ TEST_CASE("A first V2 ASTC upload that runs out of memory is tried again",
     CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
 }
 
-TEST_CASE("A background decode that runs out of memory before it is queued leaves nothing behind",
+TEST_CASE("A background decode that runs out of memory before it is queued is tried again",
           "[video_core][texture_cache][async_decode_v2]") {
     using VideoCommon::ImageFlagBits;
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronous);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
     Fixture f;
     auto& cache = *f.cache;
     f.runtime.allow_cpu_uploads = true;
@@ -4093,16 +4090,30 @@ TEST_CASE("A background decode that runs out of memory before it is queued leave
         g_upload_throws = true;
         SCOPE_EXIT { g_upload_throws = false; };
         // Its first upload is zeros, for which there is no staging memory.
-        CHECK_THROWS_AS(Access::QueueZeroFilledDecode(cache, id), std::bad_alloc);
+        Access::QueueFirstDecode(cache, id);
     }
     CHECK(Access::PendingDecodes(cache) == 0);
     CHECK_FALSE(True(image.flags & ImageFlagBits::IsDecoding));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::ZeroFilled));
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(f.runtime.uploaded.empty());
 
-    Access::QueueZeroFilledDecode(cache, id);
+    std::vector<u8> blank;
+    f.runtime.inspect_upload = [&](std::span<const u8> bytes,
+                                   std::span<const VideoCommon::BufferImageCopy>) {
+        blank.assign(bytes.begin(), bytes.begin() + image.converted_size_bytes);
+    };
+    Access::RefreshContents(cache, id);
+    f.runtime.inspect_upload = {};
+    REQUIRE(f.runtime.uploaded.size() == 1);
+    CHECK(std::ranges::all_of(blank, [](u8 byte) { return byte == 0; }));
+    CHECK(True(image.flags & ImageFlagBits::ZeroFilled));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
     CHECK(Access::PendingDecodes(cache) == 1);
     CHECK(True(image.flags & ImageFlagBits::IsDecoding));
     Access::WaitForDecodes(cache);
     Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded.size() == 2);
     CHECK(Access::PendingDecodes(cache) == 0);
     CHECK_FALSE(True(image.flags & ImageFlagBits::IsDecoding));
 }
