@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,10 @@
 namespace VideoCommon {
 template <typename Trait>
 class QueryCacheBase;
+}
+
+namespace Tegra::Texture::ASTC {
+class TranscodeJob;
 }
 
 namespace Vulkan {
@@ -109,7 +114,9 @@ public:
     /// Keeps the worker from executing chunks while the lock is held. Take it before submit_mutex.
     [[nodiscard]] std::unique_lock<std::mutex> PauseWorker() {
         JoinRecorders();
-        return std::unique_lock{execution_mutex};
+        std::unique_lock lock{execution_mutex};
+        SubmitHeld(true);
+        return lock;
     }
 
     enum class FrameMark : u8 { None, Start, End, Both };
@@ -143,6 +150,10 @@ public:
 
     /// Sends currently recorded work to the worker thread.
     void DispatchWork();
+
+    /// The next submission reaches the GPU only once the job is finished. Until then the worker
+    /// keeps recording: a copy may be recorded before its source is written, not submitted.
+    void RecordTranscode(std::shared_ptr<Tegra::Texture::ASTC::TranscodeJob> job);
 
     /// Identifies commands the recording thread still owns, not the Vulkan submission tick.
     [[nodiscard]] u64 RecordingChunk() const noexcept {
@@ -727,6 +738,15 @@ private:
         alignas(std::max_align_t) std::array<u8, 0x8000> data{};
     };
 
+    struct HeldSubmission {
+        vk::CommandBuffer cmdbuf;
+        VkCommandBuffer upload_cmdbuf;
+        VkSemaphore signal_semaphore;
+        VkSemaphore wait_semaphore;
+        u64 tick;
+        u64 jobs; ///< transcode_added when it was recorded: the jobs it waits for
+    };
+
     struct State {
         VkRenderPass renderpass{};
         VkFramebuffer framebuffer{};
@@ -762,6 +782,13 @@ private:
     void RealizeDeferredClear();
 
     void WorkerThread(std::stop_token stop_token);
+
+    /// Submits, in order, what waits for no job any more. finish_jobs finishes the jobs, so that
+    /// nothing is held back afterwards. Call it with execution_mutex locked.
+    void SubmitHeld(bool finish_jobs);
+    /// Worker thread, with an empty queue: converts one tile, or finishes the jobs when all are
+    /// taken. False when no job is left.
+    bool HelpTranscode();
 
     void AllocateWorkerCommandBuffer();
     vk::CommandBuffer EnsureUploadCommandBuffer(bool has_writes);
@@ -931,6 +958,12 @@ private:
     std::condition_variable empty_cv;
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
     u32 empty_waiters{};   ///< Threads waiting for work_queue.empty() (guarded by queue_mutex)
+
+    // Guarded by execution_mutex.
+    std::deque<std::shared_ptr<Tegra::Texture::ASTC::TranscodeJob>> transcode_jobs; ///< Unfinished
+    std::deque<HeldSubmission> held_submissions; ///< Recorded, waiting for transcode_jobs
+    u64 transcode_added{};
+    u64 transcode_finished{};
     std::jthread worker_thread;
 
     FramePacer frame_pacer;

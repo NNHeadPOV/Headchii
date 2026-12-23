@@ -294,7 +294,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "CPU: Use the CPU for decoding.\n"
               "GPU: Use the GPU's compute shaders to decode ASTC textures (recommended).\n"
               "CPU Asynchronously: Use the CPU to decode ASTC textures on demand. Eliminates"
-              "ASTC decoding\nstuttering but may present artifacts."));
+              "ASTC decoding\nstuttering but may present artifacts.") +
+           QStringLiteral("\n") +
+           tr("CPU Asynchronous V2: Finishes new textures before they are first shown. Later "
+              "changes to them decode in the background. Works best with BC1 or BC3 "
+              "recompression."));
     INSERT(Settings, astc_recompression, tr("ASTC Recompression Method:"),
            tr("Most GPUs lack support for ASTC textures and must decompress to an"
               "intermediate format: RGBA8.\n"
@@ -651,6 +655,8 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(AstcDecodeMode, Cpu, tr("CPU")),
                               PAIR(AstcDecodeMode, Gpu, tr("GPU")),
                               PAIR(AstcDecodeMode, CpuAsynchronous, tr("CPU Asynchronous")),
+                              PAIR(AstcDecodeMode, CpuAsynchronousV2,
+                                   tr("CPU Asynchronous V2")),
                           }});
     translations->insert(
         {Settings::EnumMetadata<Settings::AstcRecompression>::Index(),

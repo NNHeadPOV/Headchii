@@ -403,6 +403,49 @@ struct NoLayerUploadPolicy : Policy {
     };
 };
 
+// Stores recorded commands and runs them later, as the Vulkan scheduler does.
+struct SchedulerRuntime : TestRuntime {
+    struct Scheduler {
+        std::vector<std::function<void()>> stored;
+        template <typename T>
+        void Record(T&& command) {
+            stored.emplace_back([command = std::forward<T>(command)]() mutable { command(0); });
+        }
+        template <typename T>
+        void RecordTranscode(std::shared_ptr<T> job) {
+            stored.emplace_back([job] { job->Finish(); });
+        }
+        void Run() {
+            auto commands = std::move(stored);
+            stored.clear();
+            for (auto& command : commands) {
+                command();
+            }
+        }
+    } scheduler;
+};
+
+struct SchedulerImage : TestImage {
+    SchedulerImage(SchedulerRuntime& runtime_, const VideoCommon::ImageInfo& image_info,
+                   GPUVAddr gpu_address, DAddr cpu_address)
+        : TestImage{runtime_, image_info, gpu_address, cpu_address} {}
+    explicit SchedulerImage(const VideoCommon::NullImageParams& params) : TestImage{params} {}
+    SchedulerImage(SchedulerImage&&) = default;
+    SchedulerImage& operator=(SchedulerImage&&) = default;
+    void UploadMemory(const TestAsyncBuffer& map,
+                      std::span<const VideoCommon::BufferImageCopy> copies) {
+        static_cast<SchedulerRuntime*>(runtime)->scheduler.Record(
+            [this, map, copies = std::vector(copies.begin(), copies.end())](auto) {
+                TestImage::UploadMemory(map, copies);
+            });
+    }
+};
+
+struct SchedulerPolicy : Policy {
+    using Runtime = SchedulerRuntime;
+    using Image = SchedulerImage;
+};
+
 using Cache = VideoCommon::TextureCache<Policy>;
 
 VideoCommon::ImageInfo MakeInfo() {
@@ -606,6 +649,25 @@ struct TextureCacheTestAccess {
         cache.QueueAsyncDecode(image, id);
     }
     template <class C>
+    static void QueueFirstDecode(C& cache, ImageId id) {
+        auto& image = cache.slot_images[id];
+        image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Converted |
+                       ImageFlagBits::AsynchronousDecode;
+        image.flags &= ~ImageFlagBits::ZeroFilled;
+        cache.RefreshContents(image, id);
+    }
+    template <class C>
+    static void QueueRefresh(C& cache, ImageId id) {
+        auto& image = cache.slot_images[id];
+        image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Converted |
+                       ImageFlagBits::AsynchronousDecode;
+        cache.RefreshContents(image, id);
+    }
+    template <class C>
+    static size_t PendingDecodes(const C& cache) {
+        return cache.async_decodes.size();
+    }
+    template <class C>
     static void BlockDecoder(C& cache, std::latch& release) {
         cache.texture_decode_worker.QueueWork([&release] { release.wait(); });
     }
@@ -667,15 +729,16 @@ namespace {
 
 using Access = VideoCommon::TextureCacheTestAccess;
 
-struct Fixture {
+template <class P>
+struct BasicFixture {
     ScopedSystemTestContext context;
     Core::System system;
     Core::DeviceMemory physical;
     Tegra::MaxwellDeviceMemoryManager device{physical};
     Tegra::GPU gpu{system, false, false};
     Null::RasterizerNull rasterizer{gpu};
-    TestRuntime runtime;
-    std::unique_ptr<Cache> cache;
+    typename P::Runtime runtime;
+    std::unique_ptr<VideoCommon::TextureCache<P>> cache;
     std::unique_ptr<Kernel::KProcess> process;
     Core::Asid asid{};
     std::shared_ptr<Tegra::MemoryManager> memory;
@@ -683,7 +746,7 @@ struct Fixture {
     u8* bytes{};
     u32 mapped_size;
 
-    explicit Fixture(u32 size = 0x40000) : mapped_size{size} {
+    explicit BasicFixture(u32 size = 0x40000) : mapped_size{size} {
         system.Initialize();
         process = std::make_unique<Kernel::KProcess>(system.Kernel());
         auto& table = process->GetPageTable().GetImpl();
@@ -705,11 +768,11 @@ struct Fixture {
         memory->Map(0x100000, 0x10000, 0x10000, Tegra::PTEKind::PITCH, true);
         state.memory_manager = memory.get();
         state.payload.emplace(system, *memory, state);
-        cache = std::make_unique<Cache>(runtime, device);
+        cache = std::make_unique<VideoCommon::TextureCache<P>>(runtime, device);
         cache->CreateChannel(state);
         cache->BindToChannel(0);
     }
-    ~Fixture() {
+    ~BasicFixture() {
         cache.reset();
         memory.reset();
         device.Unmap(0x10000, mapped_size);
@@ -717,6 +780,8 @@ struct Fixture {
         system.Kernel().UnregisterKernelObject(process.get());
     }
 };
+using Fixture = BasicFixture<Policy>;
+using SchedulerFixture = BasicFixture<SchedulerPolicy>;
 
 struct RemapRasterizer final : NullRasterizer {
     explicit RemapRasterizer(Cache& cache_) : cache{cache_} {}
@@ -3886,4 +3951,359 @@ TEST_CASE("TextureCache DmaImageId rejects non-packable Vulkan depth-stencil dow
             CHECK(Access::CallDmaImageId(*f.cache, op, copy, buf, false) == id);
         }
     }
+}
+
+namespace {
+
+VideoCommon::ImageInfo MakeAstcInfo(u32 width = 4, u32 height = 4, s32 levels = 1, s32 layers = 1) {
+    auto info = MakeInfo();
+    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+    info.size = {width, height, 1};
+    info.resources = {levels, layers};
+    if (layers > 1) {
+        info.layer_stride = VideoCommon::CalculateLayerStride(info);
+    }
+    return info;
+}
+
+void FillGuest(auto& f, DAddr cpu_addr, size_t size, u8 salt) {
+    REQUIRE(cpu_addr >= 0x10000);
+    REQUIRE(cpu_addr - 0x10000 + size <= f.mapped_size);
+    u8* dest = f.bytes + (cpu_addr - 0x10000);
+    for (size_t i = 0; i < size; ++i) {
+        dest[i] = static_cast<u8>(0xA5 ^ salt ^ static_cast<u8>(i));
+    }
+}
+
+std::vector<u8> ExpectedConverted(auto& f, const VideoCommon::ImageBase& image) {
+    std::vector<u8> swizzle(image.guest_size_bytes);
+    f.memory->ReadBlockUnsafe(image.gpu_addr, swizzle.data(), swizzle.size());
+    std::vector<u8> unswizzled(image.unswizzled_size_bytes);
+    auto copies = VideoCommon::UnswizzleImage(*f.memory, image.gpu_addr, image.info, swizzle,
+                                              unswizzled);
+    std::vector<u8> expected(image.converted_size_bytes);
+    VideoCommon::ConvertImage(unswizzled, image.info, expected, copies);
+    return expected;
+}
+
+void CheckFirstUpload(Fixture& f, VideoCommon::ImageId id, const std::vector<u8>& expected) {
+    auto& image = Access::Image(*f.cache, id);
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+    CHECK_FALSE(True(image.flags & VideoCommon::ImageFlagBits::IsDecoding));
+    CHECK(True(image.flags & VideoCommon::ImageFlagBits::ZeroFilled));
+    CHECK(Access::PendingDecodes(*f.cache) == 0);
+}
+
+} // namespace
+
+TEST_CASE("The first V2 ASTC upload converts before it is sampled",
+          "[video_core][texture_cache][async_decode_v2]") {
+    const auto recompression = GENERATE(Settings::AstcRecompression::Uncompressed,
+                                        Settings::AstcRecompression::Bc1,
+                                        Settings::AstcRecompression::Bc3);
+    const bool layered = GENERATE(false, true);
+    CAPTURE(static_cast<u32>(recompression), layered);
+
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    const auto previous_recompression = Settings::values.astc_recompression.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    Settings::SetAstcRecompressionOverride(std::nullopt);
+    Settings::values.astc_recompression.SetValue(recompression);
+    SCOPE_EXIT {
+        Settings::values.accelerate_astc.SetValue(previous_mode);
+        Settings::values.astc_recompression.SetValue(previous_recompression);
+        Settings::SetAstcRecompressionOverride(std::nullopt);
+    };
+
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    auto info = layered ? MakeAstcInfo(16, 16, 3, 2) : MakeAstcInfo();
+    const auto id = Access::Insert(cache, info, 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    REQUIRE(image.guest_size_bytes <= 0x10000);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 1);
+    const auto expected = ExpectedConverted(f, image);
+
+    std::vector<u8> uploaded;
+    f.runtime.inspect_upload = [&](std::span<const u8> bytes,
+                                   std::span<const VideoCommon::BufferImageCopy>) {
+        uploaded.assign(bytes.begin(), bytes.begin() + std::min(bytes.size(), expected.size()));
+    };
+
+    Access::BlockDecoder(cache, release);
+    SCOPE_EXIT { release.count_down(); };
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(uploaded.size() == expected.size());
+    CHECK(uploaded == expected);
+    CheckFirstUpload(f, id, expected);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
+}
+
+TEST_CASE("A first V2 ASTC upload that runs out of memory is tried again",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 12);
+    const auto expected = ExpectedConverted(f, image);
+    {
+        g_upload_throws = true;
+        SCOPE_EXIT { g_upload_throws = false; };
+        Access::QueueFirstDecode(cache, id);
+    }
+    CHECK(f.runtime.uploaded.empty());
+    CHECK(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::ZeroFilled));
+
+    Access::RefreshContents(cache, id);
+    CheckFirstUpload(f, id, expected);
+    CHECK_FALSE(True(image.flags & ImageFlagBits::CpuModified));
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
+}
+
+TEST_CASE("A later V2 ASTC refresh stays on the decode worker",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 2);
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(f.runtime.uploaded.size() == 1);
+
+    FillGuest(f, 0x10000, image.guest_size_bytes, 3);
+    image.flags |= ImageFlagBits::CpuModified;
+    const auto expected = ExpectedConverted(f, image);
+
+    Access::BlockDecoder(cache, release);
+    bool released = false;
+    const auto unblock = [&] {
+        if (!std::exchange(released, true)) {
+            release.count_down();
+        }
+    };
+    SCOPE_EXIT { unblock(); };
+    Access::QueueRefresh(cache, id);
+    CHECK(f.runtime.uploaded.size() == 1);
+    CHECK(Access::PendingDecodes(cache) == 1);
+    CHECK(True(image.flags & ImageFlagBits::IsDecoding));
+    unblock();
+    Access::WaitForDecodes(cache);
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded.size() == 2);
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+}
+
+TEST_CASE("A first V2 ASTC upload does not wait behind an older decode of another image",
+          "[video_core][texture_cache][async_decode_v2]") {
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto older = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    const auto first = Access::Insert(cache, MakeAstcInfo(), 0x104000, 0x14000);
+    FillGuest(f, 0x10000, Access::Image(cache, older).guest_size_bytes, 4);
+    FillGuest(f, 0x14000, Access::Image(cache, first).guest_size_bytes, 5);
+    Access::BlockDecoder(cache, release);
+    SCOPE_EXIT { release.count_down(); };
+    Access::QueueDecode(cache, older);
+    Access::QueueFirstDecode(cache, first);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{Access::Image(cache, first).gpu_addr});
+    CHECK(Access::PendingDecodes(cache) == 1);
+    CHECK_FALSE(True(Access::Image(cache, first).flags & VideoCommon::ImageFlagBits::IsDecoding));
+    CHECK(True(Access::Image(cache, older).flags & VideoCommon::ImageFlagBits::IsDecoding));
+}
+
+TEST_CASE("CPU asynchronous mode still uploads zeros first and decodes later",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronous);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 6);
+    const auto expected = ExpectedConverted(f, image);
+
+    std::vector<u8> uploaded;
+    f.runtime.inspect_upload = [&](std::span<const u8> bytes,
+                                   std::span<const VideoCommon::BufferImageCopy>) {
+        uploaded.assign(bytes.begin(), bytes.end());
+    };
+
+    Access::BlockDecoder(cache, release);
+    bool released = false;
+    const auto unblock = [&] {
+        if (!std::exchange(released, true)) {
+            release.count_down();
+        }
+    };
+    SCOPE_EXIT { unblock(); };
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE_FALSE(uploaded.empty());
+    CHECK(std::ranges::all_of(uploaded, [](u8 byte) { return byte == 0; }));
+    CHECK(True(image.flags & ImageFlagBits::ZeroFilled));
+    CHECK(True(image.flags & ImageFlagBits::IsDecoding));
+    CHECK(Access::PendingDecodes(cache) == 1);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
+    unblock();
+    Access::WaitForDecodes(cache);
+    f.runtime.inspect_upload = {};
+    Access::ApplyDecodes(cache);
+    CHECK(f.runtime.uploaded.size() == 2);
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+    CHECK_FALSE(True(image.flags & ImageFlagBits::IsDecoding));
+}
+
+TEST_CASE("Deleting an image during a V2 refresh drops that decode before the slot is reused",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    SCOPE_EXIT { Settings::values.accelerate_astc.SetValue(previous_mode); };
+
+    std::latch release{1};
+    Fixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    FillGuest(f, 0x10000, Access::Image(cache, id).guest_size_bytes, 7);
+    Access::QueueFirstDecode(cache, id);
+    Access::Image(cache, id).flags |= ImageFlagBits::CpuModified;
+
+    Access::BlockDecoder(cache, release);
+    bool released = false;
+    const auto unblock = [&] {
+        if (!std::exchange(released, true)) {
+            release.count_down();
+        }
+    };
+    SCOPE_EXIT { unblock(); };
+    Access::QueueRefresh(cache, id);
+    Access::Delete(cache, id);
+    REQUIRE(Access::Insert(cache, MakeAstcInfo(), 0x108000, 0x18000) == id);
+    FillGuest(f, 0x18000, Access::Image(cache, id).guest_size_bytes, 8);
+    const auto expected = ExpectedConverted(f, Access::Image(cache, id));
+    Access::QueueFirstDecode(cache, id);
+    unblock();
+    Access::WaitForDecodes(cache);
+    Access::ApplyDecodes(cache);
+    CheckFirstUpload(f, id, expected);
+    CHECK(f.runtime.uploaded.back() == 0x108000);
+}
+
+TEST_CASE("A recorded V2 conversion runs before the upload copy",
+          "[video_core][texture_cache][async_decode_v2]") {
+    using VideoCommon::ImageFlagBits;
+    const auto recompression = GENERATE(Settings::AstcRecompression::Bc1,
+                                        Settings::AstcRecompression::Bc3);
+    CAPTURE(static_cast<u32>(recompression));
+
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    const auto previous_recompression = Settings::values.astc_recompression.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    Settings::SetAstcRecompressionOverride(std::nullopt);
+    Settings::values.astc_recompression.SetValue(recompression);
+    SCOPE_EXIT {
+        Settings::values.accelerate_astc.SetValue(previous_mode);
+        Settings::values.astc_recompression.SetValue(previous_recompression);
+        Settings::SetAstcRecompressionOverride(std::nullopt);
+    };
+
+    std::latch release{1};
+    SchedulerFixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 10);
+    const auto expected = ExpectedConverted(f, image);
+
+    std::vector<u8> uploaded;
+    f.runtime.inspect_upload = [&](std::span<const u8> bytes,
+                                   std::span<const VideoCommon::BufferImageCopy>) {
+        uploaded.assign(bytes.begin(), bytes.begin() + std::min(bytes.size(), expected.size()));
+    };
+
+    Access::BlockDecoder(cache, release);
+    SCOPE_EXIT { release.count_down(); };
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(f.runtime.scheduler.stored.size() >= 2);
+    CHECK(f.runtime.uploaded.empty());
+    CHECK(uploaded.empty());
+    CHECK_FALSE(True(image.flags & ImageFlagBits::IsDecoding));
+    CHECK(True(image.flags & ImageFlagBits::ZeroFilled));
+    CHECK(Access::PendingDecodes(cache) == 0);
+
+    f.runtime.scheduler.stored.front()();
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+    CHECK(f.runtime.uploaded.empty());
+
+    f.runtime.scheduler.stored.erase(f.runtime.scheduler.stored.begin());
+    f.runtime.scheduler.Run();
+    REQUIRE(uploaded.size() == expected.size());
+    CHECK(uploaded == expected);
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
+}
+
+TEST_CASE("Uncompressed V2 conversion stays on the calling thread when a scheduler is present",
+          "[video_core][texture_cache][async_decode_v2]") {
+    const auto previous_mode = Settings::values.accelerate_astc.GetValue();
+    const auto previous_recompression = Settings::values.astc_recompression.GetValue();
+    Settings::values.accelerate_astc.SetValue(Settings::AstcDecodeMode::CpuAsynchronousV2);
+    Settings::SetAstcRecompressionOverride(std::nullopt);
+    Settings::values.astc_recompression.SetValue(Settings::AstcRecompression::Uncompressed);
+    SCOPE_EXIT {
+        Settings::values.accelerate_astc.SetValue(previous_mode);
+        Settings::values.astc_recompression.SetValue(previous_recompression);
+        Settings::SetAstcRecompressionOverride(std::nullopt);
+    };
+
+    std::latch release{1};
+    SchedulerFixture f;
+    auto& cache = *f.cache;
+    f.runtime.allow_cpu_uploads = true;
+    const auto id = Access::Insert(cache, MakeAstcInfo(), 0x100000, 0x10000);
+    auto& image = Access::Image(cache, id);
+    FillGuest(f, 0x10000, image.guest_size_bytes, 11);
+    const auto expected = ExpectedConverted(f, image);
+
+    Access::BlockDecoder(cache, release);
+    SCOPE_EXIT { release.count_down(); };
+    Access::QueueFirstDecode(cache, id);
+    REQUIRE(f.runtime.staging.size() >= expected.size());
+    CHECK(std::equal(expected.begin(), expected.end(), f.runtime.staging.begin()));
+    CHECK(f.runtime.uploaded.empty());
+    REQUIRE_FALSE(f.runtime.scheduler.stored.empty());
+    f.runtime.scheduler.Run();
+    CHECK(f.runtime.uploaded == std::vector<GPUVAddr>{image.gpu_addr});
 }

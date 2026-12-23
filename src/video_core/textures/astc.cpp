@@ -21,13 +21,18 @@
     (defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__)))
 #define ASTC_SSE41 1
 #include <smmintrin.h>
+// AVX2 is selected per function. The translation unit stays at the SSE4.1 baseline.
+#if defined(__clang__) || defined(__GNUC__) || defined(_MSC_VER)
+#define ASTC_AVX2 1
+#include <immintrin.h>
+#include "common/cpu_features.h"
+#endif
 #endif
 
 #include <boost/container/static_vector.hpp>
 
 #include "common/alignment.h"
 #include "common/common_types.h"
-#include "common/cpu_features.h"
 #include "common/scope_exit.h"
 #include <ranges>
 #include "video_core/textures/astc.h"
@@ -2610,7 +2615,447 @@ static bool Decode(std::span<const u8, 16> in, u32 bw, u32 bh, std::span<u32, 12
     return true;
 }
 
+#ifdef ASTC_AVX2
+// The same blocks as Decode with the same bytes, using tables where Decode branches on the
+// encoding and the endpoint mode.
+namespace Wide {
+
+struct Header {
+    const Mode* mode;
+    u32 low;
+    u32 parts;
+    u32 start;      // First bit of the endpoint values
+    u32 color_bits; // Their size
+    u32 count;      // Their number
+    u32 endpoint_modes[4];
+};
+
+// Returns false for blocks not covered here. Same reject tests as Decode.
+static bool Parse(const Bits128& block, u32 bw, u32 bh, Header& header) {
+    const u32 low = static_cast<u32>(block.lo);
+    const Mode& mode = MODES[low & 0x7FF];
+    if (mode.weight_bits == 0 || mode.width > bw || mode.height > bh) {
+        return false;
+    }
+    const u32 parts = ((low >> 11) & 3) + 1;
+    if (parts == 4 && mode.dual) {
+        return false;
+    }
+
+    // Endpoint modes. Bits between the endpoint values and the weights hold the plane
+    // selector, then the rest of the endpoint modes.
+    constexpr u32 HdrModes =
+        (1U << 2) | (1U << 3) | (1U << 7) | (1U << 11) | (1U << 14) | (1U << 15);
+    auto& endpoint_modes = header.endpoint_modes;
+    u32 start = 17;
+    u32 count = 0;
+    s32 color_bits = 128 - mode.weight_bits - (mode.dual ? 2 : 0);
+    if (parts == 1) {
+        const u32 cem = (low >> 13) & 0xF;
+        endpoint_modes[0] = cem;
+        if ((HdrModes >> cem) & 1) {
+            return false;
+        }
+        count = ((cem >> 2) + 1) * 2;
+    } else {
+        start = 29;
+        const u32 base_cem = (low >> 23) & 0x3F;
+        const u32 base = base_cem & 3;
+        u32 cem = base_cem >> 2;
+        if (base != 0) {
+            const u32 extra_bits = parts * 3 - 4;
+            const u32 offset = 128 - mode.weight_bits - extra_bits;
+            color_bits -= extra_bits;
+            Bits128 tail = block;
+            if (offset >= 64) {
+                tail = {block.hi, 0};
+            }
+            if (offset & 63) {
+                tail.Skip(offset & 63);
+            }
+            cem |= static_cast<u32>(tail.lo & ((1U << extra_bits) - 1)) << 4;
+        }
+        for (u32 i = 0; i < parts; ++i) {
+            const u32 m =
+                base == 0 ? cem
+                          : ((base - 1 + ((cem >> i) & 1)) << 2) | ((cem >> (parts + 2 * i)) & 3);
+            endpoint_modes[i] = m;
+            if ((HdrModes >> m) & 1) {
+                return false;
+            }
+            count += ((m >> 2) + 1) * 2;
+        }
+    }
+    color_bits -= start;
+    if (count > MaxColorValues || color_bits < static_cast<s32>((13 * count + 4) / 5)) {
+        return false;
+    }
+    header.mode = &mode;
+    header.low = low;
+    header.parts = parts;
+    header.start = start;
+    header.color_bits = static_cast<u32>(color_bits);
+    header.count = count;
+    return true;
+}
+
+// One group of packed values: five with a shared trit byte, three with shared quint bits, or up to
+// eight plain ones. Each value becomes a byte, (trit or quint << bits) | bits.
+struct Layout {
+    u64 low_mask;    // Plain bits of the whole group
+    u64 digit_mask;  // Trit or quint bits of the whole group
+    u64 spread;      // Where the plain bits go
+    u8 bits;         // Plain bits of one value
+    u8 values;       // Values in a group
+    u8 size;         // Bits in a group
+    bool quints;
+};
+static constexpr auto LAYOUTS = [] {
+    std::array<Layout, 27> table{};
+    const auto ones = [](u32 n) { return n == 0 ? u64{0} : ~u64{0} >> (64 - n); };
+    for (u32 bits = 0; bits <= 8; ++bits) {
+        for (const auto encoding : {IntegerEncoding::JustBits, IntegerEncoding::Trit, IntegerEncoding::Quint}) {
+            // Shared bits after each value, C.2.12
+            constexpr u32 none[8]{};
+            constexpr u32 trit[8]{2, 2, 1, 2, 1};
+            constexpr u32 quint[8]{3, 2, 2};
+            const bool trits = encoding == IntegerEncoding::Trit;
+            const bool quints = encoding == IntegerEncoding::Quint;
+            const u32* const shared = trits ? trit : quints ? quint : none;
+            Layout& layout = table[EncodingId(encoding, bits)];
+            layout.values = trits ? 5 : quints ? 3 : bits == 8 ? 4 : 8;
+            layout.bits = static_cast<u8>(bits);
+            layout.quints = quints;
+            u32 at = 0;
+            for (u32 i = 0; i < layout.values; ++i) {
+                layout.low_mask |= ones(bits) << at;
+                at += bits;
+                layout.digit_mask |= ones(shared[i]) << at;
+                at += shared[i];
+                layout.spread |= ones(bits) << (8 * i);
+            }
+            layout.size = static_cast<u8>(at);
+        }
+    }
+    return table;
+}();
+
+// Trits, then quints, of a group with one digit in each byte.
+static constexpr auto DIGITS = [] {
+    std::array<std::array<u64, 256>, 2> table{};
+    for (u32 i = 0; i < 256; ++i) {
+        for (u32 j = 0; j < 5; ++j) {
+            table[0][i] |= u64{(TRITS[i] >> (2 * j)) & 3U} << (8 * j);
+        }
+        for (u32 j = 0; j < 3; ++j) {
+            table[1][i] |= u64{(QUINTS[i & 127] >> (3 * j)) & 7U} << (8 * j);
+        }
+    }
+    return table;
+}();
+
+// C.2.14 for the LDR modes except 1. The first half of each vector is the first endpoint, R G B A.
+struct EndpointLayout {
+    alignas(16) std::array<s8, 16> order; // Value for each channel
+    alignas(16) std::array<s8, 16> scale; // Value to scale by, if any
+    alignas(16) std::array<s16, 8> scaled;
+    alignas(16) std::array<s16, 8> delta;
+    alignas(16) std::array<s16, 8> contract;
+    alignas(16) std::array<u8, 16> opaque;
+};
+static constexpr auto ENDPOINT_LAYOUTS = [] {
+    std::array<EndpointLayout, 16> table{};
+    for (const u32 mode : {0, 4, 5, 6, 8, 9, 10, 12, 13}) {
+        EndpointLayout& layout = table[mode];
+        layout.order.fill(-1);
+        layout.scale.fill(-1);
+        const bool scaled = mode == 6 || mode == 10;
+        const bool alpha = mode == 4 || mode == 5 || mode == 10 || mode == 12 || mode == 13;
+        for (u32 end = 0; end < 2; ++end) {
+            for (u32 c = 0; c < 3; ++c) {
+                const u32 value = scaled ? c : (mode < 8 ? 0 : 2 * c) + end;
+                layout.order[end * 8 + c * 2] = static_cast<s8>(value);
+            }
+            if (alpha) {
+                const u32 first = mode < 8 ? 2 : mode == 10 ? 4 : 6;
+                layout.order[end * 8 + 6] = static_cast<s8>(first + end);
+            } else {
+                layout.opaque[6 + end] = 0xFF;
+            }
+        }
+        if (scaled) {
+            for (u32 c = 0; c < 3; ++c) {
+                layout.scale[c * 2] = 3;
+                layout.scaled[c] = -1;
+            }
+        }
+        layout.delta.fill(mode == 5 || mode == 9 || mode == 13 ? -1 : 0);
+        layout.contract.fill(mode == 8 || mode == 9 || mode == 12 || mode == 13 ? -1 : 0);
+    }
+    return table;
+}();
+
+// Infill's grid positions and weights for 5x5 blocks, by grid width and height less two.
+struct Row5 {
+    alignas(16) std::array<u8, 16> near_row; // Left and right weight of each texel
+    alignas(16) std::array<u8, 16> far_row;
+    alignas(16) std::array<s8, 16> order;
+    u32 offset;
+};
+static constexpr auto ROWS5 = [] {
+    std::array<std::array<std::array<Row5, 5>, 4>, 4> table{};
+    for (u32 width = 2; width <= 5; ++width) {
+        for (u32 height = 2; height <= 5; ++height) {
+            const Axis& xs = AXES[5][width];
+            const Axis& ys = AXES[5][height];
+            for (u32 t = 0; t < 5; ++t) {
+                Row5& row = table[width - 2][height - 2][t];
+                row.order.fill(-1);
+                row.offset = ys.index[t] * width;
+                for (u32 s = 0; s < 5; ++s) {
+                    const u32 fs = xs.fraction[s];
+                    const u32 ft = ys.fraction[t];
+                    const u32 w11 = (fs * ft + 8) >> 4;
+                    row.near_row[s * 2] = static_cast<u8>(16 - fs - ft + w11);
+                    row.near_row[s * 2 + 1] = static_cast<u8>(fs - w11);
+                    row.far_row[s * 2] = static_cast<u8>(ft - w11);
+                    row.far_row[s * 2 + 1] = static_cast<u8>(w11);
+                    row.order[s * 2] = static_cast<s8>(xs.index[s]);
+                    row.order[s * 2 + 1] = static_cast<s8>(xs.index[s] + 1);
+                }
+            }
+        }
+    }
+    return table;
+}();
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2,bmi,bmi2"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx2,bmi,bmi2")
+#endif
+// Writes eight bytes per group, so out needs room for seven values past count.
+static void ReadValues(Bits128 data, const Layout& layout, u32 count, u8* out) {
+    const auto& digits = DIGITS[layout.quints];
+    for (u32 i = 0; i < count; i += layout.values) {
+        const u64 value = _pdep_u64(_pext_u64(data.lo, layout.low_mask), layout.spread) |
+                          (digits[_pext_u64(data.lo, layout.digit_mask)] << layout.bits);
+        std::memcpy(out + i, &value, sizeof(value));
+        data.Skip(layout.size);
+    }
+}
+
+// values: eight bytes. Writes R0 R1 G0 G1 B0 B1 A0 A1.
+static void Endpoints(const u8* values, u32 mode, u8* out) {
+    const EndpointLayout& layout = ENDPOINT_LAYOUTS[mode];
+    const auto load = [](const auto& a) { return _mm_load_si128(reinterpret_cast<const __m128i*>(a.data())); };
+    const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(values));
+    const __m128i raw = _mm_shuffle_epi8(v, load(layout.order));
+    const __m128i product = _mm_srli_epi16(_mm_mullo_epi16(raw, _mm_shuffle_epi8(v, load(layout.scale))), 8);
+    // Base and offset: the offset lends its top bit to the base and keeps six bits with a sign.
+    const __m128i first = _mm_unpacklo_epi64(raw, raw);
+    const __m128i second = _mm_unpackhi_epi64(raw, raw);
+    const __m128i base = _mm_or_si128(_mm_srli_epi16(first, 1), _mm_and_si128(second, _mm_set1_epi16(0x80)));
+    const __m128i offset = _mm_slli_si128(_mm_srai_epi16(_mm_slli_epi16(second, 9), 10), 8);
+    __m128i ends = _mm_blendv_epi8(raw, product, load(layout.scaled));
+    ends = _mm_blendv_epi8(ends, _mm_add_epi16(base, offset), load(layout.delta));
+    // A darker second endpoint: swap them and contract towards blue.
+    __m128i sum = _mm_madd_epi16(ends, _mm_setr_epi16(-1, -1, -1, 0, 1, 1, 1, 0));
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(1, 0, 3, 2)));
+    sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, _MM_SHUFFLE(2, 3, 0, 1)));
+    const __m128i darker = _mm_and_si128(_mm_srai_epi32(sum, 31), load(layout.contract));
+    const __m128i blue = _mm_shufflehi_epi16(_mm_shufflelo_epi16(ends, _MM_SHUFFLE(3, 2, 2, 2)), _MM_SHUFFLE(3, 2, 2, 2));
+    const __m128i contracted = _mm_srai_epi16(_mm_add_epi16(ends, blue), 1);
+    ends = _mm_blendv_epi8(ends, _mm_shuffle_epi32(contracted, _MM_SHUFFLE(1, 0, 3, 2)), darker);
+    ends = _mm_shuffle_epi8(_mm_packus_epi16(ends, ends), _mm_setr_epi8(0, 4, 1, 5, 2, 6, 3, 7, -1, -1, -1, -1, -1, -1, -1, -1));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(out), _mm_or_si128(ends, load(layout.opaque)));
+}
+
+static void Infill5(const u8* grid, u32 width, u32 height, u8* out) {
+    const auto load = [](const auto& a) { return _mm_load_si128(reinterpret_cast<const __m128i*>(a.data())); };
+    const auto& rows = ROWS5[width - 2][height - 2];
+    for (u32 t = 0; t < 5; ++t) {
+        const Row5& row = rows[t];
+        const u8* const at = grid + row.offset;
+        const __m128i order = load(row.order);
+        const __m128i g0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at)), order);
+        const __m128i g1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at + width)), order);
+        const __m128i sum = _mm_add_epi16(_mm_maddubs_epi16(g0, load(row.near_row)), _mm_maddubs_epi16(g1, load(row.far_row)));
+        const __m128i w = _mm_srli_epi16(_mm_add_epi16(sum, _mm_set1_epi16(8)), 4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + t * 5), _mm_packus_epi16(w, w));
+    }
+}
+
+static bool Decode(std::span<const u8, 16> in, u32 bw, u32 bh, std::span<u32, 12 * 12> out) {
+    Bits128 block;
+    std::memcpy(&block, in.data(), sizeof(block));
+    Header header;
+    if (!Parse(block, bw, bh, header)) {
+        _mm256_zeroupper();
+        return false;
+    }
+    const Mode& mode = *header.mode;
+    const u32 parts = header.parts;
+
+    alignas(16) std::array<u8, MaxColorValues + 14> colors;
+    {
+        Bits128 bits = block;
+        bits.Skip(header.start);
+        bits.Keep(header.color_bits);
+        const u32 id = COLOR_ENCODINGS[header.count][header.color_bits];
+        ReadValues(bits, LAYOUTS[id], header.count, colors.data());
+        const auto& values = COLOR_VALUES[id];
+        // Always eight: most blocks have no more, and a fixed count does not mispredict.
+        for (u32 i = 0; i < 8; ++i) {
+            colors[i] = values[colors[i]];
+        }
+        for (u32 i = 8; i < header.count; ++i) {
+            colors[i] = values[colors[i]];
+        }
+    }
+    alignas(32) u8 endpoints[4][8]{};
+    const u8* next = colors.data();
+    for (u32 i = 0; i < parts; ++i) {
+        const u32 cem = header.endpoint_modes[i];
+        if (cem == 1) {
+            const u32 first = (next[0] >> 2) | (next[1] & 0xC0U);
+            const u32 sum = first + (next[1] & 0x3FU);
+            const u32 last = sum < 0xFFU ? sum : 0xFFU;
+            for (u32 c = 0; c < 3; ++c) {
+                endpoints[i][c * 2] = static_cast<u8>(first);
+                endpoints[i][c * 2 + 1] = static_cast<u8>(last);
+            }
+            endpoints[i][6] = endpoints[i][7] = 0xFF;
+        } else {
+            Endpoints(next, cem, endpoints[i]);
+        }
+        next += ((cem >> 2) + 1) * 2;
+    }
+
+    // Reads past the last weight get zeros, or bytes that never reach a texel.
+    alignas(32) u8 grid[2][64 + 32]{};
+    {
+        Bits128 bits;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&bits),
+                         ReverseBits(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
+        bits.Keep(mode.weight_bits);
+        const IntegerEncodedValue encoding = ASTC_ENCODINGS_VALUES[mode.max_weight];
+        ReadValues(bits, LAYOUTS[EncodingId(encoding.encoding, encoding.num_bits)], mode.count, grid[0]);
+        const auto& values = WEIGHT_VALUES[mode.max_weight];
+        const __m256i low = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(values.data())));
+        const __m256i high = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(values.data() + 16)));
+        const auto lookup = [&](const u8* p) {
+            const __m256i index = _mm256_load_si256(reinterpret_cast<const __m256i*>(p));
+            return _mm256_blendv_epi8(_mm256_shuffle_epi8(low, index), _mm256_shuffle_epi8(high, index),
+                                      _mm256_slli_epi16(index, 3));
+        };
+        const __m256i a = lookup(grid[0]);
+        const __m256i b = lookup(grid[0] + 32);
+        if (mode.dual) {
+            const __m256i even = _mm256_set1_epi16(0xFF);
+            const auto join = [](__m256i x, __m256i y) {
+                return _mm256_permute4x64_epi64(_mm256_packus_epi16(x, y), _MM_SHUFFLE(3, 1, 2, 0));
+            };
+            _mm256_store_si256(reinterpret_cast<__m256i*>(grid[0]),
+                               join(_mm256_and_si256(a, even), _mm256_and_si256(b, even)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(grid[1]),
+                               join(_mm256_srli_epi16(a, 8), _mm256_srli_epi16(b, 8)));
+        } else {
+            _mm256_store_si256(reinterpret_cast<__m256i*>(grid[0]), a);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(grid[0] + 32), b);
+        }
+    }
+    alignas(32) u8 filled[2][144 + 16];
+    const u8* weights[2]{grid[0], grid[1]};
+    if (mode.width != bw || mode.height != bh) {
+        for (u32 plane = 0; plane < (mode.dual ? 2U : 1U); ++plane) {
+            if (bw == 5 && bh == 5) {
+                Infill5(grid[plane], mode.width, mode.height, filled[plane]);
+            } else {
+                Infill(grid[plane], mode.width, mode.height, bw, bh, filled[plane]);
+            }
+            weights[plane] = filled[plane];
+        }
+    }
+
+    u8 partition[144 + 16];
+    if (parts > 1) {
+        Partitions((header.low >> 13) & 0x3FF, parts, bw, bh, partition);
+    }
+    __m256i second_plane = _mm256_setzero_si256();
+    if (mode.dual) {
+        const u32 offset = header.start + header.color_bits;
+        const u32 channel = ((in[offset / 8] | (u32{in[offset / 8 + 1]} << 8)) >> (offset % 8)) & 3;
+        second_plane = _mm256_set1_epi64x(static_cast<s64>(u64{0xFFFF} << (channel * 16)));
+    }
+
+    // Decode's interpolation, eight texels at a time.
+    const __m128i sixty_four = _mm_set1_epi8(64);
+    const auto interpolate = [](__m256i ends, __m256i w) {
+        const __m256i s = _mm256_maddubs_epi16(ends, w);
+        return _mm256_srli_epi16(
+            _mm256_add_epi16(_mm256_sub_epi16(s, _mm256_srli_epi16(s, 13)), _mm256_set1_epi16(32)), 6);
+    };
+    // Texels 0 1 4 5 and 2 3 6 7, which the final pack puts in order.
+    const __m256i pair0 = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3,
+                                           8, 9, 8, 9, 8, 9, 8, 9, 10, 11, 10, 11, 10, 11, 10, 11);
+    const __m256i pair1 = _mm256_add_epi8(pair0, _mm256_set1_epi8(4));
+    const auto weight_pairs = [&](const u8* w) {
+        const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w));
+        return _mm256_broadcastsi128_si256(_mm_unpacklo_epi8(_mm_sub_epi8(sixty_four, v), v));
+    };
+    const __m256i all_ends = _mm256_load_si256(reinterpret_cast<const __m256i*>(endpoints));
+    __m256i ends0 = _mm256_broadcastq_epi64(_mm256_castsi256_si128(all_ends));
+    __m256i ends1 = ends0;
+    const u32 texels = bw * bh;
+    for (u32 i = 0; i < texels; i += 8) {
+        const __m256i w = weight_pairs(weights[0] + i);
+        __m256i w0 = _mm256_shuffle_epi8(w, pair0);
+        __m256i w1 = _mm256_shuffle_epi8(w, pair1);
+        if (mode.dual) {
+            const __m256i v = weight_pairs(weights[1] + i);
+            w0 = _mm256_blendv_epi8(w0, _mm256_shuffle_epi8(v, pair0), second_plane);
+            w1 = _mm256_blendv_epi8(w1, _mm256_shuffle_epi8(v, pair1), second_plane);
+        }
+        if (parts > 1) {
+            const __m256i p = _mm256_slli_epi32(
+                _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(partition + i))), 1);
+            const __m256i halves = _mm256_set1_epi64x(s64{1} << 32);
+            ends0 = _mm256_permutevar8x32_epi32(all_ends, _mm256_or_si256(_mm256_unpacklo_epi32(p, p), halves));
+            ends1 = _mm256_permutevar8x32_epi32(all_ends, _mm256_or_si256(_mm256_unpackhi_epi32(p, p), halves));
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out.data() + i),
+                            _mm256_packus_epi16(interpolate(ends0, w0), interpolate(ends1, w1)));
+    }
+    _mm256_zeroupper();
+    return true;
+}
+
+} // namespace Wide
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+#endif
+
 } // namespace FastLDR
+#endif
+
+#ifdef ASTC_AVX2
+// AVX2 code only runs where the processor and the system support it. Also fast PEXT and
+// PDEP instructions. AMD processors before Zen 4 are left out, because the oldest of them
+// do it in slow microcode.
+static bool HasFastBits() {
+    const auto& caps = Common::g_cpu_caps;
+    return caps.avx2 && caps.bmi2 &&
+           (caps.manufacturer == Common::CPUCaps::Manufacturer::Intel || caps.avx512f);
+}
+#else
+static bool HasFastBits() {
+    return false;
+}
 #endif
 
 // Void extent blocks hold one color. The reserved and HDR forms decode to zero, as in FillError.
@@ -2626,22 +3071,49 @@ static bool SolidBlock(std::span<const u8, 16> in, u32& color) {
 
 // The same bytes as DecompressBlock.
 static void DecompressBlockFast(std::span<const u8, 16> in, u32 bw, u32 bh,
-                                std::span<u32, 12 * 12> out) {
+                                std::span<u32, 12 * 12> out, [[maybe_unused]] bool wide) {
     if (u32 color; SolidBlock(in, color)) {
         std::fill_n(out.data(), size_t{bw} * bh, color);
         return;
     }
 #ifdef ASTC_SSE41
+#ifdef ASTC_AVX2
+    if (wide && FastLDR::Wide::Decode(in, bw, bh, out)) {
+        return;
+    }
+#endif
     if (Common::g_cpu_caps.sse4_1 && FastLDR::Decode(in, bw, bh, out)) {
         return;
     }
 #endif
     DecompressBlock(in, bw, bh, out);
 }
+
+void DecompressTile(const u8* blocks, size_t block_pitch, u32 width, u32 height, u32 block_width,
+                    u32 block_height, u8* output, size_t output_pitch) {
+    const bool wide = HasFastBits();
+    // Blocks can be at most 12x12
+    std::array<u32, 12 * 12> texels;
+    for (u32 y = 0; y < height; y += block_height) {
+        const u8* block = blocks + (y / block_height) * block_pitch;
+        const u32 rows = (std::min)(block_height, height - y);
+        for (u32 x = 0; x < width; x += block_width, block += 16) {
+            DecompressBlockFast(std::span<const u8, 16>{block, 16}, block_width, block_height,
+                                texels, wide);
+            const u32 cols = (std::min)(block_width, width - x);
+            for (u32 row = 0; row < rows; ++row) {
+                std::memcpy(output + (y + row) * output_pitch + size_t{x} * 4,
+                            texels.data() + row * block_width, cols * 4);
+            }
+        }
+    }
+}
+
 void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, uint32_t depth,
                 uint32_t block_width, uint32_t block_height, std::span<uint8_t> output) {
     const u32 rows = Common::DivideUp(height, block_height);
-    const u32 cols = Common::DivideUp(width, block_width);
+    const size_t block_pitch = size_t{Common::DivideUp(width, block_width)} * 16;
+    const size_t output_pitch = size_t{width} * 4;
 
     Common::ThreadWorker& workers{GetThreadWorkers()};
 
@@ -2650,32 +3122,16 @@ void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, 
         SCOPE_EXIT {
             workers.WaitForRequests();
         };
-        const u32 depth_offset = z * height * width * 4;
-        for (u32 y_index = 0; y_index < rows; ++y_index) {
-            auto decompress_stride = [data, width, height, block_width, block_height, output, rows,
-                                      cols, z, depth_offset, y_index] {
-                const u32 y = y_index * block_height;
-                for (u32 x_index = 0; x_index < cols; ++x_index) {
-                    const u32 block_index = (z * rows * cols) + (y_index * cols) + x_index;
-                    const u32 x = x_index * block_width;
-
-                    const std::span<const u8, 16> blockPtr{data.subspan(block_index * 16, 16)};
-
-                    // Blocks can be at most 12x12
-                    std::array<u32, 12 * 12> uncompData;
-                    DecompressBlockFast(blockPtr, block_width, block_height, uncompData);
-
-                    u32 decompWidth = (std::min)(block_width, width - x);
-                    u32 decompHeight = (std::min)(block_height, height - y);
-
-                    const std::span<u8> outRow = output.subspan(depth_offset + (y * width + x) * 4);
-                    for (u32 h = 0; h < decompHeight; ++h) {
-                        std::memcpy(outRow.data() + h * width * 4,
-                                    uncompData.data() + h * block_width, decompWidth * 4);
-                    }
-                }
-            };
-            workers.QueueWork(std::move(decompress_stride));
+        for (u32 row = 0; row < rows; ++row) {
+            workers.QueueWork([data, width, height, block_width, block_height, output, rows,
+                               block_pitch, output_pitch, z, row] {
+                const u32 y = row * block_height;
+                DecompressTile(data.data() + (size_t{z} * rows + row) * block_pitch, block_pitch,
+                               width, (std::min)(block_height, height - y), block_width,
+                               block_height,
+                               output.data() + (size_t{z} * height + y) * output_pitch,
+                               output_pitch);
+            });
         }
     }
 }

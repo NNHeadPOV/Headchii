@@ -4084,6 +4084,7 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
             }
             break;
         case Settings::AstcDecodeMode::CpuAsynchronous:
+        case Settings::AstcDecodeMode::CpuAsynchronousV2:
             flags |= VideoCommon::ImageFlagBits::AsynchronousDecode;
             break;
         default:

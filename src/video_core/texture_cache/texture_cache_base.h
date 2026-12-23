@@ -731,6 +731,10 @@ private:
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
 
+    /// Converts the unswizzled image of a whole upload into `output`. Spare threads help with the
+    /// first V2 upload when it becomes BC1 or BC3.
+    void ConvertUpload(Image& image, std::span<u8> output, std::span<BufferImageCopy> copies);
+
     /// Create a new image view from a guest descriptor
     [[nodiscard]] ImageViewId CreateImageView(const TICEntry& config, bool& retry);
 
@@ -1310,9 +1314,11 @@ private:
     std::vector<u32> view_header_scratch;
     u64 next_fill_serial{};
 
+    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    bool upload_was_preview{}; ///< The last V2 upload left its largest levels to a later decode.
+    // Destroyed before async_decodes: the worker writes into those contexts until it joins.
     Common::ThreadWorker texture_decode_worker{1, "TextureDecoder", {},
                                                Common::ThreadPlacement::Efficiency};
-    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
     /// Guest memory images were uploaded from since the last cold hint (device address, size).
     std::vector<std::pair<DAddr, u64>> uploaded_ranges;
 

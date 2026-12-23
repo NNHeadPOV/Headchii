@@ -433,6 +433,8 @@ add_library(video_core STATIC
     texture_cache/writeback_switches.h
     textures/astc.h
     textures/astc.cpp
+    textures/astc_transcode.cpp
+    textures/astc_transcode.h
     textures/bcn.cpp
     textures/bcn.h
     textures/decoders.cpp
