@@ -12,6 +12,7 @@
 #include <string>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -481,7 +482,13 @@ void Scheduler::DispatchWork() {
 
 void Scheduler::RecordTranscode(std::shared_ptr<Tegra::Texture::ASTC::TranscodeJob> job) {
     Record([this, job = std::move(job)](vk::CommandBuffer) {
-        transcode_jobs.push_back(job);
+        try {
+            transcode_jobs.push_back(job);
+        } catch (const std::bad_alloc&) {
+            // No room to wait for it: convert it here, before the submission that reads it.
+            job->Finish();
+            return;
+        }
         ++transcode_added;
     });
 }
@@ -1445,9 +1452,19 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         if (transcode_jobs.empty() && held_submissions.empty()) {
             SubmitNow(submission);
         } else {
-            held_submissions.push_back(submission);
+            bool held = true;
+            try {
+                held_submissions.push_back(submission);
+            } catch (const std::bad_alloc&) {
+                held = false;
+            }
             // A present needs its semaphore's submission made, so nothing with one is held back.
-            SubmitHeld(signal_semaphore != VK_NULL_HANDLE || wait_semaphore != VK_NULL_HANDLE);
+            SubmitHeld(!held || signal_semaphore != VK_NULL_HANDLE ||
+                       wait_semaphore != VK_NULL_HANDLE);
+            if (!held) {
+                // Everything before it is submitted now.
+                SubmitNow(submission);
+            }
         }
 
         if (trace_frame_end != 0) {
