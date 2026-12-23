@@ -1244,6 +1244,10 @@ KThread* KernelCore::GetCurrentEmuThread() const {
     return impl->GetCurrentEmuThread(Impl::tls_data);
 }
 
+KThread* KernelCore::GetCurrentEmuThreadIfSet() const noexcept {
+    return Impl::tls_data.current_thread;
+}
+
 void KernelCore::SetCurrentEmuThread(KThread* thread) {
     impl->SetCurrentEmuThread(thread);
 }

@@ -38,6 +38,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/memory.h"
+#include "core/nx2_protect_stats.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -610,6 +611,16 @@ struct Memory::Impl {
         return reactive_flushing || armed_read_trap_count.load(std::memory_order_acquire) == 0;
     }
 
+    static bool Nx2NoReactiveForRasterizerCache() {
+        // EDEN_NX2_NO_REACTIVE=1 drops the read traps on Switch 2 programs. Opt-in: without
+        // them a CPU read of GPU-written memory can see stale data.
+        static const bool nx2_no_reactive = [] {
+            const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
+            return value != nullptr && value[0] == '1';
+        }();
+        return nx2_no_reactive;
+    }
+
     void RasterizerMarkRegionCached(u64 vaddr, u64 size, bool cached) {
         if (!cached) {
             write_area_generation.fetch_add(1, std::memory_order_release);
@@ -618,13 +629,27 @@ struct Memory::Impl {
             return;
         }
 
+        if (Core::Nx2ProtectStats::Enabled()) [[unlikely]] {
+            RasterizerMarkRegionCachedImpl<true>(vaddr, size, cached);
+        } else {
+            RasterizerMarkRegionCachedImpl<false>(vaddr, size, cached);
+        }
+    }
+
+    template <bool CollectStats>
+    void RasterizerMarkRegionCachedImpl(u64 vaddr, u64 size, bool cached) {
+        [[maybe_unused]] u64 host_call_count{};
+        if constexpr (CollectStats) {
+            host_call_count = 0;
+        }
+
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         std::unique_lock lock{nce_page_mutex, std::defer_lock};
         if (nce_pages) {
             lock.lock();
             const u64 begin = vaddr & ~LICHII_PAGEMASK;
             const u64 end = Common::AlignUp(vaddr + size, LICHII_PAGESIZE);
-            UpdateNceProtection(begin, end - begin, [&](u32 state) {
+            UpdateNceProtection<CollectStats>(begin, end - begin, [&](u32 state) {
                 if (!cached) {
                     return (state & NceCached) != 0
                                ? (state & ~(NceCached | NceReadReady)) + NceCacheGeneration
@@ -634,17 +659,12 @@ struct Memory::Impl {
                     return (state | NceCached) + NceCacheGeneration;
                 }
                 return state;
-            });
+            }, &host_call_count);
         } else
 #endif
         if (current_page_table->fastmem_arena) {
             Common::MemoryPermission perm{};
-            // EDEN_NX2_NO_REACTIVE=1 drops the read traps on Switch 2 programs. Opt-in: without
-            // them a CPU read of GPU-written memory can see stale data.
-            static const bool nx2_no_reactive = [] {
-                const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
-                return value != nullptr && value[0] == '1';
-            }();
+            const bool nx2_no_reactive = Nx2NoReactiveForRasterizerCache();
             const bool reactive_flushing =
                 Settings::ReactiveFlushing() &&
                 !(nx2_no_reactive && Settings::CurrentProgramIsSwitch2());
@@ -658,9 +678,12 @@ struct Memory::Impl {
                 cached && perm != Common::MemoryPermission{} && ReadTrapsEnabled();
             ForEachRegionToProtect(vaddr, size, cached, [&](u64 begin, u64 bytes) {
                 if (read_traps) {
-                    ProtectCachedRegion(begin, bytes, perm);
+                    ProtectCachedRegion<CollectStats>(begin, bytes, perm, host_call_count);
                 } else {
                     host_buffer->Protect(begin, bytes, perm);
+                    if constexpr (CollectStats) {
+                        ++host_call_count;
+                    }
                 }
             });
         }
@@ -720,6 +743,11 @@ struct Memory::Impl {
                     UNREACHABLE();
                 }
             }
+        }
+        if constexpr (CollectStats) {
+            Core::Nx2ProtectStats::RecordCall(
+                Core::Nx2ProtectStats::CurrentRole(&system.Kernel()), cached, num_pages,
+                host_call_count);
         }
     }
 
@@ -1049,7 +1077,9 @@ struct Memory::Impl {
     /// Applies `perm` to unarmed pages in `[vaddr, vaddr + size)` and restores `None` protection
     /// on currently armed read-trap pages, serialized with `RasterizerArmReadTraps` under
     /// `read_trap_mutex`.
-    void ProtectCachedRegion(u64 vaddr, u64 size, Common::MemoryPermission perm) {
+    template <bool CollectStats>
+    void ProtectCachedRegion(u64 vaddr, u64 size, Common::MemoryPermission perm,
+                             [[maybe_unused]] u64& host_call_count) {
         if (size == 0) {
             return;
         }
@@ -1064,6 +1094,9 @@ struct Memory::Impl {
             if (it->first > cursor) {
                 host_buffer->Protect(cursor << LICHII_PAGEBITS, (it->first - cursor) << LICHII_PAGEBITS,
                                      perm);
+                if constexpr (CollectStats) {
+                    ++host_call_count;
+                }
             }
             const u64 armed_begin = (std::max)(cursor, it->first);
             const u64 armed_end = (std::min)(page_end, it->second);
@@ -1071,6 +1104,9 @@ struct Memory::Impl {
                 host_buffer->Protect(armed_begin << LICHII_PAGEBITS,
                                      (armed_end - armed_begin) << LICHII_PAGEBITS,
                                      Common::MemoryPermission{});
+                if constexpr (CollectStats) {
+                    ++host_call_count;
+                }
             }
             if (armed_end > cursor) {
                 cursor = armed_end;
@@ -1079,6 +1115,9 @@ struct Memory::Impl {
         if (cursor < page_end) {
             host_buffer->Protect(cursor << LICHII_PAGEBITS, (page_end - cursor) << LICHII_PAGEBITS,
                                  perm);
+            if constexpr (CollectStats) {
+                ++host_call_count;
+            }
         }
     }
 
@@ -1614,8 +1653,9 @@ struct Memory::Impl {
         return base & mask;
     }
 
-    template <typename Update>
-    void UpdateNceProtection(u64 address, u64 size, Update update) {
+    template <bool CollectStats = false, typename Update>
+    void UpdateNceProtection(u64 address, u64 size, Update update,
+                             [[maybe_unused]] u64* host_call_count = nullptr) {
         const u64 first = address >> LICHII_PAGEBITS;
         const u64 end = first + (size >> LICHII_PAGEBITS);
         u64 run_start = first;
@@ -1629,6 +1669,9 @@ struct Memory::Impl {
                 host_buffer->Protect(run_start << LICHII_PAGEBITS,
                                      (page - run_start) << LICHII_PAGEBITS, run_permission);
 #endif
+                if constexpr (CollectStats) {
+                    ++*host_call_count;
+                }
             }
             run_start = page;
         };

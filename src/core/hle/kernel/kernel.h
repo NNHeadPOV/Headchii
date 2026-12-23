@@ -201,6 +201,9 @@ public:
     /// Gets the current host_thread/guest_thread pointer.
     KThread* GetCurrentEmuThread() const;
 
+    /// The current thread if this host thread already has one. Does not create a dummy.
+    [[nodiscard]] KThread* GetCurrentEmuThreadIfSet() const noexcept;
+
     /// Sets the current guest_thread pointer.
     void SetCurrentEmuThread(KThread* thread);
 

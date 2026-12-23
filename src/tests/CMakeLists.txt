@@ -118,6 +118,7 @@ add_executable(tests
     core/memory_acquire.cpp
     core/kip_load.cpp
     core/memory_read_traps.cpp
+    core/nx2_protect_stats.cpp
     core/kip_sections.cpp
     core/memory_span.cpp
     core/kip_blz.cpp
