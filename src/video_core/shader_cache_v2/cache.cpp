@@ -92,13 +92,42 @@ void Cache::LoadPrograms(std::span<const LogRecord> live) {
     loaded_ready.store(true, std::memory_order_release);
 }
 
+void Cache::LoadRelowered(std::vector<ProgramRecord> records) {
+    if (relowered_ready.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::unordered_map<u64, LoadedProgram> table;
+    for (ProgramRecord& record : records) {
+        if (record.lowering_stamp != LoweringStamp() || record.lowered_code.empty() ||
+            record.unique_hash != NativeShaderHash(record.lowered_code)) {
+            continue;
+        }
+        const u64 key = ProgramKey(record);
+        std::shared_ptr<const LoweredNativeCode> code = TakeProgramCode(record);
+        table.insert_or_assign(key, LoadedProgram{std::move(record), std::move(code)});
+    }
+    relowered = std::move(table);
+    relowered_ready.store(true, std::memory_order_release);
+}
+
 FoundProgram Cache::FindProgram(const ProgramKeyInputs& inputs) {
     const u64 key = ProgramKey(inputs);
-    if (loaded_ready.load(std::memory_order_acquire)) {
-        if (const auto it = loaded.find(key);
-            it != loaded.end() && HoldsInputs(it->second.record, inputs)) {
-            return {ProgramLookup::Hit, it->second.code};
+    const auto held = [&](const std::atomic<bool>& ready,
+                          const std::unordered_map<u64, LoadedProgram>& table) {
+        std::shared_ptr<const LoweredNativeCode> code;
+        if (ready.load(std::memory_order_acquire)) {
+            if (const auto it = table.find(key);
+                it != table.end() && HoldsInputs(it->second.record, inputs)) {
+                code = it->second.code;
+            }
         }
+        return code;
+    };
+    if (auto code = held(loaded_ready, loaded)) {
+        return {ProgramLookup::Hit, std::move(code)};
+    }
+    if (auto code = held(relowered_ready, relowered)) {
+        return {ProgramLookup::Hit, std::move(code)};
     }
     std::scoped_lock lock{mutex};
     const auto it = programs.find(key);

@@ -11,6 +11,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "common/common_types.h"
 #include "video_core/shader_cache_v2/cache_writer.h"
@@ -60,8 +61,16 @@ public:
     /// FindProgram may already run on another thread.
     void LoadPrograms(std::span<const LogRecord> live);
 
-    /// The record of the program these inputs describe, if LoadPrograms took one of this build's
-    /// lowering. Without locks or allocations on a hit; safe beside the writer thread.
+    /// Takes the programs of another build's lowering that the boot load lowered again with this
+    /// build's (RevalidateProgramRecords), so that this session finds them as the next one will
+    /// from the records written for them. The first call counts, while FindProgram may already
+    /// run on another thread. A record of another stamp, or whose hash is not its code's, is left
+    /// out.
+    void LoadRelowered(std::vector<ProgramRecord> records);
+
+    /// The record of the program these inputs describe, if LoadPrograms or LoadRelowered took one
+    /// of this build's lowering. Without locks or allocations on a hit; safe beside the writer
+    /// thread.
     [[nodiscard]] FoundProgram FindProgram(const ProgramKeyInputs& inputs);
 
     /// Counts a lookup (FindProgram) for the stutter trace and the summary logged on destruction:
@@ -96,6 +105,9 @@ private:
     /// Written by LoadPrograms only before `loaded_ready` is set, then never changed
     std::unordered_map<u64, LoadedProgram> loaded;
     std::atomic<bool> loaded_ready{};
+    /// Written by LoadRelowered only before `relowered_ready` is set, then never changed
+    std::unordered_map<u64, LoadedProgram> relowered;
+    std::atomic<bool> relowered_ready{};
     std::array<ProgramCounts, static_cast<size_t>(ProgramLookup::Count)> counts;
     CacheWriter writer;
 };
