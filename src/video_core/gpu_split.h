@@ -68,7 +68,7 @@ enum class DrainSite : u32 {
 /// Why the front can't tell what an equal or mask acquire's word holds once the back ran what was
 /// sent (GpuSplit::SettledWordAt), counted with the acquires.
 enum class AcquireUnsettled : u32 {
-    Elsewhere, ///< Acquires read it from the syncpoint shim or the mirror shadow
+    Elsewhere, ///< Acquires read it from the syncpoint shim
     Unknown,   ///< The last release noted there has an unknown value or a lower bound
     Writes,    ///< The back has yet to run another write sent there, or one after the note
     Unnoted,   ///< A release the front did not note may land yet
@@ -93,7 +93,7 @@ enum class QmdBase : u32 {
     ExactMemory, ///< Memory: every write sent there landed
     LowerBound,  ///< At least that: a write sent there may still land over memory
     Unknown,
-    Diverted, ///< Unknown: the syncpoint shim, or a word mirrored releases go beside
+    Diverted, ///< Unknown: the syncpoint shim
     Count,
 };
 
@@ -538,8 +538,8 @@ public:
     void NoteReportLandedUntracked() {
         reports_landed_untracked.fetch_add(1, std::memory_order_relaxed);
     }
-    /// GPURender: the payload streamer synced values outside a lent call (must be 0): that
-    /// enters the back's buffer cache.
+    /// GPURender: the payload streamer synced values outside a lent call without
+    /// EDEN_NX2_RENDER_QUERY_SYNC_E (must be 0): that enters the back's buffer cache.
     void NoteGuestSyncUnlent() {
         guest_syncs_unlent.fetch_add(1, std::memory_order_relaxed);
     }
@@ -584,12 +584,21 @@ public:
     void PostOp(PostedOp kind, Op&& op) {
         ++posted[static_cast<size_t>(kind)];
         const u64 position = back_entry_start;
-        if (render_follower->Post(position, [position, op = std::forward<Op>(op)]() mutable {
+        // Taken before the back publishes the entry as consumed: until GPURender ran the op, the
+        // writes its fence makes have not landed.
+        FencedHold hold;
+        if (kind == PostedOp::Fence || kind == PostedOp::SignalFence ||
+            kind == PostedOp::FenceReport || kind == PostedOp::QueryReport) {
+            hold = TrackFencedWrite();
+        }
+        if (render_follower->Post(position, [position, hold = std::move(hold),
+                                             op = std::forward<Op>(op)]() mutable {
                 SetPlayingPosition(position);
                 SCOPE_EXIT {
                     SetPlayingPosition(~u64{0});
                 };
                 op();
+                hold.Release();
             })) {
             CheckRenderLocks();
         }
@@ -934,6 +943,10 @@ public:
         if (on_back_thread && instance.render_owns) [[unlikely]] {
             instance.NoteOwner(false, where, site);
         }
+    }
+    /// The uses RenderOwned and JoinRender counted on the back since the split started.
+    [[nodiscard]] u64 RenderObjectUsesOnBack() const noexcept {
+        return owner_on_e.load(std::memory_order_relaxed);
     }
     /// Entry points of the back's objects (the buffer cache, the pipeline lookup): a use on
     /// GPURender outside a lent call is counted (owner on R, must be 0).
@@ -1396,11 +1409,6 @@ public:
     /// yet.
     [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedSemaphoreWriteAt(
         u64 device_address) const;
-    /// Records a mirrored semaphore release into `device_address` (used to settle diverted words
-    /// without draining when Nx2MirrorShadow holds mirrored values).
-    void NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known, Landing landing);
-    [[nodiscard]] std::optional<QueuedSemaphoreWrite> QueuedMirrorSemaphoreWriteAt(
-        u64 device_address) const;
     /// Records a queued syncpoint increment for `id` (syncpoint shim reads settle without draining
     /// while no increment for that id is in flight).
     void NoteSyncpointIncrement(u32 id, Landing landing);
@@ -1480,6 +1488,10 @@ public:
     /// once they run; elsewhere nothing. An entry's fenced writes land once the back published it
     /// as consumed and every hold on it and on the entries before it was released.
     [[nodiscard]] FencedHold TrackFencedWrite();
+    /// The same for one more operation of a list `hold` already covers. An op that took no hold
+    /// when it was posted may have started the list with a later entry than this one's: the hold
+    /// moves down to this entry.
+    void TrackFencedWrite(FencedHold& hold);
     /// Waits until the back executed the compute and copy work sent before the last NoteSync:
     /// the writers a command list fetched now is ordered after. Returns whether any of it was
     /// still queued.
@@ -1492,7 +1504,7 @@ public:
     /// The entry just sent (Writes::Noted) writes [address, address + size) of `memory`.
     void NoteWrite(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// The same for a release to [address, address + size) whose words are each noted with
-    /// NoteSemaphoreWrite / NoteMirrorSemaphoreWrite. Placed apart from other writes so one
+    /// NoteSemaphoreWrite. Placed apart from other writes so one
     /// release leaves neighboring words in the same granule clear (OtherWritesTarget). Readers
     /// wait for both.
     void NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
@@ -1777,8 +1789,6 @@ private:
     /// The front's NoteSemaphoreWrite, by word address.
     Common::unordered_map<u64, SemaphoreWrite> semaphore_writes;
     size_t semaphore_writes_limit = 4096; ///< Forget what the back ran past this many
-    Common::unordered_map<u64, SemaphoreWrite> mirror_semaphore_writes;
-    size_t mirror_semaphore_writes_limit = 4096;
     static constexpr size_t NumTrackedSyncpoints = 192;
     std::array<SemaphoreWrite, NumTrackedSyncpoints> syncpoint_writes{};
     /// After the last entry that may write guest memory anywhere, the caches included
@@ -1859,6 +1869,8 @@ private:
     std::mutex fenced_mutex;
     std::deque<HeldEntry> fenced_entries;
     u64 fenced_sealed{}; ///< EntryTag of the position the back last published as consumed
+    /// The first held entry with a tag of at least `tag`, with fenced_mutex held.
+    [[nodiscard]] std::deque<HeldEntry>::iterator FindHeldEntry(u64 tag);
     void ReleaseFencedWrite(u64 tag);
     /// The back is about to publish `position` as consumed.
     void SealFencedEntries(u64 position);

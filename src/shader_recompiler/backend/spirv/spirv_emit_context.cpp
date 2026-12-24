@@ -1366,6 +1366,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
             const auto& ssbo{info.storage_buffers_descriptors[index]};
             const Id words{EmitGetCbufU32x2(*this, IR::Value{ssbo.cbuf_index},
                                            IR::Value{ssbo.cbuf_offset})};
+            if (ssbo.is_bindless_cbuf) {
+                const Id decoded{OpShiftLeftLogical(
+                    U64,
+                    OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, 0x00001fffffffffffULL)),
+                    Const(4U))};
+                return OpBitwiseAnd(U64, decoded, Constant(U64, ssbo_align_mask));
+            }
             if (ssbo.indirect_offset == ~0U) {
                 return OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, ssbo_align_mask));
             }
@@ -2737,12 +2744,16 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
                 DefineOutput(*this, type, invocations, spv::BuiltIn::ClipDistance, initializer);
         }
     }
-    if (info.stores[IR::Attribute::Layer] &&
+    if ((info.stores[IR::Attribute::Layer] || runtime_info.viewport_relative_layer) &&
         (profile.support_viewport_index_layer_non_geometry || stage == Stage::Geometry)) {
         if (stage == Stage::Fragment) {
             throw NotImplementedException("Storing Layer in fragment stage");
         }
         layer = DefineOutput(*this, U32[1], invocations, spv::BuiltIn::Layer);
+        if (runtime_info.viewport_relative_layer) {
+            Decorate(layer, spv::Decoration::ViewportRelativeNV);
+            clear_viewport_relative_layer = !info.stores[IR::Attribute::Layer];
+        }
     }
     if (info.stores[IR::Attribute::ViewportIndex] &&
         (profile.support_viewport_index_layer_non_geometry || stage == Stage::Geometry)) {

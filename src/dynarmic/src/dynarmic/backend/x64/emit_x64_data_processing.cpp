@@ -1536,6 +1536,12 @@ void EmitX64::EmitZeroExtendHalfToLong(EmitContext& ctx, IR::Inst* inst) {
     EmitZeroExtendHalfToWord(ctx, inst);
 }
 
+/// fp_memory_in_xmm: a load that went straight into an XMM register, or reached one through a GPR
+/// or spill slot, is zero above its width.
+static bool IsLoadInXmm(BlockOfCode& code, EmitContext& ctx, Argument& arg, IR::Opcode load) {
+    return code.fp_memory_in_xmm && !arg.IsImmediate() && arg.GetInst()->GetOpcode() == load && arg.IsInXmm(ctx.reg_alloc);
+}
+
 static bool IsLowWordOfScalar(const IR::Value& input) {
     using enum IR::Opcode;
     if (input.IsImmediate() || input.GetInst()->GetOpcode() != VectorGetElement32 ||
@@ -1572,6 +1578,10 @@ void EmitX64::EmitZeroExtendWordToLong(EmitContext& ctx, IR::Inst* inst) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
         return;
     }
+    if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory32)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+        return;
+    }
     if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
         code.HasHostFeature(HostFeature::SSE41)) {
         if (code.elide_redundant_zext && ctx.FPCR().DN() &&
@@ -1603,6 +1613,8 @@ void EmitX64::EmitZeroExtendLongToQuad(EmitContext& ctx, IR::Inst* inst) {
     } else if (!args[0].IsImmediate() && args[0].IsInXmm(ctx.reg_alloc) &&
                args[0].GetInst()->GetOpcode() == IR::Opcode::ZeroExtendWordToLong &&
                code.HasHostFeature(HostFeature::SSE41)) {
+        ctx.reg_alloc.DefineValue(code, inst, args[0]);
+    } else if (IsLoadInXmm(code, ctx, args[0], IR::Opcode::A64ReadMemory64)) {
         ctx.reg_alloc.DefineValue(code, inst, args[0]);
     } else {
         const Xbyak::Xmm result = ctx.reg_alloc.UseScratchXmm(code, args[0]);
