@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
+#include <atomic>
 #include <cstddef>
+#include <thread>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -15,10 +18,44 @@
 #include "core/memory.h"
 #include "core/nx2_protect_stats.h"
 #include "tests/core/system_test_context.h"
+#include "video_core/gpu_split.h"
 
 namespace Stats = Core::Nx2ProtectStats;
 
 namespace {
+
+/// Puts back the switch, the counters, the report start and the present count after a test.
+class StatsScope {
+public:
+    StatsScope() {
+        ForEach([](std::atomic<u64>& value, u64& saved) { saved = value.load(); });
+    }
+    ~StatsScope() {
+        ForEach([](std::atomic<u64>& value, u64& saved) { value.store(saved); });
+        Stats::SetEnabledForTest(enabled);
+    }
+    StatsScope(const StatsScope&) = delete;
+    StatsScope& operator=(const StatsScope&) = delete;
+
+private:
+    template <typename Func>
+    void ForEach(Func func) {
+        std::size_t i = 0;
+        for (auto& role : Stats::Get().by_role) {
+            for (auto* value : {&role.protect_calls, &role.protect_pages, &role.unprotect_calls,
+                                &role.unprotect_pages, &role.no_host_protect,
+                                &role.no_host_unprotect, &role.host_protect_calls,
+                                &role.host_unprotect_calls}) {
+                func(*value, values[i++]);
+            }
+        }
+        func(Stats::Get().last_report_frame, values[i++]);
+        func(Core::g_nx2_present_count, values[i]);
+    }
+
+    const bool enabled = Stats::Enabled();
+    std::array<u64, Stats::Roles * 8 + 2> values{};
+};
 
 void SetupProcessMemory(Core::System& system, Kernel::KProcess& process, u64 vaddr, u64 size,
                         u64 dram_offset, bool enable_fastmem = false) {
@@ -36,15 +73,13 @@ void SetupProcessMemory(Core::System& system, Kernel::KProcess& process, u64 vad
 } // namespace
 
 TEST_CASE("Protect stats count cache, uncache and a repeated cache", "[core]") {
+    const StatsScope stats_scope;
     ScopedSystemTestContext context;
     const bool prev_reactive = Settings::values.use_reactive_flushing.GetValue();
     const bool prev_fastmem = Settings::values.cpuopt_fastmem.GetValue();
-    const bool previous_enabled = Stats::Enabled();
     SCOPE_EXIT {
         Settings::values.use_reactive_flushing.SetValue(prev_reactive);
         Settings::values.cpuopt_fastmem.SetValue(prev_fastmem);
-        Stats::SetEnabledForTest(previous_enabled);
-        Stats::ResetForTest();
     };
     Settings::values.use_reactive_flushing.SetValue(true);
     Settings::values.cpuopt_fastmem.SetValue(true);
@@ -91,16 +126,20 @@ TEST_CASE("Protect stats count cache, uncache and a repeated cache", "[core]") {
     REQUIRE(sum(&Stats::RoleCounts::unprotect_pages) == 2);
     REQUIRE(sum(&Stats::RoleCounts::host_protect_calls) == 2 + expected_repeat_host_delta);
     REQUIRE(sum(&Stats::RoleCounts::no_host_protect) == 1 - expected_repeat_host_delta);
+
+    // A thread of its own: the GPU thread mark cannot be taken back and ends with it.
+    std::thread{[&] {
+        VideoCommon::GpuSplit::MarkGpuThread();
+        memory.RasterizerMarkRegionCached(base, page_size * 2, false);
+    }}.join();
+    const auto& gpu = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Gpu)];
+    REQUIRE(sum(&Stats::RoleCounts::unprotect_calls) == 2);
+    REQUIRE(gpu.unprotect_calls.load() == 1);
+    REQUIRE(gpu.protect_calls.load() == 0);
 }
 
 TEST_CASE("Protect stats report a second session from its own first present", "[core]") {
-    const bool previous_enabled = Stats::Enabled();
-    const u64 previous_presents = Core::g_nx2_present_count.load();
-    SCOPE_EXIT {
-        Core::g_nx2_present_count = previous_presents;
-        Stats::SetEnabledForTest(previous_enabled);
-        Stats::ResetForTest();
-    };
+    const StatsScope stats_scope;
     const auto& last_report = Stats::Get().last_report_frame;
     const auto& counts = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)];
 
@@ -108,32 +147,43 @@ TEST_CASE("Protect stats report a second session from its own first present", "[
     for (const u64 first_game : {u64{5000}, u64{400}}) {
         Core::g_nx2_present_count = first_game;
         Stats::ReadSwitch(); // CreateGPU, before the service restarts the count
+        Stats::SetEnabledForTest(true);
         Stats::RecordCall(Stats::Role::Other, true, 1, 1);
-        Stats::MaybeReport(); // a composite before the restart
+        Stats::ReportIfEnabled(); // a composite before the restart
         CHECK(counts.protect_calls.load() == 1);
 
-        Core::g_nx2_present_count = 0;
-        Stats::OnPresentCountRestart();
+        Stats::RestartPresentCount();
+        REQUIRE(Core::g_nx2_present_count.load() == 0);
         REQUIRE(last_report.load() == 0);
+        CHECK(counts.protect_calls.load() == 0); // the call before the restart is dropped
+        Stats::RecordCall(Stats::Role::Other, true, 1, 1);
         Core::g_nx2_present_count = 599;
-        Stats::MaybeReport();
+        Stats::ReportIfEnabled();
         CHECK(last_report.load() == 0);
         CHECK(counts.protect_calls.load() == 1);
+
+        // With the switch off a due report and a restart leave the statistics alone.
         Core::g_nx2_present_count = 600;
-        Stats::MaybeReport();
+        Stats::SetEnabledForTest(false);
+        Stats::ReportIfEnabled();
+        CHECK(last_report.load() == 0);
+        CHECK(counts.protect_calls.load() == 1);
+        Stats::RestartPresentCount();
+        CHECK(Core::g_nx2_present_count.load() == 0);
+        CHECK(counts.protect_calls.load() == 1);
+
+        Core::g_nx2_present_count = 600;
+        Stats::SetEnabledForTest(true);
+        Stats::ReportIfEnabled();
         CHECK(last_report.load() == 600);
         CHECK(counts.protect_calls.load() == 0);
     }
 }
 
 TEST_CASE("Protect stats name a call with no kernel thread as other", "[core]") {
-    const bool previous_enabled = Stats::Enabled();
+    const StatsScope stats_scope;
     Stats::ResetForTest();
     Stats::SetEnabledForTest(true);
-    SCOPE_EXIT {
-        Stats::SetEnabledForTest(previous_enabled);
-        Stats::ResetForTest();
-    };
     REQUIRE(Stats::CurrentRole(nullptr) == Stats::Role::Other);
     Stats::RecordCall(Stats::CurrentRole(nullptr), true, 2, 1);
     REQUIRE(Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)].protect_calls.load(

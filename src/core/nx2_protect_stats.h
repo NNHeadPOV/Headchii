@@ -138,10 +138,14 @@ inline void ReadSwitch() {
     g_enabled.store(SwitchSet(), std::memory_order_relaxed);
 }
 
-/// Called where the Nvidia service restarts the present count for a new session. ReadSwitch runs
-/// before that and still sees the count of the previous session.
-inline void OnPresentCountRestart() {
-    Get().last_report_frame.store(0, std::memory_order_relaxed);
+/// The Nvidia service restarts the guest present count for a new session here. ReadSwitch runs
+/// before that and still sees the count of the previous session, so the calls counted in between
+/// are dropped and the first interval starts at present 0.
+inline void RestartPresentCount() {
+    Core::g_nx2_present_count = 0;
+    if (Enabled()) [[unlikely]] {
+        ResetCounters(0);
+    }
 }
 
 inline void SetEnabledForTest(bool enabled) {
@@ -214,6 +218,13 @@ inline void MaybeReport() {
              no_host_protect_all, no_host_unprotect_all, host_protect_all, host_unprotect_all,
              static_cast<double>(protect_calls_all) / elapsed,
              static_cast<double>(unprotect_calls_all) / elapsed, by_thread);
+}
+
+/// Called by the Vulkan renderer after each composite.
+inline void ReportIfEnabled() {
+    if (Enabled()) [[unlikely]] {
+        MaybeReport();
+    }
 }
 
 } // namespace Core::Nx2ProtectStats

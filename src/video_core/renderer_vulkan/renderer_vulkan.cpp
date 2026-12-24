@@ -389,9 +389,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #endif
 
     gpu.RendererFrameEndNotify();
-    if (Core::Nx2ProtectStats::Enabled()) [[unlikely]] {
-        Core::Nx2ProtectStats::MaybeReport();
-    }
+    Core::Nx2ProtectStats::ReportIfEnabled();
     rasterizer.TickFrame();
     if (trace) {
         const auto end = std::chrono::steady_clock::now();
