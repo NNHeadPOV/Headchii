@@ -17,6 +17,11 @@ namespace Vulkan {
 /// copies run between one barrier before and one after. Copies of one batch may run in any
 /// order and at once, so a batch never holds two copies that write the same bytes, or one that
 /// writes a buffer another reads.
+///
+/// Buffers are told apart by their handles, so two handles on the same memory may never come
+/// here. There is one kind that shares memory: MultiRangeBufferCache's sparse buffers, which
+/// are only bound as descriptors (BufferCacheRuntime::BindMultiRangeStorageBuffer). Every
+/// other buffer has an allocation of its own.
 class UploadBatch {
 public:
     /// Copies with the same source and destination, consecutive in `copies`.

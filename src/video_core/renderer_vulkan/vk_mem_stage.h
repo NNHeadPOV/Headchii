@@ -22,6 +22,7 @@
 #include "common/common_types.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/mem_read_log.h"
+#include "video_core/headchi_back_lines.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
@@ -440,7 +441,10 @@ public:
     /// Play, without the call when no thread owns the arena: Play does nothing then (it plays only
     /// for the owner, and no thread's identity is 0). The seam lean's brackets claim nothing.
     void PlayIfOwned() {
-        if (owner.load(std::memory_order_relaxed) != 0) {
+        // HEADCHI_BACK_LINES: a thread that owns nothing leaves the owner's line alone.
+        if (Headchii::BackLines::Mode() != Headchii::BackLines::Off
+                ? OwnedHere()
+                : owner.load(std::memory_order_relaxed) != 0) {
             Play();
         }
     }
@@ -905,6 +909,9 @@ private:
     void CountPush(Cmd kind) noexcept;
     [[nodiscard]] bool Deferring() const noexcept;
     [[nodiscard]] bool OwnedHere() const noexcept;
+    /// This thread took the arena, or lets it go: the owner word and the thread's own note of it.
+    void NoteClaimed() noexcept;
+    void ReleaseOwner() noexcept;
     void SetPending();
     void PlayPending(bool late);
     /// One follower (fable_b 13.1): E posts its pending entries as one ring B op packet and
@@ -948,8 +955,10 @@ private:
     std::string GatherFrames() const;
 
     MemPlayer& player;
-    Arena arena;
-    std::atomic<uintptr_t> owner{0};
+    // HEADCHI_BACK_LINES: a field named old_* is where that field lives with the switch off; the
+    // name the code uses is a reference (end of the class) to it or to its new place.
+    Arena old_arena;
+    std::atomic<uintptr_t> old_owner{0};
     std::atomic<bool> seam_on{false};
     std::atomic<int> seam_value{0};
     /// The seam lean (TickFrame): SEAM 0, no packet ticks, no stats line. Brackets keep only their
@@ -960,7 +969,7 @@ private:
     int read_log_every{};
     Cache* cache{};
     /// FRITCHII_MEMSTAGE_THREAD = 1: the cache's lock while a hand-off lends it to GPUMem.
-    Common::SpinRecursiveMutex* lent_mutex{};
+    Common::SpinRecursiveMutex* old_lent_mutex{};
     std::thread::id lent_back{};
     std::thread::id lent_stage{};
     /// The back's identity while a hand-off runs (an owner it takes back with pending entries).
@@ -970,12 +979,12 @@ private:
 
     HeldKind held{HeldKind::None};
     /// Atomic (step 7): the arena owner's, read by the other thread's logs and checks.
-    std::atomic<bool> filling_held{};
-    std::atomic<HeldKind> filling_kind{HeldKind::None};
+    std::atomic<bool> old_filling_held{};
+    std::atomic<HeldKind> old_filling_kind{HeldKind::None};
     /// The held packet saw a flush between its fill and its PlayRest (counted once). Atomic: the
     /// thread that holds a packet sets it, another thread's sync can reach NoteHeldFlush.
     std::atomic<bool> held_flush_seen{};
-    s8 fill_form{-1};
+    s8 old_fill_form{-1};
     Arena held_arena;
     u32 held_cursor{};
     bool held_form{};
@@ -1015,12 +1024,12 @@ private:
     u32 last_entry{~0U};
 
     u64 packet_number{};
-    std::unique_ptr<SeamTicks> ticks;
+    std::unique_ptr<SeamTicks> old_ticks;
     /// Atomic (step 7): an operation's fill can open on any thread (a guest core's invalidation).
     std::atomic<u64> op_number{};
     /// Packet ticks: the first number of the pending entries and of the held packet (SEAM >= 2).
     u64 pending_from{};
-    u64 held_from{};
+    u64 old_held_from{};
     DrawPacket draw{};
     DispatchPacket dispatch{};
     OpPacket op{};
@@ -1119,9 +1128,9 @@ private:
     u32 par_count{};
     // Each thread's control fields on their own cache line (step 7: with the window open both
     // write theirs for every packet, and one shared line bounced between the cores).
-    alignas(64) u64 ring_b_write{};       ///< GPUMem
+    alignas(64) u64 old_ring_b_write{};   ///< GPUMem
     std::atomic<u64> ring_b_sent{};       ///< Bytes GPUMem committed
-    std::atomic<u64> ring_packets_sent{}; ///< GPUMem: packets pushed
+    std::atomic<u64> old_ring_packets_sent{}; ///< GPUMem: packets pushed
     alignas(64) u64 ring_b_read{};        ///< The back
     std::atomic<u64> ring_b_freed{};      ///< Bytes the back is done with
     std::atomic<u64> ring_packets_done{}; ///< The back: packets taken or dropped
@@ -1140,11 +1149,11 @@ private:
     u64 ring_fill_position{};
     u64 ring_fill_seq{};
     u64 ring_fill_hash{};
-    void (*ring_pre)(void*){};
-    void* ring_pre_argument{};
-    const std::vector<u32>* ring_values{};
-    bool ring_null_pointers{};
-    bool ring_list_args{};
+    void (*old_ring_pre)(void*){};
+    void* old_ring_pre_argument{};
+    const std::vector<u32>* old_ring_values{};
+    bool old_ring_null_pointers{};
+    bool old_ring_list_args{};
     /// The held draw came from ring B: its packet is played_draw.
     bool held_ring{};
     DrawPacket played_draw{};
@@ -1155,17 +1164,17 @@ private:
     static constexpr u8 RingMarkedWrites = 4; ///< RingHeader::flags
     /// GPUMem's side of a ring fill (THREAD = 2; the back's held_* fields are the back's): the
     /// open packet number (its unplayed mark), the program hashes and the descriptor form.
-    u64 stage_fill_from{};
+    u64 old_stage_fill_from{};
     /// Step 7, stamps per thread: GPUMem's open operation's number (its mark while it runs).
-    u64 stage_op_from{};
-    std::array<u64, 2> fill_hashes{};
-    bool fill_held_form{};
+    u64 old_stage_op_from{};
+    std::array<u64, 2> old_fill_hashes{};
+    bool old_fill_held_form{};
     /// Step 7: the trackers' bytes, GPUMem's for the fill, the back's for the packet it holds.
-    std::vector<u8> fill_tracker_data;
+    std::vector<u8> old_fill_tracker_data;
     std::vector<u8> played_tracker_data;
     /// The held ring packet's ring header stage_writes (ValueLeftOut).
     u64 played_stage_writes{};
-    Tegra::MaxwellDeviceMemoryManager* device_memory{};
+    Tegra::MaxwellDeviceMemoryManager* old_device_memory{};
     void CopyTrackerBytes(TrackerRecord& record, u64 vertex_program);
     /// FRITCHII_FILL_BRACKET_LEAN: the trackers' record of a ring fill with the cut on.
     void FillTrackerLean(Cache& cache);
@@ -1285,6 +1294,74 @@ private:
     ValueCounters value_counters;
     ValueCounts reported_values;
     void SnapshotValues(ValueCounts& out) const;
+
+    // HEADCHI_BACK_LINES (headchi_back_lines.h). With one follower the fill side below is
+    // GPUBack's and the play side the render thread's, both busy with a packet of their own at
+    // the same time.
+    static constexpr u32 ArenaBytes = 256 * 1024;
+    [[nodiscard]] static u32 ArenaBytesAt(bool used) noexcept {
+        return used ? ArenaBytes : 64;
+    }
+    /// Written by the fill side for every packet, not read by the play side.
+    struct alignas(64) FillLines {
+        Arena arena{ArenaBytesAt(Headchii::BackLines::Mode() != Headchii::BackLines::Off)};
+        std::atomic<uintptr_t> owner{0};
+        Common::SpinRecursiveMutex* lent_mutex{};
+        std::atomic<bool> filling_held{};
+        std::atomic<HeldKind> filling_kind{HeldKind::None};
+        s8 fill_form{-1};
+        bool fill_held_form{};
+        bool ring_null_pointers{};
+        bool ring_list_args{};
+        void (*ring_pre)(void*){};
+        void* ring_pre_argument{};
+        const std::vector<u32>* ring_values{};
+        u64 ring_b_write{};
+        std::atomic<u64> ring_packets_sent{};
+        u64 stage_fill_from{};
+        u64 stage_op_from{};
+        std::array<u64, 2> fill_hashes{};
+        std::vector<u8> fill_tracker_data;
+        /// What the play side had given back of ring B when last read (it only grows).
+        mutable Headchii::BackLines::KeptCount ring_b_freed;
+    };
+    FillLines fill_lines;
+    /// Written by the play side for every packet it takes.
+    struct alignas(64) PlayLines {
+        u64 held_from{};
+    };
+    PlayLines play_lines;
+    /// Set once and read by both sides, as are the references after it.
+    struct alignas(64) SharedLines {
+        std::unique_ptr<SeamTicks> ticks;
+        Tegra::MaxwellDeviceMemoryManager* device_memory{};
+    };
+    SharedLines shared_lines;
+    const bool split{Headchii::BackLines::Mode() != Headchii::BackLines::Off};
+    std::unique_ptr<SeamTicks>& ticks{split ? shared_lines.ticks : old_ticks};
+    Tegra::MaxwellDeviceMemoryManager*& device_memory{split ? shared_lines.device_memory
+                                                            : old_device_memory};
+    Arena& arena{split ? fill_lines.arena : old_arena};
+    std::atomic<uintptr_t>& owner{split ? fill_lines.owner : old_owner};
+    Common::SpinRecursiveMutex*& lent_mutex{split ? fill_lines.lent_mutex : old_lent_mutex};
+    std::atomic<bool>& filling_held{split ? fill_lines.filling_held : old_filling_held};
+    std::atomic<HeldKind>& filling_kind{split ? fill_lines.filling_kind : old_filling_kind};
+    s8& fill_form{split ? fill_lines.fill_form : old_fill_form};
+    bool& fill_held_form{split ? fill_lines.fill_held_form : old_fill_held_form};
+    bool& ring_null_pointers{split ? fill_lines.ring_null_pointers : old_ring_null_pointers};
+    bool& ring_list_args{split ? fill_lines.ring_list_args : old_ring_list_args};
+    void (*&ring_pre)(void*){split ? fill_lines.ring_pre : old_ring_pre};
+    void*& ring_pre_argument{split ? fill_lines.ring_pre_argument : old_ring_pre_argument};
+    const std::vector<u32>*& ring_values{split ? fill_lines.ring_values : old_ring_values};
+    u64& ring_b_write{split ? fill_lines.ring_b_write : old_ring_b_write};
+    std::atomic<u64>& ring_packets_sent{split ? fill_lines.ring_packets_sent
+                                              : old_ring_packets_sent};
+    u64& stage_fill_from{split ? fill_lines.stage_fill_from : old_stage_fill_from};
+    u64& stage_op_from{split ? fill_lines.stage_op_from : old_stage_op_from};
+    std::array<u64, 2>& fill_hashes{split ? fill_lines.fill_hashes : old_fill_hashes};
+    std::vector<u8>& fill_tracker_data{split ? fill_lines.fill_tracker_data
+                                             : old_fill_tracker_data};
+    u64& held_from{split ? play_lines.held_from : old_held_from};
 };
 
 /// Turns the memory stage's entries into scheduler and descriptor queue calls: the only copy of

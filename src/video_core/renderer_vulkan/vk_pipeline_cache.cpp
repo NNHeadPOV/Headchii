@@ -81,6 +81,7 @@
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
+#include "video_core/renderer_vulkan/vk_pipeline_cache_data.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/renderer_vulkan/vk_pipeline_translate_queue.h"
 #include "video_core/renderer_vulkan/vk_precompiled_kept.h"
@@ -95,6 +96,7 @@
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/shader_warm/warm_records.h"
 #include "video_core/surface.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/gpu_logging/gpu_logging.h"
@@ -2906,6 +2908,7 @@ PipelineCache::~PipelineCache() {
     // The caches are written before anything slow is torn down, so a teardown cut short still
     // leaves them on disk.
     PipelineBinary::Close("at exit");
+    ReportRouteDirect();
     SaveUsedPipelines();
     if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
@@ -6658,7 +6661,9 @@ std::optional<WarmStamp> CurrentStamp(const std::filesystem::path& file, const D
                      device.GetDriverVersion(),
                      device.GetDeviceID(),
                      CACHE_VERSION,
-                     SpirvSettingsStamp(device)};
+                     // HEADCHI_ROUTE_DIRECT from bit 22. Only here: the kept SPIR-V
+                     // (KeptStamp) is the one before that change.
+                     SpirvSettingsStamp(device) | u64{RouteDirectStamp()} << 22};
 }
 
 std::array<std::filesystem::path, 2> MarkerPaths(const std::filesystem::path& file,
@@ -7313,10 +7318,13 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
                      : std::string{};
     const bool drop_mesh_input = MeshKeysDropVertexInput();
     const auto recipe_suffix = RecipeState::StampSuffix(dynamic_features, drop_mesh_input);
-    const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}{}\n", file_size, modified,
+    // HEADCHI_ROUTE_DIRECT gives the driver other code for some of the programs, which it has not
+    // compiled yet: turning it on or off prepares once more. With it off the stamp is what it was.
+    const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}{}{}\n", file_size, modified,
                                           device.GetDriverVersion(), NX2_SHADER_STAMP,
                                           device.GetModelName(), PipelineBinary::StampSuffix(),
-                                          scale_part, recipe_suffix);
+                                          scale_part, recipe_suffix,
+                                          RouteDirectStampText());
     // EDEN_NX2_PRECOMPILED_FAST: the preparation keeps each pipeline's infos and SPIR-V too
     // (vk_precompiled_kept.h), for this release, its settings and GPU. Whether this build
     // translates them the same is checked on a sample at boot (CheckKeptSample), not stamped.
@@ -9678,6 +9686,7 @@ void PipelineCache::ReportPrecompiled() {
     const u32 built = precompiled_worker_builds.exchange(0, std::memory_order_relaxed);
     ReportKeptDriverCompiles();
     PipelineBinary::ReportPeriodic();
+    ReportRouteDirect();
     if (stats.graphics + stats.compute + stats.failed + stats.not_precompiled + built != 0 ||
         !stats.misses.empty()) {
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
@@ -13727,16 +13736,33 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
 void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& filename,
                                                  const vk::PipelineCache& pipeline_cache,
                                                  u32 cache_version) try {
-    size_t cache_size = 0;
-    if (pipeline_cache) {
-        pipeline_cache.Read(&cache_size, nullptr);
-        // A boot that finds every pipeline in the cache counts as many builds as one that makes
-        // them, and would write the same gigabyte again.
-        if (LeanPipelineCacheSaves() &&
-            cache_size == saved_cache_size.load(std::memory_order_relaxed)) {
-            return;
-        }
+    if (!pipeline_cache) {
+        // Nothing to save: the file's header alone would replace a good cache.
+        return;
     }
+    size_t cache_size = 0;
+    VkResult result = pipeline_cache.Read(&cache_size, nullptr);
+    // A boot that finds every pipeline in the cache counts as many builds as one that makes
+    // them, and would write the same gigabyte again.
+    if (result == VK_SUCCESS && LeanPipelineCacheSaves() &&
+        cache_size == saved_cache_size.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Read before the file is opened: a read that failed, or gave less than a cache header, leaves
+    // the file as it was. Replacing it would make the next boot compile every pipeline again.
+    std::vector<char> cache_data;
+    if (result == VK_SUCCESS) {
+        result = ReadPipelineCacheData(
+            [&pipeline_cache](size_t* size, void* data) { return pipeline_cache.Read(size, data); },
+            cache_size, cache_data);
+    }
+    if (!UsablePipelineCacheData(result, cache_size)) {
+        LOG_WARNING(Render_Vulkan,
+                    "Vulkan driver pipeline cache not saved ({}, {} bytes), {} is kept as it was",
+                    string_VkResult(result), cache_size, Common::FS::PathToUTF8String(filename));
+        return;
+    }
+    Common::NoteShutdownProgress();
     // Written beside the cache and renamed over it: the emulator stopped mid-write left the cache
     // empty, and every later boot failed to read it.
     auto temporary = filename;
@@ -13747,24 +13773,11 @@ void PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& fi
                   Common::FS::PathToUTF8String(temporary));
         return;
     }
-    file.exceptions(std::ifstream::failbit);
-    file.write(VULKAN_CACHE_MAGIC_NUMBER.data(), VULKAN_CACHE_MAGIC_NUMBER.size())
-        .write(reinterpret_cast<const char*>(&cache_version), sizeof(cache_version));
-
-    std::vector<char> cache_data;
-    if (pipeline_cache) {
-        cache_data.resize(cache_size);
-        pipeline_cache.Read(&cache_size, cache_data.data());
-    }
-    Common::NoteShutdownProgress();
     // In pieces: a cache of tens of thousands of pipelines is gigabytes, and a shutdown waiting
     // on it is told the write still moves.
-    constexpr size_t Chunk = size_t{64} << 20;
-    for (size_t offset = 0; offset < cache_size; offset += Chunk) {
-        file.write(cache_data.data() + offset,
-                   static_cast<std::streamsize>((std::min)(Chunk, cache_size - offset)));
-        Common::NoteShutdownProgress();
-    }
+    WritePipelineCacheFile(file, VULKAN_CACHE_MAGIC_NUMBER, cache_version,
+                           std::span<const char>{cache_data.data(), cache_size}, size_t{64} << 20,
+                           [] { Common::NoteShutdownProgress(); });
     file.close();
     std::error_code error;
     std::filesystem::rename(temporary, filename, error);

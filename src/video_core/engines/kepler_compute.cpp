@@ -1126,7 +1126,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 std::ofstream dump(fmt::format("native-compute-mme-{}.bin", fmt::ptr(this)),
                                    std::ios::binary);
                 dump.write(reinterpret_cast<const char*>(native_macro->native_code.data()),
-                           sizeof(native_macro->native_code));
+                           native_macro->native_code.size() * sizeof(u32));
             }
             LOG_INFO(HW_GPU, "MME call engine {} method {:#x} start={:#x} parameters={:08x}",
                      fmt::ptr(this), *native_executing_macro_logged, native_macro_positions[entry],
@@ -1223,7 +1223,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             if (static const bool diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
                 diagnostics) {
                 std::ofstream dump("native-compute-mme.bin", std::ios::binary);
-                dump.write(reinterpret_cast<const char*>(native_macro->native_code.data()), sizeof(native_macro->native_code));
+                dump.write(reinterpret_cast<const char*>(native_macro->native_code.data()), native_macro->native_code.size() * sizeof(u32));
             }
             LOG_ERROR(HW_GPU, "Native MME failed: compute start={:#x}, pc={:#x}, consumed={}/{}, error={}, parameters={:08x}",
                 native_macro_positions[entry], result.pc, result.consumed, native_parameters.size(), result.error,
@@ -1502,7 +1502,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
             std::ofstream dump("native-qmd.bin", std::ios::binary);
             dump.write(reinterpret_cast<const char*>(qmd.data()), sizeof(qmd));
             std::ofstream macros("native-dispatch-mme.bin", std::ios::binary);
-            macros.write(reinterpret_cast<const char*>(native_macro->native_code.data()), sizeof(native_macro->native_code));
+            macros.write(reinterpret_cast<const char*>(native_macro->native_code.data()), native_macro->native_code.size() * sizeof(u32));
             std::ofstream registers("native-dispatch-registers.bin", std::ios::binary);
             registers.write(reinterpret_cast<const char*>(native_registers.data()), sizeof(native_registers));
         }

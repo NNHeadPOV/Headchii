@@ -369,13 +369,23 @@ void CommandBuffer::GenerateDepopPrepareCommand(const s32 node_id, const VoiceSt
 
     cmd.enabled = was_playing;
 
+    // The depop buffer holds one entry per mix buffer, and inputs are s16. An offset outside of
+    // either is marked with -1, and the command skips it. The game reaches this when the buffer
+    // counts of its mixes add up to more than the depop buffer holds.
+    const auto depop_entries{static_cast<s64>(buffer.size())};
+    s32 index{buffer_offset};
     for (u32 i = 0; i < MaxMixBuffers; i++) {
-        cmd.inputs[i] = buffer_offset++;
+        const bool in_range{index >= 0 && index < depop_entries &&
+                            index <= (std::numeric_limits<s16>::max)()};
+        cmd.inputs[i] = in_range ? static_cast<s16>(index) : s16{-1};
+        index++;
     }
 
     cmd.previous_samples = memory_pool->Translate(CpuAddr(voice_state.previous_samples.data()),
                                                   MaxMixBuffers * sizeof(s32));
-    cmd.buffer_count = buffer_count;
+    cmd.buffer_count = buffer_count < 0 ? 0
+                                        : (std::min)(static_cast<u32>(buffer_count),
+                                                     static_cast<u32>(MaxMixBuffers));
     cmd.depop_buffer = memory_pool->Translate(CpuAddr(buffer.data()), buffer.size_bytes());
 
     GenerateEnd<DepopPrepareCommand>(cmd);
@@ -438,8 +448,8 @@ void CommandBuffer::GenerateUpsampleCommand(const s32 node_id, const s16 buffer_
     cmd.source_sample_count = sample_count_;
     cmd.source_sample_rate = sample_rate_;
 
-    upsampler_info.input_count = input_count;
-    for (u32 i = 0; i < input_count; i++) {
+    upsampler_info.input_count = (std::min)(input_count, MaxChannels);
+    for (u32 i = 0; i < upsampler_info.input_count; i++) {
         upsampler_info.inputs[i] = buffer_offset + inputs[i];
     }
 
@@ -497,15 +507,15 @@ void CommandBuffer::GenerateDeviceSinkCommand(const s32 node_id, const s16 buffe
 
     cmd.session_id = session_id;
 
-    cmd.input_count = parameter.input_count;
+    cmd.input_count = (std::min)(parameter.input_count, MaxChannels);
     s16 max_input{0};
-    for (u32 i = 0; i < parameter.input_count; i++) {
+    for (u32 i = 0; i < cmd.input_count; i++) {
         cmd.inputs[i] = buffer_offset + parameter.inputs[i];
         max_input = (std::max)(max_input, cmd.inputs[i]);
     }
 
     if (state.upsampler_info != nullptr) {
-        const auto size_{state.upsampler_info->sample_count * parameter.input_count};
+        const auto size_{state.upsampler_info->sample_count * cmd.input_count};
         const auto size_bytes{size_ * sizeof(s32)};
         const auto addr{memory_pool->Translate(state.upsampler_info->samples_pos, size_bytes)};
         cmd.sample_buffer = {reinterpret_cast<s32*>(addr),
@@ -525,8 +535,8 @@ void CommandBuffer::GenerateCircularBufferSinkCommand(const s32 node_id, SinkInf
     auto state{
         *reinterpret_cast<CircularBufferSinkInfo::CircularBufferState*>(sink_info.GetState())};
 
-    cmd.input_count = parameter.input_count;
-    for (u32 i = 0; i < parameter.input_count; i++) {
+    cmd.input_count = (std::min)(parameter.input_count, MaxChannels);
+    for (u32 i = 0; i < cmd.input_count; i++) {
         cmd.inputs[i] = buffer_offset + parameter.inputs[i];
     }
 

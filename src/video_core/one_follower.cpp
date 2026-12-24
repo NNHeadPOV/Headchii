@@ -30,6 +30,7 @@
 #include <fmt/format.h>
 
 #include "common/dkb_cpu_trace.h"
+#include "common/frame_budget.h"
 #include "common/lowend_sim.h"
 #include "common/fs/path_util.h"
 #include "common/spin_recursive_mutex.h"
@@ -42,6 +43,7 @@
 #include "video_core/fritchii_e_split_thread.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_wait_site.h"
+#include "video_core/headchi_back_lines.h"
 #include "video_core/headchi_r_lean.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_debug_control.h"
@@ -105,9 +107,10 @@ struct Impl {
     std::unique_ptr<u64[]> push_ns;   ///< E's push time of packet n (with the GPU profile)
 
     // E's side (its own cache line).
-    alignas(64) u64 write{}; ///< bytes written
-    u64 pushed{};            ///< packets pushed
-    u64 draw_seq{};
+    // (HEADCHI_BACK_LINES: old_* is the switch off; R polls `sent` on the same line.)
+    alignas(64) u64 old_write{}; ///< bytes written
+    u64 old_pushed{};            ///< packets pushed
+    u64 old_draw_seq{};
     std::atomic<u64> sent{};          ///< bytes committed
     std::atomic<u64> sent_packets{};  ///< packets committed
     std::atomic<u64> intended{};      ///< the consumed position E last stored (EngineConsumed)
@@ -232,6 +235,32 @@ struct Impl {
         transient{};
     std::array<std::array<u64, Stats::KindSlots>, static_cast<size_t>(TransientTest::Count)>
         transient_logged{};
+
+    // HEADCHI_BACK_LINES: what only E uses, on a line R never reads.
+    struct alignas(64) EngineOnly {
+        u64 write{};
+        u64 pushed{};
+        u64 draw_seq{};
+        Headchii::BackLines::KeptCount freed;  ///< `freed` as last read
+        Headchii::BackLines::KeptCount played; ///< `played` as last read
+    };
+    EngineOnly own;
+    // The global Impl is constructed before main reads the player's switch files.
+    // Bind once in ReadSwitches, before the back and render threads start.
+    alignas(64) bool split{};
+    u64* write{&old_write};
+    u64* pushed{&old_pushed};
+    u64* draw_seq{&old_draw_seq};
+
+    u64& Write() noexcept {
+        return *write;
+    }
+    u64& Pushed() noexcept {
+        return *pushed;
+    }
+    u64& DrawSeq() noexcept {
+        return *draw_seq;
+    }
 };
 
 Impl g;
@@ -584,6 +613,7 @@ u64 EngineWait(Ready&& ready, EWait kind = EWait::Room, u64 number = 0) {
         g.e_wait.store(static_cast<u8>(EWait::None), std::memory_order_relaxed);
     };
     const Common::LowEndSim::CpuWaitScope sim_wait;
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Render};
     const bool timing = Stats::Timing();
     const u64 begin = timing ? Stats::Now() : 0;
     // FRITCHII_ONEF_E_SPIN (live): pauses before E sleeps (default SpinLimit, as before).
@@ -603,6 +633,7 @@ u64 EngineWait(Ready&& ready, EWait kind = EWait::Room, u64 number = 0) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const u32 seen = g.e_wake.load(std::memory_order_seq_cst);
         if (!ready()) {
+            const Common::FrameBudget::SleepScope budget_sleep;
             g.e_wake.wait(seen, std::memory_order_seq_cst);
         }
         g.e_waiting.store(false, std::memory_order_relaxed);
@@ -647,44 +678,47 @@ void WakeEngineAfterFence() {
 void Commit(const u8* packet, u32 bytes, u64 number, u64 position, bool windowed) {
     u64 waited = 0;
     // A packet never wraps: the tail goes to a pad when it does not fit.
-    const u64 offset = g.write % RingBytes;
+    const u64 offset = g.Write() % RingBytes;
     if (offset + bytes > RingBytes) {
         // `pad` can be 8..72 bytes (packets are multiples of 8), less than the 80-byte header
         // written below: the ring has sizeof(PacketHeader) bytes of slack past RingBytes (Start)
         // so that header, and R's read of it, stay inside the allocation.
         const u64 pad = RingBytes - offset;
         waited += EngineWait(
-            [&] { return g.write + pad - g.freed.load(std::memory_order_acquire) <= RingBytes; },
+            [&] { return g.Write() + pad - g.freed.load(std::memory_order_acquire) <= RingBytes; },
             EWait::Room, number);
         PacketHeader header{};
         header.bytes = static_cast<u32>(pad);
         header.kind = static_cast<PacketKind>(PadKind);
         std::memcpy(g.ring.get() + offset, &header, sizeof(header));
-        g.write += pad;
-        g.sent.store(g.write, std::memory_order_release);
+        g.Write() += pad;
+        g.sent.store(g.Write(), std::memory_order_release);
         WakeRender();
     }
     const int ahead = g.ahead.load(std::memory_order_relaxed);
     waited += EngineWait([&] {
-        if (g.write + bytes - g.freed.load(std::memory_order_acquire) > RingBytes) {
+        if (!g.own.freed.Test([&](u64 freed) { return g.Write() + bytes - freed <= RingBytes; },
+                              [] { return g.freed.load(std::memory_order_acquire); })) {
             return false;
         }
         // The window: packets pushed before this one that R has not played.
         return !windowed || ahead <= 0 ||
-               number - 1 - g.played.load(std::memory_order_acquire) < static_cast<u64>(ahead);
+               g.own.played.Test(
+                   [&](u64 played) { return number - 1 - played < static_cast<u64>(ahead); },
+                   [] { return g.played.load(std::memory_order_acquire); });
     }, EWait::Room, number);
     if (waited != 0) {
         Stats::WindowWait(waited);
     }
-    std::memcpy(g.ring.get() + g.write % RingBytes, packet, bytes);
+    std::memcpy(g.ring.get() + g.Write() % RingBytes, packet, bytes);
     g.positions[number % PositionSlots] = position;
     if (Stats::Timing()) {
         g.push_ns[number % PositionSlots] = Stats::Now();
     }
-    g.write += bytes;
+    g.Write() += bytes;
     // `positions` before `sent_packets`: R and EngineConsumed read it after an acquire of it.
     g.sent_packets.store(number, std::memory_order_release);
-    g.sent.store(g.write, std::memory_order_release);
+    g.sent.store(g.Write(), std::memory_order_release);
     WakeRender();
 }
 
@@ -1294,6 +1328,7 @@ void RenderMain(std::stop_token stop) {
         if (sent == g.read_at && !stop.stop_requested()) {
             const bool timing = Stats::Timing();
             const u64 idle_begin = timing ? Stats::Now() : 0;
+            const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Back};
             // FRITCHII_ONEF_R_SPIN (live): pauses before R sleeps (default SpinLimit, as before).
             const u32 spin_limit = static_cast<u32>((std::max)(
                 0, VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_onef_r_spin,
@@ -1308,6 +1343,7 @@ void RenderMain(std::stop_token stop) {
                     if (g.sent.load(std::memory_order_seq_cst) == g.read_at &&
                         !stop.stop_requested()) {
                         Stats::RenderSlept();
+                        const Common::FrameBudget::SleepScope budget_sleep;
                         g.r_wake.wait(seen, std::memory_order_seq_cst);
                     }
                     g.r_sleeping.store(false, std::memory_order_relaxed);
@@ -1644,6 +1680,12 @@ void ReadSwitches() {
         return; // boot switches: the first session's values stick
     }
     g.read = true;
+    g.split = Headchii::BackLines::Mode() != Headchii::BackLines::Off;
+    if (g.split) {
+        g.write = &g.own.write;
+        g.pushed = &g.own.pushed;
+        g.draw_seq = &g.own.draw_seq;
+    }
     using namespace VideoCore::Nx2Debug;
     // FRITCHII_ONEF_OCCL (boot): occlusion flag variants (FRITCHII_OCCL_FLAG) with one follower
     // on, lent draws and played ones (E picks a played draw's variant). An explicit value wins;
@@ -1850,9 +1892,11 @@ void Start(Core::System& system, Maxwell3D* bound_engine) {
         g.push_ns = std::make_unique<u64[]>(PositionSlots);
     }
     // A session starts with empty positions (GpuSplit's ring starts at 0 again).
-    g.write = 0;
-    g.pushed = 0;
-    g.draw_seq = 0;
+    g.Write() = 0;
+    g.Pushed() = 0;
+    g.DrawSeq() = 0;
+    g.own.freed.Reset();
+    g.own.played.Reset();
     g_carry.used = 0; // E is not running: nothing kept survives a session
     g_carry.count = 0;
     g_carry.floor = ~u64{0};
@@ -1979,7 +2023,7 @@ void Lend(LentOp op, LentReason reason, void (*function)(void*), void* argument)
     const bool counting = CountersOn();
     const u64 begin_clock = counting ? Common::Nx2Hitch::NowNs() : 0;
     const u64 behind = counting ? Behind() : 0;
-    const u64 number = ++g.pushed;
+    const u64 number = ++g.Pushed();
     if (g_trace) [[unlikely]] {
         TraceArrive(number, t_lend_site, op, false, Common::Nx2Hitch::NowNs());
     }
@@ -1991,7 +2035,7 @@ void Lend(LentOp op, LentReason reason, void (*function)(void*), void* argument)
     header.reason = static_cast<u8>(reason);
     header.number = number;
     header.position = GpuSplit::Get().BackEntryPosition();
-    header.draw_seq = op == LentOp::Draw ? ++g.draw_seq : g.draw_seq;
+    header.draw_seq = op == LentOp::Draw ? ++g.DrawSeq() : g.DrawSeq();
     header.call = LentCall{function, argument};
     const u32 kind = op == LentOp::Draw ? TakeDrawKind(header) : 0;
     // FRITCHII_ESPLIT S2: a lend of E2's while E1 runs ahead packs nothing of E1's (R's view
@@ -2485,7 +2529,7 @@ void CountSignalOnR() noexcept {
 void NoteReportLandsAtLastPush(u64 device) noexcept {
     // The op is the newest packet E pushed (no carry): its number is `pushed`. Erased once R
     // played it (WaitReportLanding) or at the next lent fence (NoteFenceLent).
-    const u64 number = g.pushed;
+    const u64 number = g.Pushed();
     g.landing_pages[device >> 12] = number;
     g.landing_max = (std::max)(g.landing_max, number);
     g_report_landing_watch.store(true, std::memory_order_relaxed);
@@ -2505,7 +2549,7 @@ int PostIdleOn() noexcept {
 }
 
 bool RenderCaughtUp() noexcept {
-    return g.played.load(std::memory_order_acquire) >= g.pushed;
+    return g.played.load(std::memory_order_acquire) >= g.Pushed();
 }
 
 bool LandingOutstanding() noexcept {
@@ -2568,7 +2612,7 @@ void NoteSemaphoreOrder(u64 device) noexcept {
     // a packet E pushes comes after E's writes before it and before E's writes after it. The
     // packet numbers are compared on their low 32 bits, modulo.
     const bool engine = Detail::t_engine;
-    const u32 number = engine ? static_cast<u32>(g.pushed) : t_play_number;
+    const u32 number = engine ? static_cast<u32>(g.Pushed()) : t_play_number;
     const u64 place = (u64{number} << 1) | (engine ? 1 : 0);
     SemOrderSlot& slot = g_sem_order[(device >> 2) % g_sem_order.size()];
     if (slot.device.load(std::memory_order_acquire) == device) {
@@ -2674,7 +2718,7 @@ void CountDispatch(DispatchCount kind) noexcept {
 }
 
 u64 PushedNow() noexcept {
-    return g.pushed;
+    return g.Pushed();
 }
 
 void NoteReportPage(u64 device) noexcept {
@@ -2871,7 +2915,7 @@ void StampPageWrites(u64 address, u64 size) noexcept {
     if (size == 0 || !g.stamps_on.load(std::memory_order_acquire)) {
         return;
     }
-    const u32 stamp = static_cast<u32>(g.pushed + 1);
+    const u32 stamp = static_cast<u32>(g.Pushed() + 1);
     for (u64 page = address >> 12; page <= (address + size - 1) >> 12; ++page) {
         g.stamps[page & (StampSlots - 1)].store(stamp, std::memory_order_relaxed);
     }
@@ -2992,7 +3036,13 @@ void CountQueryKind(QueryKind kind) noexcept {
     if (!CountersOn()) {
         return;
     }
-    g.query_count[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+    auto& count = g.query_count[static_cast<size_t>(kind)];
+    if (g.split) {
+        // Only the log reads it: a count lost to another thread's is nothing.
+        count.store(count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        return;
+    }
+    count.fetch_add(1, std::memory_order_relaxed);
 }
 
 namespace {
@@ -3000,10 +3050,10 @@ namespace {
 void PushPacked(PacketHeader& header, u8* buffer, std::size_t body_bytes) {
     const bool counting = CountersOn();
     const u64 behind = counting ? Behind() : 0;
-    header.number = ++g.pushed;
+    header.number = ++g.Pushed();
     header.position = GpuSplit::Get().BackEntryPosition();
     if (header.draw_seq == 0) {
-        header.draw_seq = header.kind == PacketKind::Draw ? ++g.draw_seq : g.draw_seq;
+        header.draw_seq = header.kind == PacketKind::Draw ? ++g.DrawSeq() : g.DrawSeq();
     }
     u64 floor = header.position;
     body_bytes = AppendCarried(header, buffer, body_bytes, floor);
@@ -3029,9 +3079,9 @@ void SendCarriedAlone(size_t why) {
     u8* const buffer = PackBuffer();
     PacketHeader header{};
     header.kind = PacketKind::Delta;
-    header.number = ++g.pushed;
+    header.number = ++g.Pushed();
     header.position = GpuSplit::Get().BackEntryPosition();
-    header.draw_seq = g.draw_seq;
+    header.draw_seq = g.DrawSeq();
     u64 floor = header.position;
     const std::size_t body_bytes = AppendCarried(header, buffer, 0, floor);
     header.bytes = static_cast<u32>(sizeof(PacketHeader) + body_bytes);
@@ -3062,7 +3112,7 @@ void Drain() {
     if (g_carry.count != 0 && g.thread.joinable()) {
         SendCarriedAlone(1); // R plays everything E made, the kept ops too
     }
-    const u64 target = g.pushed;
+    const u64 target = g.Pushed();
     const u64 waited =
         EngineWait([&] { return g.played.load(std::memory_order_acquire) >= target; },
                    EWait::Drain, target);
@@ -3072,7 +3122,7 @@ void Drain() {
 }
 
 u64 Behind() noexcept {
-    return g.pushed - g.played.load(std::memory_order_acquire);
+    return g.Pushed() - g.played.load(std::memory_order_acquire);
 }
 
 void EngineConsumed(u64 position) noexcept {
@@ -3151,7 +3201,7 @@ void CheckRenderOwned(const char* where) noexcept {
         return; // R itself, or a thread the caches' locks already order
     }
     // E with every packet played is R parked or idle: today's serial order.
-    if (g.played.load(std::memory_order_acquire) >= g.pushed) {
+    if (g.played.load(std::memory_order_acquire) >= g.Pushed()) {
         return;
     }
     Note(Check::OwnerOnE, where);

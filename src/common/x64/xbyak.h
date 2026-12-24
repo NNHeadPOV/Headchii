@@ -10,6 +10,7 @@
 #include <bitset>
 #include <initializer_list>
 #include "common/assert.h"
+#include "common/x64/call_reach.h"
 
 // xbyak hates human beings
 #ifdef __GNUC__
@@ -262,11 +263,6 @@ enum {
     CMP_NLE = 6,
     CMP_ORD = 7,
 };
-
-constexpr bool IsWithin2G(uintptr_t ref, uintptr_t target) noexcept {
-    u64 const distance = target - (ref + 5);
-    return (distance & 0xffff'ffff) == distance;
-}
 
 template <typename T>
     requires std::is_pointer_v<T>

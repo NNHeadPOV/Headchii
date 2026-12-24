@@ -21,6 +21,7 @@
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
+#include "core/arm/dynarmic/jit_cache_size.h"
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
@@ -527,39 +528,26 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     }
 #endif
 
-    // Code cache size
-#if defined(ARCHITECTURE_arm64) || defined(__sun__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)
-    config.code_cache_size = std::uint32_t(128_MiB);
-#else
-    config.code_cache_size = std::uint32_t(512_MiB);
-#endif
-
-    // FRITCHII_JIT_CACHE_MIB (boot, default 0 = 512 MiB; 512-1536): a larger code cache per core.
-    // Precompiles (EDEN_NX2_JIT_WARM, FRITCHII_JIT_BLOCK_LIST) stop while half the space (half
-    // the smaller region with FRITCHII_JIT_FAR_CODE) is free, so a block list larger than that
-    // is compiled at area loads instead, by every core. Memory is committed as code is written.
-    if (const char* value = std::getenv("FRITCHII_JIT_CACHE_MIB"); value != nullptr) {
-        const unsigned long mib = std::strtoul(value, nullptr, 10);
-        if (mib >= 512 && mib <= 1536) {
-            config.code_cache_size = static_cast<std::uint32_t>(mib) << 20;
-            static bool logged = false;
-            if (!logged) {
-                logged = true;
-                LOG_INFO(Core_ARM, "FRITCHII_JIT_CACHE_MIB={}: code cache of {} MiB per core", mib,
-                         mib);
-            }
+    // Code cache size (jit_cache_size.h). FRITCHII_JIT_CACHE_MIB (boot, default 0 = the built-in
+    // size; 512-1536): the code cache in MiB, one for all cores with FRITCHII_JIT_SHARED, else one
+    // per core. Precompiles (EDEN_NX2_JIT_WARM, FRITCHII_JIT_BLOCK_LIST) stop while half the space
+    // (half the smaller region with FRITCHII_JIT_FAR_CODE) is free, so a block list larger than
+    // that is compiled at area loads instead, while the game waits. On Windows memory is committed
+    // as code is written.
+    const char* const cache_setting = std::getenv("FRITCHII_JIT_CACHE_MIB");
+    config.code_cache_size = JitCacheBytes(cache_setting, page_table != nullptr);
+    if (const auto mib = JitCacheSetting(cache_setting)) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_INFO(Core_ARM, "FRITCHII_JIT_CACHE_MIB={}: code cache of {} MiB per core", *mib,
+                     *mib);
         }
     }
 
     // Allow memory fault handling to work
     if (m_system.DebuggerEnabled()) {
         config.check_halt_on_memory_access = true;
-    }
-
-    // null_jit
-    if (!page_table) {
-        // Don't waste too much memory on null_jit
-        config.code_cache_size = std::uint32_t(8_MiB);
     }
 
     switch (Settings::EffectiveCpuAccuracy()) {

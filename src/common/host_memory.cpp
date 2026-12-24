@@ -226,8 +226,17 @@ LONG CALLBACK ReservedPageHandler(PEXCEPTION_POINTERS info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     MEMORY_BASIC_INFORMATION region{};
-    if (VirtualQuery(address, &region, sizeof(region)) == 0 || region.State != MEM_RESERVE ||
-        region.Type != MEM_MAPPED) {
+    if (VirtualQuery(address, &region, sizeof(region)) == 0 || region.Type != MEM_MAPPED) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (in_backing && region.State == MEM_COMMIT && region.Protect == PAGE_READWRITE &&
+        record.ExceptionInformation[0] <= 1) {
+        // Another thread met the same 64 KiB and committed them between the fault and here. The
+        // backing view is never protected, so a read (0) or write (1) that failed in it had met a
+        // page that was still reserved: try it again.
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (region.State != MEM_RESERVE) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     constexpr uintptr_t Granule = 0x10000;

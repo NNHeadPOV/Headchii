@@ -17,6 +17,7 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "video_core/nx2_perf.h"
+#include "video_core/renderer_vulkan/headchi_acquire_timeout.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
@@ -317,8 +318,15 @@ bool Swapchain::AcquireNextImage(bool may_flush) {
     {
         const Common::Nx2Hitch::StallScope stall{"present: vkAcquireNextImageKHR"};
         result = device.GetLogical().AcquireNextImageKHR(
-            *swapchain, (std::numeric_limits<u64>::max)(), *present_semaphores[frame_index],
+            *swapchain, HeadchiAcquire::TimeoutNs(), *present_semaphores[frame_index],
             VK_NULL_HANDLE, &image_index);
+    }
+    if (HeadchiAcquire::GaveNoImage(result)) [[unlikely]] {
+        // HEADCHI_ACQUIRE_TIMEOUT_MS: no image taken, so the caller makes the swapchain again.
+        LOG_WARNING(Render_Vulkan, "No window image within {} ms ({}), making the swapchain again",
+                    HeadchiAcquire::TimeoutNs() / 1'000'000, string_VkResult(result));
+        InvalidateOutput();
+        return true;
     }
     switch (result) {
     case VK_SUCCESS:

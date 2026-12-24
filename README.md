@@ -9,7 +9,7 @@
   <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
-# Headchii v1.4
+# Headchii v1.5
 
 **Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
@@ -23,34 +23,54 @@ Prebuilt Windows x64 releases are available on the [Headchii Releases](https://g
 
 Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.com/nnheadpov/Headchii/issues) (please do not report Headchii issues to Fritchii or Lichii).
 
-Discord: [Headchii Discord](https://discord.gg/sFf7ZY8BvD) for questions and chat (bugs still go to the issue tracker).
+Support: https://buymeacoffee.com/nnheadpov
 
-Support: Headchii https://buymeacoffee.com/nnheadpov · Frizti (Fritchii, the base emulator) https://buymeacoffee.com/frizti
+## New in 1.5
 
-## New in 1.4
+**The first start of 1.5 prepares the shaders once more**, even if 1.4 had already finished. 1.5 changes some of them. Let it finish before you play. Later starts skip it. You do not have to delete anything.
 
-- With the game stopped, open **Settings > Graphics > Advanced > ASTC Decoding Method**. Choose **CPU**, **GPU**, **CPU Asynchronous** or **CPU Asynchronous V2**. GPU remains the default. Existing settings keep their meaning.
-- **CPU Asynchronous V2** finishes each new texture before displaying it to prevent characters appearing black while textures load. The worker count scales with your CPU. Try **BC3** under **ASTC Recompression Method**.
-- V2 speeds up solid-colour blocks and 5x5 ASTC textures on supported CPUs. The workers share one queue and process textures in the order the graphics thread needs them.
-- For *Ocarina of Time*, Headchii prepares selected graphics and compute programs during startup. A later request reuses a prepared program when the live request matches. A listed compute program can keep up to three prepared versions. A missing or mismatched program still builds in the usual way.
-- When Headchii closes, the texture decode thread stops before its work data is freed. OpenGL texture uploads flush the bytes that were written.
-- When Headchii converts a 3D texture with more than one mip level, each mip keeps every depth slice.
+- **Graphics programs find their data faster.** Many programs in *Ocarina of Time* searched a list of buffers at every read, although the right buffer was already known. Now one check replaces the search. If the check fails, the old search runs.
+- **Compute programs start with fewer checks.** Headchii walked through up to 16 MiB of memory several times before each compute program. Now it remembers what it found and checks only what may have changed.
+- **Fewer interruptions between small GPU copies.** A copy that overwrote an earlier one ended the batch of copies. Now the outdated copy is dropped and the batch stays open.
+- **Two busy threads get in each other’s way less.** The graphics engine thread and the render thread kept their data side by side in memory, so the CPU cores kept passing it back and forth. Now each has its own space.
+- **Cheaper bookkeeping.** Headchii used slow locked instructions to count the game’s constant data for a line in the log. Now it counts without them. 1.4 had this switch, but it was off.
+- **Shorter slow frames when turning.** A single thread converted large images that go back to the game’s memory. Now up to eight threads share the work.
+- **More room for translated game code on Windows.** Preparing known game code stopped early because space ran short. There are now 1,024 MiB instead of 512 MiB. Only the part in use takes up RAM.
+- The performance overlay (**View > Performance Overlay**) shows real working time per thread, has a new **Worker** row and names what really limits the frame rate.
+- Sounds that the game plays at normal quality went through the wrong one of two filters. Now they use the right one. In Castle Town, where we measured it, this affected every sound. About 85% of the sound data was 0.8 to 1.0 dB too quiet above 6 kHz. The rest, played slightly faster than normal, was about 0.7 dB too loud there. The difference is small. The same port corrects the mode of the volume limiter and lets the game’s sound recording output start. Ported from Lichii [#2766](https://github.com/zortos293/Lichii/pull/2766) by Zortos, based on a change by kraibse.
+- Sound mixing and its timing records could write outside their memory when a game asked for more than fits. Now they stop at the end. A sound with a negative speed plays nothing. Ported from Lichii [#3290](https://github.com/zortos293/Lichii/pull/3290), [#3291](https://github.com/zortos293/Lichii/pull/3291) and [#3292](https://github.com/zortos293/Lichii/pull/3292) by Luke (GoatTech-42).
+- We added more checks of our own. A sound with speed zero could close Headchii, sound recording could write past the game’s buffer, and a wrong channel number could read outside the mixing memory. None of these can happen now.
+- Headchii had too little memory for macros, the small programs a game loads for the graphics chip. According to Lichii, *Ocarina of Time* uses some that did not fit, and what they draw was missing. Now there is room for them. The fault could cause flicker, reported in Kokiri Forest. We have not seen it ourselves. Ported from Lichii [#439](https://github.com/zortos293/Lichii/pull/439) by Zortos, based on a change by Brandon Bunnelle.
+- Headchii could crash on Windows when two threads first touched the same unused 64 KiB of game memory at the same moment. The second thread now tries again. We caused this crash in a test program and have not seen it in play.
+- Headchii could crash when a controller sent input while it was being set up, or when controller settings were reloaded during a game. Now these steps wait for each other. Ported from Lichii [#2995](https://github.com/zortos293/Lichii/pull/2995) and [#2996](https://github.com/zortos293/Lichii/pull/2996) by Daniel Jesús Martín Flores.
+- Closing a game while its shaders loaded could leave threads waiting forever. Now they stop. Ported from Lichii [#1417](https://github.com/zortos293/Lichii/pull/1417) by Jay (PantACRO4life) and [#2250](https://github.com/zortos293/Lichii/pull/2250) by Zortos.
+- Waits for graphics events had three faults. A wrong event number was used before it was checked, a cleared event could be signalled again, and a wait could outlive its owner. All three are fixed. Ported from Lichii [#2621](https://github.com/zortos293/Lichii/pull/2621), [#2623](https://github.com/zortos293/Lichii/pull/2623) and [#2624](https://github.com/zortos293/Lichii/pull/2624) by Daniel Jesús Martín Flores.
+- 1.5 changes some shaders. If a graphics driver refuses a changed one, Headchii builds the original instead. We know of no such refusal on our own PC.
+- If the disk was full or a read failed, saving could destroy the graphics driver’s shader cache. Now the old file stays and the log has a warning. Ported from Lichii [#3025](https://github.com/zortos293/Lichii/pull/3025) by Daniel Jesús Martín Flores and [#2725](https://github.com/zortos293/Lichii/pull/2725) by Zortos.
+- A texture address that matched no part of its image closed the game. Now that texture stays empty. Ported from Lichii [#2608](https://github.com/zortos293/Lichii/pull/2608) by Zortos, based on a change by Mason (MasonAlexandre).
+- After a freeze, the last lines of the log were missing. Now the log file is written out once a second. Ported from Lichii [#1771](https://github.com/zortos293/Lichii/pull/1771) by Zortos.
+- A signed 32-bit division by zero returned the wrong number. Now it returns 0, as on the console. Ported in part from Lichii [#2767](https://github.com/zortos293/Lichii/pull/2767) by Zortos.
 
-See [Choosing an ASTC texture decoder](#choosing-an-astc-texture-decoder) for a starting point on your PC.
+See [the change log](CHANGES.md#v15) for the measurements and the switch behind each change.
 
-### What reached Lichii
+### Pull requests to Lichii
 
-On December 22, 2026, Lichii merged four changes that Headchii already included.
+As of December 24, 2026, Lichii has merged 12 of our 36 pull requests. The other 24 are open. The newest are these.
 
-- [#3695](https://github.com/zortos293/Lichii/pull/3695) and [#3698](https://github.com/zortos293/Lichii/pull/3698) speed up reciprocal and reciprocal square root estimates in the CPU recompiler.
-- [#3656](https://github.com/zortos293/Lichii/pull/3656) avoids waking the host timer when a callback reschedules itself.
-- [#3655](https://github.com/zortos293/Lichii/pull/3655) skips address lookups when compute diagnostics are off.
+- [#3755](https://github.com/zortos293/Lichii/pull/3755) adds CPU Asynchronous V2.
+- [#3757](https://github.com/zortos293/Lichii/pull/3757) avoids page faults when new textures come into view on Windows.
+- [#3758](https://github.com/zortos293/Lichii/pull/3758) uses shaders rebuilt at startup in the same session.
+- [#3818](https://github.com/zortos293/Lichii/pull/3818) and [#3819](https://github.com/zortos293/Lichii/pull/3819) add optional counters for memory protection calls and for waits on the render thread.
+- [#3824](https://github.com/zortos293/Lichii/pull/3824) corrects the distance check for direct calls from generated code.
 
-Later that day, Lichii also merged our changes to [CPU ASTC decoding](https://github.com/zortos293/Lichii/pull/3722) and [BC1 and BC3 recompression](https://github.com/zortos293/Lichii/pull/3723). Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler), two have merged and seven remain open.
+Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler), two have merged and seven remain open. Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii.
 
-Lichii also merged five related CPU recompiler changes on December 22. [#3675](https://github.com/zortos293/Lichii/pull/3675), [#3679](https://github.com/zortos293/Lichii/pull/3679) and [#3682](https://github.com/zortos293/Lichii/pull/3682) reuse floating-point comparisons for branches and selections. [#3687](https://github.com/zortos293/Lichii/pull/3687) and [#3688](https://github.com/zortos293/Lichii/pull/3688) cover vector comparisons and how vector minimum and maximum operations handle NaNs on x64. Headchii has its own implementations.
+## Changes in 1.4
 
-Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii. Lichii merged [the vertex-stream change](https://github.com/zortos293/Lichii/pull/2215) that we adapted for desktop Vulkan. The GPUBack changes are being tested in Headchii.
+- **CPU Asynchronous V2** is a fourth ASTC decoding method. It finishes each new texture before displaying it to prevent characters appearing black while textures load. It decodes solid-colour blocks and 5x5 textures faster on supported CPUs. GPU remains the default. See [Choosing an ASTC texture decoder](#choosing-an-astc-texture-decoder) for a starting point on your PC.
+- For *Ocarina of Time*, Headchii prepares selected graphics and compute programs during startup. A missing or mismatched program still builds in the usual way.
+- The texture decode thread stops before its work data is freed when Headchii closes. OpenGL texture uploads flush the bytes that were written. Converted 3D textures keep every depth slice in each mip.
+- On December 22, 2026, Lichii merged eleven of our changes: [#3655](https://github.com/zortos293/Lichii/pull/3655), [#3656](https://github.com/zortos293/Lichii/pull/3656), [#3675](https://github.com/zortos293/Lichii/pull/3675), [#3679](https://github.com/zortos293/Lichii/pull/3679), [#3682](https://github.com/zortos293/Lichii/pull/3682), [#3687](https://github.com/zortos293/Lichii/pull/3687), [#3688](https://github.com/zortos293/Lichii/pull/3688), [#3695](https://github.com/zortos293/Lichii/pull/3695), [#3698](https://github.com/zortos293/Lichii/pull/3698), [#3722](https://github.com/zortos293/Lichii/pull/3722) and [#3723](https://github.com/zortos293/Lichii/pull/3723). [The change log](CHANGES.md#v14) describes them.
 
 ## Changes in 1.3
 
@@ -62,7 +82,7 @@ Headchii is an independent fork where we test changes in *Ocarina of Time* and s
 ## Changes in 1.2
 
 - Rebalanced the shared CPU code cache to reduce the risk of long pauses during combat in Hyrule Field. Lichii merged a [related fix in #3658](https://github.com/zortos293/Lichii/pull/3658) that keeps compiled code when only the far region fills.
-- The x64 JIT uses shorter instructions for some comparisons. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 22, 2026.
+- The x64 JIT uses shorter instructions for some comparisons. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 24, 2026.
 - Added 610 shader preparation records for Ocarina of Time. Update the whole folder, including `recipes/`, and keep your existing shader cache.
 
 ## Changes in 1.1
@@ -72,11 +92,9 @@ Headchii is an independent fork where we test changes in *Ocarina of Time* and s
 - The NVIDIA installer supports DLSS Super Resolution. Follow its prompts and restart Headchii after installation. NVIDIA components are downloaded separately.
 - For missing scenery on GPUs without dynamic vertex input, update the **whole folder**, including `recipes/`, then let preparation finish. The updated recipe covers more of Castle Town and Hyrule Field. Keep your existing cache. See [preparation and troubleshooting](docs/RECIPES.md#checking-shader-preparation).
 
-See [the change log](CHANGES.md) for rendering fixes and credits.
+## Changes in 1.0
 
-## What Headchii changes
-
-Compared to Fritchii v6.5, Headchii adds:
+Headchii 1.0 added these to Fritchii v6.5:
 
 - **ARM64-to-x86-64 translator (Dynarmic)**
   - Register-allocator spill avoidance (`HEADCHI_JIT_REGALLOC_NOSPILL`), redundant 32-bit zero-extension elision (`HEADCHI_JIT_ZEXT`), host EFLAGS reuse (`HEADCHI_JIT_FLAGS`), constant address displacement folding (`HEADCHI_JIT_FOLD_DISP`), and independent `LDP`/`STP` pair offsets (`HEADCHI_JIT_LDP_OFFSET`).
@@ -88,10 +106,11 @@ Compared to Fritchii v6.5, Headchii adds:
 - **Graphics and Vulkan**
   - Batched GPU buffer copies (`HEADCHI_CARD_COPIES=2`), grouped compute dispatch barriers (`HEADCHI_CARD_DISPATCH=2`), leaner render-thread command and view handling (`HEADCHI_R_LEAN_CMD=1`, `HEADCHI_R_LEAN_VIEWS=1`), leaner queue submissions (`HEADCHI_SUBMIT_LEAN=2`), and reduced constant-buffer counting overhead on the engine thread.
   - Windows `SegmentHeap` enabled via process manifest (`dist/yuzu.manifest` embedded as `RT_MANIFEST` ID 1) to eliminate shader-compiler heap-lock contention, and Steam's Fossilize Vulkan layer disabled by default in `dist/nx2_switches.txt`.
-  - Four ASTC decoding methods, a faster CPU Asynchronous V2 path, startup preparation of selected Ocarina of Time programs, and the 1.4 texture and shutdown fixes listed above.
 - **Defaults and UI**
   - Headchii branding and isolated user data directory (`%APPDATA%\headchii` on Windows, `$XDG_*_HOME/headchii` on Linux/macOS; portable `user/` still takes priority).
-  - Blue UI theme, PNG toolbar icons for static Qt builds without QtSvg, and 21 verified performance switches enabled in `dist/nx2_switches.txt`.
+  - Blue UI theme, PNG toolbar icons for static Qt builds without QtSvg, and 21 performance switches enabled in `dist/nx2_switches.txt`.
+
+See [the change log](CHANGES.md) for rendering fixes and credits.
 
 ## Choosing an ASTC texture decoder
 
@@ -117,13 +136,17 @@ These are starting points. They have not been measured on each kind of PC.
 
 ## Measured performance
 
+The [change log](CHANGES.md#v15) has the results for 1.5 against 1.4 and Lichii.
+
 About +14% fps over Fritchii v6.5 at the Castle Town fountain on one PC (Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA, Max Resolution on in both builds): Headchii v1: 101.4 fps / 75.5 1% low; Fritchii v6.5: 88.9 fps / 65.6 1% low, 5 paired rounds. Not tested on other hardware or games.
 
 ## Switches
 
 Headchii reads `nx2_switches.txt` beside the executable at startup (and lets a user copy in `%APPDATA%\headchii\nx2_switches.txt` or process environment variables override it).
 
-### Enabled by default (21 switches in `dist/nx2_switches.txt`)
+### Enabled by default (28 switches in `dist/nx2_switches.txt`)
+
+The seven switches new in this list since 1.4 are `HEADCHI_ROUTE_DIRECT`, `HEADCHI_BIND_WALK`, `HEADCHI_COPY_REPLACE`, `HEADCHI_BACK_LINES`, `HEADCHI_CB_COUNT_LEAN`, `HEADCHI_LAND_PARALLEL` and `HEADCHI_ASTC_VIEW_OVERLAP`. They are also built into 1.5, so they are on even if you keep an older file. Set one to `0` to turn it off.
 
 | Switch | Default | What it does |
 |---|---:|---|
@@ -148,12 +171,20 @@ Headchii reads `nx2_switches.txt` beside the executable at startup (and lets a u
 | `HEADCHI_JIT_HOST_CALL_RETURN` | `1` | Uses the host CPU's call and return instructions for translated code. |
 | `HEADCHI_JIT_VEC_GETSET` | `1` | Reduces work reading and writing vector values. |
 | `HEADCHI_JIT_FCMP_FUSE` | `1` | Combines floating-point comparisons with related operations. |
+| `HEADCHI_ROUTE_DIRECT` | `1` | Lets graphics and compute programs read from a known buffer without searching for it. |
+| `HEADCHI_BIND_WALK` | `1` | Reduces memory checks before each compute program. |
+| `HEADCHI_COPY_REPLACE` | `2` | Drops a GPU copy that a later copy in the same batch overwrites. |
+| `HEADCHI_BACK_LINES` | `1` | Keeps data of the engine and render threads apart in memory. |
+| `HEADCHI_CB_COUNT_LEAN` | `1` | Makes the log’s constant-buffer counters cheaper. |
+| `HEADCHI_LAND_PARALLEL` | `8` | Converts large images that go back to the game’s memory on up to eight threads. |
+| `HEADCHI_ASTC_VIEW_OVERLAP` | `1` | Creates texture views on a worker thread while ASTC textures load, reducing pauses during quick turns. |
 
 `dist/nx2_switches.txt` also keeps `EDEN_NX2_SPLIT=2`, `EDEN_NX2_FENCE_BATCH=1`, and `DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`.
 
 ### Notable opt-in switches (off by default)
 
 - `EDEN_NX2_TC_CEILING_MIB=0`: disables the built-in 7680 MiB texture-cache ceiling (commented out by default; only appropriate on GPUs with more than 16 GB VRAM).
+- `HEADCHI_ACQUIRE_TIMEOUT_MS=2000`: limits the wait for a window image, for example when a display disappears. Accepts 250 to 60000 milliseconds. Not tested with a real lost display.
 - `HEADCHI_MEM_FAST=1` (or `2` for verification): cache-line-aligned per-core memory read-area storage.
 - `HEADCHI_R_LEAN_STATE=1`: lean Vulkan render-state tracking (off by default; did not improve fps in testing).
 - `HEADCHI_JIT_SDK_NATIVE=1`: native fast paths for selected guest SDK routines.
@@ -173,7 +204,7 @@ A recipe lets Headchii prepare compatible graphics and compute pipelines before 
 
 **Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
 
-**Standard in v1.4** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
+**Standard in v1.5** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
 
 ### Earlier v1 measurements
 
@@ -193,6 +224,7 @@ These recipes are Headchii's own, made from shaders recorded in play. They conta
 ## Credits
 
 - **Frizti (Fritchii)**: base emulator (**Fritchii v6.5**) and **Shader precompile system by Frizti (Fritchii)** (`src/video_core/nx2_precompile.*`, `src/yuzu/fritchii/precompile_gate.h`).
+- **Zortos (Lichii)**: thank you to Zortos for creating and running the [Lichii project](https://github.com/zortos293/Lichii), which Fritchii and Headchii are built on, and for taking our pull requests.
 - **Dark** (Eglantine developer): **Dynamic FPS by Dark**. Thank you to Dark for Dynamic FPS and for allowing forks to use it with credit.
 - **Lichii project and contributors** for ported fixes and JIT optimizations (cited by commit hash, title, and author on Lichii `nx2`):
   - `92b5580bea` by Daniel Jesús Martín Flores — *video_core: stop the fencing thread before a fence manager's derived part is gone (#2619)* (with `2f54434916` by Zortos — *video_core: synchronize fence thread stop with its wait (#2609)*)
@@ -201,6 +233,8 @@ These recipes are Headchii's own, made from shaders recorded in play. They conta
   - `aab5393019` by Zortos — *dynarmic: x86-64 code generation from #831 (host call/ret, live flags, address folding, cold code) (#1531)* (and `115ab2b87b` by Zortos — *dynarmic arm64: share fastmem fault records across cores, fix stale RSB returns after a cache clear (#1861)*)
   - `8ff6f22848` by Zortos — *perf(common,core,dynarmic,shader_recompiler): port PR #3166 common/core, shared x64 JIT, LSE atomics & HMMA K=8* (and `d6b380ff1b` by Zortos — *fix: address all 6 CodeRabbit review findings from #3514*, merged in `07bdba2888` after `e789e0a010`)
   - Additional bug-fix and memory ports: `9701b9ca2d` by Liam McFadden (*#2536*), `eec4e96443` (*#2746*) & `5c77177805` (*#1794*) by RomainROCH, `5e428570d2` (*#1586*), `26bf0e1131` (*#1591*), `58e418db65` (*#1783*), `57f54fbc6a` (*#1802*), `ae4ea4d430` (*#1896/#1911*), `0f13dd08c9` (*#3206*), `c8aa9e0a82` (*#3300*), `4e9c4cb4a1` (*#435*), `eadb9c5714` (*#1574*) by Zortos, `555e326e2a` by cerroverb (*#1568*), `bd8f2faa9d` by Agent Studio (merged in `68e035b450` by Zortos), `aec4f97c12` by Brett Tegart (*#333*), `117ed0285f` by Hutch (*#1105*), and `fe9004db79` (*kernel: close each core's main and idle thread at shutdown*) & `01bb6bac30` (*kernel: leave the cores' main and idle threads to Shutdown when initialization fails*) by danieljesus (merged in `bedfed238a` by Zortos).
+  - Added in 1.5, by Zortos: `0379f4b14b` (*#2766*, based on a change by kraibse), `7969a392c2` (*#439*, based on a change by Brandon Bunnelle), `686317dac1` (*#1771*), `fd5437067d` (*#2250*), `c6ae335b6a` (*#2725*), `bce7acdb27` (*#2608*, based on a change by Mason) and parts of `3b9dd83337` (*#2634*) and `25622da506` (*#2767*).
+  - Added in 1.5, by Daniel Jesús Martín Flores: `303ca32249` (*#2995*), `960bc90046` (*#2996*), `527625167f` (*#2621*), `3ceb12fec5` (*#2623*), `cdffafcc2f` (*#2624*) and `9be47e5824` (*#3025*). By Jay (PantACRO4life): `f3c341f6cd` (*#1417*). By Luke (GoatTech-42): `85476f3100` (*#3290*), `aeba751ffc` (*#3291*) and `a00a656ccc` (*#3292*).
 - Upstream emulator projects **Eglantine** (original developer **Camille LaVey**), **Eden**, **Lichii**, **yuzu**, and **Sudachi** and all their contributors (original copyright notices preserved in source files).
 
 ## License

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <unordered_set>
 #include <cstring>
@@ -1344,6 +1345,31 @@ static void Dump(u64 hash, std::span<const u32> code, bool decompiled = false) {
     macro_file.write(reinterpret_cast<const char*>(code.data()), code.size_bytes());
 }
 
+u32 MacroEngine::NativeCodeWords() noexcept {
+    static const u32 words = [] {
+        const char* const value = std::getenv("HEADCHI_MACRO_RAM");
+        const bool full = value == nullptr || value[0] != '0';
+        if (full) {
+            LOG_INFO(HW_GPU, "HEADCHI_MACRO_RAM=1: macro RAM of {:#x} words",
+                     u32{NativeCodeFullWords});
+        }
+        return full ? NativeCodeFullWords : NativeCodeOldWords;
+    }();
+    return words;
+}
+
+void MacroEngine::NoteHighMacroCode(u32 method) noexcept {
+    static std::atomic<u32> notes{};
+    if (notes.load(std::memory_order_relaxed) >= 16 ||
+        notes.fetch_add(1, std::memory_order_relaxed) >= 16) {
+        return;
+    }
+    LOG_WARNING(HW_GPU, "Macro code placed at instruction {:#x}: {}", method,
+                u64{method} * 3 < NativeCodeWords()
+                    ? "kept"
+                    : "past the macro RAM, dropped (HEADCHI_MACRO_RAM=1 has room below 0x2aaa)");
+}
+
 void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method,
                           std::span<const u32> parameters) {
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Macro};
@@ -1354,7 +1380,8 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
         static const bool capture = std::getenv("EDEN_NATIVE_FRAME_CAPTURE") != nullptr;
         if (capture && captured_contexts.insert(context).second) {
             std::ofstream dump("native-graphics-mme-" + std::to_string(context) + ".bin", std::ios::binary);
-            dump.write(reinterpret_cast<const char*>(native_code.data()), sizeof(native_code));
+            dump.write(reinterpret_cast<const char*>(native_code.data()),
+                       native_code.size() * sizeof(u32));
         }
         // EDEN_NX2_MME_LOG: log every macro call (runs ~750,000 times a second in title 1).
         if (static const bool log_calls = std::getenv("EDEN_NX2_MME_LOG") != nullptr; log_calls) {
@@ -1386,7 +1413,8 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
                 if (++recorded == 200000) {
                     record.flush();
                     std::ofstream code{std::string{record_path} + ".code", std::ios::binary};
-                    code.write(reinterpret_cast<const char*>(native_code.data()), sizeof(native_code));
+                    code.write(reinterpret_cast<const char*>(native_code.data()),
+                               native_code.size() * sizeof(u32));
                     LOG_INFO(HW_GPU, "Recorded 200000 macro calls to {}", record_path);
                 }
             }
@@ -1566,7 +1594,8 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
             if (static const bool diagnostics = std::getenv("EDEN_NATIVE_DRAW_DIAGNOSTICS") != nullptr;
                 diagnostics) {
                 std::ofstream dump("native-mme-" + std::to_string(method) + ".bin", std::ios::binary);
-                dump.write(reinterpret_cast<const char*>(native_code.data()), sizeof(native_code));
+                dump.write(reinterpret_cast<const char*>(native_code.data()),
+                           native_code.size() * sizeof(u32));
             }
             LOG_ERROR(HW_GPU, "Native MME failed: start={:#x}, pc={:#x}, consumed={}/{}, error={}",
                       method, result.pc, result.consumed, parameters.size(), result.error);

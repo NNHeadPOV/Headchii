@@ -170,9 +170,16 @@ void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
 [[nodiscard]] boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(
     const ImageInfo& info);
 
+namespace LandParallel {
+struct Counts;
+}
+
+/// `threads` (with `counts`): convert large 2D levels on up to so many threads (land_parallel.h);
+/// all of it is written when this returns.
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer);
+                  Common::ScratchBuffer<u8>& tmp_buffer, u32 threads = 0,
+                  LandParallel::Counts* counts = nullptr);
 
 [[nodiscard]] bool IsBlockLinearSizeCompatible(const ImageInfo& new_info,
                                                const ImageInfo& overlap_info, u32 new_level,

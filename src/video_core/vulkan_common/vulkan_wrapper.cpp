@@ -21,6 +21,7 @@
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "video_core/memory_stage_link.h"
+#include "video_core/vulkan_common/shader_fallback.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
@@ -790,6 +791,9 @@ void Destroy(VkDevice device, VkSemaphore handle, const DeviceDispatch& dld) noe
 }
 
 void Destroy(VkDevice device, VkShaderModule handle, const DeviceDispatch& dld) noexcept {
+    if (ShaderFallback::Holding()) [[unlikely]] {
+        ShaderFallback::Forget(handle);
+    }
     dld.vkDestroyShaderModule(device, handle, nullptr);
 }
 
@@ -1209,7 +1213,10 @@ PipelineLayout Device::CreatePipelineLayout(const VkPipelineLayoutCreateInfo& ci
 
 Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, VkPipelineCache cache) const {
     VkPipeline object = VK_NULL_HANDLE;
-    auto const result = dld->vkCreateGraphicsPipelines(handle, cache, 1, &ci, nullptr, &object);
+    auto result = dld->vkCreateGraphicsPipelines(handle, cache, 1, &ci, nullptr, &object);
+    if (ShaderFallback::Holding()) [[unlikely]] {
+        result = ShaderFallback::Checked(handle, *dld, cache, ci, result, object);
+    }
     // Adreno 5xx drivers do not properly return when a graphics pipeline fails to be created
     // Some (unkown) Mali drivers also do not properly return
     // This result code is out of spec, but should be handled as "kinda working"
@@ -1221,8 +1228,12 @@ Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, 
 
 Pipeline Device::CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                        VkPipelineCache cache) const {
-    VkPipeline object;
-    Check(dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object));
+    VkPipeline object = VK_NULL_HANDLE;
+    auto result = dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object);
+    if (ShaderFallback::Holding()) [[unlikely]] {
+        result = ShaderFallback::Checked(handle, *dld, cache, ci, result, object);
+    }
+    Check(result);
     return Pipeline(object, handle, *dld);
 }
 

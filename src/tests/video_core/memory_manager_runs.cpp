@@ -13,6 +13,7 @@
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "tests/core/system_test_context.h"
+#include "video_core/headchi_bind_walk.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/rasterizer_interface.h"
@@ -86,6 +87,18 @@ TEST_CASE("MaxContinuousRange from the mapping runs matches the page walk", "[me
     REQUIRE(VideoCommon::Nx2Perf::Enabled());
     const u64 big_page_bits = GENERATE(16ULL, 17ULL);
     CAPTURE(big_page_bits);
+    // HEADCHI_BIND_WALK off, on and checking: the same answers.
+    const int walk_mode = GENERATE(0, 1, 2);
+    CAPTURE(walk_mode);
+    const int mode_before = Headchii::BindWalk::Mode();
+    Headchii::BindWalk::SetMode(walk_mode);
+    struct Restore {
+        int mode;
+        ~Restore() {
+            Headchii::BindWalk::SetMode(mode);
+        }
+    } restore{mode_before};
+    const u64 wrong_before = Headchii::BindWalk::g_stats.runs_wrong.load();
     ScopedSystemTestContext context;
     Core::System system;
     Core::DeviceMemory physical;
@@ -191,6 +204,7 @@ TEST_CASE("MaxContinuousRange from the mapping runs matches the page walk", "[me
         }
     }
     REQUIRE(nonzero > queries / 10);
+    REQUIRE(Headchii::BindWalk::g_stats.runs_wrong.load() == wrong_before);
 
     for (const auto& [address, size] : {
              std::pair<GPUVAddr, size_t>{0, 0},

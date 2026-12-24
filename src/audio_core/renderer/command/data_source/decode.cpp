@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <vector>
 
@@ -227,6 +228,12 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
 
     const auto sample_rate_ratio{Common::FixedPoint<49, 15>(
         (f32)args.source_sample_rate / (f32)args.target_sample_rate * (f32)args.pitch)};
+    // Below 0 there is nothing to play. Silence, because the mix buffer still holds the voice
+    // that was decoded before this one.
+    if (sample_rate_ratio < 0) {
+        std::ranges::fill(args.output, 0);
+        return;
+    }
     const auto size_required{fraction + remaining_sample_count * sample_rate_ratio};
 
     if (size_required < 0) {
@@ -239,10 +246,15 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
         return;
     }
 
-    auto max_remaining_sample_count{
-        ((Common::FixedPoint<17, 15>(TempBufferSize) - fraction) / sample_rate_ratio)
-            .to_uint_floor()};
-    max_remaining_sample_count = (std::min)(max_remaining_sample_count, remaining_sample_count);
+    // At pitch 0 the voice stands still: it reads nothing, so the temporary buffer is no limit.
+    // Dividing by it would end the program from the audio thread.
+    auto max_remaining_sample_count{remaining_sample_count};
+    if (sample_rate_ratio > 0) {
+        max_remaining_sample_count = (std::min)(
+            ((Common::FixedPoint<17, 15>(TempBufferSize) - fraction) / sample_rate_ratio)
+                .to_uint_floor(),
+            remaining_sample_count);
+    }
 
     auto wavebuffers_consumed{voice_state.wave_buffers_consumed};
     auto wavebuffer_index{voice_state.wave_buffer_index};

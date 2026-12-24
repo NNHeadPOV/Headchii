@@ -40,7 +40,10 @@ void EmuThread::run() {
     gpu.ReleaseContext();
     gpu.Start();
 
-    QtCommon::system->GetCpuManager().OnGpuReady();
+    if (!stop_token.stop_requested()) {
+        // Closed during the shader load: the guest cores never start, the shutdown ends them.
+        QtCommon::system->GetCpuManager().OnGpuReady();
+    }
 
     if (QtCommon::system->DebuggerEnabled()) {
         QtCommon::system->InitializeDebugger();

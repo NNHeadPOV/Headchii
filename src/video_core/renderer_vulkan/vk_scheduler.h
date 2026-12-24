@@ -26,6 +26,7 @@
 #include "common/common_types.h"
 #include "video_core/headchi_r_lean.h"
 #include "common/dkb_frame_trace.h"
+#include "common/frame_budget.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
 #include "common/nx2_timeline.h"
@@ -56,6 +57,10 @@ class Framebuffer;
 class GraphicsPipeline;
 class StateTracker;
 class UploadBatch;
+
+namespace CopyReplace {
+class Recorder;
+}
 
 struct QueryCacheParams;
 
@@ -423,6 +428,9 @@ public:
             frame_counter++;
             auto target_time = start_time + frame_interval * frame_counter;
             if (target_time >= now) {
+                // The overlay's frame budget: the cap's hold (its last millisecond spins).
+                const Common::FrameBudget::WaitScope budget_wait{
+                    Common::FrameBudget::Stage::Other};
                 constexpr auto spin_tail = std::chrono::milliseconds(1);
                 auto sleep_time = target_time - now;
                 if (trace) {
@@ -436,7 +444,10 @@ public:
                     }
                     const auto sleep_start = trace ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
-                    std::this_thread::sleep_for(sleep_time - spin_tail);
+                    {
+                        const Common::FrameBudget::SleepScope budget_sleep;
+                        std::this_thread::sleep_for(sleep_time - spin_tail);
+                    }
                     if (trace) {
                         trace_slept_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - sleep_start).count();
@@ -710,6 +721,8 @@ private:
 
     std::unique_ptr<UploadBatch> upload_batch;
     bool uploads_pending{};
+    /// HEADCHI_COPY_REPLACE (1, 2 and 3): copies written over inside the open batch, null while off.
+    std::unique_ptr<CopyReplace::Recorder> copy_replace;
     /// HEADCHI_CARD_COPIES: the dry batch (mode 1), the record serial after the last dry copy,
     /// and the counts for the 10 s line.
     std::unique_ptr<UploadBatch> card_dry_batch;
@@ -721,7 +734,8 @@ private:
     std::chrono::steady_clock::time_point card_copy_logged{};
     void CardCopiesLog();
     /// Records pending uploads before another command, worker handoff, or submission tick.
-    void FlushUploads();
+    /// `refused`: because the batch cannot take the next copy (RecordUpload only).
+    void FlushUploads(bool refused = false);
 
     vk::QueryPool trace_query_pool;
     static constexpr u32 TraceMaxSubmissions = 512;
@@ -818,6 +832,7 @@ private:
     static constexpr u32 BudgetSlots = 256;
     vk::QueryPool budget_pool;
     std::array<u64, BudgetSlots> budget_ticks{}; ///< each pending slot's tick
+    std::array<bool, BudgetSlots> budget_after_skip{}; ///< untimed submissions came before it
     u32 budget_next_slot{};    ///< slot of the next submission (counts up, modulo BudgetSlots)
     u32 budget_pending{};      ///< submitted, not read back: the slots before budget_next_slot
     u64 budget_last_end{};     ///< end of the latest read submission, GPU clock
@@ -826,6 +841,7 @@ private:
     float budget_timestamp_period{};
     bool budget_recording{};   ///< the current command buffers carry a start stamp
     bool budget_has_end{};
+    bool budget_skipped{};     ///< the last submission found every slot pending and went untimed
     bool budget_failed{};
 
     VideoCommon::QueryCacheBase<QueryCacheParams>* query_cache = nullptr;

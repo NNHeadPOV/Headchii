@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <thread>
 
+#include "common/frame_budget.h"
 #include "common/fritchii_lock_census.h"
 #include "common/lowend_sim.h"
 #include "common/nx2_hitch.h"
@@ -143,6 +144,7 @@ private:
     // Timed per thread role for the drain sites line (fable52_answer_13 section 3).
     // FRITCHII_LOCK_CENSUS (helper CP): the holder at the wait's start, named per waiter.
     void LockContended() {
+        const FrameBudget::WaitScope budget_wait{FrameBudget::Stage::Other};
         const std::uint64_t begin = Nx2Hitch::NowNs();
         const int census = LockCensus::Mode();
         LockCensus::WaitToken token{};
@@ -216,6 +218,7 @@ private:
                 const std::uint32_t epoch = wake_epoch.load(std::memory_order_seq_cst);
                 if (state.load(std::memory_order_seq_cst) != 0 &&
                     !t_contended_hook(owner.load(std::memory_order_relaxed), false)) {
+                    const FrameBudget::SleepScope budget_sleep;
                     wake_epoch.wait(epoch, std::memory_order_seq_cst);
                 }
                 hooked_waiters.fetch_sub(1, std::memory_order_relaxed);
@@ -235,6 +238,7 @@ private:
         // 2: held with (possible) sleepers; taken this way it stays marked, so its unlock wakes
         // the next sleeper.
         while (state.exchange(2, std::memory_order_acquire) != 0) {
+            const FrameBudget::SleepScope budget_sleep;
             state.wait(2, std::memory_order_relaxed);
         }
     }

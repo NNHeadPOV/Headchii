@@ -6,9 +6,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iterator>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+
+#include <fmt/format.h>
+
+#include "common/logging.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -21,17 +28,245 @@
 #include <time.h>
 #define FRITCHII_BUDGET_CLOCKID 1
 #endif
+#if !defined(_WIN32) && defined(__x86_64__)
+#include <x86intrin.h>
+#endif
 
 namespace Common::FrameBudget {
 namespace {
 
 constexpr size_t MaxThreads = 32;
 
+/// The clock of the waits: the cheapest one that all threads share.
+u64 Ticks() {
+#if defined(_M_X64) || defined(__x86_64__)
+    return __rdtsc();
+#else
+    return static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+enum class WaitState : u8 { None, Spinning, Asleep };
+
+/// A thread's waits. Written by that thread only; Take reads them under `sequence` (odd while the
+/// thread writes), so the marks cost it no locked instruction.
+struct alignas(64) WaitSlot {
+    std::atomic<u32> sequence{};
+    std::atomic<WaitState> state{};
+    std::atomic<Stage> target{};
+    std::atomic<u64> since{}; ///< start of the current state
+    std::atomic<u64> began{}; ///< start of the wait, across sleep and wake
+    std::atomic<WaitSlot*> follow{};
+    std::atomic<u64> render_before{};
+    std::atomic<u64> gpu_before{};
+    std::atomic<u64> spun{};  ///< ticks spent Spinning, all targets
+    std::array<std::atomic<u64>, WaitTargets> waited{}; ///< ticks Spinning or Asleep, by target
+};
+
+std::array<WaitSlot, MaxThreads> g_slots;
+thread_local WaitSlot* t_slot = nullptr;
+thread_local Stage t_stage = Stage::Other;
+std::atomic<WaitSlot*> g_back{};
+std::atomic<WaitSlot*> g_render{};
+StableLimit g_limit;
+
+// Registration, renaming and release are serialized by g_mutex. Slots have static lifetime.
+void ForgetStage(const WaitSlot* slot) {
+    if (g_back.load(std::memory_order_relaxed) == slot) {
+        g_back.store(nullptr, std::memory_order_release);
+    }
+    if (g_render.load(std::memory_order_relaxed) == slot) {
+        g_render.store(nullptr, std::memory_order_release);
+    }
+}
+
+void SetStage(Stage stage, std::string_view name) {
+    t_stage = stage;
+    if (name == "GPUBack") {
+        g_back.store(t_slot, std::memory_order_release);
+    } else if (stage == Stage::Render) {
+        g_render.store(t_slot, std::memory_order_release);
+    }
+}
+
+using LimitDetail::Index;
+using LimitDetail::Path;
+
+// Only follow the forward edges. Render's idle wait for Back must never lead back to Render.
+WaitSlot* Follow(Stage target) {
+    if (target == Stage::Render && (t_stage == Stage::Back || t_stage == Stage::Front)) {
+        return g_render.load(std::memory_order_acquire);
+    }
+    if (target == Stage::Back && t_stage == Stage::Front) {
+        return g_back.load(std::memory_order_acquire);
+    }
+    return nullptr;
+}
+
+Path Baseline(const WaitSlot& slot) {
+    return {slot.render_before.load(std::memory_order_relaxed),
+            slot.gpu_before.load(std::memory_order_relaxed)};
+}
+
+// Read just the two counters needed by the caller, including the open interval. At most
+// Front -> Back -> Render. On a concurrent write keep the immediate target, never spin.
+bool ReadPath(const WaitSlot& slot, Stage stage, u64 now, Path& path) {
+    const auto& owner = stage == Stage::Render ? g_render : g_back;
+    if (owner.load(std::memory_order_acquire) != &slot) {
+        return false;
+    }
+    const u32 seq = slot.sequence.load(std::memory_order_acquire);
+    if ((seq & 1) != 0) {
+        return false;
+    }
+    path.gpu = slot.waited[Index(Stage::Gpu)].load(std::memory_order_relaxed);
+    path.render = slot.waited[Index(Stage::Render)].load(std::memory_order_relaxed);
+    if (slot.state.load(std::memory_order_relaxed) != WaitState::None) {
+        const Stage target = slot.target.load(std::memory_order_relaxed);
+        const u64 began = slot.began.load(std::memory_order_relaxed);
+        const u64 elapsed = now > began ? now - began : 0;
+        if (target == Stage::Gpu) {
+            path.gpu += elapsed;
+        } else if (stage == Stage::Back && target == Stage::Render) {
+            Path card{};
+            if (const auto* render = slot.follow.load(std::memory_order_relaxed)) {
+                if (!ReadPath(*render, Stage::Render, now, card)) {
+                    return false;
+                }
+                card = LimitDetail::Forward(target, elapsed, Baseline(slot), card);
+            }
+            path.gpu += card.gpu;
+            path.render += elapsed - card.gpu;
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return slot.sequence.load(std::memory_order_relaxed) == seq;
+}
+
+template <typename Credit>
+bool BookWait(const WaitSlot& slot, u64 now, Credit credit) {
+    const Stage target = slot.target.load(std::memory_order_relaxed);
+    const u64 began = slot.began.load(std::memory_order_relaxed);
+    const u64 elapsed = now > began ? now - began : 0;
+    Path after{};
+    const auto* next = slot.follow.load(std::memory_order_relaxed);
+    if (!next) {
+        credit(Index(target), elapsed);
+        return true;
+    }
+    if (!ReadPath(*next, target, now, after)) {
+        credit(Index(target), elapsed);
+        return false;
+    }
+    const Path via = LimitDetail::Forward(target, elapsed, Baseline(slot), after);
+    if (via.gpu) {
+        credit(Index(Stage::Gpu), via.gpu);
+    }
+    if (via.render) {
+        credit(Index(Stage::Render), via.render);
+    }
+    credit(Index(target), elapsed - via.gpu - via.render);
+    return true;
+}
+
+
+void Add(std::atomic<u64>& counter, u64 ticks) {
+    counter.store(counter.load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed);
+}
+
+/// The owner's: books the time since the last change and goes to `next`.
+void Change(WaitSlot& slot, WaitState next) {
+    const u64 since = slot.since.load(std::memory_order_relaxed);
+    const WaitState state = slot.state.load(std::memory_order_relaxed);
+    const u32 sequence = slot.sequence.load(std::memory_order_relaxed);
+    slot.sequence.store(sequence + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    const u64 now = Ticks();
+    const u64 passed = now > since ? now - since : 0;
+    if (state == WaitState::None) {
+        const Stage target = slot.target.load(std::memory_order_relaxed);
+        auto* next_slot = Follow(target);
+        Path before{};
+        if (next_slot && ReadPath(*next_slot, target, now, before)) {
+            slot.render_before.store(before.render, std::memory_order_relaxed);
+            slot.gpu_before.store(before.gpu, std::memory_order_relaxed);
+        } else {
+            next_slot = nullptr;
+        }
+        slot.follow.store(next_slot, std::memory_order_relaxed);
+        slot.began.store(now, std::memory_order_relaxed);
+    } else if (next == WaitState::None) {
+        BookWait(slot, now, [&](size_t i, u64 ticks) { Add(slot.waited[i], ticks); });
+    }
+    if (state == WaitState::Spinning) {
+        Add(slot.spun, passed);
+    }
+    slot.since.store(now, std::memory_order_relaxed);
+    slot.state.store(next, std::memory_order_relaxed);
+    slot.sequence.store(sequence + 2, std::memory_order_release);
+}
+
+/// What one look at a thread gives, including a projection of an open wait.
+struct Reading {
+    u64 cpu{};   ///< the thread's CPU time (cycles or ns, see ReadThread)
+    u64 clock{}; ///< the wall clock in the same unit, read right after it
+    u64 ticks{}; ///< Ticks() for the two below
+    u64 spun{};
+    std::array<u64, WaitTargets> waited{};
+};
+
+/// The thread's waits up to now, the one it is in included; false if it kept writing.
+bool ReadWaits(const WaitSlot& slot, Reading& reading) {
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const u32 sequence = slot.sequence.load(std::memory_order_acquire);
+        if ((sequence & 1) != 0) {
+            std::this_thread::yield();
+            continue;
+        }
+        const WaitState state = slot.state.load(std::memory_order_relaxed);
+        const u64 since = slot.since.load(std::memory_order_relaxed);
+        reading.spun = slot.spun.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < WaitTargets; ++i) {
+            reading.waited[i] = slot.waited[i].load(std::memory_order_relaxed);
+        }
+        reading.ticks = Ticks();
+        if (state != WaitState::None) {
+            const auto credit = [&](size_t i, u64 ticks) { reading.waited[i] += ticks; };
+            if (!BookWait(slot, reading.ticks, credit)) {
+                continue;
+            }
+            if (state == WaitState::Spinning && reading.ticks > since) {
+                reading.spun += reading.ticks - since;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.sequence.load(std::memory_order_relaxed) == sequence) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A thread's seconds since the last log line.
+struct Totals {
+    double cpu{};
+    double spun{};
+    double work{};
+    std::array<double, WaitTargets> waited{};
+};
+
 struct Entry {
     bool used{};
     bool fresh{}; ///< registered since the last Take: its first reading is only a baseline
-    Group group{};
-    u64 last{};
+    Stage stage{};
+    Reading last{};
+    Totals totals{};
 #ifdef _WIN32
     HANDLE handle{};
 #elif defined(FRITCHII_BUDGET_CLOCKID)
@@ -47,26 +282,50 @@ struct Window {
     std::chrono::steady_clock::time_point wall{};
     u64 gpu_ns{};
     u64 process_ns{};
-#ifdef FRITCHII_BUDGET_CYCLES
-    u64 tsc{};
-#endif
+    u64 frames{};
+    u64 frame_ns{}; ///< when the newest frame ended
 };
 Window g_window;
 #ifdef FRITCHII_BUDGET_CYCLES
-/// Thread cycle counts follow the TSC on x64 Windows; if a share ever comes out well over 1 they
-/// don't on this machine, and the thread times are used instead (15.6 ms steps, fine over 1 s).
+/// Thread cycle counts follow the TSC on x64 Windows; if a share comes out well over 1 several
+/// windows in a row they don't on this machine, and the thread times are used instead (15.6 ms
+/// steps). One such window is a hiccup between two readings, not a broken clock.
 bool g_cycles_bad{};
+int g_high_windows{};
+constexpr int HighWindowsLimit = 3;
 #endif
 
-bool GroupOf(std::string_view name, Group& group) {
+/// The frames of the game (NoteFrame): how many, and when the newest ended.
+std::atomic<u64> g_frames{};
+std::atomic<u64> g_frame_ns{};
+
+/// What the next log line reports.
+struct Report {
+    double seconds{};
+    double frame_seconds{}; ///< of the windows that had frames
+    double frames{};
+    double gpu_seconds{};
+    double gpu_wall{}; ///< seconds of the windows with a GPU time
+    u32 windows{};
+    std::array<u32, WaitTargets> first{};
+    std::array<u32, WaitTargets> second{};
+};
+Report g_report;
+constexpr double ReportSeconds = 10.0;
+constexpr std::array<const char*, WaitTargets> StageNames{"Front",  "Back", "Render", "Game",
+                                                          "Worker", "GPU",  "other"};
+
+bool StageOf(std::string_view name, Stage& stage) {
     if (name == "GPU") {
-        group = Group::Front;
+        stage = Stage::Front;
     } else if (name == "GPUBack" || name == "GPUBackE2") {
-        group = Group::Back;
+        stage = Stage::Back;
     } else if (name == "GPURender") {
-        group = Group::Render;
+        stage = Stage::Render;
+    } else if (name == "VulkanWorker") {
+        stage = Stage::Worker;
     } else if (name.starts_with("CPUCore") || name == "CPUThread") {
-        group = Group::Game;
+        stage = Stage::Game;
     } else {
         return false;
     }
@@ -79,7 +338,7 @@ u64 FileTimeValue(const FILETIME& time) {
 }
 #endif
 
-/// The thread's CPU time (cycles or ns, see Take), false once it has exited.
+/// The thread's CPU time in the unit of ThreadClock, false once it has exited.
 bool ReadThread(const Entry& entry, u64& value) {
 #ifdef _WIN32
     if (WaitForSingleObject(entry.handle, 0) == WAIT_OBJECT_0) {
@@ -115,11 +374,22 @@ bool ReadThread(const Entry& entry, u64& value) {
 #endif
 }
 
+/// The wall clock in ReadThread's unit.
+u64 ThreadClock() {
+#ifdef FRITCHII_BUDGET_CYCLES
+    if (!g_cycles_bad) {
+        return Ticks();
+    }
+#endif
+    return NowNs();
+}
+
 void Release(Entry& entry) {
 #ifdef _WIN32
     CloseHandle(entry.handle);
     entry.handle = nullptr;
 #endif
+    ForgetStage(&g_slots[static_cast<size_t>(&entry - g_threads.data())]);
     entry.used = false;
 }
 
@@ -146,19 +416,135 @@ void StartWindow(Window& window) {
     window.wall = std::chrono::steady_clock::now();
     window.gpu_ns = Detail::g_gpu_busy_ns.load(std::memory_order_relaxed);
     window.process_ns = ProcessCpuNs();
-#ifdef FRITCHII_BUDGET_CYCLES
-    window.tsc = __rdtsc();
-#endif
+    do {
+        window.frames = g_frames.load(std::memory_order_acquire);
+        window.frame_ns = g_frame_ns.load(std::memory_order_acquire);
+    } while (g_frames.load(std::memory_order_relaxed) != window.frames);
+}
+
+/// The mean frame time from the last frame before the previous window's end to the last one
+/// before this window's end: whole frames, so a short window has no rounding error.
+double MeanFrameMs(const Window& last, const Window& now, u64 wall_start_ns) {
+    const u64 frames = now.frames - last.frames;
+    // The previous frame has to be recent: the rows may have been hidden in between.
+    if (frames == 0 || last.frame_ns == 0 || last.frame_ns + 1'000'000'000 < wall_start_ns ||
+        now.frame_ns <= last.frame_ns) {
+        return 0;
+    }
+    return static_cast<double>(now.frame_ns - last.frame_ns) / 1e6 / static_cast<double>(frames);
+}
+
+/// "Front 1.45, GPU 0.27": the targets a thread waited for.
+std::string WaitText(const Totals& totals, double per_frame) {
+    std::string text;
+    for (size_t i = 0; i < WaitTargets; ++i) {
+        if (const double ms = totals.waited[i] * per_frame; ms >= 0.005) {
+            fmt::format_to(std::back_inserter(text), "{}{} {:.2f}", text.empty() ? "" : ", ",
+                           StageNames[i], ms);
+        }
+    }
+    return text.empty() ? "nobody" : text;
+}
+
+std::string TallyText(const std::array<u32, WaitTargets>& tally, const char* other) {
+    std::string text;
+    for (size_t i = 0; i < WaitTargets; ++i) {
+        if (tally[i] != 0) {
+            fmt::format_to(std::back_inserter(text), "{}{} {}", text.empty() ? "" : ", ",
+                           i + 1 == WaitTargets ? other : StageNames[i], tally[i]);
+        }
+    }
+    return text;
+}
+
+/// One line with the numbers behind the rows, and a new start. Called with g_mutex held.
+void LogReport() {
+    const Report& report = g_report;
+    const double frame_ms =
+        report.frames > 0 ? report.frame_seconds * 1000.0 / report.frames : 0.0;
+    // Seconds to ms per frame; without frames, to ms per second.
+    const double per_frame = (frame_ms > 0 ? frame_ms : 1000.0) / report.seconds;
+    std::string threads;
+    for (Entry& entry : g_threads) {
+        if (!entry.used) {
+            continue;
+        }
+        const Totals& totals = entry.totals;
+        fmt::format_to(std::back_inserter(threads),
+                       "; {} CPU {:.2f}, spinning {:.2f}, work {:.2f}, waits for {}",
+                       StageNames[static_cast<size_t>(entry.stage)], totals.cpu * per_frame,
+                       totals.spun * per_frame, totals.work * per_frame,
+                       WaitText(totals, per_frame));
+        entry.totals = {};
+    }
+    std::string gpu = "not measured";
+    if (report.gpu_wall > 0) {
+        const double share = report.gpu_seconds / report.gpu_wall;
+        gpu = fmt::format("{:.2f} ({:.0f}%)", share * (frame_ms > 0 ? frame_ms : 1000.0),
+                          share * 100.0);
+    }
+    LOG_INFO(Frontend,
+             "Frame budget (overlay raw numbers) {:.1f} s, {:.0f} frames, {:.2f} ms each, all in "
+             "ms per {}: GPU {}{}; held by (of {} windows, before the cap check): {}; close "
+             "second: {}",
+             report.seconds, report.frames, frame_ms, frame_ms > 0 ? "frame" : "second", gpu,
+             threads, report.windows, TallyText(report.first, "sync"),
+             TallyText(report.second, "none"));
+    g_report = {};
 }
 
 } // Anonymous namespace
 
+namespace Detail {
+
+bool BeginWait(Stage target) {
+    WaitSlot* const slot = t_slot;
+    if (slot == nullptr || slot->state.load(std::memory_order_relaxed) != WaitState::None) {
+        return false;
+    }
+    slot->target.store(target, std::memory_order_relaxed);
+    Change(*slot, WaitState::Spinning);
+    return true;
+}
+
+void EndWait() {
+    Change(*t_slot, WaitState::None);
+}
+
+bool BeginSleep() {
+    WaitSlot* const slot = t_slot;
+    if (slot == nullptr || slot->state.load(std::memory_order_relaxed) != WaitState::Spinning) {
+        return false;
+    }
+    Change(*slot, WaitState::Asleep);
+    return true;
+}
+
+void EndSleep() {
+    Change(*t_slot, WaitState::Spinning);
+}
+
+void NoteFrame() {
+    g_frame_ns.store(NowNs(), std::memory_order_release);
+    g_frames.fetch_add(1, std::memory_order_release);
+}
+
+} // namespace Detail
+
 void RegisterThread(const char* name) {
-    Group group{};
-    if (!GroupOf(name, group)) {
+    Stage stage{};
+    if (!StageOf(name, stage)) {
         return;
     }
-    Entry entry{.used = true, .fresh = true, .group = group};
+    if (t_slot != nullptr) {
+        // Named again: the same thread, the same clock and waits.
+        std::scoped_lock lock{g_mutex};
+        ForgetStage(t_slot);
+        SetStage(stage, name);
+        g_threads[static_cast<size_t>(t_slot - g_slots.data())].stage = stage;
+        return;
+    }
+    Entry entry{.used = true, .fresh = true, .stage = stage};
 #ifdef _WIN32
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
                          &entry.handle, THREAD_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
@@ -171,7 +557,8 @@ void RegisterThread(const char* name) {
     }
 #endif
     std::scoped_lock lock{g_mutex};
-    for (Entry& slot : g_threads) {
+    for (size_t i = 0; i < g_threads.size(); ++i) {
+        Entry& slot = g_threads[i];
         u64 ignored{};
         if (slot.used && !ReadThread(slot, ignored)) {
             // A thread of an earlier game session.
@@ -179,6 +566,10 @@ void RegisterThread(const char* name) {
         }
         if (!slot.used) {
             slot = entry;
+            // The slot's last thread has exited; its open wait, if any, ends here.
+            g_slots[i].state.store(WaitState::None, std::memory_order_relaxed);
+            t_slot = &g_slots[i];
+            SetStage(stage, name);
             return;
         }
     }
@@ -190,6 +581,11 @@ void RegisterThread(const char* name) {
 void Reset() {
     std::scoped_lock lock{g_mutex};
     g_window.started = false;
+    g_limit = {};
+    g_report = {};
+    for (Entry& entry : g_threads) {
+        entry.totals = {};
+    }
 }
 
 Sample Take() {
@@ -206,48 +602,83 @@ Sample Take() {
 
     const double wall_ns =
         std::chrono::duration<double, std::nano>(now.wall - last.wall).count();
-    double thread_scale = wall_ns; // thread readings per wall time
-#ifdef FRITCHII_BUDGET_CYCLES
-    if (!g_cycles_bad) {
-        thread_scale = static_cast<double>(now.tsc - last.tsc);
-    }
-#endif
     const bool window_ok = had_window && wall_ns > 1e8; // at least 0.1 s
 
     double max_share = 0;
-    for (Entry& entry : g_threads) {
+    for (size_t i = 0; i < g_threads.size(); ++i) {
+        Entry& entry = g_threads[i];
         if (!entry.used) {
             continue;
         }
-        u64 value{};
-        if (!ReadThread(entry, value)) {
+        Reading reading;
+        if (!ReadThread(entry, reading.cpu)) {
             Release(entry);
             continue;
         }
-        const u64 previous = entry.last;
-        const bool fresh = entry.fresh;
-        entry.last = value;
-        entry.fresh = false;
-        if (fresh || !window_ok || value < previous || thread_scale <= 0) {
+        // Each thread's own stamps: this thread can lose its core between two of them.
+        reading.clock = ThreadClock();
+        if (!ReadWaits(g_slots[i], reading)) {
+            entry.fresh = true;
             continue;
         }
-        const double share = static_cast<double>(value - previous) / thread_scale;
-        max_share = (std::max)(max_share, share);
-        double& group = sample.busy[static_cast<size_t>(entry.group)];
-        group = (std::max)(group, share);
+        const Reading before = std::exchange(entry.last, reading);
+        if (std::exchange(entry.fresh, false) || !window_ok || reading.cpu < before.cpu ||
+            reading.clock <= before.clock || reading.ticks <= before.ticks) {
+            continue;
+        }
+        const double cpu = static_cast<double>(reading.cpu - before.cpu) /
+                           static_cast<double>(reading.clock - before.clock);
+        const double ticks = static_cast<double>(reading.ticks - before.ticks);
+        // A lost downstream snapshot at close can move credit back to the direct target.
+        const auto share_of = [&](u64 from, u64 to) {
+            return to > from ? static_cast<double>(to - from) / ticks : 0.0;
+        };
+        const double spun = share_of(before.spun, reading.spun);
+        max_share = (std::max)(max_share, cpu);
+
+        StageLoad load{.present = true};
+        double credited = 0;
+        u64 total_before = 0;
+        u64 total_now = 0;
+        const double seconds = wall_ns / 1e9;
+        entry.totals.cpu += cpu * seconds;
+        entry.totals.spun += spun * seconds;
+        for (size_t target = 0; target < WaitTargets; ++target) {
+            load.wait[target] = share_of(before.waited[target], reading.waited[target]);
+            credited += load.wait[target];
+            total_before += before.waited[target];
+            total_now += reading.waited[target];
+        }
+        // Even if a projected target changed, the total wait cannot change retroactively.
+        const double waited = share_of(total_before, total_now);
+        const double scale = credited > waited ? waited / credited : 1.0;
+        for (size_t target = 0; target < WaitTargets; ++target) {
+            load.wait[target] *= scale;
+            entry.totals.waited[target] += load.wait[target] * seconds;
+        }
+        load.work = LimitDetail::Work(cpu, spun, waited);
+        entry.totals.work += load.work * seconds;
+        // The busiest thread stands for its stage.
+        StageLoad& stage = sample.loads[static_cast<size_t>(entry.stage)];
+        if (!stage.present || load.work > stage.work) {
+            stage = load;
+        }
     }
 #ifdef FRITCHII_BUDGET_CYCLES
-    if (max_share > 1.05 && !g_cycles_bad) {
-        // Cycle counts don't follow the TSC here: thread times from the next window on.
-        g_cycles_bad = true;
-        for (Entry& entry : g_threads) {
-            entry.fresh = true;
+    if (window_ok && !g_cycles_bad) {
+        g_high_windows = max_share > 1.05 ? g_high_windows + 1 : 0;
+        if (g_high_windows >= HighWindowsLimit) {
+            // Cycle counts don't follow the TSC here: thread times from the next window on.
+            g_cycles_bad = true;
+            for (Entry& entry : g_threads) {
+                entry.fresh = true;
+            }
+            sample.loads = {};
         }
-        sample.busy.fill(-1);
     }
 #endif
-    for (double& share : sample.busy) {
-        share = share < 0 ? share : (std::min)(share, 1.0);
+    for (size_t i = 0; i < Groups; ++i) {
+        sample.busy[i] = sample.loads[i].present ? sample.loads[i].work : -1;
     }
 
     if (!window_ok) {
@@ -255,14 +686,40 @@ Sample Take() {
     }
     sample.valid = true;
     sample.seconds = wall_ns / 1e9;
+    const u64 wall_start_ns =
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             last.wall.time_since_epoch())
+                             .count());
+    sample.frame_ms = MeanFrameMs(last, now, wall_start_ns);
     if (gpu_state == 1 && now.gpu_ns >= last.gpu_ns) {
         sample.gpu = (std::min)(static_cast<double>(now.gpu_ns - last.gpu_ns) / wall_ns, 1.0);
+        sample.loads[static_cast<size_t>(Stage::Gpu)] = {.present = true, .work = sample.gpu};
     }
     const unsigned cpus = Common::LowEndSim::LogicalProcessors();
     if (now.process_ns != 0 && now.process_ns >= last.process_ns && cpus != 0) {
         sample.cpu = (std::min)(
             static_cast<double>(now.process_ns - last.process_ns) / (wall_ns * cpus), 1.0);
     }
+    sample.verdict = Decide(sample.loads);
+
+    Report& report = g_report;
+    report.seconds += sample.seconds;
+    if (sample.frame_ms > 0) {
+        const double frames = static_cast<double>(now.frames - last.frames);
+        report.frames += frames;
+        report.frame_seconds += frames * sample.frame_ms / 1000.0;
+    }
+    if (sample.gpu >= 0) {
+        report.gpu_seconds += sample.gpu * sample.seconds;
+        report.gpu_wall += sample.seconds;
+    }
+    ++report.windows;
+    ++report.first[static_cast<size_t>(sample.verdict.first)];
+    ++report.second[static_cast<size_t>(sample.verdict.second)];
+    if (report.seconds >= ReportSeconds) {
+        LogReport();
+    }
+    g_limit.Apply(sample.verdict);
     return sample;
 }
 

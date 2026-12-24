@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <memory>
@@ -25,6 +26,7 @@
 #include "video_core/texture_cache/texture_cache_base.h"
 
 #include "shader_recompiler/shader_info.h"
+#include "video_core/renderer_vulkan/astc_view_overlap.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_dlss_network_probe.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
@@ -624,6 +626,7 @@ public:
     std::deque<PooledImage> image_pool;
     u64 image_pool_bytes{};
     u64 image_pool_frame{};
+    AstcViews::Counts astc_view_counts{};
     u32 image_pool_seen_pressure{};
     u32 image_pool_seen_failed{};
     /// Since the last report (TickFrame, every 600 frames while the pool is in use).
@@ -892,7 +895,18 @@ public:
         return std::exchange(initialized, true);
     }
 
-    VkImageView StorageImageView(s32 level) noexcept;
+    VkImageView StorageImageView(s32 level);
+
+    template <class Read>
+    void ReadWithDecodeViews(const Read& read) {
+        if (deferred_astc_views) [[unlikely]] {
+            PrepareDecodeViews(std::cref(read));
+        } else {
+            read();
+        }
+    }
+
+    void CountUnusedDecodeViews() const noexcept;
 
     /// A storage view of one layer of a host level (decoding only some layers of an array).
     VkImageView StorageImageLayerView(s32 level, u32 layer);
@@ -1056,10 +1070,12 @@ private:
     // moved without breaking the reference.
     vk::Image Image::*current_image{};
 
+    void PrepareDecodeViews(const std::function<void()>& read);
     std::vector<vk::ImageView> storage_image_views;
     std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
     VkImageAspectFlags aspect_mask = 0;
     bool initialized = false;
+    bool deferred_astc_views = false;
 
     std::optional<Framebuffer> scale_framebuffer;
     std::optional<Framebuffer> normal_framebuffer;

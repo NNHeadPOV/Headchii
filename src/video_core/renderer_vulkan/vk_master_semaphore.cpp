@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <ranges>
 #include <fmt/format.h>
+#include "common/frame_budget.h"
 #include "common/lowend_sim.h"
 #include "common/nx2_hitch.h"
 #include "common/scope_exit.h"
@@ -152,6 +153,8 @@ void MasterSemaphore::Wait(u64 tick) {
             }
         };
 
+        const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Gpu};
+        const Common::FrameBudget::SleepScope budget_sleep;
         u64 last_tick = gpu_tick.load(std::memory_order_relaxed);
         while (gpu_tick.load(std::memory_order_acquire) < tick) {
             gpu_tick.wait(last_tick, std::memory_order_acquire);
@@ -184,6 +187,8 @@ void MasterSemaphore::Wait(u64 tick) {
     };
 
     // If none of the above is hit, fallback to a regular wait
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Gpu};
+    const Common::FrameBudget::SleepScope budget_sleep;
     const bool link_stats = VideoCommon::LinkStats::On();
     const auto wait_start =
         link_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

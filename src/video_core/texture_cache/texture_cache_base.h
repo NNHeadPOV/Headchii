@@ -53,6 +53,7 @@
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view_base.h"
+#include "video_core/texture_cache/land_parallel.h"
 #include "video_core/texture_cache/lost_contents.h"
 #include "video_core/texture_cache/render_targets.h"
 #include "video_core/texture_cache/types.h"
@@ -1986,6 +1987,7 @@ private:
         u64 dropped_under;  ///< of dropped_written: an overlap the GPU wrote since
         u64 landed_under;   ///< landed although such an overlap is still GPU-only (LAND_UNDER)
     } collect_stats{};
+    LandParallel::Counts land_counts{}; ///< LandCollectDownloads, since the last report
     /// HEADCHI_COLLECT_QUEUE_CHECK: queue-limit hits, since the last report.
     struct CollectQueueCheckStats {
         u64 requests{};

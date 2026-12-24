@@ -1006,14 +1006,19 @@ the state register now, so stage 0's scan covers it).
 
 ### FRITCHII_JIT_CACHE_MIB
 
-TEST, boot, default 0 = 512 MiB (helper BA, 2026-11-16). 512-1536: the CPU recompiler's code cache
-per core in MiB. Why: precompiles (EDEN_NX2_JIT_WARM, FRITCHII_JIT_BLOCK_LIST's 649k-block warm-up)
-stop while half the cache (half the smaller region with FRITCHII_JIT_FAR_CODE: 96 MiB of 512) is
-free, so blocks the warm-up never reached are compiled at the area load, by each core that runs
+Boot, default 0 = 1024 MiB on Windows, 512 MiB on other x86-64 hosts (512 everywhere before the
+2026-12-23 change). 512-1536: the CPU recompiler's code cache in MiB, one for all cores with
+FRITCHII_JIT_SHARED=1, else one per core. =512 gives the old size back. Why:
+precompiles (EDEN_NX2_JIT_WARM, FRITCHII_JIT_BLOCK_LIST's 649k-block warm-up)
+stop while half the cache (half the smaller region with FRITCHII_JIT_FAR_CODE: 62 MiB of 512, about
+126 of 1024 with the shared cache) is free,
+so blocks the warm-up never reached are compiled at the area load, by each core that runs
 them. Exact: the same code, more room. Memory is committed only as code is written (up to the size
-per core, 4-6 cores). Log: "FRITCHII_JIT_CACHE_MIB=N: code cache of N MiB per core". Only worth a
-test when FRITCHII_HITCH_SPLIT=1 shows "warm compiles refused" before the load; judge by the load
+per core, 4-6 cores). Log: "FRITCHII_JIT_CACHE_MIB=N: code cache of N MiB per core" when set, and
+always, with the shared cache, "core 0 made the process's code cache (N MiB, compact links)".
+Only worth a test when FRITCHII_HITCH_SPLIT=1 shows "warm compiles refused" before the load; judge by the load
 cluster's hitch score and its "another core had" time, fresh launches (boot setting).
+
 ### FRITCHII_TEST_COMMIT_REFUSE
 
 Boot, Windows, TEST, default 0. Windows' commit limit is RAM plus the page files. A commit refused

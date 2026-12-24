@@ -237,13 +237,29 @@ struct MacroEngine {
     }
     // Clear the code associated with a method.
     inline void ClearCode(u32 method) noexcept {
-        if (native_turing) { native_write_offset = method < 0x1000 ? method * 3 : static_cast<u32>(native_code.size()); return; }
+        if (native_turing) {
+            if (method >= NativeCodeOldWords / 3) [[unlikely]] {
+                NoteHighMacroCode(method);
+            }
+            native_write_offset = u64{method} * 3 < native_code.size()
+                                      ? method * 3
+                                      : static_cast<u32>(native_code.size());
+            return;
+        }
         macro_cache.erase(method);
         uploaded_macro_code.erase(method);
     }
     // Compiles the macro if its not in the cache, and executes the compiled macro
     void Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method, std::span<const u32> parameters);
     AnyCachedMacro Compile(Core::System& system, Engines::Maxwell3D& maxwell3d, std::span<const u32> code);
+    /// The macro RAM's words, 3 an instruction. The console's holds 0x8000 (Lichii #439); 1.4 held
+    /// 0x3000 and dropped macros placed at instruction 0x1000 or above. HEADCHI_MACRO_RAM=1 (boot,
+    /// default 1) takes the full size; 0 behaves as 1.4.
+    static constexpr u32 NativeCodeOldWords = 0x3000;
+    static constexpr u32 NativeCodeFullWords = 0x8000;
+    [[nodiscard]] static u32 NativeCodeWords() noexcept;
+    /// Logs macro code placed where 1.4 had no room (the first few; either setting).
+    static void NoteHighMacroCode(u32 method) noexcept;
     struct CacheInfo {
         AnyCachedMacro program;
         u64 hash{};
@@ -254,7 +270,8 @@ struct MacroEngine {
     bool native_turing{};
     bool native_execution_failed{};
     u32 native_write_offset{};
-    std::array<u32, 0x3000> native_code{};
+    /// Sized once: every reader takes the size from here.
+    std::vector<u32> native_code = std::vector<u32>(NativeCodeWords());
     TuringMacroInterpreter native_interpreter;
     std::vector<u32> native_fifo;
     // Calls replayed instead of interpreted (macro_memo.h), and what the current call wrote.

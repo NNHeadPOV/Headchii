@@ -14,6 +14,14 @@ class Device;
 
 vk::ShaderModule BuildShader(const Device& device, std::span<const u32> code);
 
+/// HEADCHI_ROUTE_DIRECT's part of the stamps of prepared pipelines, as a number (0 when off) and as
+/// text (empty when off).
+[[nodiscard]] u32 RouteDirectStamp();
+[[nodiscard]] std::string RouteDirectStampText();
+
+/// Logs what HEADCHI_ROUTE_DIRECT has changed so far, if anything was added since the last call.
+void ReportRouteDirect();
+
 /// EDEN_NX2_SPIRV_SELFCHECK=1 (off by default, read at the first emitted shader): every emitted
 /// shader is scanned with FindSpirvIdProblem before it goes to the driver, and one with a problem
 /// is logged and its pipeline dropped (its draws are skipped) instead of reaching the driver.

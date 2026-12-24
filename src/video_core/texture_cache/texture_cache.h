@@ -51,6 +51,7 @@
 #include "video_core/texture_cache/host_memory_limit.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/conversion.h"
+#include "video_core/texture_cache/land_parallel.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/texture_cache/relocation_memory.h"
@@ -608,6 +609,8 @@ void TextureCache<P>::LandCollectDownloads() {
     const Common::WriteRing::SiteScope write_site{"EXP121 landing (LandCollectDownloads)", true};
     if constexpr (requires { runtime.CurrentTick(); }) {
         const DeleteReasonScope delete_reason_scope{*this, DeleteReason::GarbageCollect};
+        u64 land_ns = 0;
+        u64 land_bytes = 0;
         for (size_t i = 0; i < collect_downloads.size();) {
             CollectDownload& entry = collect_downloads[i];
             Image& image = slot_images[entry.image_id];
@@ -718,8 +721,29 @@ void TextureCache<P>::LandCollectDownloads() {
                     }
                 }
             }
+            const auto land_begin = std::chrono::steady_clock::now();
             SwizzleImage(*gpu_memory, image.gpu_addr, image.info, entry.copies,
-                         entry.map.mapped_span, swizzle_data_buffer);
+                         entry.map.mapped_span, swizzle_data_buffer, LandParallel::Threads(),
+                         &land_counts);
+            const u64 image_ns =
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - land_begin)
+                                     .count());
+            land_ns += image_ns;
+            u64 image_bytes = 0;
+            for (const BufferImageCopy& copy : entry.copies) {
+                // Of a linear image the buffer holds the whole pitch, but only the texels go back.
+                image_bytes += image.info.type == ImageType::Linear
+                                   ? u64{copy.image_extent.width} * copy.image_extent.height *
+                                         BytesPerBlock(image.info.format)
+                                   : copy.buffer_size;
+            }
+            land_bytes += image_bytes;
+            ++land_counts.images;
+            if (image_ns > land_counts.longest_ns) {
+                land_counts.longest_ns = image_ns;
+                land_counts.longest_bytes = image_bytes;
+            }
             ++collect_stats.landed;
             NoteWriteback(image); // FRITCHII_LOST_WRITEBACK's order check
             if (entry.lost_path != 0) {
@@ -740,6 +764,12 @@ void TextureCache<P>::LandCollectDownloads() {
             ++(True(image.flags & ImageFlagBits::CostlyLoad) ? gc_costly_deletes : gc_deletes);
             UnregisterImage(image_id);
             DeleteImage(image_id, image.scale_tick > frame_tick + 5);
+        }
+        land_counts.ns += land_ns;
+        land_counts.bytes += land_bytes;
+        if (land_ns > land_counts.frame_ns) {
+            land_counts.frame_ns = land_ns;
+            land_counts.frame_bytes = land_bytes;
         }
     }
 }
@@ -2270,6 +2300,19 @@ void TextureCache<P>::TickFrame() {
                      s.landed_under);
         }
         s = {};
+    }
+    if (frame_tick % 600 == 0 && land_counts.images != 0) {
+        auto& l = land_counts;
+        LOG_INFO(HW_GPU,
+                 "Old images written back (HEADCHI_LAND_PARALLEL={}) last 600 frames: {} images, "
+                 "{} KiB in {:.2f} ms; longest image {:.2f} ms ({} KiB), most in one frame {:.2f} "
+                 "ms ({} KiB); {} levels cut into pieces: {} with help, {} by this thread alone "
+                 "({} times no worker was free, {} times asking failed); {} workers asked, {} of "
+                 "them wrote {} KiB",
+                 LandParallel::Threads(), l.images, l.bytes >> 10, l.ns / 1e6, l.longest_ns / 1e6,
+                 l.longest_bytes >> 10, l.frame_ns / 1e6, l.frame_bytes >> 10, l.cut, l.shared,
+                 l.cut - l.shared, l.none_free, l.failed, l.asked, l.helped, l.helper_bytes >> 10);
+        l = {};
     }
     if (HeadchiCollectQueueCheck() && frame_tick % 600 == 0) {
         auto& q = collect_queue_check;
@@ -6594,8 +6637,15 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
     }
     PrefaultGuestMemory(*gpu_memory, gpu_addr, image.guest_size_bytes);
     if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
-        gpu_memory->ReadBlock(gpu_addr, mapped_span.data(), mapped_span.size_bytes(),
-                              VideoCommon::CacheType::NoTextureCache);
+        const auto read = [&] {
+            gpu_memory->ReadBlock(gpu_addr, mapped_span.data(), mapped_span.size_bytes(),
+                                  VideoCommon::CacheType::NoTextureCache);
+        };
+        if constexpr (requires { image.ReadWithDecodeViews(read); }) {
+            image.ReadWithDecodeViews(read);
+        } else {
+            read();
+        }
         const auto uploads = FullUploadSwizzles(image.info);
         runtime.AccelerateImageUpload(image, staging, uploads, 0, 0);
         return;
@@ -6721,7 +6771,18 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config) {
                         image.info.size.height, image.gpu_addr);
         }
     }
-    const SubresourceBase base = image.TryFindBase(config.Address()).value();
+    const std::optional<SubresourceBase> found_base = image.TryFindBase(config.Address());
+    if (!found_base) [[unlikely]] {
+        // Lichii #2608: no part of the image starts at this address. The value() that was here
+        // threw and ended the game; the null view shows nothing for this one texture.
+        static u32 logged{};
+        if (logged++ < 16) {
+            LOG_WARNING(HW_GPU, "No subresource of image {:#x} at {:#x}, binding the null view",
+                        image.gpu_addr, config.Address());
+        }
+        return NULL_IMAGE_VIEW_ID;
+    }
+    const SubresourceBase base = *found_base;
     ASSERT(base.level == 0);
     const ImageViewInfo view_info(config, base.layer);
     const ImageViewId image_view_id = FindOrEmplaceImageView(image_id, view_info);
@@ -9486,6 +9547,9 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     }
     ++images_deleted;
     Churn::Add(Churn::ImagesDeleted);
+    if constexpr (requires { slot_images[image_id].CountUnusedDecodeViews(); }) {
+        slot_images[image_id].CountUnusedDecodeViews();
+    }
     NoteThrashDelete(slot_images[image_id]);
     if (image.unmapped_tick != 0) {
         // Still flagged by an unmap. Unused since: no upload or full overwrite took the

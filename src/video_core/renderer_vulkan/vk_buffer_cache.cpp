@@ -988,7 +988,10 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
     if (is_written && !ref.sparse) {
         return false;
     }
-    if (ref.needs_gather) {
+    // A sparse buffer is bound to its segments' own memory: there is nothing to gather, and it
+    // may never be in a copy, because UploadBatch tells buffers apart by their handles.
+    DEBUG_ASSERT(!ref.sparse || !ref.needs_gather);
+    if (ref.needs_gather && !ref.sparse) {
         PreCopyBarrier();
         VkDeviceSize dst_offset = 0;
         for (const MultiRangeSource& source : multi_range_sources) {

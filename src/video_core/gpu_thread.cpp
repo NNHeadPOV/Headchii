@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
+#include "common/frame_budget.h"
 #include "common/lowend_sim.h"
 #include "common/nx2_timeline.h"
 #include "common/scope_exit.h"
@@ -95,6 +96,14 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         // Before the split's back thread starts, which reads it too.
         Profile::Initialize();
         auto& split = VideoCommon::GpuSplit::Get();
+        // The overlay's frame budget: with nothing to parse this thread waits for the game, or,
+        // while the back still runs what it sent, for the back (the game waits for that too).
+        const auto idle_for = [&split] {
+            return split.Active() && split.PlayedNow(std::memory_order_relaxed) !=
+                                         split.PublishedNow()
+                       ? Common::FrameBudget::Stage::Back
+                       : Common::FrameBudget::Stage::Game;
+        };
         while (!stop_token.stop_requested()) {
             Profile::Report();
             // FRITCHII_SIM_CPU_SLOW: the command just handled ends here.
@@ -144,6 +153,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                         Profile::Scope scope{Profile::Zone::PendingSleep};
                         const Profile::FrontWaitScope wait_mark{Profile::FrontDid::Pending};
                         const VideoCommon::OneFollower::DryStallScope dry_stall;
+                        const Common::FrameBudget::WaitScope budget_wait{idle_for()};
                         const auto now = std::chrono::steady_clock::now();
                         if (now - last_progress < PendingPoll) {
                             const auto poll_end =
@@ -158,6 +168,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                 }
                             } while (until < poll_end);
                         } else {
+                            const Common::FrameBudget::SleepScope budget_sleep;
                             wake.Sleep(PendingSleepTime);
                         }
                         continue;
@@ -171,6 +182,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     Profile::Scope scope{Profile::Zone::PendingSleep};
                     const Profile::FrontWaitScope wait_mark{Profile::FrontDid::Pending};
                     const VideoCommon::OneFollower::DryStallScope dry_stall;
+                    const Common::FrameBudget::WaitScope budget_wait{idle_for()};
                     const int poll = VideoCore::Nx2Debug::Experiment(6);
                     if (poll == 2 || std::chrono::steady_clock::now() - last_progress <
                                          std::chrono::microseconds{500}) {
@@ -190,8 +202,10 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                             std::this_thread::yield();
                         }
                     } else if (poll == 1) {
+                        const Common::FrameBudget::SleepScope budget_sleep;
                         std::this_thread::sleep_for(std::chrono::microseconds{50});
                     } else {
+                        const Common::FrameBudget::SleepScope budget_sleep;
                         std::this_thread::sleep_for(std::chrono::milliseconds{1});
                     }
                     continue;
@@ -199,6 +213,8 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
             } else {
                 Profile::Scope scope{Profile::Zone::Idle};
                 const Profile::FrontWaitScope wait_mark{Profile::FrontDid::Idle};
+                const Common::FrameBudget::WaitScope budget_wait{idle_for()};
+                const Common::FrameBudget::SleepScope budget_sleep;
                 state.queue.PopWait(next, stop_token);
             }
             if (stop_token.stop_requested()) {

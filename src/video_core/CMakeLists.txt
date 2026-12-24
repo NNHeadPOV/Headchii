@@ -12,6 +12,15 @@ if(LIBVA_FOUND)
     list(APPEND FFmpeg_LIBRARIES ${LIBVA_LIBRARIES})
 endif()
 
+# texture_cache/land_parallel.h writes the game's memory from several threads at once. That is only
+# safe with a ReservedPageHandler that retries when another thread committed the page first.
+set(LAND_PARALLEL_NEEDS "${CMAKE_CURRENT_SOURCE_DIR}/../common/host_memory.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${LAND_PARALLEL_NEEDS}")
+file(STRINGS "${LAND_PARALLEL_NEEDS}" LAND_PARALLEL_HANDLER REGEX "region.State == MEM_COMMIT")
+if (NOT LAND_PARALLEL_HANDLER)
+    message(FATAL_ERROR "HEADCHI_LAND_PARALLEL requires ReservedPageHandler to retry when another thread commits the page first")
+endif()
+
 add_library(video_core STATIC
     async_translate.h
     back_read_audit.cpp
@@ -183,6 +192,8 @@ add_library(video_core STATIC
     one_follower_view.cpp
     headchi_par_draw.cpp
     headchi_par_draw.h
+    headchi_back_lines.h
+    headchi_bind_walk.h
     one_follower_stats.cpp
     one_follower_stats.h
     pending_maps.h
@@ -302,6 +313,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_pipeline_binary.h
     renderer_vulkan/vk_pipeline_cache.cpp
     renderer_vulkan/vk_pipeline_cache.h
+    renderer_vulkan/vk_pipeline_cache_data.h
     renderer_vulkan/vk_pipeline_translate_queue.cpp
     renderer_vulkan/vk_pipeline_translate_queue.h
     renderer_vulkan/vk_precompiled_kept.cpp
@@ -316,6 +328,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_rasterizer.h
     renderer_vulkan/submission_policy.h
     renderer_vulkan/upload_batch.h
+    renderer_vulkan/copy_replace.cpp
+    renderer_vulkan/copy_replace.h
     renderer_vulkan/vk_render_pass_cache.cpp
     renderer_vulkan/vk_render_pass_cache.h
     renderer_vulkan/vk_resource_pool.cpp
@@ -324,6 +338,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_scheduler.h
     renderer_vulkan/vk_seam_clock.h
     renderer_vulkan/fragment_barrier_state.h
+    renderer_vulkan/spirv_direct_routes.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
     renderer_vulkan/vk_staging_buffer_pool.cpp
@@ -342,6 +357,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_submit_times.h
     renderer_vulkan/vk_swapchain.cpp
     renderer_vulkan/vk_swapchain.h
+    renderer_vulkan/headchi_acquire_timeout.h
+    renderer_vulkan/astc_view_overlap.h
     renderer_vulkan/vk_texture_cache.cpp
     renderer_vulkan/vk_texture_cache.h
     renderer_vulkan/vk_prime_slot.h
@@ -351,6 +368,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_update_descriptor.cpp
     renderer_vulkan/vk_update_descriptor.h
     renderer_vulkan/descriptor_payload_growth.h
+    vulkan_common/shader_fallback.cpp
+    vulkan_common/shader_fallback.h
     vulkan_common/vulkan_cmd_stats.h
     vulkan_common/vulkan_debug_callback.cpp
     vulkan_common/vulkan_debug_callback.h

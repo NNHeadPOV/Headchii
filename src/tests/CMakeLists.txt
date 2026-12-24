@@ -9,6 +9,11 @@ add_executable(tests
     video_core/views_across_frames.cpp
     video_core/vertex_stride_dirty.cpp
     video_core/query_order.cpp
+    video_core/headchi_back_lines.cpp
+    video_core/headchi_bind_walk.cpp
+    video_core/headchi_copy_replace.cpp
+    video_core/headchi_land_parallel.cpp
+    video_core/headchi_astc_view_overlap.cpp
     video_core/astc_regression.cpp
     video_core/array_instance_draw.cpp
     video_core/unswizzle_workers.cpp
@@ -17,6 +22,8 @@ add_executable(tests
     video_core/nx2_grid_taint.cpp
     video_core/nx2_list_dispatch.cpp
     video_core/nx2_list_draw.cpp
+    video_core/spirv_direct_routes.cpp
+    video_core/headchi_shader_fallback.cpp
     video_core/aftermath_dump.cpp
     video_core/gpu_timestamp.cpp
     core/nx2_streamplay.cpp
@@ -40,7 +47,13 @@ add_executable(tests
     audio_core/batch_decoder.cpp
     audio_core/microphone.cpp
     audio_core/hardware_audio_codec.cpp
+    audio_core/headchi_audio_bounds.cpp
+    audio_core/headchi_audio_own_bounds.cpp
+    audio_core/headchi_circular_buffer_sink.cpp
+    audio_core/resample.cpp
+    audio_core/headchi_sink_inputs.cpp
     core/gpu_dirty_memory.cpp
+    core/headchi_close_events.cpp
     core/memory_acquire.cpp
     core/memory_span.cpp
     core/nvdrv_remap_range.cpp
@@ -75,6 +88,7 @@ add_executable(tests
     video_core/maxwell_numeric.cpp
     video_core/maxwell_permute_lod.cpp
     video_core/submission_policy.cpp
+    video_core/acquire_timeout.cpp
     video_core/dirty_layers.cpp
     video_core/framebuffer_clear_layers.cpp
     video_core/framebuffer_limits.cpp
@@ -91,6 +105,7 @@ add_executable(tests
     video_core/pipeline_build.cpp
     video_core/oot_network.cpp
     video_core/page_filter.cpp
+    video_core/pipeline_cache_data.cpp
     video_core/pipeline_cache_policy.cpp
     video_core/spirv_storage_alignment.cpp
     video_core/pipeline_optimization.cpp
@@ -105,6 +120,7 @@ add_executable(tests
     video_core/maxwell_fast_method.cpp
     video_core/split_write_tracker.cpp
     hid_core/sensor_info.cpp
+    hid_core/emulated_controller_devices.cpp
     common/paged_scalar.cpp
     common/queue_lifetime.cpp
     common/queue_timed_wait.cpp
@@ -142,10 +158,12 @@ add_executable(tests
     common/bit_field.cpp
     common/bit_util.cpp
     common/cityhash.cpp
+    common/input_device_callback.cpp
     common/container_hash.cpp
     common/data_directories.cpp
     common/event.cpp
     common/fibers.cpp
+    common/frame_limit.cpp
     common/frizti_settings.cpp
     common/game_presets.cpp
     common/host_memory.cpp
@@ -161,6 +179,7 @@ add_executable(tests
     common/thread_pinning.cpp
     common/undefined_fix.cpp
     common/unique_function.cpp
+    common/x64_call_reach.cpp
     common/zstd_compression.cpp
     core/core_timing.cpp
     core/thread_startup_policy.cpp
@@ -241,6 +260,11 @@ add_executable(profile_migration_tests
     common/profile_migration.cpp)
 target_link_libraries(profile_migration_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME profile_migration_tests COMMAND profile_migration_tests)
+
+add_executable(log_file_flush_tests
+    common/log_file_flush.cpp)
+target_link_libraries(log_file_flush_tests PRIVATE common Catch2::Catch2WithMain)
+add_test(NAME log_file_flush_tests COMMAND log_file_flush_tests)
 
 # Host zstd (FRITCHII_HOST_ZSTD): the decode decisions against a model of the game's code.
 add_executable(host_zstd_tests

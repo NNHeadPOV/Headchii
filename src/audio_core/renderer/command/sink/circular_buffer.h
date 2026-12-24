@@ -2,6 +2,10 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <span>
 #include <string>
 
 #include "audio_core/renderer/command/icommand.h"
@@ -12,6 +16,28 @@ class CommandListProcessor;
 }
 
 namespace AudioCore::Renderer {
+
+/**
+ * Writes bytes into a circular buffer, going on at its start when its end is reached.
+ *
+ * @param size  - Size of the circular buffer. Need not be a multiple of what is written.
+ * @param pos   - Where to write. Moved on by the bytes written.
+ * @param bytes - The bytes to write.
+ * @param write - Called with a position and the bytes that go there, never past the end.
+ */
+template <typename Write>
+void WriteCircular(u32 size, u32& pos, std::span<const std::byte> bytes, Write&& write) {
+    if (size == 0) {
+        return;
+    }
+    pos %= size;
+    while (!bytes.empty()) {
+        const auto part{(std::min)(static_cast<std::size_t>(size - pos), bytes.size())};
+        write(pos, bytes.first(part));
+        bytes = bytes.subspan(part);
+        pos = (pos + static_cast<u32>(part)) % size;
+    }
+}
 
 /**
  * AudioRenderer command for sinking samples to a circular buffer.

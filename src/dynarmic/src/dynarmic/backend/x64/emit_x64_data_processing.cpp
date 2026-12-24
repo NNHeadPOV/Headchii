@@ -1513,6 +1513,7 @@ void EmitX64::EmitSignedDiv32(EmitContext& ctx, IR::Inst* inst) {
     auto const divisor = ctx.reg_alloc.UseGpr(code, args[1]).cvt32();
     Xbyak::Label end, ok;
     code.test(divisor, divisor);
+    code.cmovz(eax, divisor); // eax = 0, if divisor == 0 (it holds the dividend)
     code.jz(end, code.T_NEAR);
     code.cmp(divisor, u32(-1)); // is sign extended
     code.jne(ok, code.T_NEAR);

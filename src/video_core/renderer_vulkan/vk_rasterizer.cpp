@@ -39,6 +39,7 @@
 #include "common/assert.h"
 #include "common/cityhash.h"
 #include "common/dkb_frame_trace.h"
+#include "common/frame_budget.h"
 #include "common/fritchii_write_ring.h"
 #include "common/host_memory.h"
 #include "common/memory_detect.h"
@@ -9217,7 +9218,11 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
         fence_manager.SignalFence([] {});
         scheduler.FlushDeferred();
         std::unique_lock lock{wait_mutex};
-        wait_cv.wait(lock, [&written] { return written; });
+        if (!written) {
+            const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Gpu};
+            const Common::FrameBudget::SleepScope budget_sleep;
+            wait_cv.wait(lock, [&written] { return written; });
+        }
     };
     if (report_wait == 2) [[unlikely]] {
         // Verify: the lean wait (polled, so a range that never settles is counted and handed to
@@ -9226,12 +9231,15 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
         scheduler.FlushDeferred();
         constexpr u64 lean_limit_ns = 200'000'000;
         bool settled = true;
-        while (!Tegra::Nx2AsyncReportsSettled(wait_begin, wait_bytes)) {
-            if (ReportWait::NowNs() - wait_start > lean_limit_ns) {
-                settled = false;
-                break;
+        {
+            const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Gpu};
+            while (!Tegra::Nx2AsyncReportsSettled(wait_begin, wait_bytes)) {
+                if (ReportWait::NowNs() - wait_start > lean_limit_ns) {
+                    settled = false;
+                    break;
+                }
+                std::this_thread::yield();
             }
-            std::this_thread::yield();
         }
         const u64 lean_end = ReportWait::NowNs();
         // The read FlushPending serves is one page at most.

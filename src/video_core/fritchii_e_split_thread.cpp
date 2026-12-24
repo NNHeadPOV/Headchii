@@ -100,6 +100,7 @@
 #include <fmt/format.h>
 
 #include "common/lowend_sim.h"
+#include "common/frame_budget.h"
 #include "common/logging.h"
 #include "common/spin_recursive_mutex.h"
 #include "common/thread.h"
@@ -524,6 +525,7 @@ u64 WaitFor(Ready&& ready, std::atomic<u32>& wake, std::atomic<bool>& sleeping,
     if (ready()) {
         return 0;
     }
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Other};
     const u64 start_ticks = Profile::Ticks();
     const auto start = std::chrono::steady_clock::now();
     const auto poll_end = start + poll;
@@ -538,6 +540,7 @@ u64 WaitFor(Ready&& ready, std::atomic<u32>& wake, std::atomic<bool>& sleeping,
                 // fence here pairs with it (sleeping set before ready() reads).
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (!ready()) {
+                    const Common::FrameBudget::SleepScope budget_sleep;
                     wake.wait(seen, std::memory_order_seq_cst);
                 }
                 sleeping.store(false, std::memory_order_relaxed);
@@ -994,6 +997,7 @@ void HoldE1() noexcept {
         return;
     }
     g_hold.store(1, std::memory_order_seq_cst);
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Other};
     const u64 start = Profile::Ticks();
     u32 spins = 0;
     while (!g.e1_parked.load(std::memory_order_seq_cst)) {

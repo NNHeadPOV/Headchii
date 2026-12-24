@@ -6,28 +6,46 @@
 #include <atomic>
 
 #include "common/common_types.h"
+#include "common/frame_limit.h"
 
 // Where each frame's time goes, for the performance overlay's time rows (Fritchii 2026-11-16).
 // The overlay turns the rows on with SetWanted; until then nothing here runs but one relaxed
-// load per Vulkan submission. Then:
+// load per Vulkan submission, per presented frame and per wait that found nothing to do. Then:
 //  - the Vulkan scheduler writes one timestamp pair per submission (start of its upload command
 //    buffer, end of its main one) and, without waiting, reads back finished submissions. Their
 //    union on the GPU's clock is the GPU's busy time (AddGpuBusy).
 //  - the threads that set the frame rate register by name (RegisterThread, from
 //    SetCurrentThreadName): the GPU front ("GPU"), the back ("GPUBack", "GPUBackE2"), the render
-//    thread ("GPURender") and the game's cores ("CPUCore_N"). Take reads their CPU time.
-// Take, from the overlay about once a second, returns busy shares of the wall time since the
-// previous Take; times the frame time they are milliseconds per frame.
+//    thread ("GPURender"), the Vulkan worker ("VulkanWorker") and the game's cores ("CPUCore_N").
+//    Take reads their CPU time.
+//  - those threads mark their waits (WaitScope, SleepScope). They spin before they sleep, so
+//    their CPU time alone reads close to a full frame on every one of them: Take subtracts the
+//    spinning, limits work to time outside waits, and follows overlapping waits from Front
+//    through Back and Render to the GPU to find the stage that holds the frame rate
+//    (common/frame_limit.h).
+// Take, from the overlay about twice a second, returns shares of the wall time since the
+// previous Take; times the frame time they are milliseconds per frame. Every 10 s it writes the
+// raw numbers to the log ("Frame budget (overlay raw numbers)").
 namespace Common::FrameBudget {
 
-enum class Group : u8 { Front, Back, Render, Game, Count };
-inline constexpr size_t Groups = static_cast<size_t>(Group::Count);
+/// The threads with a time on the overlay are the first Groups stages, the Vulkan worker the last.
+using Group = Stage;
+inline constexpr size_t Groups = static_cast<size_t>(Stage::Worker) + 1;
 
 namespace Detail {
 inline std::atomic<bool> g_wanted{};
 inline std::atomic<u64> g_gpu_busy_ns{};
 /// 0: no GPU measurement yet, 1: timestamps work, 2: the GPU or driver can't time the queue.
 inline std::atomic<u8> g_gpu_state{};
+
+/// The calling thread's wait starts or ends; false when it is not a registered thread or a wait
+/// of it is open already (the outer one counts).
+bool BeginWait(Stage target);
+void EndWait();
+/// The open wait blocks in the OS from here to EndSleep; false when no wait is open.
+bool BeginSleep();
+void EndSleep();
+void NoteFrame();
 } // namespace Detail
 
 /// From the overlay: the time rows are on screen (true) or not.
@@ -38,6 +56,59 @@ inline void SetWanted(bool wanted) {
 /// Whether anything shows the rows (the scheduler times submissions only then).
 [[nodiscard]] inline bool Wanted() {
     return Detail::g_wanted.load(std::memory_order_relaxed);
+}
+
+/// Around the slow path of a wait, once the first look found nothing: `target` is who ends it.
+/// Never per packet. About two clock reads while the rows show, one relaxed load while they don't.
+class WaitScope {
+public:
+    explicit WaitScope(Stage target, bool really = true) {
+        if (Wanted() && really) [[unlikely]] {
+            open = Detail::BeginWait(target);
+        }
+    }
+    ~WaitScope() {
+        End();
+    }
+    void End() {
+        if (open) [[unlikely]] {
+            open = false;
+            Detail::EndWait();
+        }
+    }
+    WaitScope(const WaitScope&) = delete;
+    WaitScope& operator=(const WaitScope&) = delete;
+
+private:
+    bool open{};
+};
+
+/// Inside a WaitScope, around the call that blocks in the OS: that time costs no CPU, so it is a
+/// wait but not taken off the thread's CPU time.
+class SleepScope {
+public:
+    SleepScope() {
+        if (Wanted()) [[unlikely]] {
+            asleep = Detail::BeginSleep();
+        }
+    }
+    ~SleepScope() {
+        if (asleep) [[unlikely]] {
+            Detail::EndSleep();
+        }
+    }
+    SleepScope(const SleepScope&) = delete;
+    SleepScope& operator=(const SleepScope&) = delete;
+
+private:
+    bool asleep{};
+};
+
+/// From the renderer's end of each game frame.
+inline void NoteFrame() {
+    if (Wanted()) [[unlikely]] {
+        Detail::NoteFrame();
+    }
 }
 
 /// From the scheduler: GPU busy time from submissions that finished.
@@ -57,14 +128,18 @@ void RegisterThread(const char* name);
 struct Sample {
     bool valid{};      ///< false on the first Take after a pause (no window yet)
     double seconds{};  ///< wall time since the previous Take
+    double frame_ms{}; ///< mean frame time over the same window, 0 when no frame ended in it
     double gpu = -1;   ///< GPU busy share of the wall time, -1 when not measured
     bool gpu_unsupported{};
     double cpu = -1;   ///< Fritchii's CPU time over (wall time x logical CPUs), -1 when unknown
-    /// Busy share of the busiest thread in each group, -1 when the group has no thread.
-    std::array<double, Groups> busy{-1, -1, -1, -1};
+    /// Working share (CPU time without the spinning) of the busiest thread in each group, -1 when
+    /// the group has no thread.
+    std::array<double, Groups> busy{-1, -1, -1, -1, -1};
+    Loads loads{};     ///< every stage's work and waits
+    Verdict verdict{}; ///< current scores, stabilized labels. The overlay checks the cap first.
 };
 
-/// Busy shares since the previous call. One caller (the overlay, on the UI thread).
+/// Shares since the previous call. One caller (the overlay, on the UI thread).
 [[nodiscard]] Sample Take();
 
 /// Forgets the previous Take, so the next one starts a new window (after a pause or a hide).

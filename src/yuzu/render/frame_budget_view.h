@@ -5,20 +5,20 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <utility>
 
 #include <QCoreApplication>
 #include <QString>
 
 #include "common/frame_budget.h"
 #include "common/settings.h"
+#include "video_core/nx2_perf.h"
 
 // The performance overlays' time rows (View > Frame Times), shared by both overlay looks: where
 // a frame's time goes (common/frame_budget.h) in milliseconds per frame, and what holds the
 // frame rate down.
 namespace FrameBudgetView {
 
-enum class Limit { None, Capped, Gpu, Front, Back, Render, Game, Sync };
+enum class Limit { None, Capped, Gpu, Front, Back, Render, Game, Worker, Sync };
 
 struct View {
     bool valid{};
@@ -27,24 +27,61 @@ struct View {
     double gpu_share = -1;   ///< GPU busy share of the wall time
     bool gpu_unsupported{};  ///< "n/a"
     double cpu_share = -1;   ///< Fritchii's share of the whole CPU
-    /// Busiest thread of each group, ms per frame (-1: no such thread).
-    std::array<double, Common::FrameBudget::Groups> ms{-1, -1, -1, -1};
+    /// Busiest thread of each group, ms of work per frame, its waits taken off (-1: no such
+    /// thread).
+    std::array<double, Common::FrameBudget::Groups> ms{-1, -1, -1, -1, -1};
     Limit limit{};
+    Limit second{}; ///< as good as level with `limit`, None when nothing is
 };
 
-/// A thread or the GPU this busy holds the frame rate (the rest wait on it).
-inline constexpr double LimitShare = 0.85;
+/// The caps in effect now: the pacing of the game's frames, the speed limit where nothing paces
+/// them, and a vsync mode that shows one frame per refresh.
+inline double CapMsNow() {
+    namespace Perf = VideoCommon::Nx2Perf;
+    const bool limited = Settings::SpeedLimitEnabled() && Settings::SpeedLimit() != 0;
+    const double target = Settings::values.oot_30fps.GetValue() ? 30.0 : 60.0;
+    const int mode = Perf::g_present_mode.load(std::memory_order_relaxed);
+    return Common::FrameBudget::CapMs({
+        .pace_ns = limited ? Perf::g_guest_frame_interval_ns.load(std::memory_order_relaxed) : 0,
+        .unpaced = Perf::g_guest_unpaced.load(std::memory_order_relaxed),
+        .fallback_ms = limited ? 1e5 / (target * Settings::SpeedLimit()) : 0.0,
+        .display_ns = Perf::g_display_refresh_ns.load(std::memory_order_relaxed),
+        .fifo = mode == static_cast<int>(Settings::VSyncMode::Fifo) ||
+                mode == static_cast<int>(Settings::VSyncMode::FifoRelaxed),
+    });
+}
 
-/// The rows from a Take and the frame rate over the same time.
+inline Limit LimitOf(Common::FrameBudget::Stage stage) {
+    using Common::FrameBudget::Stage;
+    switch (stage) {
+    case Stage::Front:
+        return Limit::Front;
+    case Stage::Back:
+        return Limit::Back;
+    case Stage::Render:
+        return Limit::Render;
+    case Stage::Game:
+        return Limit::Game;
+    case Stage::Worker:
+        return Limit::Worker;
+    case Stage::Gpu:
+        return Limit::Gpu;
+    case Stage::Other:
+        break;
+    }
+    return Limit::None;
+}
+
+/// The rows from a Take. `fps` is the overlay's own frame rate: whether there is one at all, and
+/// the frame time when the Take saw no frame end (its window is not quite the Take's).
 inline View Make(const Common::FrameBudget::Sample& sample, double fps) {
-    using Common::FrameBudget::Group;
     View view;
     view.gpu_unsupported = sample.gpu_unsupported;
     if (!sample.valid || !(fps > 1.0)) {
         return view;
     }
     view.valid = true;
-    view.frame_ms = 1000.0 / fps;
+    view.frame_ms = sample.frame_ms > 0 ? sample.frame_ms : 1000.0 / fps;
     view.cpu_share = sample.cpu;
     if (sample.gpu >= 0) {
         view.gpu_share = sample.gpu;
@@ -54,23 +91,18 @@ inline View Make(const Common::FrameBudget::Sample& sample, double fps) {
         view.ms[i] = sample.busy[i] >= 0 ? sample.busy[i] * view.frame_ms : -1;
     }
 
-    // At the frame cap (speed limit on, the game's target reached) nothing is the limit.
-    const double target = Settings::values.oot_30fps.GetValue() ? 30.0 : 60.0;
-    if (Settings::values.use_speed_limit.GetValue() && fps >= target * 0.97) {
+    // Held at a cap, nothing else is the limit.
+    if (Common::FrameBudget::AtCap(view.frame_ms, CapMsNow(), sample.loads)) {
         view.limit = Limit::Capped;
         return view;
     }
-    const std::array<std::pair<double, Limit>, 5> shares{{
-        {sample.gpu, Limit::Gpu},
-        {sample.busy[static_cast<size_t>(Group::Front)], Limit::Front},
-        {sample.busy[static_cast<size_t>(Group::Back)], Limit::Back},
-        {sample.busy[static_cast<size_t>(Group::Render)], Limit::Render},
-        {sample.busy[static_cast<size_t>(Group::Game)], Limit::Game},
-    }};
-    const auto top = std::ranges::max_element(
-        shares, [](const auto& a, const auto& b) { return a.first < b.first; });
-    // Nobody near full: the threads wait on each other (drains, read-backs, the present).
-    view.limit = top->first >= LimitShare ? top->second : Limit::Sync;
+    view.limit = LimitOf(sample.verdict.first);
+    if (view.limit == Limit::None) {
+        // Nobody holds it: the threads wait on each other (drains, read-backs, the present).
+        view.limit = Limit::Sync;
+        return view;
+    }
+    view.second = LimitOf(sample.verdict.second);
     return view;
 }
 
@@ -78,9 +110,36 @@ inline QString Tr(const char* text) {
     return QCoreApplication::translate("FrameBudgetView", text);
 }
 
-/// "GPU", "front", ... for "Limited by ...", empty for none.
-inline QString LimitText(Limit limit) {
+/// "GPU", "front", ...: a stage's name where two are close.
+inline QString LimitName(Limit limit) {
     switch (limit) {
+    case Limit::Gpu:
+        return Tr("GPU");
+    case Limit::Front:
+        return Tr("front");
+    case Limit::Back:
+        return Tr("back");
+    case Limit::Render:
+        return Tr("render");
+    case Limit::Game:
+        return Tr("game");
+    case Limit::Worker:
+        return Tr("worker");
+    case Limit::Sync:
+    case Limit::Capped:
+    case Limit::None:
+        break;
+    }
+    return {};
+}
+
+/// "Limited by back", or "Limit: back/GPU" when two are close (short enough for the row),
+/// "Capped", empty for none.
+inline QString LimitText(const View& view) {
+    if (view.second != Limit::None) {
+        return Tr("Limit: %1/%2").arg(LimitName(view.limit), LimitName(view.second));
+    }
+    switch (view.limit) {
     case Limit::Capped:
         return Tr("Capped");
     case Limit::Gpu:
@@ -93,6 +152,8 @@ inline QString LimitText(Limit limit) {
         return Tr("Limited by render");
     case Limit::Game:
         return Tr("Limited by game");
+    case Limit::Worker:
+        return Tr("Limited by worker");
     case Limit::Sync:
         return Tr("Limited by sync");
     case Limit::None:

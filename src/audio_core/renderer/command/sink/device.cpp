@@ -25,6 +25,11 @@ void DeviceSinkCommand::Process(const AudioRenderer::CommandListProcessor& proce
     constexpr s32 min = (std::numeric_limits<s16>::min)();
     constexpr s32 max = (std::numeric_limits<s16>::max)();
 
+    // Without a channel there is nothing to play, and the stream would divide by 0.
+    if (input_count == 0) {
+        return;
+    }
+
     auto stream{processor.GetOutputSinkStream()};
     stream->SetSystemChannels(input_count);
 
@@ -37,7 +42,16 @@ void DeviceSinkCommand::Process(const AudioRenderer::CommandListProcessor& proce
 
     std::array<s16, TargetSampleCount * MaxChannels> samples{};
     for (u32 channel = 0; channel < input_count; channel++) {
-        const auto offset{inputs[channel] * out_buffer.frames};
+        // The game chooses the mix buffers. One that does not exist stays silent. (With an
+        // upsampler, the size of sample_buffer comes from the inputs and is no limit.)
+        if (inputs[channel] < 0 ||
+            static_cast<u32>(inputs[channel]) >= processor.buffer_count) {
+            continue;
+        }
+        const auto offset{static_cast<u64>(inputs[channel]) * out_buffer.frames};
+        if (offset + out_buffer.frames > sample_buffer.size()) {
+            continue;
+        }
 
         for (u32 index = 0; index < out_buffer.frames; index++) {
             samples[index * input_count + channel] =

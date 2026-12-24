@@ -13,6 +13,7 @@
 #include <thread>
 #include <fmt/chrono.h>
 #include <fmt/ranges.h>
+#include "common/frame_budget.h"
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -101,6 +102,7 @@ void PerfStats::EndSystemFrame() {
 
 void PerfStats::EndGameFrame() {
     game_frames.fetch_add(1, std::memory_order_relaxed);
+    Common::FrameBudget::NoteFrame();
 }
 
 double PerfStats::GetMeanFrametime() const {

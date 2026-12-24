@@ -41,6 +41,7 @@
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/one_follower.h"
+#include "video_core/renderer_vulkan/copy_replace.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -265,6 +266,9 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
         }
     }
 
+    if (const int mode = CopyReplace::Mode(); mode != 0) {
+        copy_replace = std::make_unique<CopyReplace::Recorder>(mode, CardCopies() == 3);
+    }
     AcquireNewChunk();
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
@@ -638,6 +642,7 @@ bool Scheduler::WaitSubmitted(u64 tick) {
     // and a fence reported as submitted before it is would release its downloads too early.
     const auto start = std::chrono::steady_clock::now();
     auto next_log = start + std::chrono::seconds{2};
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Render};
     for (u32 spins = 0; !IsSubmitted(tick); ++spins) {
         if (!(merging ? split.BackRunningOrStopping() : split.BackRunning())) {
             return IsSubmitted(tick);
@@ -667,6 +672,7 @@ bool Scheduler::WaitSubmitted(u64 tick) {
         if (spins < 64) {
             std::this_thread::yield();
         } else {
+            const Common::FrameBudget::SleepScope budget_sleep;
             std::this_thread::sleep_for(std::chrono::microseconds{50});
         }
     }
@@ -708,6 +714,8 @@ void Scheduler::Finish(VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
 void Scheduler::WaitWorker() {
     const Common::LowEndSim::CpuWaitScope sim_wait;
     DispatchWork();
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Worker};
+    const Common::FrameBudget::SleepScope budget_sleep;
 
     // Waits for the Vulkan worker (tools/nx2/critical_path.py's table): the queue, then the
     // chunk it is running.
@@ -940,15 +948,25 @@ void Scheduler::RecordUpload(VkBuffer src, VkBuffer dst, std::span<const VkBuffe
     // overlapping regions within that upload cannot enter the same batch.
     for (const VkBufferCopy& copy : copies) {
         const std::span<const VkBufferCopy> region{&copy, 1};
-        if (uploads_pending && !upload_batch->CanAdd(src, dst, region)) {
-            FlushUploads();
+        const bool refused = uploads_pending && !upload_batch->CanAdd(src, dst, region);
+        // HEADCHI_COPY_REPLACE: a refused copy that writes all bytes of the copies in its way.
+        const bool replaced =
+            copy_replace &&
+            copy_replace->Take(*upload_batch, src, dst, copy, copies.size(), refused);
+        if (refused && !replaced) {
+            FlushUploads(true);
         }
-        upload_batch->Add(src, dst, region);
+        if (!replaced) {
+            upload_batch->Add(src, dst, region);
+        }
+        if (copy_replace) {
+            copy_replace->Join(src, dst, copy);
+        }
         uploads_pending = true;
     }
 }
 
-void Scheduler::FlushUploads() {
+void Scheduler::FlushUploads(bool refused) {
     const int card_copies = CardCopies();
     bool each = card_copies == 3;
     if (card_copies >= 2) [[unlikely]] {
@@ -966,6 +984,20 @@ void Scheduler::FlushUploads() {
             }
         }
         CardCopiesLog();
+    }
+    if (copy_replace) {
+        const u32 wrong = copy_replace->Recorded(*upload_batch, refused, each);
+        if (wrong != 0) [[unlikely]] {
+            if (copy_replace->Wrong() - wrong < 8) {
+                LOG_ERROR(Render_Vulkan,
+                          "HEADCHI_COPY_REPLACE: a batch of {} copies is wrong in {} places (must "
+                          "be 0); recorded one by one instead",
+                          upload_batch->copies.size(), wrong);
+            }
+            copy_replace->Restore(*upload_batch);
+            each = true;
+        }
+        copy_replace->Clear();
     }
     // Copy the vectors so the recording thread retains their capacity while the worker uses them.
     auto command = [copies = upload_batch->copies, groups = upload_batch->groups,
@@ -1353,6 +1385,9 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
 
         {
             std::unique_lock lk{queue_mutex};
+            // The overlay's frame budget: out of work, the recording thread sends the next.
+            Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Render,
+                                                       work_queue.empty()};
 
             // FRITCHII_WORKER_SPIN (live, value = microseconds, default 0 = off): with an empty
             // queue the worker first spins outside the lock for up to that long. worker_waiting
@@ -1379,11 +1414,13 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // Wait for work.
             {
                 Common::Nx2Timeline::Span wait_span{"worker: wait for work"};
+                const Common::FrameBudget::SleepScope budget_sleep;
                 event_cv.wait(lk, stop_token, [&] {
                     worker_waiting = !TryPopQueue(work);
                     return !worker_waiting;
                 });
             }
+            budget_wait.End();
             worker_waiting = false;
 
             // If we've been asked to stop, we're done.
@@ -1652,6 +1689,9 @@ void Scheduler::BudgetGpuSubmission(vk::CommandBuffer start_cmdbuf) {
     ReadBudgetResults();
     if (budget_failed || !Common::FrameBudget::Wanted() || budget_pending == BudgetSlots) {
         budget_recording = false;
+        // Every slot waits for the card, so it is far behind: this submission goes untimed, and
+        // the next timed one also counts the time since the last (the card had work all along).
+        budget_skipped = !budget_failed && Common::FrameBudget::Wanted();
         return;
     }
     // The slot's previous use has been read. Queries can't be reset inside a render pass, so the
@@ -1659,6 +1699,7 @@ void Scheduler::BudgetGpuSubmission(vk::CommandBuffer start_cmdbuf) {
     const u32 slot = budget_next_slot % BudgetSlots;
     start_cmdbuf.ResetQueryPool(*budget_pool, slot * 2, 2);
     start_cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *budget_pool, slot * 2);
+    budget_after_skip[slot] = std::exchange(budget_skipped, false);
     budget_recording = true;
 }
 
@@ -1717,6 +1758,8 @@ void Scheduler::ReadBudgetResults() {
             if (gap > mask / 2) { // started before the previous one ended
                 const u64 overlap = (budget_last_end - start.timestamp) & mask;
                 counted = overlap >= length ? 0 : length - overlap;
+            } else if (budget_after_skip[first_slot + consumed]) {
+                counted = length + gap;
             }
         }
         if (!budget_has_end || counted != 0) {

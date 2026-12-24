@@ -52,6 +52,7 @@ add_library(
     jit_symbols.h
     frame_budget.cpp
     frame_budget.h
+    frame_limit.h
     lowend_sim.cpp
     lowend_sim.h
     nx2_hitch.cpp

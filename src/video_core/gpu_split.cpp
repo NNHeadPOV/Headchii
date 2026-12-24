@@ -28,6 +28,7 @@
 
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
+#include "common/frame_budget.h"
 #include "common/logging.h"
 #include "common/lowend_sim.h"
 #include "common/nx2_hitch.h"
@@ -644,6 +645,15 @@ u64* GpuSplit::ReserveSlow(size_t words) {
     return &ring[index];
 }
 
+namespace {
+/// The overlay's frame budget: whom the front waits for at ring position `target`. Past the
+/// back's own position only the render thread is left (without one the two are the same).
+Common::FrameBudget::Stage BudgetWaitsFor(u64 engine_position, u64 target) {
+    return engine_position >= target ? Common::FrameBudget::Stage::Render
+                                     : Common::FrameBudget::Stage::Back;
+}
+} // Anonymous namespace
+
 void GpuSplit::WaitForSpace(size_t words) {
     if (write_position + words - consumed_cache <= RingWords) {
         return;
@@ -651,6 +661,8 @@ void GpuSplit::WaitForSpace(size_t words) {
     Publish();
     const Common::LowEndSim::CpuWaitScope sim_wait;
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
+    const Common::FrameBudget::WaitScope budget_wait{
+        BudgetWaitsFor(EngineConsumedNow(), write_position + words - RingWords)};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = PlayedNow(std::memory_order_acquire);
         if (write_position + words - consumed_cache <= RingWords) {
@@ -811,6 +823,8 @@ void GpuSplit::Drain(DrainSite site) {
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     const u64 begin_ns = Common::Nx2Hitch::NowNs();
     const u64 behind = write_position - consumed_cache;
+    const Common::FrameBudget::WaitScope budget_wait{
+        BudgetWaitsFor(EngineConsumedNow(), write_position)};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = PlayedNow(std::memory_order_acquire);
         if (consumed_cache == write_position ||
@@ -2066,6 +2080,7 @@ bool GpuSplit::WaitFor(u64 target, DrainSite site) {
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     const u64 begin_ns = Common::Nx2Hitch::NowNs();
     const u64 behind = target - consumed_cache;
+    const Common::FrameBudget::WaitScope budget_wait{BudgetWaitsFor(EngineConsumedNow(), target)};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = PlayedNow(std::memory_order_acquire);
         if (consumed_cache >= target || Reached(target, on_engine, std::memory_order_acquire)) {
@@ -2113,6 +2128,7 @@ void GpuSplit::Backoff(u32 spins, u64 target, bool on_engine) {
     const u32 seen = front_wake.load(std::memory_order_seq_cst);
     // E's `consumed` store and R's `played` raise both wake the front (RaisePlayed).
     if (!Reached(target, on_engine, std::memory_order_seq_cst)) {
+        const Common::FrameBudget::SleepScope budget_sleep;
         front_wake.wait(seen, std::memory_order_seq_cst);
     }
     front_waiting.store(false, std::memory_order_relaxed);
@@ -4733,6 +4749,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                                                 read_position);
                 }
             };
+            // The overlay's frame budget: this spin and the sleep below, not the idle hook's work.
+            Common::FrameBudget::WaitScope budget_spin{Common::FrameBudget::Stage::Front};
             // The front usually sends more within microseconds: spin briefly before sleeping.
             for (u32 spins = 0; spins < 8192 && available == read_position &&
                                 !hook_requested.load(std::memory_order_relaxed) &&
@@ -4742,6 +4760,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 Pause();
                 available = limit();
             }
+            budget_spin.End();
             if (ring_on && link.BackRequestPending()) {
                 continue;
             }
@@ -4806,6 +4825,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     !(ring_on && link.BackRequestPending()) && !link.BackRingStartWanted()) {
                     timeline_span.Set(0, {"phase", 2});
                     wait_phase = 2;
+                    const Common::FrameBudget::WaitScope budget_wait{
+                        Common::FrameBudget::Stage::Front};
+                    const Common::FrameBudget::SleepScope budget_sleep;
                     wake.wait(seen, std::memory_order_seq_cst);
                 }
                 back_waiting.store(false, std::memory_order_relaxed);

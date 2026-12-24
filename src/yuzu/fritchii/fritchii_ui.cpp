@@ -304,18 +304,11 @@ void RestructureMenus(Ui::MainWindow& ui, QMainWindow& window, const MenuHooks& 
     ui.menu_Help->insertAction(first_help, delete_cache);
     ui.menu_Help->insertSeparator(first_help);
     ui.menu_Help->insertAction(first_help, whats_new);
-    auto* discord = new QAction(Icon(QStringLiteral("community"), 16), tr("&Discord"), &window);
-    QObject::connect(discord, &QAction::triggered, &window, [] { OpenDiscord(); });
-    ui.menu_Help->insertAction(first_help, discord);
     auto* support_headchii =
         new QAction(Icon(QStringLiteral("heart"), 16), tr("Support &Headchii"), &window);
     QObject::connect(support_headchii, &QAction::triggered, &window,
                      [] { OpenHeadchiiDonate(); });
     ui.menu_Help->insertAction(first_help, support_headchii);
-    auto* support_frizti =
-        new QAction(Icon(QStringLiteral("heart"), 16), tr("Support &Frizti (Fritchii)"), &window);
-    QObject::connect(support_frizti, &QAction::triggered, &window, [] { OpenDonate(); });
-    ui.menu_Help->insertAction(first_help, support_frizti);
     // v5.8.1: copy a profile again after the first launch's automatic import (a player whose
     // newest saves were in Lichii 150+'s folder got the older eden copy).
     auto* copy_data = new QAction(tr("&Copy Data from Eden or Lichii..."), &window);
@@ -615,14 +608,6 @@ void CopyDataFromOldFolder(QMainWindow& window) {
         QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
     });
     window.close();
-}
-
-void OpenDiscord() {
-    QDesktopServices::openUrl(QUrl(QString::fromLatin1(DiscordInvite)));
-}
-
-void OpenDonate() {
-    QDesktopServices::openUrl(QUrl(QString::fromLatin1(DonateLink)));
 }
 
 void OpenHeadchiiDonate() {

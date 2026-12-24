@@ -141,7 +141,7 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
 // set. nx2_switches.txt holds "NAME=VALUE" lines, one per line, '#' comments. A variable already
 // in the real environment always wins, so a launcher script can still override one run; between
 // files the later one wins, so the copy next to the executable (shipped with the build) can be
-// overridden by %APPDATA%\headchii\nx2_switches.txt without editing the one that gets replaced.
+// overridden by %APPDATA%\headchii\nx2_switches.txt without editing the file next to the executable.
 static void ParseSwitchEntries(std::istream& file,
                                std::map<std::string, std::string>& entries) {
     constexpr const char* blank = " \t\r";
@@ -278,6 +278,15 @@ constexpr std::pair<const char*, const char*> BuiltinSwitches[] = {
     // peak VRAM 12.45 -> 9.1 GB. It was only in the play build, so v6.0 shipped without it.
     {"FRITCHII_COVERED_RETIRE", "4"},
     {"FRITCHII_COLLECT_LAND_UNDER", "1"},
+    // Upgrades retain the existing switch file. Explicit values still take precedence.
+    {"HEADCHI_ROUTE_DIRECT", "1"},
+    {"HEADCHI_BIND_WALK", "1"},
+    {"HEADCHI_CARD_COPIES", "2"},
+    {"HEADCHI_COPY_REPLACE", "2"},
+    {"HEADCHI_BACK_LINES", "1"},
+    {"HEADCHI_CB_COUNT_LEAN", "1"},
+    {"HEADCHI_LAND_PARALLEL", "8"},
+    {"HEADCHI_ASTC_VIEW_OVERLAP", "1"},
 #ifdef _WIN32
     // Tested on Windows only (the Linux test builds ran without them).
     {"FRITCHII_JIT_PIN", "1"},            {"FRITCHII_JIT_PIN_REGS", "x8,x0"},

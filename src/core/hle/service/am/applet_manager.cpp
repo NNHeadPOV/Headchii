@@ -240,9 +240,26 @@ void AppletManager::CreateAndInsertByFrontendAppletParameters(
     m_cv.notify_all();
 }
 
+void AppletManager::DropPendingProcess() {
+    std::unique_ptr<Process> process;
+    {
+        std::scoped_lock lk{m_lock};
+        process = std::move(m_pending_process);
+        // If AM was stopped before it could leave, its window system went with its stack.
+        m_window_system = nullptr;
+        m_starting = false;
+        m_exit_requested = false;
+    }
+    if (process) {
+        LOG_INFO(Service_AM, "Releasing the application process AM never started");
+    }
+}
+
 void AppletManager::RequestExit() {
     std::scoped_lock lk{m_lock};
-    if (m_window_system) {
+    if (m_starting) {
+        m_exit_requested = true; // passed on once the application is there
+    } else if (m_window_system) {
         m_window_system->OnExitRequested();
     }
 }
@@ -259,18 +276,37 @@ void AppletManager::OperationModeChanged() {
     m_window_system->OnOperationModeChanged();
 }
 
-void AppletManager::SetWindowSystem(WindowSystem* window_system) {
+std::unique_ptr<Process> AppletManager::TakePendingProcess(WindowSystem* window_system,
+                                                           FrontendAppletParameters& out_params) {
     std::unique_lock lk{m_lock};
 
     m_window_system = window_system;
     if (!m_window_system) {
-        return;
+        return nullptr;
     }
     m_docked = Settings::IsDockedMode();
 
     m_cv.wait(lk, [&] { return m_pending_process != nullptr; });
 
-    if (Settings::values.enable_overlay && m_window_system->GetOverlayDisplayApplet() == nullptr) {
+    m_starting = true;
+    out_params = m_pending_parameters;
+    return std::move(m_pending_process);
+}
+
+bool AppletManager::FinishStart() {
+    std::scoped_lock lk{m_lock};
+    m_starting = false;
+    return std::exchange(m_exit_requested, false);
+}
+
+void AppletManager::SetWindowSystem(WindowSystem* window_system) {
+    FrontendAppletParameters params{};
+    auto process = this->TakePendingProcess(window_system, params);
+    if (!process) {
+        return;
+    }
+
+    if (Settings::values.enable_overlay && window_system->GetOverlayDisplayApplet() == nullptr) {
         if (auto overlay_process = CreateProcess(m_system, static_cast<u64>(AppletProgramId::OverlayDisplay), 0, 0)) {
             auto overlay_applet = std::make_shared<Applet>(m_system, std::move(overlay_process), false);
             overlay_applet->program_id = static_cast<u64>(AppletProgramId::OverlayDisplay);
@@ -280,14 +316,13 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
             overlay_applet->window_visible = true;
             overlay_applet->home_button_short_pressed_blocked = false;
             overlay_applet->home_button_long_pressed_blocked = false;
-            m_window_system->TrackApplet(overlay_applet, false);
+            window_system->TrackApplet(overlay_applet, false);
             overlay_applet->process->Run();
             LOG_INFO(Service_AM, "called, Overlay applet launched before application (initially hidden, watching home button)");
         }
     }
 
-    const auto& params = m_pending_parameters;
-    auto applet = std::make_shared<Applet>(m_system, std::move(m_pending_process),
+    auto applet = std::make_shared<Applet>(m_system, std::move(process),
                                            params.applet_id == AppletId::Application);
 
     applet->program_id = params.program_id;
@@ -349,14 +384,19 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
     if (applet->applet_id == AppletId::QLaunch) {
         applet->lifecycle_manager.SetFocusHandlingMode(false);
         applet->lifecycle_manager.SetOutOfFocusSuspendingEnabled(false);
-        m_window_system->TrackApplet(applet, false);
-        m_window_system->RequestHomeMenuToGetForeground();
+        window_system->TrackApplet(applet, false);
+        window_system->RequestHomeMenuToGetForeground();
     } else {
-        m_window_system->TrackApplet(applet, true);
-        m_window_system->RequestApplicationToGetForeground();
+        window_system->TrackApplet(applet, true);
+        window_system->RequestApplicationToGetForeground();
     }
 
     applet->process->Run();
+
+    // Without the lock: this signals events, where the guest core can switch threads.
+    if (this->FinishStart()) {
+        window_system->OnExitRequested();
+    }
 }
 
 } // namespace Service::AM

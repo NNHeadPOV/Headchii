@@ -4,7 +4,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -299,6 +303,36 @@ TEST_CASE("HostMemory: Partial unmap preserves the protections of both kept piec
     REQUIRE(protection(5) == PAGE_READWRITE);
     view[4 * Page] = 0x24;
     REQUIRE(mem.BackingBasePointer()[BackingOffset + 4 * Page] == 0x24);
+}
+
+TEST_CASE("HostMemory: Threads meet in 64 KiB nobody committed", "[common]") {
+    // Without the second look in ReservedPageHandler this ends the test program: one thread
+    // commits the 64 KiB while the others' faults are on their way to the handler.
+    static constexpr size_t Threads = 8;
+    static constexpr size_t Granule = 64_KiB;
+    static constexpr size_t Granules = 4096;
+    HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
+    u8* const data = mem.BackingBasePointer();
+    std::barrier together{static_cast<std::ptrdiff_t>(Threads)};
+    std::vector<std::thread> threads;
+    for (size_t t = 0; t < Threads; ++t) {
+        threads.emplace_back([&, t] {
+            for (size_t i = 0; i < Granules; ++i) {
+                together.arrive_and_wait();
+                data[i * Granule + t * 0x1000] = static_cast<u8>(t + 1);
+            }
+        });
+    }
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+    size_t wrong = 0;
+    for (size_t i = 0; i < Granules; ++i) {
+        for (size_t t = 0; t < Threads; ++t) {
+            wrong += data[i * Granule + t * 0x1000] != t + 1 ? 1 : 0;
+        }
+    }
+    REQUIRE(wrong == 0);
 }
 
 TEST_CASE("HostMemory: Trim zero pages keeps contents", "[common]") {

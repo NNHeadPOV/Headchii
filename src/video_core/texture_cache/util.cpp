@@ -43,6 +43,7 @@
 #include "video_core/texture_cache/decode_bc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
+#include "video_core/texture_cache/land_parallel.h"
 #include "video_core/texture_cache/prefault_pages.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/opacity_inplace.h"
@@ -545,7 +546,8 @@ void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
 
 void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
                              const ImageInfo& info, const BufferImageCopy& copy,
-                             std::span<const u8> input, Common::ScratchBuffer<u8>& tmp_buffer) {
+                             std::span<const u8> input, Common::ScratchBuffer<u8>& tmp_buffer,
+                             u32 threads, LandParallel::Counts* counts) {
     const Extent3D size = info.size;
     const LevelInfo level_info = MakeLevelInfo(info);
     const Extent2D tile_size = DefaultBlockSize(info.format);
@@ -582,8 +584,14 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
                                                 Tegra::Memory::GuestMemoryFlags::UnsafeReadWrite>
                 dst(gpu_memory, gpu_addr + guest_offset, subresource_size, &tmp_buffer);
 
-            SwizzleTexture(dst, src, bytes_per_block, num_tiles.width, num_tiles.height,
-                           num_tiles.depth, block.height, block.depth, 1, gpu_memory.UsesNativeTiling());
+            if (threads == 0 || counts == nullptr ||
+                !LandParallel::TrySwizzle(dst, src, bytes_per_block, num_tiles.width,
+                                          num_tiles.height, num_tiles.depth, block.height,
+                                          block.depth, 1, gpu_memory.UsesNativeTiling(), threads,
+                                          *counts)) {
+                SwizzleTexture(dst, src, bytes_per_block, num_tiles.width, num_tiles.height,
+                               num_tiles.depth, block.height, block.depth, 1, gpu_memory.UsesNativeTiling());
+            }
         }
 
         host_offset += host_bytes_per_layer;
@@ -1955,7 +1963,8 @@ boost::container::small_vector<SwizzleParameters, 16> FullUploadSwizzles(const I
 
 void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                   std::span<const BufferImageCopy> copies, std::span<const u8> memory,
-                  Common::ScratchBuffer<u8>& tmp_buffer) {
+                  Common::ScratchBuffer<u8>& tmp_buffer, u32 threads,
+                  LandParallel::Counts* counts) {
     const Common::WriteRing::SiteScope write_site{"texture download (SwizzleImage)", true};
     // The memory seam (SEAM 2/3): a guest write between a held fill and its draw is checked.
     if (MemReadLog::g_held.load(std::memory_order_relaxed)) [[unlikely]] {
@@ -1966,7 +1975,8 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
         if (is_pitch_linear) {
             SwizzlePitchLinearImage(gpu_memory, gpu_addr, info, copy, memory);
         } else {
-            SwizzleBlockLinearImage(gpu_memory, gpu_addr, info, copy, memory, tmp_buffer);
+            SwizzleBlockLinearImage(gpu_memory, gpu_addr, info, copy, memory, tmp_buffer, threads,
+                                    counts);
         }
     }
 }

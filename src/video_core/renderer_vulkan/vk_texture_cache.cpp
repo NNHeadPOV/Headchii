@@ -66,6 +66,7 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/textures/workers.h"
 
 namespace Vulkan {
 
@@ -3630,6 +3631,17 @@ void TextureCacheRuntime::SubmitImageFrees() {
 
 void TextureCacheRuntime::TickFrame() {
     ++image_pool_frame;
+    if (AstcViews::Stats() && astc_view_counts.Active()) [[unlikely]] {
+        const auto c = std::exchange(astc_view_counts, AstcViews::Counts{});
+        LOG_INFO(Render_Vulkan,
+                 "ASTC mip views frame {} (HEADCHI_ASTC_VIEW_OVERLAP={}): eager {} deferred {} "
+                 "worker {} local {} avoided {} off Render {} deleted unused {} requested {} "
+                 "batches {} accepted {} failed {} ns eager {} queue {} worker {} overlap {} "
+                 "join {} local {}",
+                 image_pool_frame, AstcViews::Enabled() ? 1 : 0, c.eager, c.deferred, c.worker,
+                 c.local, c.Avoided(), c.OffRender(), c.unused, c.requested, c.batches, c.accepted,
+                 c.failed, c.eager_ns, c.queue_ns, c.worker_ns, c.overlap_ns, c.join_ns, c.local_ns);
+    }
     {
         // On the timeline (fable52_answer_chicken): the pool's evictions at the frame's end.
         Common::Nx2Timeline::Span pool_span{"back: image pool tick"};
@@ -3969,11 +3981,29 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     const s32 host_levels = info.resources.levels - static_cast<s32>(host_level_offset);
     storage_image_views.resize(host_levels);
     if (WillUseAcceleratedAstcDecode(runtime->device, info)) {
+        const bool eligible = AstcViews::Eligible(
+            info.type == ImageType::e2D && info.size.depth == 1, info.resources.layers,
+            host_levels, info.num_samples, host_level_offset,
+            info.is_sparse || original_image.IsUnbacked());
+        const bool stats = eligible && AstcViews::Stats();
+        if (eligible && AstcViews::Enabled()) [[unlikely]] {
+            // Only a full decode needs these views. A clear, copy or zero upload may never need them.
+            deferred_astc_views = true;
+            if (stats) {
+                runtime->astc_view_counts.deferred += storage_image_views.size();
+            }
+            return;
+        }
+        const auto start = stats ? AstcViews::Clock::now() : AstcViews::Clock::time_point{};
         const auto& device = runtime->device.GetLogical();
         const VkFormat storage_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         for (s32 level = 0; level < host_levels; ++level) {
             storage_image_views[level] =
                 MakeStorageView(device, level, *original_image, storage_format);
+        }
+        if (stats) {
+            runtime->astc_view_counts.eager += storage_image_views.size();
+            runtime->astc_view_counts.eager_ns += AstcViews::Elapsed(start, AstcViews::Clock::now());
         }
     }
 }
@@ -4529,7 +4559,49 @@ void Image::DownloadMemory(const StagingBufferRef& map, std::span<const BufferIm
     DownloadMemory(buffers, offsets, copies);
 }
 
-VkImageView Image::StorageImageView(s32 level) noexcept {
+void Image::CountUnusedDecodeViews() const noexcept {
+    if (deferred_astc_views && AstcViews::Stats()) {
+        runtime->astc_view_counts.unused += storage_image_views.size();
+    }
+}
+
+void Image::PrepareDecodeViews(const std::function<void()>& read) {
+    // Keep the constructor's original handle even if a later upload finds a scaled image.
+    // The worker never sees guest memory, Image, the scheduler or the descriptor queue.
+    const auto make = [device = &runtime->device.GetLogical(), image = *original_image,
+                       views = std::span{storage_image_views}](u32 level) {
+        views[level] = MakeStorageView(*device, level, image, VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    };
+    auto* const counts = AstcViews::Stats() ? &runtime->astc_view_counts : nullptr;
+    try {
+        AstcViews::DuringRead(
+            static_cast<u32>(storage_image_views.size()), make, read,
+            [](Common::UniqueFunction<void> work) {
+                return Tegra::Texture::GetThreadWorkers().TryQueueWork(std::move(work));
+            },
+            counts);
+        deferred_astc_views = false;
+    } catch (...) {
+        // No decode has been recorded and the helper has stopped. Keep the upload retryable.
+        for (auto& view : storage_image_views) {
+            view.reset();
+        }
+        flags |= ImageFlagBits::CpuModified;
+        if (counts) {
+            ++counts->failed;
+        }
+        throw;
+    }
+}
+
+VkImageView Image::StorageImageView(s32 level) {
+    if (deferred_astc_views) [[unlikely]] {
+        // Defensive fallback for a full-level consumer outside UploadImageContents.
+        PrepareDecodeViews([] {});
+    }
+    if (AstcViews::Stats()) [[unlikely]] {
+        ++runtime->astc_view_counts.requested;
+    }
     auto& view = storage_image_views[level];
     if (!view) {
         auto format_info =

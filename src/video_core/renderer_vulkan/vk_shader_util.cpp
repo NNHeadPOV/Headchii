@@ -8,6 +8,8 @@
 #include <spirv/unified1/spirv.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
@@ -17,13 +19,131 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "video_core/renderer_vulkan/spirv_direct_routes.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
+#include "video_core/vulkan_common/shader_fallback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
 
+namespace {
+/// HEADCHI_ROUTE_DIRECT (1 by default, read at the first shader and fixed from then on): 1 loads
+/// from the buffer a pointer belongs to behind one compare, with the search's exact result; 2 the
+/// same up to the end of that buffer's binding (DirectRoutes::Limit::Binding).
+int RouteDirectSwitch() {
+    static const int value = [] {
+        const char* const text = std::getenv("HEADCHI_ROUTE_DIRECT");
+        const int read = text != nullptr && (text[0] == '1' || text[0] == '2') && text[1] == '\0'
+                             ? text[0] - '0'
+                             : 0;
+        if (read != 0) {
+            LOG_INFO(Render_Vulkan,
+                     "HEADCHI_ROUTE_DIRECT={}: loads whose pointer names a bound buffer skip the "
+                     "buffer search ({})",
+                     read,
+                     read == 1 ? "up to the next buffer's base: the search's own result"
+                               : "up to the end of the binding");
+        }
+        return read;
+    }();
+    return value;
+}
+
+struct RouteDirectTotals {
+    std::atomic<u32> modules{};   ///< Handed to the driver
+    std::atomic<u32> searching{}; ///< Of those, with a search
+    std::atomic<u32> changed{};
+    std::atomic<u32> refused{}; ///< Changed but dropped by the id check: the original was used
+    std::atomic<u32> loads{};
+    std::atomic<u32> direct{};
+    std::atomic<u32> no_pointer{};
+    std::atomic<u32> no_buffer{};
+    std::atomic<u32> loop_header{};
+    std::atomic<u64> nanoseconds{};
+    std::atomic<u64> reported{}; ///< `searching` and the refusals at the last report
+};
+RouteDirectTotals route_direct;
+
+/// The changed program, or nothing when the original is to be used.
+std::vector<u32> RouteDirect(std::span<const u32> code) {
+    const auto begin = std::chrono::steady_clock::now();
+    DirectRoutes::Stats stats;
+    std::vector<u32> changed = DirectRoutes::Rewrite(
+        code,
+        RouteDirectSwitch() == 2 ? DirectRoutes::Limit::Binding : DirectRoutes::Limit::Exact,
+        stats);
+    if (!changed.empty()) {
+        if (const std::string problem = FindSpirvIdProblem(changed); !problem.empty()) {
+            route_direct.refused.fetch_add(1, std::memory_order_relaxed);
+            LOG_ERROR(Render_Vulkan,
+                      "HEADCHI_ROUTE_DIRECT: a changed shader is wrong, the original is used: {}",
+                      problem);
+            changed.clear();
+            stats.direct = 0;
+        }
+    }
+    const auto add = [](auto& total, auto value) {
+        total.fetch_add(value, std::memory_order_relaxed);
+    };
+    add(route_direct.modules, 1U);
+    add(route_direct.searching, stats.searches != 0 ? 1U : 0U);
+    add(route_direct.changed, changed.empty() ? 0U : 1U);
+    add(route_direct.loads, stats.calls);
+    add(route_direct.direct, stats.direct);
+    add(route_direct.no_pointer, stats.no_pointer);
+    add(route_direct.no_buffer, stats.no_buffer);
+    add(route_direct.loop_header, stats.loop_header);
+    add(route_direct.nanoseconds,
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count()));
+    return changed;
+}
+} // Anonymous namespace
+
+u32 RouteDirectStamp() {
+    return DirectRoutes::Stamp(static_cast<u32>(RouteDirectSwitch()));
+}
+
+std::string RouteDirectStampText() {
+    return DirectRoutes::StampText(RouteDirectStamp());
+}
+
+void ReportRouteDirect() {
+    if (RouteDirectSwitch() == 0) {
+        return;
+    }
+    const auto get = [](const auto& total) { return total.load(std::memory_order_relaxed); };
+    const u32 searching = get(route_direct.searching);
+    const vk::ShaderFallback::Counts refused = vk::ShaderFallback::GetCounts();
+    const u64 news = searching + refused.modules + refused.pipelines;
+    if (route_direct.reported.exchange(news, std::memory_order_relaxed) == news) {
+        return;
+    }
+    LOG_INFO(Render_Vulkan,
+             "HEADCHI_ROUTE_DIRECT={} so far: {} shader modules built, {} with a buffer search, {} "
+             "changed ({} dropped by the id check); of their {} searched loads {} go direct; left "
+             "alone: {} with no pointer to follow, {} whose buffer is not bound, {} in a loop's "
+             "first block; {:.1f} ms spent changing; the driver refused {} changed modules and {} "
+             "pipelines with one ({} of these failed with the original too); original words held "
+             "{:.2f} MiB, at most {:.2f}",
+             RouteDirectSwitch(), get(route_direct.modules), searching, get(route_direct.changed),
+             get(route_direct.refused), get(route_direct.loads), get(route_direct.direct),
+             get(route_direct.no_pointer), get(route_direct.no_buffer),
+             get(route_direct.loop_header),
+             static_cast<double>(get(route_direct.nanoseconds)) / 1e6, refused.modules,
+             refused.pipelines, refused.failed,
+             static_cast<double>(refused.held_bytes) / (1024.0 * 1024.0),
+             static_cast<double>(refused.most_bytes) / (1024.0 * 1024.0));
+}
+
 vk::ShaderModule BuildShader(const Device& device, std::span<const u32> code) {
+    if (RouteDirectSwitch() != 0) [[unlikely]] {
+        if (const std::vector<u32> changed = RouteDirect(code); !changed.empty()) {
+            return vk::ShaderFallback::CreateModule(device.GetLogical(), changed, code);
+        }
+    }
     return device.GetLogical().CreateShaderModule({
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .pNext = nullptr,

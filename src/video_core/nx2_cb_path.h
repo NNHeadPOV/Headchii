@@ -58,7 +58,7 @@ struct Counters {
 };
 inline Counters g_counters;
 
-/// HEADCHI_CB_COUNT_LEAN=1 (read once at the first count, default 0 = as before; Headchii
+/// HEADCHI_CB_COUNT_LEAN=1 (read once at the first count, default 1; Headchii
 /// gpu-method): the counters above feed only the 5 s line below, yet the back bumped one with a
 /// locked add for every constant buffer block (direct_writes, ~1.1 million a second in Ocarina
 /// of Time) and every FlushCaching call (calls, ranges, skipped). A locked add waits for the

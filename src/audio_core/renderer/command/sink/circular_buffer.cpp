@@ -26,20 +26,31 @@ void CircularBufferSinkCommand::Process(const AudioRenderer::CommandListProcesso
     constexpr s32 min{(std::numeric_limits<s16>::min)()};
     constexpr s32 max{(std::numeric_limits<s16>::max)()};
 
+    // A buffer the game has not mapped has no address.
+    if (address == 0) {
+        return;
+    }
+
     std::array<s16, TargetSampleCount * MaxChannels> output{};
     for (u32 channel = 0; channel < input_count; channel++) {
-        auto input{processor.mix_buffers.subspan(inputs[channel] * processor.sample_count,
-                                                 processor.sample_count)};
-        for (u32 sample_index = 0; sample_index < processor.sample_count; sample_index++) {
+        // The game chooses the mix buffers. One that does not exist is recorded as silence.
+        std::span<s32> input{};
+        output.fill(0);
+        if (inputs[channel] >= 0 &&
+            static_cast<u32>(inputs[channel]) < processor.buffer_count) {
+            input = processor.mix_buffers.subspan(
+                static_cast<u32>(inputs[channel]) * processor.sample_count,
+                processor.sample_count);
+        }
+        for (std::size_t sample_index = 0; sample_index < input.size(); sample_index++) {
             output[sample_index] = static_cast<s16>(std::clamp(input[sample_index], min, max));
         }
 
-        processor.memory->WriteBlockUnsafe(address + pos, output.data(),
-                                           processor.sample_count * sizeof(s16));
-        pos += static_cast<u32>(processor.sample_count * sizeof(s16));
-        if (pos >= size) {
-            pos = 0;
-        }
+        WriteCircular(size, pos, std::as_bytes(std::span{output}.first(processor.sample_count)),
+                      [&](u32 at, std::span<const std::byte> part) {
+                          processor.memory->WriteBlockUnsafe(address + at, part.data(),
+                                                             part.size());
+                      });
     }
 }
 

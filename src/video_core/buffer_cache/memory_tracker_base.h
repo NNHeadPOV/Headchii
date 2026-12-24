@@ -17,6 +17,7 @@
 #include "common/common_types.h"
 #include "common/fritchii_bind_skip.h"
 #include "video_core/buffer_cache/word_manager.h"
+#include "video_core/headchi_bind_walk.h"
 #include "video_core/page_filter.h"
 
 namespace VideoCommon {
@@ -121,7 +122,7 @@ public:
 
     /// Unmark region as CPU modified, notifying the device_tracker about this change
     void UnmarkRegionAsCpuModified(VAddr dirty_cpu_addr, u64 query_size) {
-        ever_synchronized_pages.Mark(dirty_cpu_addr, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::CPU, false, manager->cpu_addr + offset, size);
         });
@@ -129,8 +130,8 @@ public:
 
     /// Mark region as modified from the host GPU
     void MarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
-        ever_synchronized_pages.Mark(dirty_cpu_addr, query_size);
-        ever_gpu_modified_pages.Mark(dirty_cpu_addr, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, dirty_cpu_addr, query_size);
+        MarkEver(ever_gpu_modified_pages, ever_gpu_modified_full, dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::GPU, true, manager->cpu_addr + offset, size);
         });
@@ -138,7 +139,7 @@ public:
 
     /// Mark region as modified from the host GPU
     void MarkRegionAsPreflushable(VAddr dirty_cpu_addr, u64 query_size) noexcept {
-        ever_synchronized_pages.Mark(dirty_cpu_addr, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::Preflushable, true, manager->cpu_addr + offset, size);
         });
@@ -161,7 +162,7 @@ public:
     /// Mark region as modified from the CPU
     /// but don't mark it as modified until FlusHCachedWrites is called.
     void CachedCpuWrite(VAddr dirty_cpu_addr, u64 query_size) {
-        ever_synchronized_pages.Mark(dirty_cpu_addr, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [this](Manager* manager, u64 offset, size_t size) {
             const VAddr cpu_address = manager->cpu_addr + offset;
             manager->ChangeRegionState(Type::CachedCPU, true, cpu_address, size);
@@ -186,7 +187,7 @@ public:
     /// Call 'func' for each CPU modified range and unmark those pages as CPU modified
     template <typename Func>
     void ForEachUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
-        ever_synchronized_pages.Mark(query_cpu_range, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, query_cpu_range, query_size);
         IteratePages<true>(query_cpu_range, query_size, [&func](Manager* manager, u64 offset, size_t size) {
             manager->ForEachModifiedRange(Type::CPU, true, manager->cpu_addr + offset, size, func);
         });
@@ -220,7 +221,7 @@ public:
     /// Returns false when every word was clean (nothing walked at all).
     template <typename Func>
     bool ForEachDirtyUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
-        ever_synchronized_pages.Mark(query_cpu_range, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, query_cpu_range, query_size);
         bool walked = false;
         IteratePages<true>(query_cpu_range, query_size, [&func, &walked](Manager* manager, u64 offset, size_t size) {
             const auto [begin, end] = manager->DirtyWindow(offset, size);
@@ -242,12 +243,26 @@ public:
     /// nothing was walked.
     template <typename Func>
     bool ForEachScannedUploadRange(VAddr query_cpu_range, u64 query_size, Func&& func) {
-        ever_synchronized_pages.Mark(query_cpu_range, query_size);
+        MarkEver(ever_synchronized_pages, ever_synchronized_full, query_cpu_range, query_size);
         bool walked = false;
         IteratePages<true>(query_cpu_range, query_size, [&func, &walked](Manager* manager, u64 offset, size_t size) {
+            // HEADCHI_BIND_WALK: no dirty word in reach is the scan's "nothing here".
+            const int walk_mode = ::Headchii::BindWalk::Mode();
+            bool all_clean = false;
+            if (walk_mode != ::Headchii::BindWalk::Off) {
+                all_clean = manager->DirtyWords(offset / BYTES_PER_WORD,
+                                                (offset + size - 1) / BYTES_PER_WORD) == 0;
+                NoteScan(all_clean);
+                if (all_clean && walk_mode == ::Headchii::BindWalk::On) {
+                    return;
+                }
+            }
             const auto [begin, end] = manager->ScannedDirtyWindow(offset, size);
             if (begin >= end) {
                 return;
+            }
+            if (all_clean) [[unlikely]] {
+                ::Headchii::BindWalk::Differ(::Headchii::BindWalk::g_stats.scans_wrong);
             }
             walked = true;
             manager->ForEachModifiedRange(Type::CPU, true, manager->cpu_addr + begin,
@@ -364,6 +379,48 @@ public:
     }
 
 private:
+    /// `filter`.Mark(address, size), HEADCHI_BIND_WALK: without the words known to be set whole.
+    static void MarkEver(PageFilter& filter, ::Headchii::BindWalk::FullWords& full, VAddr address,
+                         u64 size) {
+        namespace BindWalk = ::Headchii::BindWalk;
+        const int mode = BindWalk::Mode();
+        if (mode == BindWalk::Off || size < BindWalk::FullWords::WordBytes) {
+            filter.Mark(address, size);
+            return;
+        }
+        BindWalk::Bump(BindWalk::g_stats.marks);
+        if (mode == BindWalk::On) {
+            if (full.Mark(address, size,
+                          [&filter](u64 begin, u64 bytes) { filter.Mark(begin, bytes); })) {
+                BindWalk::Bump(BindWalk::g_stats.marks_known);
+            }
+            return;
+        }
+        const BindWalk::FullWords::Words words = BindWalk::FullWords::Whole(address, size);
+        if (full.Known(words)) {
+            BindWalk::Bump(BindWalk::g_stats.marks_known);
+            constexpr u64 page_size = u64{1} << BindWalk::FullWords::PageBits;
+            for (u64 page = words.begin * BindWalk::FullWords::WordBytes;
+                 page < words.end * BindWalk::FullWords::WordBytes; page += page_size) {
+                if (!filter.Any(page, page_size)) [[unlikely]] {
+                    BindWalk::Differ(BindWalk::g_stats.marks_wrong);
+                    break;
+                }
+            }
+        }
+        filter.Mark(address, size);
+        full.Note(words);
+    }
+
+    static void NoteScan(bool clean) {
+        namespace BindWalk = ::Headchii::BindWalk;
+        BindWalk::Bump(BindWalk::g_stats.scans);
+        if (clean) {
+            BindWalk::Bump(BindWalk::g_stats.scans_clean);
+        }
+        BindWalk::Report();
+    }
+
     template <bool create_region_on_fail, typename Func>
     bool IteratePages(VAddr cpu_address, size_t size, Func&& func) {
         using FuncReturn = typename std::invoke_result<Func, Manager*, u64, size_t>::type;
@@ -466,6 +523,8 @@ private:
     ::Common::unordered_set<u32> cached_pages;
     PageFilter ever_synchronized_pages;  ///< EXP88: IsRegionEverSynchronized
     PageFilter ever_gpu_modified_pages;  ///< EXP88: IsRegionEverGpuModified
+    ::Headchii::BindWalk::FullWords ever_synchronized_full; ///< HEADCHI_BIND_WALK, as the next
+    ::Headchii::BindWalk::FullWords ever_gpu_modified_full;
     DeviceTracker* device_tracker = nullptr;
 };
 

@@ -36,6 +36,7 @@
 #include "video_core/memstage_shadow.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/one_follower.h"
+#include "video_core/headchi_bind_walk.h"
 #include "video_core/headchi_par_draw.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
@@ -1296,6 +1297,37 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     if (entry.owner == unique_identifier + 1 && entry.gpu_addr == gpu_addr &&
         entry.serial == serial && size <= entry.size) {
         return (std::min)(entry.result, size);
+    }
+    // HEADCHI_BIND_WALK: a new pointer into a mapped run an earlier walk already followed. Not for
+    // a range past the address space: the walk refuses it whole.
+    namespace BindWalk = ::Headchii::BindWalk;
+    const int walk_mode = BindWalk::Mode();
+    if (walk_mode != BindWalk::Off && IsWithinGPUAddressRange(gpu_addr) &&
+        size <= address_space_size - gpu_addr) {
+        thread_local BindWalk::RunMemo runs;
+        bool walked = false;
+        const MapRead read = BeginMapRead();
+        const size_t answer = runs.Answer(
+            unique_identifier + 1, read.serial, gpu_addr, size,
+            [&](GPUVAddr address, size_t bytes) {
+                walked = true;
+                return MaxContinuousRangeUncached(address, bytes);
+            },
+            [&] { return MapReadStable(read); });
+        BindWalk::Bump(BindWalk::g_stats.runs);
+        if (!walked) {
+            BindWalk::Bump(BindWalk::g_stats.runs_known);
+        }
+        if (walk_mode == BindWalk::On) {
+            entry = {unique_identifier + 1, gpu_addr, size, serial, answer};
+            return answer;
+        }
+        const size_t expected = MaxContinuousRangeUncached(gpu_addr, size);
+        if (expected != answer && MapReadStable(read)) [[unlikely]] {
+            BindWalk::Differ(BindWalk::g_stats.runs_wrong);
+        }
+        entry = {unique_identifier + 1, gpu_addr, size, serial, expected};
+        return expected;
     }
     const size_t result = MaxContinuousRangeUncached(gpu_addr, size);
     entry = {unique_identifier + 1, gpu_addr, size, serial, result};

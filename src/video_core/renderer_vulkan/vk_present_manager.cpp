@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <thread>
 
+#include "common/frame_budget.h"
 #include "common/logging.h"
 #include "common/nx2_hitch.h"
 #include "common/nx2_timeline.h"
@@ -227,6 +228,9 @@ Frame* PresentManager::GetRenderFrame() {
 
     // The renderer waits for the present thread (tools/nx2/critical_path.py's table).
     Common::Nx2Timeline::Span timeline_span{"present: wait for free frame"};
+    // The overlay's frame budget: the frames come back once the card and the display are done.
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Gpu};
+    const Common::FrameBudget::SleepScope budget_sleep;
     // Wait for free presentation frames
     std::unique_lock lock{free_mutex};
     Frame* frame = nullptr;

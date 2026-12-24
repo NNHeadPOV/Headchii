@@ -247,7 +247,7 @@ void PrefetchLine(const u8* address) {
 // The fill depth is MemStage::t_fill_depth (the header: the lean bracket counts it inline).
 thread_local u32 t_play_depth = 0;
 thread_local MemStage::Site t_site = MemStage::Site::Count;
-thread_local char t_thread_marker = 0;
+thread_local Headchii::BackLines::ThreadMark t_thread_marker;
 /// FRITCHII_MEMSTAGE_THREAD = 1: while the back serves GPUMem's request, GPUMem's identity.
 thread_local uintptr_t t_identity = 0;
 /// This thread holds a filled draw or dispatch packet (SEAM = 2) until its plays.
@@ -262,6 +262,7 @@ thread_local u64 t_gathers = 0;
 thread_local u64 t_flush_regions = 0;
 
 namespace Profile = VideoCommon::Nx2Profile;
+namespace BackLines = Headchii::BackLines; // HEADCHI_BACK_LINES
 
 u64 NowNs() noexcept {
     return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -272,7 +273,7 @@ u64 NowNs() noexcept {
 std::atomic<MemStage*> g_stage{nullptr};
 
 uintptr_t ThisThread() noexcept {
-    return t_identity != 0 ? t_identity : reinterpret_cast<uintptr_t>(&t_thread_marker);
+    return t_identity != 0 ? t_identity : BackLines::NameOf(t_thread_marker);
 }
 
 using Link = VideoCommon::MemoryStageLink;
@@ -576,6 +577,7 @@ void MemStage::Fill::Open(Site site_, u32 index_) {
         uintptr_t expected = 0;
         if (stage.owner.load(std::memory_order_relaxed) != me &&
             stage.owner.compare_exchange_strong(expected, me, std::memory_order_acquire)) {
+            stage.NoteClaimed();
             // The arena is reset when the next packet begins: nothing in it is pending.
             stage.claim_deferring = stage.seam_on.load(std::memory_order_relaxed);
             stage.arena.Reset();
@@ -645,7 +647,7 @@ void MemStage::Fill::Close() {
     }
     t_site = previous_site;
     if (--t_fill_depth == 0 && stage.OwnedHere() && !stage.pending) {
-        stage.owner.store(0, std::memory_order_release);
+        stage.ReleaseOwner();
     }
     if (stage_op) {
         // GPUMem's operation is over: its pending entries (played next, FillPlay) keep their own
@@ -671,7 +673,8 @@ MemStage::SyncScope::~SyncScope() {
 // MemStage
 
 MemStage::MemStage(MemPlayer& player_)
-    : player{player_}, arena{256 * 1024}, held_arena{256 * 1024},
+    : player{player_}, old_arena{ArenaBytesAt(BackLines::Mode() == BackLines::Off)},
+      held_arena{ArenaBytes},
       ring_b{std::make_unique_for_overwrite<u8[]>(RingBytes)},
       facts_table{std::make_unique<FactsSlot[]>(FactsSlots)},
       published_memo{std::make_unique<PublishedMemo[]>(MemoSlots)},
@@ -732,7 +735,16 @@ void MemStage::AttachGpu(Tegra::GPU& gpu_) noexcept {
 }
 
 bool MemStage::OwnedHere() const noexcept {
-    return owner.load(std::memory_order_relaxed) == ThisThread();
+    return BackLines::Owns(owner, ThisThread());
+}
+
+void MemStage::NoteClaimed() noexcept {
+    BackLines::NoteMayOwn(ThisThread(), true);
+}
+
+void MemStage::ReleaseOwner() noexcept {
+    owner.store(0, std::memory_order_release);
+    BackLines::NoteMayOwn(ThisThread(), false);
 }
 
 bool MemStage::Deferring() const noexcept {
@@ -830,7 +842,7 @@ void MemStage::Play() {
     }
     PlayPending(false);
     if (t_fill_depth == 0) {
-        owner.store(0, std::memory_order_release);
+        ReleaseOwner();
     }
 }
 
@@ -1197,6 +1209,7 @@ bool MemStage::ClaimHeld() {
         // Another thread's fill holds the arena this instant.
         return false;
     }
+    NoteClaimed();
     if (pending) {
         // Left pending by a site that misses its play (5.2): played before the packet begins.
         Note(SeamHook::Use::Flush, std::source_location::current(), false);
@@ -1293,7 +1306,9 @@ struct MemStage::HeldFillEnd {
 };
 
 void MemStage::EndHeldFill() {
-    filling_held = false;
+    // HEADCHI_BACK_LINES: only logs and checks of another thread read the flag; the buffer cache's
+    // lock (given up after this) and the packet's wake keep their full fences.
+    BackLines::Store(filling_held, false);
     fill_form = -1;
     t_reads = nullptr;
     // A ring push ended the fill too. ring_pushed is FillRingDraw's answer: read here, not taken
@@ -1354,8 +1369,8 @@ const MemStage::DrawPacket* MemStage::FillDrawHere(Cache& cache_, const DrawFact
         held_reads.clear();
     }
     fill_form = form ? 1 : 0;
-    filling_held = true;
-    filling_kind = HeldKind::Draw;
+    BackLines::Store(filling_held, true);
+    BackLines::Store(filling_kind, HeldKind::Draw);
     t_holding = true;
     // THREAD = 2: no texture write check and no read log for ring packets (Ring B above).
     t_reads = ring_fill ? nullptr : &held_reads;
@@ -1650,8 +1665,8 @@ const MemStage::DispatchPacket* MemStage::FillDispatchHere(Cache& cache_,
     held_hashes = {facts.shader_hash, 0};
     held_form = player.guest_descriptor_queue.FormFor(facts.uses_descriptor_buffer);
     fill_form = held_form ? 1 : 0;
-    filling_held = true;
-    filling_kind = HeldKind::Dispatch;
+    BackLines::Store(filling_held, true);
+    BackLines::Store(filling_kind, HeldKind::Dispatch);
     held_flush_seen = false;
     t_holding = true;
     held_reads.clear();
@@ -1727,7 +1742,7 @@ void MemStage::HandOff(Cache& cache_, u8 kind, Body& body) {
             Note(SeamHook::Use::Flush, std::source_location::current(), false);
             PlayPending(true);
         }
-        owner.store(0, std::memory_order_release);
+        ReleaseOwner();
     }
     lent_mutex = cache_.mutex.IsHeldByCurrentThread() ? &cache_.mutex : nullptr;
     if (lent_mutex == nullptr) [[unlikely]] {
@@ -1752,6 +1767,10 @@ void MemStage::HandOff(Cache& cache_, u8 kind, Body& body) {
         SCOPE_EXIT {
             // A fill that threw leaves its entries pending: the back plays them.
             if (OwnedHere()) {
+                BackLines::NoteMayOwn(ThisThread(), false);
+                if (pending) {
+                    BackLines::NoteMayOwn(handing_back, true);
+                }
                 owner.store(pending ? handing_back : 0, std::memory_order_release);
             }
             t_holding = false;
@@ -1847,8 +1866,9 @@ void MemStage::ResetStageSide(bool end) {
         // GPUMem's entries left pending by a fill that threw: played on the back, in order,
         // before anything else is recorded (GPUMem is out of its loop).
         owner.store(ThisThread(), std::memory_order_relaxed);
+        NoteClaimed();
         PlayPending(true);
-        owner.store(0, std::memory_order_release);
+        ReleaseOwner();
     }
     stage_fill_from = 0;
     stage_op_from = 0;
@@ -1868,7 +1888,9 @@ bool MemStage::RingRoom() const noexcept {
     // the margin holds hundreds. Short of it the draw is level (StageFillDraw).
     constexpr u64 Margin = u64{1} << 20;
     // seq_cst: GPUMem's room wait tests it after announcing its sleep (NoteRingFreed's handshake).
-    return RingBytes - (ring_b_write - ring_b_freed.load(std::memory_order_seq_cst)) >= Margin;
+    return fill_lines.ring_b_freed.Test(
+        [&](u64 freed) { return RingBytes - (ring_b_write - freed) >= Margin; },
+        [&] { return ring_b_freed.load(std::memory_order_seq_cst); });
 }
 
 void MemStage::PushRingDraw() {
@@ -1894,8 +1916,9 @@ void MemStage::PushRingDraw() {
         index = 0;
     }
     if (ring_lean == 0) [[likely]] {
-        if (ring_b_write + bytes - ring_b_freed.load(std::memory_order_acquire) > RingBytes)
-            [[unlikely]] {
+        if (!fill_lines.ring_b_freed.Test(
+                [&](u64 freed) { return ring_b_write + bytes - freed <= RingBytes; },
+                [&] { return ring_b_freed.load(std::memory_order_acquire); })) [[unlikely]] {
             // RingRoom's margin makes this impossible below 1 MiB a packet.
             Link::Note(Link::Check::RingFull, "a draw packet past ring B's room");
         }
@@ -1958,8 +1981,14 @@ void MemStage::PushRingDraw() {
     stage_fill_from = 0;
     SeamTicks::SetStamp(0, true); // no packet of GPUMem's own until the next (stamps per thread)
     const u64 sent = ring_packets_sent.load(std::memory_order_relaxed) + 1;
-    ring_packets_sent.store(sent, std::memory_order_seq_cst);
-    if (ring_lean == 0) [[likely]] {
+    // ring_b_sent above publishes the packet; this count is only read by the window's questions
+    // (RingPackets), whose waiter is this thread itself: no thread sleeps on it.
+    BackLines::Store(ring_packets_sent, sent);
+    BackLines::Report();
+    if (BackLines::Mode() == BackLines::On && ring_lean == 0) {
+        // The packets in ring B after this push, a statistic, are on the taker's line.
+        Link::Get().NotePacketSentLean(bytes);
+    } else if (ring_lean == 0) [[likely]] {
         Link::Get().NotePacketSent(bytes,
                                    sent - ring_packets_done.load(std::memory_order_seq_cst));
     } else {
@@ -2099,7 +2128,7 @@ bool MemStage::PostPendingOp() {
         ring_b_write += bytes;
         ring_b_sent.store(ring_b_write, std::memory_order_release);
         const u64 sent = ring_packets_sent.load(std::memory_order_relaxed) + 1;
-        ring_packets_sent.store(sent, std::memory_order_seq_cst);
+        BackLines::Store(ring_packets_sent, sent); // as PushRingDraw
         struct Op {
             MemStage* stage;
             u64 number;
@@ -2207,8 +2236,8 @@ u64 MemStage::FillRingDispatch(Cache& cache_, const DispatchFacts& facts, u64 po
     fill_hashes = {facts.shader_hash, 0};
     fill_held_form = form;
     fill_form = form ? 1 : 0;
-    filling_held = true;
-    filling_kind = HeldKind::Dispatch;
+    BackLines::Store(filling_held, true);
+    BackLines::Store(filling_kind, HeldKind::Dispatch);
     t_holding = true;
     t_reads = nullptr; // no texture write check, no read log for ring packets (Ring B above)
     // As FillRingDraw: EndHeldFill reads ring_pushed; a sync E's fill lends hands R the lock.
@@ -2289,8 +2318,9 @@ void MemStage::PushRingDispatch(const std::vector<u32>& values, bool null_pointe
         ring_b_write += RingBytes - index;
         index = 0;
     }
-    if (ring_b_write + bytes - ring_b_freed.load(std::memory_order_acquire) > RingBytes)
-        [[unlikely]] {
+    if (!fill_lines.ring_b_freed.Test(
+            [&](u64 freed) { return ring_b_write + bytes - freed <= RingBytes; },
+            [&] { return ring_b_freed.load(std::memory_order_acquire); })) [[unlikely]] {
         Link::Note(Link::Check::RingFull, "a dispatch packet past ring B's room");
     }
     // The values as the packet's own (R's HandleValues reads them from played_dispatch).
@@ -2338,7 +2368,7 @@ void MemStage::PushRingDispatch(const std::vector<u32>& values, bool null_pointe
     stage_fill_from = 0;
     SeamTicks::SetStamp(0, true);
     const u64 sent = ring_packets_sent.load(std::memory_order_relaxed) + 1;
-    ring_packets_sent.store(sent, std::memory_order_seq_cst);
+    BackLines::Store(ring_packets_sent, sent); // as PushRingDraw
     // As TakeHeld: the arena is done with; the next fill starts on an empty one.
     arena.Reset();
     play_cursor = 0;
@@ -4172,7 +4202,7 @@ void MemStage::TickFrame() {
         PlayPending(true);
     }
     if (OwnedHere() && t_fill_depth == 0) {
-        owner.store(0, std::memory_order_release);
+        ReleaseOwner();
     }
     // The seam lean: entries run as pushed and nothing reports the bracket's work. Turned off
     // before a SEAM above 0 shows, turned on after SEAM 0 does.

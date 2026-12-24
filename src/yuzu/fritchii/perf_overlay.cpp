@@ -36,9 +36,9 @@ constexpr int Width = 272;
 constexpr int Height = 210;
 constexpr int RamRowTop = 66;
 constexpr int VramRowTop = RamRowTop + 26;
-// View > Frame Times: four rows under VRAM, the line moves down.
+// View > Frame Times: five rows under VRAM, the line moves down.
 constexpr int TimesRowTop = VramRowTop + 26;
-constexpr int TimesRows = 4;
+constexpr int TimesRows = 5;
 constexpr int TimesHeight = TimesRows * 26;
 constexpr int Pad = 18;
 constexpr int GraphHeight = 54;
@@ -287,7 +287,7 @@ void PerfOverlay::paintEvent(QPaintEvent*) {
         top += 26;
         item(Pad, top, Percent(times.cpu_share), tr("CPU"));
         const bool capped = times.limit == FrameBudgetView::Limit::Capped;
-        right_text(top, FrameBudgetView::LimitText(times.limit), capped ? Muted : Accent);
+        right_text(top, FrameBudgetView::LimitText(times), capped ? Muted : Accent);
         top += 26;
         const int column = Width / 2 + 4;
         item(Pad, top, Ms(ms_of(Group::Front)), tr("Front"));
@@ -297,6 +297,8 @@ void PerfOverlay::paintEvent(QPaintEvent*) {
         if (ms_of(Group::Render) >= 0) {
             item(column, top, Ms(ms_of(Group::Render)), tr("Render"));
         }
+        top += 26;
+        item(Pad, top, Ms(ms_of(Group::Worker)), tr("Worker"));
     }
 
     // The line: the last samples against the target frame rate.

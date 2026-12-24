@@ -17,6 +17,7 @@
 
 #include "common/bit_util.h"
 #include "common/common_types.h"
+#include "common/frame_budget.h"
 #include "common/nx2_gpu_write_listener.h"
 #include "common/thread.h"
 #include "video_core/nx2_frame_fence.h"
@@ -187,6 +188,8 @@ inline void Nx2WaitAsyncReportsSettled(u64 device_address, u64 size) {
     if (Nx2AsyncReportsSettled(device_address, size)) {
         return;
     }
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Gpu};
+    const Common::FrameBudget::SleepScope budget_sleep;
     g_nx2_async_reports_waiters.fetch_add(1, std::memory_order_seq_cst);
     for (;;) {
         const u32 generation = g_nx2_async_reports_generation.load(std::memory_order_seq_cst);

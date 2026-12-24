@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdlib>
 
+#include "common/frame_budget.h"
 #include "common/logging.h"
 #include "common/lowend_sim.h"
 #include "video_core/nx2_debug_control.h"
@@ -77,6 +78,7 @@ void KSpinLock::Lock() {
                                         std::memory_order_relaxed)) {
         return;
     }
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Other};
     const bool stats = StatsEnabled();
     if (stats) [[unlikely]] {
         g_contended.fetch_add(1, std::memory_order_relaxed);
@@ -101,6 +103,7 @@ void KSpinLock::Lock() {
     // so its Unlock wakes the next sleeper.
     const s64 sleep_begin = stats ? NowNs() : 0;
     while (m_state.exchange(2, std::memory_order_acquire) != 0) {
+        const Common::FrameBudget::SleepScope budget_sleep;
         m_state.wait(2, std::memory_order_relaxed);
     }
     if (stats) [[unlikely]] {

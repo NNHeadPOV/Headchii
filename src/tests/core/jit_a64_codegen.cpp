@@ -120,6 +120,53 @@ TEST_CASE("64-bit adds and subtracts preserve results and NZCV with constants",
     }
 }
 
+TEST_CASE("Signed and unsigned divides by zero give zero", "[jit_codegen_options][div]") {
+    // SDIV and UDIV X0, X1, X2 of both widths, and the same register twice.
+    constexpr u32 sdiv_w = 0x1ac20c20, sdiv_x = 0x9ac20c20;
+    constexpr u32 udiv_w = 0x1ac20820, udiv_x = 0x9ac20820;
+    constexpr u32 sdiv_w_same = 0x1ac10c20; // SDIV W0, W1, W1
+    struct Case {
+        u32 instruction;
+        u64 dividend, divisor, expected;
+    };
+    constexpr Case cases[] = {
+        {sdiv_w, 7, 0, 0},
+        {sdiv_w, 0xffff'fff9, 0, 0},
+        {sdiv_w, 0x8000'0000, 0, 0},
+        {sdiv_w, 0, 0, 0},
+        // Only the low halves count.
+        {sdiv_w, 0x1234'5678'0000'0007, 0xffff'ffff'0000'0000, 0},
+        {sdiv_w, 7, 2, 3},
+        {sdiv_w, 0xffff'fff9, 2, 0xffff'fffd},
+        {sdiv_w, 7, 0xffff'fffe, 0xffff'fffd},
+        {sdiv_w, 7, 0xffff'ffff, 0xffff'fff9},
+        {sdiv_w, 0x8000'0000, 0xffff'ffff, 0x8000'0000},
+        {sdiv_w, 0x8000'0000, 1, 0x8000'0000},
+        {sdiv_w_same, 0, 0, 0},
+        {sdiv_w_same, 0x8000'0000, 0, 1},
+        {sdiv_x, 7, 0, 0},
+        {sdiv_x, ~u64{6}, 2, ~u64{2}},
+        {sdiv_x, u64{1} << 63, ~u64{0}, u64{1} << 63},
+        {udiv_w, 7, 0, 0},
+        {udiv_w, 0xffff'fff9, 2, 0x7fff'fffc},
+        {udiv_x, 7, 0, 0},
+    };
+    BlockEnv env;
+    auto& jit = env.jit;
+    for (const auto& test : cases) {
+        // The divide is not folded: its operands are registers the block does not set.
+        env.code_start += 0x1000;
+        env.code = {test.instruction, Svc0};
+        jit.SetRegister(0, ~u64{0});
+        jit.SetRegister(1, test.dividend);
+        jit.SetRegister(2, test.divisor);
+        jit.SetPC(env.code_start);
+        jit.Run();
+        CAPTURE(test.instruction, test.dividend, test.divisor);
+        CHECK(jit.GetRegister(0) == test.expected);
+    }
+}
+
 TEST_CASE("A64 AND immediate clears the high half for unsigned word masks",
           "[jit_codegen_options][and_mask]") {
     BlockEnv env;

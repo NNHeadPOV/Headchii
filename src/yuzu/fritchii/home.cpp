@@ -240,9 +240,7 @@ public:
         for (auto* menu : hooks.classic_menus)
             menus->addMenu(menu);
         menus->addSeparator();
-        menus->addAction(Icon(QStringLiteral("community"),16),tr("Discord"),this,[]{ OpenDiscord(); });
         menus->addAction(Icon(QStringLiteral("heart"),16),tr("Support Headchii"),this,[]{OpenHeadchiiDonate();});
-        menus->addAction(Icon(QStringLiteral("coffee"),16),tr("Support Frizti (Fritchii)"),this,[]{OpenDonate();});
         connect(tools,&QPushButton::clicked,this,[tools,menus] {
             menus->popup(tools->mapToGlobal(QPoint(tools->width()-menus->sizeHint().width(),tools->height()+6)));
         });
@@ -670,7 +668,7 @@ QWidget* Home::MakeRail() {
             QPoint(menu_button->width() + 8, menu_button->height() - size.height())));
     });
 
-    // Discord and the support buttons are on the home page itself (MakePage), with their names.
+    // The support button is on the home page itself (MakePage), with its name.
     layout->addWidget(library_button);
     layout->addWidget(settings);
     layout->addWidget(help);
@@ -721,22 +719,6 @@ QWidget* Home::MakePage() {
         ShowSavesWindow(window, hooks.emulation_running);
     });
     links->addWidget(saves);
-    auto* discord = new QPushButton(Icon(QStringLiteral("community"), 18), tr("Discord"), page);
-    discord->setObjectName(QStringLiteral("FritchiiLink"));
-    discord->setIconSize(QSize(18, 18));
-    discord->setCursor(Qt::PointingHandCursor);
-    discord->setFocusPolicy(Qt::NoFocus);
-    connect(discord, &QPushButton::clicked, this, [] { OpenDiscord(); });
-    links->addWidget(discord);
-    // Buy Me a Coffee (owner, 2026-11-12): the support link in its own yellow, so it is seen.
-    auto* coffee = new QPushButton(IconTinted(QStringLiteral("coffee"), QColor(0x1b, 0x1b, 0x1f), 18),
-                                   tr("Support Frizti (Fritchii)"), page);
-    coffee->setObjectName(QStringLiteral("FritchiiCoffee"));
-    coffee->setIconSize(QSize(18, 18));
-    coffee->setCursor(Qt::PointingHandCursor);
-    coffee->setFocusPolicy(Qt::NoFocus);
-    connect(coffee, &QPushButton::clicked, this, [] { OpenDonate(); });
-    links->addWidget(coffee);
     auto* support_headchii =
         new QPushButton(IconTinted(QStringLiteral("heart"), QColor(0x07, 0x18, 0x33), 18),
                         tr("Support Headchii"), page);

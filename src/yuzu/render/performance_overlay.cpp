@@ -152,8 +152,9 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
             threads += tr("  Render %1").arg(ms_of(Group::Render));
         }
         QString text = tr("%1  CPU %2").arg(gpu, Percent(view.cpu_share)) + QLatin1Char('\n') +
-                       threads + tr(" ms");
-        const QString limit = FrameBudgetView::LimitText(view.limit);
+                       threads + tr(" ms") + QLatin1Char('\n') +
+                       tr("Worker %1 ms").arg(ms_of(Group::Worker));
+        const QString limit = FrameBudgetView::LimitText(view);
         if (!limit.isEmpty()) {
             text += QLatin1Char('\n') + limit;
         }

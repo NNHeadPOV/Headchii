@@ -39,6 +39,7 @@
 
 #include "common/common_types.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/headchi_back_lines.h"
 #include "video_core/one_follower.h"
 #include "video_core/renderer_vulkan/vk_mem_stage.h"
 #include "video_core/texture_handle_values.h"
@@ -108,7 +109,7 @@ public:
         std::atomic<u64> played{};
         std::atomic<u64> dropped{};
         std::atomic<u64> verified{};
-        std::atomic<u64> pushed{}; ///< E
+        std::atomic<u64> old_pushed{}; ///< E (HEADCHI_BACK_LINES: engine_line.pushed)
     };
     [[nodiscard]] const Counts& Totals() const noexcept {
         return counts;
@@ -284,10 +285,23 @@ private:
     std::vector<u32> handle_values;
 
     /// Diagnostics that read the draw on R (frame dump, render trace, flash watch): set by R.
-    std::atomic<bool> diagnostic{};
+    std::atomic<bool> old_diagnostic{};
     bool env_traces{}; ///< debug environment traces in Draw's head (read once)
 
     Counts counts;
+
+    // HEADCHI_BACK_LINES: R counts its played draws right beside what E reads and counts.
+    struct alignas(64) EngineLine {
+        std::atomic<u64> pushed{};
+    };
+    EngineLine engine_line;
+    struct alignas(64) SharedLine {
+        std::atomic<bool> diagnostic{}; ///< written by R only when it changes
+    };
+    SharedLine shared_line;
+    const bool split{Headchii::BackLines::Mode() != Headchii::BackLines::Off};
+    std::atomic<bool>& diagnostic{split ? shared_line.diagnostic : old_diagnostic};
+    std::atomic<u64>& e_pushed{split ? engine_line.pushed : counts.old_pushed};
 };
 
 } // namespace Vulkan

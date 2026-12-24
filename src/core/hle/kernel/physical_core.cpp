@@ -15,6 +15,7 @@
 #define NX2_IDLE_HAS_PAUSE 1
 #endif
 #include "common/cpu_features.h"
+#include "common/frame_budget.h"
 #include "common/logging.h"
 #if defined(ARCHITECTURE_x86_64)
 #include "common/x64/rdtsc.h"
@@ -625,6 +626,8 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         }
 #endif
     }
+    // The overlay's frame budget: the poll below is not work (Other: nothing to run).
+    const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Other};
     if (m_fast_core_wake) {
         const std::chrono::nanoseconds limit = std::chrono::microseconds{spin_us};
         const auto start_ns = Common::g_wall_clock.GetTimeNS();
@@ -642,7 +645,10 @@ void PhysicalCore::Idle(KernelCore& kernel) {
                                                               std::memory_order_acq_rel,
                                                               std::memory_order_acquire)) {
                     SchedTrace::Edge("sched park", m_core_index, "path", 1);
-                    m_fast_wake_state.wait(FastWakeSleeping, std::memory_order_acquire);
+                    {
+                        const Common::FrameBudget::SleepScope budget_sleep;
+                        m_fast_wake_state.wait(FastWakeSleeping, std::memory_order_acquire);
+                    }
                     SchedTrace::Edge("sched unpark", m_core_index, "path", 1);
                     const u32 st = m_fast_wake_state.fetch_and(~FastWakeSleeping,
                                                                std::memory_order_acq_rel);
@@ -712,11 +718,15 @@ void PhysicalCore::Idle(KernelCore& kernel) {
             // after the load still wakes it (Interrupt notifies after every store).
             while (!m_is_interrupted.load(std::memory_order_acquire)) {
                 SchedTrace::Edge("sched park", m_core_index, "path", 2);
-                m_is_interrupted.wait(false, std::memory_order_acquire);
+                {
+                    const Common::FrameBudget::SleepScope budget_sleep;
+                    m_is_interrupted.wait(false, std::memory_order_acquire);
+                }
                 SchedTrace::Edge("sched unpark", m_core_index, "path", 2);
             }
             return;
         }
+        const Common::FrameBudget::SleepScope budget_sleep;
         std::unique_lock lk{m_guard};
         SchedTrace::Edge("sched park", m_core_index, "path", 3);
         m_on_interrupt.wait(lk, [this] { return m_is_interrupted.load(); });
@@ -739,6 +749,7 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         polled = Common::WaitForFlag(m_is_interrupted, start + m_idle_poll);
     }
     if (!polled) {
+        const Common::FrameBudget::SleepScope budget_sleep;
         if (m_core_lock) {
             // EDEN_NX2_CORE_LOCK: the address wait, as on the old path.
             while (!m_is_interrupted.load(std::memory_order_acquire)) {

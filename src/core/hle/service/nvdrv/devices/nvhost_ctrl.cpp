@@ -32,6 +32,13 @@ nvhost_ctrl::nvhost_ctrl(Core::System& system_, EventInterface& events_interface
 
 nvhost_ctrl::~nvhost_ctrl() {
     for (auto& event : events) {
+        if (event.wait_handle != 0) {
+            // The action signals the event freed below. Deregistering drops it, or waits for one
+            // that runs now.
+            system.Host1x().GetSyncpointManager().DeregisterHostAction(event.assigned_syncpt,
+                                                                       event.wait_handle);
+            event.wait_handle = {};
+        }
         if (!event.registered) {
             continue;
         }
@@ -100,7 +107,8 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
     bool must_unmark_fail = !is_allocation;
     const u32 event_id = params.value.raw;
     SCOPE_EXIT {
-        if (must_unmark_fail) {
+        // The guest's id, not checked yet on the ways out that get here.
+        if (must_unmark_fail && event_id < MaxNvEvents) {
             events[event_id].fails = 0;
         }
     };
@@ -304,12 +312,19 @@ NvResult nvhost_ctrl::IocCtrlClearEventWait(IocCtrlEventClearParams& params) {
     auto lock = NvEventsLock();
 
     auto& event = events[event_id];
-    if (event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel) ==
-        EventState::Waiting) {
-        auto& host1x_syncpoint_manager = system.Host1x().GetSyncpointManager();
-        host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
-        syncpoint_manager.UpdateMin(event.assigned_syncpt);
+    if (!event.registered) {
+        return NvResult::BadParameter;
+    }
+    const auto previous = event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel);
+    if (event.wait_handle != 0) {
+        // Also when the action has begun: it writes the status last, and a late write would leave
+        // the event signalled again after the cancel. This returns once it has run.
+        system.Host1x().GetSyncpointManager().DeregisterHostAction(event.assigned_syncpt,
+                                                                   event.wait_handle);
         event.wait_handle = {};
+    }
+    if (previous == EventState::Waiting) {
+        syncpoint_manager.UpdateMin(event.assigned_syncpt);
     }
     event.fails++;
     event.status.store(EventState::Cancelled, std::memory_order_release);

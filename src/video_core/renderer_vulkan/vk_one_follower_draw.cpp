@@ -1198,8 +1198,8 @@ bool OneFollowerDraw::FillAndPush(Maxwell3D& engine, bool is_indexed, u64 seq, b
                     return;
                 }
                 OneF::PushDrawPacked(t.header, t.packet, t.packet_bytes, number);
-                self.counts.pushed.store(self.counts.pushed.load(std::memory_order_relaxed) + 1,
-                                         std::memory_order_relaxed);
+                self.e_pushed.store(self.e_pushed.load(std::memory_order_relaxed) + 1,
+                                    std::memory_order_relaxed);
                 self.rasterizer.gpu.TickWork();
             });
             return true;
@@ -1215,8 +1215,8 @@ bool OneFollowerDraw::FillAndPush(Maxwell3D& engine, bool is_indexed, u64 seq, b
                 return;
             }
             OneF::PushDraw(engine, seq, number, push_flags, pipeline, push_occl);
-            counts.pushed.store(counts.pushed.load(std::memory_order_relaxed) + 1,
-                                std::memory_order_relaxed);
+            e_pushed.store(e_pushed.load(std::memory_order_relaxed) + 1,
+                           std::memory_order_relaxed);
             rasterizer.gpu.TickWork();
             pushed = true;
         };
@@ -1268,8 +1268,7 @@ bool OneFollowerDraw::FillAndPush(Maxwell3D& engine, bool is_indexed, u64 seq, b
         VideoCommon::OcclLean::NoteFill(occl_note, VideoCommon::OcclLean::NowNs() - occl_start);
     }
     // E is its only writer: a relaxed load and store, no locked instruction per draw.
-    counts.pushed.store(counts.pushed.load(std::memory_order_relaxed) + 1,
-                        std::memory_order_relaxed);
+    e_pushed.store(e_pushed.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     // PrepareDraw's tail, E's half (read-backs wait on E's work).
     {
         const ESplit::FlagProbe tick_probe{engine, ESplit::FlagSite::TickWork, esplit};
@@ -1730,9 +1729,12 @@ void OneFollowerDraw::SyncFromEngine(Maxwell3D& engine, bool full) {
 }
 
 void OneFollowerDraw::UpdateDiagnostic() {
-    diagnostic.store(rasterizer.frame_dump.Capturing() || VideoCommon::RenderTrace::Enabled() ||
-                         rasterizer.flash_watch.WatchesPasses(),
-                     std::memory_order_relaxed);
+    const bool now = rasterizer.frame_dump.Capturing() || VideoCommon::RenderTrace::Enabled() ||
+                     rasterizer.flash_watch.WatchesPasses();
+    if (split && diagnostic.load(std::memory_order_relaxed) == now) {
+        return; // HEADCHI_BACK_LINES: E reads it for every draw, so the line is left alone
+    }
+    diagnostic.store(now, std::memory_order_relaxed);
 }
 
 void OneFollowerDraw::OnPacket(const PacketHeader& header, const u8* spans) {
