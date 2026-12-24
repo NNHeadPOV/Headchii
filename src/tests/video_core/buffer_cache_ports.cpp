@@ -20,6 +20,8 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/hle/kernel/k_process.h"
@@ -34,6 +36,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_owed_words.h"
+#include "video_core/query_cache/query_cache.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 namespace {
@@ -224,7 +227,6 @@ struct Policy {
     using Buffer = ::Buffer;
     using Async_Buffer = Staging;
     using MemoryTracker = Tracker;
-    static constexpr bool IS_OPENGL = false;
     static constexpr bool HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS = false;
     static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT = false;
     static constexpr bool NEEDS_BIND_UNIFORM_INDEX = false;
@@ -388,6 +390,29 @@ struct BufferCacheTestAccess {
         cache.BindGraphicsStorageBuffer(stage, 0, 0, offset, written);
         return cache.channel_state->storage_buffers[stage][0];
     }
+    static bool CaptureConstants(Tegra::Engines::KeplerCompute& engine) {
+        engine.launch_constants.resize(1);
+        return engine.launch_constants.front().Capture(engine.launch_description,
+                                                       engine.memory_manager);
+    }
+    static Binding BindPacked(Cache& cache, bool replay) {
+        auto& engine = *cache.kepler_compute;
+        engine.replay_constants = replay ? &engine.launch_constants.front() : nullptr;
+        cache.BindComputeStorageBuffer(0, 0, 0, true, ~0U, {}, true);
+        engine.replay_constants = nullptr;
+        return cache.channel_state->compute_storage_buffers[0];
+    }
+    /// The binding of a native program's written pointer and the bytes marked GPU-written.
+    static std::pair<Binding, u32> BindNative(Cache& cache, bool replay,
+                                              const Shader::StorageWriteExtent& extent) {
+        auto& engine = *cache.kepler_compute;
+        engine.native_mode = true;
+        engine.replay_constants = replay ? &engine.launch_constants.front() : nullptr;
+        cache.BindComputeStorageBuffer(0, 0, 0, true, ~0U, extent);
+        engine.replay_constants = nullptr;
+        return {cache.channel_state->compute_storage_buffers[0],
+                cache.channel_state->compute_storage_write_marks[0]};
+    }
     template <class C>
     static BufferId Add(C& cache, DAddr address, u32 size, bool mapped = false) {
         const auto id = cache.slot_buffers.insert(cache.runtime, address, size, mapped);
@@ -457,6 +482,18 @@ struct BufferCacheTestAccess {
         cache.gpu_memory = &channel.gpu_memory;
         channel.uniform_buffers[0][0] = {.device_addr = address, .size = size, .buffer_id = id};
         cache.BindHostGraphicsUniformBuffer(0, 0, 0, true);
+    }
+    /// A draw's stage binds slot 0 of a bank as large as its shader reads.
+    static void StageUniform(Cache& cache, BufferCacheChannelInfo& channel, size_t stage,
+                             BufferId id, DAddr address) {
+        UseChannel(cache, channel);
+        channel.uniform_buffers[stage][0] = {
+            .device_addr = address, .size = 0x10000, .buffer_id = id};
+        cache.BindHostGraphicsUniformBuffer(stage, 0, 0, true);
+    }
+    /// A draw binds uniform slot `index` as Configure does, leaving its binding untouched.
+    static void BindUniform(Cache& cache, u32 index) {
+        cache.BindHostGraphicsUniformBuffer(0, index, 0, true);
     }
     /// Engines (DMACopy) run on `channel`.
     template <class C>
@@ -641,6 +678,25 @@ struct BasicFixture {
 };
 
 using Fixture = BasicFixture<Runtime, Cache>;
+
+struct PayloadRuntime {
+    using RuntimeType = PayloadRuntime;
+    static constexpr DAddr Base = 0x10000;
+    std::array<u64, 2> host{};
+    VideoCommon::GuestStreamer<PayloadRuntime> streamer{0, *this};
+
+    VideoCommon::StreamerInterface* GetStreamerInterface(VideoCommon::QueryType type) {
+        return type == VideoCommon::QueryType::Payload ? &streamer : nullptr;
+    }
+    void Barriers(bool) {}
+    void Bind3DEngine(Tegra::Engines::Maxwell3D*) {}
+    template <typename T>
+    void SyncValues(std::span<T> values) {
+        for (const auto& value : values) {
+            host.at((value.address - Base) / sizeof(u64)) = value.value;
+        }
+    }
+};
 
 void SetEnv(const char* name, const char* value) {
 #ifdef _WIN32
@@ -877,6 +933,108 @@ TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[bu
     REQUIRE(f.Bind(true).device_addr == 0x30000);
 }
 
+TEST_CASE("Inline writes supersede pending payload timestamps before or after handoff",
+          "[buffer_ports][query_cache]") {
+    Fixture f;
+    const bool previous = Settings::CurrentProgramIsSwitch2();
+    SCOPE_EXIT { Settings::SetCurrentProgramIsSwitch2(previous); };
+    Settings::SetCurrentProgramIsSwitch2(true);
+    constexpr DAddr base = PayloadRuntime::Base;
+    constexpr u64 timestamp = 0x12345678;
+    constexpr u64 replacement = 0xfeedfacecafebabeULL;
+    for (const bool posted : {false, true}) {
+        for (const bool sync_on_back : {false, true}) {
+            CAPTURE(posted, sync_on_back);
+            PayloadRuntime runtime;
+            VideoCommon::QueryCacheBase<PayloadRuntime> queries{f.gpu, f.rasterizer, f.device,
+                                                               runtime};
+            const auto handoff = [&] {
+                if (sync_on_back) {
+                    runtime.host[0] = 42;
+                } else {
+                    queries.AddPayloadSync(base, 42, 8);
+                }
+            };
+            queries.WriteImmediate(0x100000, base, 42, true, false, timestamp);
+            handoff();
+            queries.NotifyWFI();
+            REQUIRE(runtime.host[1] == timestamp);
+
+            queries.WriteImmediate(0x100000, base, 42, true, false, timestamp);
+            if (!posted) {
+                handoff();
+            }
+            runtime.host[1] = replacement;
+            queries.InvalidateRegion(base + 8, sizeof(replacement));
+            if (posted) {
+                handoff();
+            }
+            queries.NotifyWFI();
+            CHECK(runtime.host[0] == 42);
+            CHECK(runtime.host[1] == replacement);
+            CHECK_FALSE(queries.HasPendingSync());
+        }
+    }
+}
+
+TEST_CASE("Deferred compute binds the packed descriptor captured before cbuf reuse",
+          "[buffer_ports]") {
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    f.cache->CreateChannel(state);
+    f.cache->BindToChannel(state.bind_id);
+    auto& engine = state.payload->kepler_compute;
+    auto& launch = engine.launch_description;
+    launch.const_buffer_enable_mask.Assign(1);
+    launch.const_buffer_config[0].address_low = 0x100000;
+    launch.const_buffer_config[0].size.Assign(16);
+    f.Descriptor((0x102000ULL >> 4) | (0x10ULL << 45), 0);
+    REQUIRE(Access::CaptureConstants(engine));
+    f.Descriptor((0x104000ULL >> 4) | (0x20ULL << 45), 0);
+
+    const auto replay = Access::BindPacked(*f.cache, true);
+    CHECK(replay.device_addr == 0x12000);
+    CHECK(replay.size == 0x100);
+    const auto live = Access::BindPacked(*f.cache, false);
+    CHECK(live.device_addr == 0x14000);
+    CHECK(live.size == 0x200);
+}
+
+TEST_CASE("Deferred compute marks writes from the pointer captured before cbuf reuse",
+          "[buffer_ports]") {
+    Fixture f;
+    f.runtime.alignment = 0x100;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    f.cache->CreateChannel(state);
+    f.cache->BindToChannel(state.bind_id);
+    auto& engine = state.payload->kepler_compute;
+    auto& launch = engine.launch_description;
+    launch.block_dim_x.Assign(1);
+    launch.block_dim_y.Assign(1);
+    launch.block_dim_z.Assign(1);
+    launch.grid_dim_x.Assign(1);
+    launch.grid_dim_y.Assign(1);
+    launch.grid_dim_z.Assign(1);
+    launch.const_buffer_enable_mask.Assign(1);
+    launch.const_buffer_config[0].address_low = 0x100000;
+    launch.const_buffer_config[0].size.Assign(16);
+    const Shader::StorageWriteExtent extent{.bounded = true, .const_end = 0x20};
+    f.Descriptor(0x102008, 0);
+    REQUIRE(Access::CaptureConstants(engine));
+    f.Descriptor(0x101010, 0);
+
+    const auto [replay, replay_mark] = Access::BindNative(*f.cache, true, extent);
+    CHECK(replay.device_addr == 0x12000);
+    CHECK(replay_mark == 0x28);
+    const auto [live, live_mark] = Access::BindNative(*f.cache, false, extent);
+    CHECK(live.device_addr == 0x11000);
+    CHECK(live_mark == 0x30);
+}
+
 TEST_CASE("Native NVN descriptor slots extend read-only bindings to their declared size",
           "[buffer_ports]") {
     Fixture f;
@@ -1111,6 +1269,49 @@ TEST_CASE("Command page readers remain ordered during batch completion", "[buffe
     REQUIRE(f.runtime.downloads == 1);
 }
 
+TEST_CASE("A constant past a smaller stage's part of a bank reaches the stage that reads it",
+          "[buffer_ports]") {
+    constexpr DAddr Bank = 0x20000;
+    constexpr u32 VertexSize = 0x1800;
+    constexpr u32 FragmentSize = 0x1810;
+    constexpr u32 LargerSize = 0x1900;
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    channel.uniform_buffer_sizes = &sizes;
+    const auto id = Access::Add(*f.cache, Bank, 0x10000);
+    const auto draw = [&](u32 vertex_size, u32 fragment_size) {
+        sizes[0][0] = vertex_size;
+        sizes[4][0] = fragment_size;
+        Access::StageUniform(*f.cache, channel, 0, id, Bank);
+        Access::StageUniform(*f.cache, channel, 4, id, Bank);
+    };
+    const auto write_constant = [&](u32 offset, u32 value) {
+        std::memcpy(f.bytes + (Bank - 0x10000) + offset, &value, sizeof(value));
+        f.cache->WriteMemory(Bank + offset, sizeof(value), true, true);
+    };
+    const auto host_constant = [&](u32 offset) {
+        u32 value{};
+        std::memcpy(&value, Access::Get(*f.cache, id).bytes.data() + offset, sizeof(value));
+        return value;
+    };
+
+    write_constant(VertexSize, 1);
+    draw(LargerSize, LargerSize);
+    REQUIRE(host_constant(VertexSize) == 1);
+
+    write_constant(VertexSize, 2);
+    draw(VertexSize, FragmentSize);
+    REQUIRE(host_constant(VertexSize) == 2);
+
+    write_constant(VertexSize - 4, 3);
+    draw(VertexSize, FragmentSize);
+    REQUIRE(host_constant(VertexSize - 4) == 3);
+}
+
 TEST_CASE("Native uniform banks upload directly without overwriting GPU-owned bytes",
           "[buffer_ports]") {
     Fixture f;
@@ -1168,6 +1369,34 @@ TEST_CASE("Native uniform uploads stop at holes and keep unaligned bank boundari
     REQUIRE(data[0x10122] == 0x6b);
     REQUIRE(data[0x10fff] == 0x6b);
     REQUIRE(data[0x11000] == 0);
+}
+
+TEST_CASE("An enabled uniform slot the guest never binds resolves to the null buffer",
+          "[buffer_ports]") {
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    sizes[0][3] = 0x100;
+    channel.uniform_buffer_sizes = &sizes;
+    Access::UseChannel(*f.cache, channel);
+    // The shader reads constant buffer 3; the guest never binds it.
+    std::array<u32, VideoCommon::NUM_STAGES> masks{};
+    masks[0] = 1U << 3;
+    f.cache->SetUniformBuffersState(masks, &sizes);
+    f.cache->UpdateGraphicsBuffers(false);
+    REQUIRE(channel.uniform_buffers[0][3].buffer_id == VideoCommon::NULL_BUFFER_ID);
+    // Before the slot was resolved its default id indexed the buffer slots past their end.
+    Access::BindUniform(*f.cache, 3);
+    // A slot no earlier draw enabled keeps its unresolved bit until a pipeline adds it.
+    sizes[0][5] = 0x80;
+    masks[0] |= 1U << 5;
+    f.cache->SetUniformBuffersState(masks, &sizes);
+    f.cache->UpdateGraphicsBuffers(false);
+    REQUIRE(channel.uniform_buffers[0][5].buffer_id == VideoCommon::NULL_BUFFER_ID);
+    Access::BindUniform(*f.cache, 5);
 }
 
 TEST_CASE("Downloads keep CPU writes collected and not yet applied", "[buffer_ports]") {

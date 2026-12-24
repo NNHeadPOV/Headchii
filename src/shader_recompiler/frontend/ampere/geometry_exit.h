@@ -149,7 +149,7 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             read_predicate(bits(index, 87, 3));
             write_predicate(bits(index, 81, 3));
             write_predicate(bits(index, 84, 3));
-        } else if (opcode == 0x381 || opcode == 0x981) {
+        } else if (opcode == 0x381 || opcode == 0x980 || opcode == 0x981) {
             const u32 address = bits(index, 24, 8), size = bits(index, 73, 3);
             if (opcode == 0x381) read_predicate(7 - bits(index, 64, 3));
             if (address != 255) {

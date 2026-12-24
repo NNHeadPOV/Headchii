@@ -78,8 +78,8 @@ public:
     [[nodiscard]] VideoCore::DlssStatus GetDlssStatus() const override;
 #endif
 
-    void RequestGpuBusySample() override {
-        scheduler.RequestGpuBusySample();
+    [[nodiscard]] std::vector<std::string> DescribeMemory() const override {
+        return Vulkan::DescribeMemory(device);
     }
 
     [[nodiscard]] std::optional<double> GetGpuBusyMs() const override {
