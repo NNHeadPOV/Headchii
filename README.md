@@ -51,6 +51,49 @@ Lichii 2026.12.3 is the [official release](https://github.com/zortos293/Lichii/r
 
 We ran each release twice per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Before that, each program ran every scene without counting, so that its shaders were built. In the fight, the numbers for 1.4 and Fritchii 6.5 come from one run each, because the PC was busy with other work during the other one. An add-on kept Link alive in the other programs. It does not work with Lichii 2026.12.3, so Link lost hearts there, but no fight ended early. The 1.5 build was trained on the same four places. We have not tested other hardware or games.
 
+### Settings used
+
+These were the same in all four programs, in every counted run. We read them from the logs of the runs.
+
+| Setting | Value |
+|---|---|
+| Output resolution | 2560x1440, **Max Resolution** on |
+| Upscaler | NVIDIA DLSS 310.9.16 |
+| DLSS quality | Native (DLAA), 2560x1440 to 2560x1440 |
+| DLSS preset (DLAA model) | M |
+| ASTC recompression | Uncompressed (best quality) |
+| ASTC decoder | GPU |
+| Anisotropic filtering | 16x |
+| Extra anti-aliasing filter | None |
+| Graphics API | Vulkan |
+| GPU mode | Fast |
+| GPU fence behavior | Immediate |
+| VRAM usage mode | Aggressive |
+| DMA accuracy | Default |
+| Mesh shaders | Automatic |
+| Asynchronous shader compilation | On |
+| Frame rate | High frame rate patch on, no frame rate limit |
+| Frame generation | Off |
+| VSync | Off (Immediate) |
+| HDR | Off |
+| Console mode | Docked |
+| Memory layout | 8 GB |
+| CPU accuracy | Auto, multicore on |
+| Sound volume | 0% |
+| Window | In a window, not full screen |
+
+These differed, because the programs do not have the same options:
+
+| | Headchii 1.5 and 1.4 | Lichii 2026.12.3 | Fritchii 6.5 |
+|---|---|---|---|
+| Texture sharpness | Sharper | no such setting | Sharper |
+| Occlusion speed-up | Standard | no such setting | Standard |
+| Texture memory limit | Off | left at its default | Off |
+| Shaders before the counted runs | prepared by Headchii, then the uncounted runs | prepared by Lichii, then the uncounted runs | only the uncounted runs, its own preparation was off |
+| Extra logging | none | about 1,000 lines per run on memory use | none |
+
+Test PC: Intel Core i9-14900K, 96 GB DDR5-6200, NVIDIA GeForce RTX 5090 with 32 GB, driver 621.40, Windows 11.
+
 ## DLSS presets
 
 A DLSS preset is the NVIDIA model that builds the picture. The default (Automatic) uses preset K. The first time DLSS starts with preset K, the game can stand still once for several seconds (about 8 seconds on our test PC) while NVIDIA’s driver prepares the model, and the next start did not repeat it.
