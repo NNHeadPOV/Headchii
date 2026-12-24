@@ -25,6 +25,65 @@ Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.co
 
 Support: https://buymeacoffee.com/nnheadpov
 
+## Measured gains
+
+Each cell shows average fps / 1% low. The 1% low is the average of the slowest 1% of frames.
+
+| Scene | 1.5 | 1.4 | Lichii 2026.12.3 | Fritchii 6.5 |
+|---|---:|---:|---:|---:|
+| Castle Town, turning | 106.5 / 69.8 | 102.9 / 67.9 | 83.5 / 54.6 | 93.8 / 66.7 |
+| Castle Town fountain | 104.2 / 71.2 | 102.0 / 71.6 | 85.8 / 56.8 | 92.0 / 66.4 |
+| Hyrule Field, turning | 111.0 / 58.0 | 101.7 / 53.9 | 101.0 / 63.1 | 92.8 / 52.2 |
+| Enemy fight | 103.0 / 75.5 | 92.1 / 62.4 | 86.0 / 60.0 | 81.1 / 47.6 \* |
+
+The difference of 1.5 to each of the others, again average fps / 1% low:
+
+| Scene | against 1.4 | against Lichii 2026.12.3 | against Fritchii 6.5 |
+|---|---:|---:|---:|
+| Castle Town, turning | +3.5% / +2.7% | +27.5% / +27.9% | +13.5% / +4.7% |
+| Castle Town fountain | +2.2% / −0.5% | +21.5% / +25.3% | +13.4% / +7.1% |
+| Hyrule Field, turning | +9.1% / +7.6% | +10.0% / −8.1% | +19.7% / +11.2% |
+| Enemy fight | +11.8% / +21.0% | +19.8% / +25.9% | +27.0% / +58.6% \* |
+
+\* This run of Fritchii 6.5 had one pause of 0.19 seconds. The pause pulls its 1% low far down and its average down by about 1%. So the 1% low gap in the fight is not a fair comparison.
+
+Lichii 2026.12.3 is the [official release](https://github.com/zortos293/Lichii/releases/tag/build-753) of December 23. We used its Windows download with trained optimizations (`lichii-windows-x86_64-pgo.zip`). Fritchii 6.5 is the version Headchii is based on. We used its released Windows build.
+
+We ran each release twice per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Before that, each program ran every scene without counting, so that its shaders were built. In the fight, the numbers for 1.4 and Fritchii 6.5 come from one run each, because the PC was busy with other work during the other one. An add-on kept Link alive in the other programs. It does not work with Lichii 2026.12.3, so Link lost hearts there, but no fight ended early. The 1.5 build was trained on the same four places. We have not tested other hardware or games.
+
+## DLSS presets
+
+A DLSS preset is the NVIDIA model that builds the picture. The default (Automatic) uses preset K. The first time DLSS starts with preset K, the game can stand still once for several seconds (about 8 seconds on our test PC) while NVIDIA’s driver prepares the model, and the next start did not repeat it.
+
+Two presets showed a fault in our test pictures:
+
+- **Preset M: small square blocks** in the bright light of a shield parry. 1.4 shows them too. We are still working on it.
+- **Preset K: faint square patches** in the red glow around the fairy. They are hard to see at normal brightness, so the picture shows them brightened as well.
+
+![The same fight with DLSS presets M, L and K](dist/dlss-presets.png)
+
+| | Preset M | Preset L | Preset K (default) |
+|---|---:|---:|---:|
+| Pictures with square blocks | 8 of 27 | 0 of 27 | 0 of 36 |
+| Pictures with faint square patches in the red glow | 0 of 27 | 0 of 27 | 5 of 36 |
+| Sharpness, standing still | sharp | about the same as M | softer |
+| Graphics card time per frame, standing still | 7.7 to 7.8 ms | 8.0 to 8.4 ms | 6.6 to 6.8 ms |
+
+We tested with an NVIDIA RTX 5090 at 2560x1440 with DLSS at native size. Each preset ran once, in the same fight, and we judged the pictures with bright light by eye. So this does not prove that a preset never shows a fault. Preset L cost the graphics card the most time and preset K the least. We did not compare the fps.
+
+## Known issues and what we are working on
+
+These numbers come from our test PC and mostly from test versions, not from the finished 1.5.
+
+- **A short hitch at the first quick turn.** When you turn 180 degrees for the first time after loading, for example with lock-on, the picture stutters for a moment. The longest frame took 43 to 66 ms in our last tests, while about 10 ms is normal. The game brings in many new textures at once, and Headchii has to load and set them up within a few frames. Later turns are much smoother. 1.5 makes the slowest frame a few milliseconds shorter, but the hitch is not gone. We are working on it.
+- **A dip when an enemy dies.** The fps can drop for about a second, for example from 88 to 55 in one test and from 80 to 71 in another. The game then draws and calculates 10 to 25% more, and the processor prepares it too slowly for the graphics card. In two tests, one of the changes in 1.5 raised the slowest second in such fights from 62 to 70 fps on average. We are working on the rest.
+- **Lower fps when you look at the distant houses in Castle Town.** At the fountain, 1.4 ran at about 80 fps in that direction and at about 90 in the others. About 40% more objects are drawn there, and the processor is the limit. We are reducing the work for each object.
+- **A freeze when a shader was not prepared.** The game can stop until the missing shader is built. The longest such freeze we recorded took 227 ms. It is rare on our PC after shader preparation. We keep looking for shaders that the preparation misses.
+- **A freeze while the game starts.** This happened twice in about 1,000 starts of our test versions, in two different places. We never saw it in the released 1.4. If it happens, close Headchii and start again. We do not know the cause yet. Our newer test versions record more, so that we can find it.
+- **Black figures for a moment with CPU Asynchronous.** With this ASTC decoder, characters can be black for a moment when you arrive in a place. 1.4 does the same. CPU Asynchronous V2 did not show it in our test, and GPU is the default.
+- **Cut-off text in the status bar.** When the window is small, some of the text at the bottom does not fit and is cut off.
+- **Graphics cards with 4 GB, reported by a player.** [Issue #1](https://github.com/NNHeadPOV/Headchii/issues/1) describes missing terrain and about 6.5 fps on an AMD Radeon RX 570 with 4 GB in version 1. We could reproduce missing terrain with similar limits on our own card, and 1.1 fixed it there, so that part is most likely solved. The low fps is not explained. The card’s memory was full in that report. We do not have such a card, so new reports with a log help.
+
 ## New in 1.5
 
 **The first start of 1.5 prepares the shaders once more**, even if 1.4 had already finished. 1.5 changes some of them. Let it finish before you play. Later starts skip it. You do not have to delete anything.

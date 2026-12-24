@@ -10,25 +10,27 @@ Headchii 1.5 removes repeated work on the graphics threads in *The Legend of Zel
 
 Each cell shows average fps / 1% low. The 1% low is the average of the slowest 1% of frames.
 
-| Scene | 1.5 | 1.4 | Lichii 2026.12.3 |
-|---|---:|---:|---:|
-| Castle Town, turning | 106.5 / 69.8 | 102.9 / 67.9 | 83.5 / 54.6 |
-| Castle Town fountain | 104.2 / 71.2 | 102.0 / 71.6 | 85.8 / 56.8 |
-| Hyrule Field, turning | 111.0 / 58.0 | 101.7 / 53.9 | 101.0 / 63.1 |
-| Enemy fight | 103.0 / 75.5 | 92.1 / 62.4 | 86.0 / 60.0 |
+| Scene | 1.5 | 1.4 | Lichii 2026.12.3 | Fritchii 6.5 |
+|---|---:|---:|---:|---:|
+| Castle Town, turning | 106.5 / 69.8 | 102.9 / 67.9 | 83.5 / 54.6 | 93.8 / 66.7 |
+| Castle Town fountain | 104.2 / 71.2 | 102.0 / 71.6 | 85.8 / 56.8 | 92.0 / 66.4 |
+| Hyrule Field, turning | 111.0 / 58.0 | 101.7 / 53.9 | 101.0 / 63.1 | 92.8 / 52.2 |
+| Enemy fight | 103.0 / 75.5 | 92.1 / 62.4 | 86.0 / 60.0 | 81.1 / 47.6 \* |
 
 The difference of 1.5 to each of the others, again average fps / 1% low:
 
-| Scene | against 1.4 | against Lichii 2026.12.3 |
-|---|---:|---:|
-| Castle Town, turning | +3.5% / +2.7% | +27.5% / +27.9% |
-| Castle Town fountain | +2.2% / −0.5% | +21.5% / +25.3% |
-| Hyrule Field, turning | +9.1% / +7.6% | +10.0% / −8.1% |
-| Enemy fight | +11.8% / +21.0% | +19.8% / +25.9% |
+| Scene | against 1.4 | against Lichii 2026.12.3 | against Fritchii 6.5 |
+|---|---:|---:|---:|
+| Castle Town, turning | +3.5% / +2.7% | +27.5% / +27.9% | +13.5% / +4.7% |
+| Castle Town fountain | +2.2% / −0.5% | +21.5% / +25.3% | +13.4% / +7.1% |
+| Hyrule Field, turning | +9.1% / +7.6% | +10.0% / −8.1% | +19.7% / +11.2% |
+| Enemy fight | +11.8% / +21.0% | +19.8% / +25.9% | +27.0% / +58.6% \* |
 
-Lichii 2026.12.3 is the [official release](https://github.com/zortos293/Lichii/releases/tag/build-753) of December 23. We used its Windows download with trained optimizations (`lichii-windows-x86_64-pgo.zip`).
+\* This run of Fritchii 6.5 had one pause of 0.19 seconds. The pause pulls its 1% low far down and its average down by about 1%. So the 1% low gap in the fight is not a fair comparison.
 
-We ran each release twice per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Before that, each program ran every scene without counting, so that its shaders were built. In the fight, the number for 1.4 comes from one run, because the PC was busy with other work during the first one. An add-on kept Link alive in the other programs. It does not work with Lichii 2026.12.3, so Link lost hearts there, but no fight ended early. The 1.5 build was trained on the same four places. We have not tested other hardware or games.
+Lichii 2026.12.3 is the [official release](https://github.com/zortos293/Lichii/releases/tag/build-753) of December 23. We used its Windows download with trained optimizations (`lichii-windows-x86_64-pgo.zip`). Fritchii 6.5 is the version Headchii is based on. We used its released Windows build.
+
+We ran each release twice per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Before that, each program ran every scene without counting, so that its shaders were built. In the fight, the numbers for 1.4 and Fritchii 6.5 come from one run each, because the PC was busy with other work during the other one. An add-on kept Link alive in the other programs. It does not work with Lichii 2026.12.3, so Link lost hearts there, but no fight ended early. The 1.5 build was trained on the same four places. We have not tested other hardware or games.
 
 ## New in 1.5
 
