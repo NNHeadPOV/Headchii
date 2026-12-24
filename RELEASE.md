@@ -4,29 +4,35 @@ Headchii 1.5 removes repeated work on the graphics threads in *The Legend of Zel
 
 ## The first start
 
-**The first start of 1.5 prepares the shaders once more**, even if 1.4 had already finished. 1.5 changes some of them. Let it finish before you play. Later starts skip it. You do not have to delete anything. On our test PC (Intel Core i9-14900K and NVIDIA RTX 5090) it took TODO minutes. Other PCs can take longer.
+**The first start of 1.5 prepares the shaders once more**, even if 1.4 had already finished. 1.5 changes some of them. Let it finish before you play. Later starts skip it. You do not have to delete anything. On our test PC (Intel Core i9-14900K and NVIDIA RTX 5090) it took 76 seconds for 11,280 shaders. The first picture of the game came after 105 seconds, and after about 9 seconds in the next three starts. We measured the preparation once. Other PCs can take longer.
 
 ## Measured gains
 
-TODO: fill this table only from the final test of the finished releases.
-
 Each cell shows average fps / 1% low. The 1% low is the average of the slowest 1% of frames.
 
-| Scene | 1.4 | 1.5 | Lichii nightly | 1.5 against 1.4 | 1.5 against Lichii |
-|---|---:|---:|---:|---:|---:|
-| Castle Town, turning | TODO | TODO | TODO | TODO | TODO |
-| Castle Town fountain | TODO | TODO | TODO | TODO | TODO |
-| Hyrule Field, turning | TODO | TODO | TODO | TODO | TODO |
-| Enemy fight | TODO | TODO | TODO | TODO | TODO |
-| 180 degree turn with lock-on in a fight | TODO | TODO | TODO | TODO | TODO |
+| Scene | 1.5 | 1.4 | Lichii 2026.12.3 |
+|---|---:|---:|---:|
+| Castle Town, turning | 106.5 / 69.8 | 102.9 / 67.9 | 83.5 / 54.6 |
+| Castle Town fountain | 104.2 / 71.2 | 102.0 / 71.6 | 85.8 / 56.8 |
+| Hyrule Field, turning | 111.0 / 58.0 | 101.7 / 53.9 | 101.0 / 63.1 |
+| Enemy fight | 103.0 / 75.5 | 92.1 / 62.4 | 86.0 / 60.0 |
 
-The Lichii nightly is TODO date and commit, the official Windows download.
+The difference of 1.5 to each of the others, again average fps / 1% low:
 
-We ran each release TODO times per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. We have not tested other hardware or games.
+| Scene | against 1.4 | against Lichii 2026.12.3 |
+|---|---:|---:|
+| Castle Town, turning | +3.5% / +2.7% | +27.5% / +27.9% |
+| Castle Town fountain | +2.2% / −0.5% | +21.5% / +25.3% |
+| Hyrule Field, turning | +9.1% / +7.6% | +10.0% / −8.1% |
+| Enemy fight | +11.8% / +21.0% | +19.8% / +25.9% |
+
+Lichii 2026.12.3 is the [official release](https://github.com/zortos293/Lichii/releases/tag/build-753) of December 23. We used its Windows download with trained optimizations (`lichii-windows-x86_64-pgo.zip`).
+
+We ran each release twice per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Before that, each program ran every scene without counting, so that its shaders were built. In the fight, the number for 1.4 comes from one run, because the PC was busy with other work during the first one. An add-on kept Link alive in the other programs. It does not work with Lichii 2026.12.3, so Link lost hearts there, but no fight ended early. The 1.5 build was trained on the same four places. We have not tested other hardware or games.
 
 ## New in 1.5
 
-The numbers below come from test versions on the same PC, with only that one change off and on. They cannot be added up. The table above compares the finished releases.
+The numbers below come from test versions on the same PC, with only that one change off and on. They cannot be added up. The tables above compare the finished releases.
 
 - **Graphics programs find their data faster.** Many programs in *Ocarina of Time* searched a list of buffers at every read, although the right buffer was already known. Now one check replaces the search. If the check fails, the old search runs. Measured: In a fight, the graphics card needed 8.5 ms per frame instead of 10.3 ms. In a separate fight test, the average fps did not change.
 - **Compute programs start with fewer checks.** Headchii walked through up to 16 MiB of memory several times before each compute program. Now it remembers what it found and checks only what may have changed. Measured: 2.4% and 3.2% more fps in two fight tests.
@@ -34,11 +40,12 @@ The numbers below come from test versions on the same PC, with only that one cha
 - **Two busy threads get in each other’s way less.** The graphics engine thread and the render thread kept their data side by side in memory, so the CPU cores kept passing it back and forth. Now each has its own space. Measured: 2.4% more fps in Castle Town and 2.9% more in a 180 degree turn.
 - **Cheaper bookkeeping.** Headchii used slow locked instructions to count the game’s constant data for a line in the log. Now it counts without them. 1.4 had this switch, but it was off. Measured: 1.0% more fps in Castle Town, on top of the change above.
 - **Shorter slow frames when turning.** A single thread converted large images that go back to the game’s memory. Now up to eight threads share the work. Measured: In a 180 degree turn, the slowest frame was shorter in 11 of 14 turns, by 1.9 ms on average over all 14. The average fps did not change.
+- **Less waiting at the first quick turn.** When many new textures come into view at once, each one has to be set up for the graphics card, and one thread did all of that. Now a second thread does most of one step, creating the views of the textures. Measured: The slowest frame of the first 180 degree turn after loading was shorter in all seven pairs of runs, by a few milliseconds on average. The drop itself is still there. The average fps did not change.
 - **More room for translated game code on Windows.** Preparing known game code stopped early because space ran short. There are now 1,024 MiB instead of 512 MiB. Only the part in use takes up RAM. Measured: In a fight test, about 16,000 pieces of code were still translated while the game loaded, instead of about 55,000.
 
-The first six are switches. They are built into 1.5 and on by default, also if you keep your `nx2_switches.txt` from 1.4. To turn one off, set it to `0` in that file and restart. [The change log](https://github.com/NNHeadPOV/Headchii/blob/headchii-v1.5/CHANGES.md#v15) names the switches.
+The first seven are switches. They are built into 1.5 and on by default, also if you keep your `nx2_switches.txt` from 1.4. To turn one off, set it to `0` in that file and restart. [The change log](https://github.com/NNHeadPOV/Headchii/blob/headchii-v1.5/CHANGES.md#v15) names the switches.
 
-TODO confirm after training: The Windows x64 build was trained on startup, Castle Town, the fountain, Hyrule Field and combat. Each route ran with GPU, CPU and CPU Asynchronous V2.
+The Windows x64 build was trained on startup and loading, Castle Town, the fountain, Hyrule Field and a fight. Each route ran with three ASTC decoders: GPU, CPU Asynchronous V2 and CPU. We ran 1.5 on our test PC: with all four ASTC decoders in Castle Town, with only six processor threads, in a fight and through the menus. We also updated a 1.4 folder, and no setting was lost. After these checks and the comparison above, we only removed a few menu entries and started the final program once more.
 
 ## Performance overlay
 
@@ -74,7 +81,7 @@ We have not measured how often these faults happen in play.
 Close Headchii and back up your portable `user/` folder if you have one. Extract **Headchii-v1.5-Windows-x64.zip** and copy the entire contents of the extracted folder into your installation. Keep `nx2_switches.txt` and the `recipes/` folder beside `headchii.exe`. You can keep your own `nx2_switches.txt`. The new switches work with it. Keep your saves, settings and shader cache. Let the one new shader preparation finish before playing.
 
 SHA-256 of Headchii-v1.5-Windows-x64.zip
-PLACEHOLDER
+4bfe89fc3e58f4c69cc98af3200d5a814be98028e2a0253e079d6f34de55fd1b
 
 ### Pull requests to Lichii
 
@@ -94,16 +101,20 @@ Headchii is an independent fork where we test changes in *Ocarina of Time* and s
 
 These numbers come from our test PC and mostly from test versions, not from the finished 1.5.
 
-- **A short hitch at the first quick turn.** When you turn 180 degrees for the first time after loading, for example with lock-on, the picture stutters for a moment. The longest frame took 54 to 62 ms in our last tests, while about 10 ms is normal. The game brings in many new textures at once, and Headchii has to load and set them up within a few frames. Later turns are much smoother. 1.5 makes the slowest frames a little shorter, but the hitch is not gone. We are working on it. TODO one more change is being tested: name it here if it goes into 1.5, otherwise delete this sentence.
+- **A short hitch at the first quick turn.** When you turn 180 degrees for the first time after loading, for example with lock-on, the picture stutters for a moment. The longest frame took 43 to 66 ms in our last tests, while about 10 ms is normal. The game brings in many new textures at once, and Headchii has to load and set them up within a few frames. Later turns are much smoother. 1.5 makes the slowest frame a few milliseconds shorter, but the hitch is not gone. We are working on it.
 - **A dip when an enemy dies.** The fps can drop for about a second, for example from 88 to 55 in one test and from 80 to 71 in another. The game then draws and calculates 10 to 25% more, and the processor prepares it too slowly for the graphics card. In two tests, one of the changes in 1.5 raised the slowest second in such fights from 62 to 70 fps on average. We are working on the rest.
 - **Lower fps when you look at the distant houses in Castle Town.** At the fountain, 1.4 ran at about 80 fps in that direction and at about 90 in the others. About 40% more objects are drawn there, and the processor is the limit. We are reducing the work for each object.
 - **A freeze when a shader was not prepared.** The game can stop until the missing shader is built. The longest such freeze we recorded took 227 ms. It is rare on our PC after shader preparation. We keep looking for shaders that the preparation misses.
 - **A freeze while the game starts.** This happened twice in about 1,000 starts of our test versions, in two different places. We never saw it in the released 1.4. If it happens, close Headchii and start again. We do not know the cause yet. Our newer test versions record more, so that we can find it.
+- **Black figures for a moment with CPU Asynchronous.** With this ASTC decoder, characters can be black for a moment when you arrive in a place. 1.4 does the same. CPU Asynchronous V2 did not show it in our test, and GPU is the default.
+- **Cut-off text in the status bar.** When the window is small, some of the text at the bottom does not fit and is cut off.
 - **Graphics cards with 4 GB, reported by a player.** [Issue #1](https://github.com/NNHeadPOV/Headchii/issues/1) describes missing terrain and about 6.5 fps on an AMD Radeon RX 570 with 4 GB in version 1. We could reproduce missing terrain with similar limits on our own card, and 1.1 fixed it there, so that part is most likely solved. The low fps is not explained. The card’s memory was full in that report. We do not have such a card, so new reports with a log help.
 
 ### DLSS presets
 
-A DLSS preset is the NVIDIA model that builds the picture. The default (Automatic) uses preset K. Two presets showed a fault in our test pictures:
+A DLSS preset is the NVIDIA model that builds the picture. The default (Automatic) uses preset K. The first time DLSS starts with preset K, the game can stand still once for several seconds (about 8 seconds on our test PC) while NVIDIA’s driver prepares the model, and the next start did not repeat it.
+
+Two presets showed a fault in our test pictures:
 
 - **Preset M: small square blocks** in the bright light of a shield parry. 1.4 shows them too. We are still working on it.
 - **Preset K: faint square patches** in the red glow around the fairy. They are hard to see at normal brightness, so the picture shows them brightened as well.
