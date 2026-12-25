@@ -7,7 +7,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <optional>
+#include <utility>
 
+#include "common/display_hdr.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "video_core/ocarina_camera.h"
@@ -17,6 +19,8 @@
 #include "video_core/renderer_vulkan/vk_fsr4_upscaler.h"
 #include "video_core/host_shaders/ocarina_dlss_color_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_output_comp_spv.h"
+#include "video_core/host_shaders/ocarina_dlss_color_hdr_comp_spv.h"
+#include "video_core/host_shaders/ocarina_dlss_output_hdr_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_composite_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_reference_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_bias_comp_spv.h"
@@ -784,6 +788,9 @@ struct OcarinaUpscaler::Impl {
     std::unique_ptr<OcarinaCompositePass> composite_pass;
     vk::Sampler linear_sampler;
     std::optional<u64> composited_frame;
+    std::unique_ptr<OcarinaColorPass> color_hdr_pass;
+    std::unique_ptr<OcarinaColorPass> output_hdr_pass;
+    std::optional<bool> recorded_hdr; ///< none before the first frame
     std::unique_ptr<OcarinaEffects> effects;
     std::unique_ptr<OcarinaEffectsPass<1>> effects_base_pass;
     std::unique_ptr<OcarinaEffectsPass<2>> effects_mark_pass;
@@ -817,8 +824,37 @@ bool OcarinaUpscaler::EvaluationFailed() const {
     return impl->Failed();
 }
 
+bool OcarinaUpscaler::RecordedHdr() const {
+    return impl->recorded_hdr.value_or(false);
+}
+
+bool OcarinaTakesHdr() {
+#ifdef EGLANTINE_STREAMLINE
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_ZELDA_HDR");
+        return !value || std::atoi(value) != 0;
+    }();
+    const auto mode = Settings::values.hdr_mode.GetValue();
+    if (!enabled || mode == Settings::HdrMode::Off || !StreamlineDlssUpscaler::HdrAllowed()) {
+        return false;
+    }
+    // As the display service resolves what it tells the game.
+    const auto& monitor = Common::DisplayHdrMonitor::Instance();
+    return Common::ResolveGuestHdrOutput(monitor.Current(), mode,
+                                         Settings::values.hdr_peak_luminance.GetValue(),
+                                         Settings::values.hdr_reference_white.GetValue(),
+                                         monitor.PresentingHdr())
+        .enabled;
+#else
+    return false;
+#endif
+}
+
 void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     auto& state = *impl;
+    if (RecordedHdr()) {
+        return; // the guest's 1440p image is shown: Composite4k takes an SDR scene and HUD
+    }
     constexpr VkExtent2D extent{2560, 1440};
     if (!state.native_scene_view) {
         constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -981,7 +1017,15 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     state.queue.Acquire(state.scheduler, 2);
     state.queue.AddSampledImage(color, sampler);
     state.queue.AddImage(*resources.color_view);
-    state.color_pass.Record(state.scheduler, state.queue.UpdateData(), *resources.color, extent);
+    const bool hdr = !state.fsr && OcarinaTakesHdr();
+    if (hdr && !state.output_hdr_pass) {
+        state.color_hdr_pass = std::make_unique<OcarinaColorPass>(
+            state.device, state.scheduler, state.pool, OCARINA_DLSS_COLOR_HDR_COMP_SPV);
+        state.output_hdr_pass = std::make_unique<OcarinaColorPass>(
+            state.device, state.scheduler, state.pool, OCARINA_DLSS_OUTPUT_HDR_COMP_SPV);
+    }
+    (hdr ? *state.color_hdr_pass : state.color_pass)
+        .Record(state.scheduler, state.queue.UpdateData(), *resources.color, extent);
 
     VkImageView bias_view{};
     VkImage bias_image{};
@@ -1015,7 +1059,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             .motion_vector_scale = {1.0f, 1.0f},
             .reset = reset,
             .depth_inverted = false,
-            .hdr = false,
+            .hdr = hdr,
             .depth_size = depth_extent,
             .camera = StreamlineDlssUpscaler::Inputs::Camera{current, *transform},
         })) {
@@ -1104,10 +1148,16 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         const auto output_sampler = same_size ? sampler : state.LinearSampler();
         state.queue.AddSampledImage(state.OutputView(), output_sampler);
         state.queue.AddImage(target);
-        state.output_pass.RecordOutput(state.scheduler, state.queue.UpdateData(), *this,
-                                        target_extent, frame, reset);
+        (hdr ? *state.output_hdr_pass : state.output_pass)
+            .RecordOutput(state.scheduler, state.queue.UpdateData(), *this, target_extent, frame,
+                          reset);
     }
     state.scheduler.InvalidateState();
+    if (std::exchange(state.recorded_hdr, hdr) != hdr &&
+        Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
+        LOG_INFO(Render_Vulkan, "Ocarina HDR: the temporal upscaler {}",
+                 hdr ? "keeps the highlights above SDR white" : "cuts the picture at SDR white");
+    }
     state.last_frame = frame;
     state.last_view_projection = current;
     return true;

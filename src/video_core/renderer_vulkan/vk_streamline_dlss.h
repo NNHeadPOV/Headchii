@@ -77,6 +77,9 @@ public:
     /// Evaluations that succeeded in this process, for the status bar.
     [[nodiscard]] static VideoCore::DlssStatus Status();
 
+    /// Whether Inputs::hdr turns DLSS's HDR mode on. EDEN_NX2_DLSS_HDR=0 keeps it off.
+    [[nodiscard]] static bool HdrAllowed();
+
     [[nodiscard]] VkImage OutputImage() const noexcept {
         return *output_image;
     }

@@ -475,6 +475,10 @@ void StreamlineDlssUpscaler::CreateOutput(VkExtent2D upscale_size) {
     });
 }
 
+bool StreamlineDlssUpscaler::HdrAllowed() {
+    return EnvInt("EDEN_NX2_DLSS_HDR", 1) != 0;
+}
+
 bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     if (failed) {
         return false;
@@ -505,8 +509,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     sl::DLSSOptions options{};
     options.outputWidth = in.upscale_size.width;
     options.outputHeight = in.upscale_size.height;
-    options.colorBuffersHDR =
-        in.hdr && EnvInt("EDEN_NX2_DLSS_HDR", 1) != 0 ? sl::eTrue : sl::eFalse;
+    options.colorBuffersHDR = in.hdr && HdrAllowed() ? sl::eTrue : sl::eFalse;
     options.useAutoExposure =
         in.hdr && EnvInt("EDEN_NX2_DLSS_AUTO_EXPOSURE", 1) != 0 ? sl::eTrue : sl::eFalse;
     const sl::DLSSPreset preset = PresetFor(settings.preset);

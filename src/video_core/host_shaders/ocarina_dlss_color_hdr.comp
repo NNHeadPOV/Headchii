@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+// ocarina_dlss_color.comp for the game's HDR picture: linear light for DLSS's HDR mode, and values
+// above 1 stay.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D guest_color;
+layout(binding = 1, rgba16f) uniform writeonly image2D dlss_color;
+
+// The largest value every channel of the R11G11B10 image DLSS's result goes into holds.
+const float LARGEST = 64512.0;
+
+// The exponent test is used because drivers may fold isnan/isinf away.
+bool IsFinite(vec3 value) {
+    const uvec3 exponent = floatBitsToUint(value) & 0x7f800000u;
+    return all(notEqual(exponent, uvec3(0x7f800000u)));
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(dlss_color)))) {
+        return;
+    }
+    // The guest's color is the square root of linear light.
+    vec3 color = texelFetch(guest_color, pixel, 0).rgb;
+    if (!IsFinite(color)) {
+        color = vec3(0.0);
+    }
+    color = max(color, vec3(0.0));
+    imageStore(dlss_color, pixel, vec4(min(color * color, vec3(LARGEST)), 1.0));
+}
