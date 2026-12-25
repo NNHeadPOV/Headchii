@@ -150,6 +150,26 @@ public:
                                      u32 biquad_index, bool use_float_processing);
 
     /**
+     * Generate a command fading from a voice's old biquad filter to its current one, adding it to
+     * the command list.
+     *
+     * @param node_id      - Node id of the voice this command is generated for.
+     * @param voice_info   - The voice info this command takes the new biquad parameters from.
+     * @param voice_state  - Used by the AudioRenderer to track previous samples.
+     * @param old_biquad   - The filter to fade out.
+     * @param curve        - How to fade.
+     * @param buffer_count - Number of active mix buffers,
+     *                       command will generate at this index + channel.
+     * @param channel      - Channel index for this filter to work on.
+     * @param biquad_index - Which biquad filter to use for this command (0-1).
+     */
+    void GenerateBiquadFilterCrossFadeCommand(s32 node_id, const VoiceInfo& voice_info,
+                                              const VoiceState& voice_state,
+                                              const VoiceInfo::BiquadFilterParameter2& old_biquad,
+                                              BiquadFadeCurve curve, s16 buffer_count, s8 channel,
+                                              u32 biquad_index);
+
+    /**
      * Generate a biquad filter effect command, adding it to the command list.
      *
      * @param node_id              - Node id of the voice this command is generated for.
@@ -166,35 +186,29 @@ public:
     /**
      * Generate a mix command, adding it to the command list.
      *
-     * @param node_id       - Node id of the voice this command is generated for.
-     * @param input_index   - Input mix buffer index for this command.
-     *                        Added to the buffer offset.
-     * @param output_index  - Output mix buffer index for this command.
-     *                        Added to the buffer offset.
-     * @param buffer_offset - Mix buffer offset this command will use.
-     * @param volume        - Volume to be applied to the input.
-     * @param precision     - Number of decimal bits for fixed point operations.
+     * @param node_id      - Node id of the voice this command is generated for.
+     * @param input_index  - Input mix buffer index for this command.
+     * @param output_index - Output mix buffer index for this command.
+     * @param volume       - Volume to be applied to the input.
+     * @param precision    - Number of decimal bits for fixed point operations.
      */
-    void GenerateMixCommand(s32 node_id, s16 input_index, s16 output_index, s16 buffer_offset,
-                            f32 volume, u8 precision);
+    void GenerateMixCommand(s32 node_id, s16 input_index, s16 output_index, f32 volume,
+                            u8 precision);
 
     /**
      * Generate a mix ramp command, adding it to the command list.
      *
      * @param node_id      - Node id of the voice this command is generated for.
-     * @param buffer_count - Number of active mix buffers.
      * @param input_index  - Input mix buffer index for this command.
-     *                       Added to buffer_count.
      * @param output_index - Output mix buffer index for this command.
-     *                       Added to buffer_count.
      * @param volume       - Current mix volume used for calculating the ramp.
      * @param prev_volume  - Previous mix volume, used for calculating the ramp,
      *                       also applied to the input.
      * @param prev_samples - Previous sample buffer. Used for depopping.
      * @param precision    - Number of decimal bits for fixed point operations.
      */
-    void GenerateMixRampCommand(s32 node_id, s16 buffer_count, s16 input_index, s16 output_index,
-                                f32 volume, f32 prev_volume, CpuAddr prev_samples, u8 precision);
+    void GenerateMixRampCommand(s32 node_id, s16 input_index, s16 output_index, f32 volume,
+                                f32 prev_volume, CpuAddr prev_samples, u8 precision);
 
     /**
      * Generate a mix ramp grouped command, adding it to the command list.
@@ -440,10 +454,6 @@ public:
 
     /// Command list buffer generated commands will be added to
     std::span<u8> command_list{};
-    /// Input sample count, unused
-    u32 sample_count{};
-    /// Input sample rate, unused
-    u32 sample_rate{};
     /// Current size of the command buffer
     u64 size{};
     /// Current number of commands added

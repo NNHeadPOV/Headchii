@@ -201,14 +201,27 @@ Comment: CPM.cmake has had additional modifications from crueter to better work 
          https://git.crueter.xyz/CMake/Modules
 
 Files: dist/qt_themes/lichii/spotlight/svg/*
+       tools/bug-reports-server/web/js/icons.js
        dist/qt_themes/lichii/spotlight/icons/*
 Copyright: 2023 Phosphor Icons
 License: MIT
 
+Files: src/core/file_sys/system_archive/data/noto_sans_*.ttf
+       dist/licenses/noto-sans-cjk/OFL.txt
+Copyright: 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+License: OFL-1.1
+Comment: Cut down from Noto Sans JP, SC, TC and KR by tools/nx2/make_shared_fonts.py
+
 Files: dist/qt_themes/lichii/spotlight/fonts/Lexend-*.ttf
+       tools/bug-reports-server/web/fonts/Lexend-*.woff2
 Copyright: 2018 The Lexend Project Authors (https://github.com/googlefonts/lexend)
 License: OFL-1.1
 
 Files: dist/qt_themes/lichii/spotlight/fonts/CalSans-*.ttf
+       tools/bug-reports-server/web/fonts/CalSans-*.woff2
 Copyright: 2021 The Cal Sans Project Authors (https://github.com/calcom/font)
+License: OFL-1.1
+
+Files: tools/bug-reports-server/web/fonts/IBMPlexMono-*.woff2
+Copyright: 2017 IBM Corp. with Reserved Font Name "Plex"
 License: OFL-1.1

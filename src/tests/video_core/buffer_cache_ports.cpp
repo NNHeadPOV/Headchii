@@ -20,6 +20,8 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/page_table.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "core/hle/kernel/k_process.h"
@@ -34,6 +36,7 @@
 #include "video_core/control/channel_state.h"
 #include "video_core/gpu.h"
 #include "video_core/nx2_owed_words.h"
+#include "video_core/query_cache/query_cache.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
 namespace {
@@ -224,7 +227,6 @@ struct Policy {
     using Buffer = ::Buffer;
     using Async_Buffer = Staging;
     using MemoryTracker = Tracker;
-    static constexpr bool IS_OPENGL = false;
     static constexpr bool HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS = false;
     static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT = false;
     static constexpr bool NEEDS_BIND_UNIFORM_INDEX = false;
@@ -388,6 +390,29 @@ struct BufferCacheTestAccess {
         cache.BindGraphicsStorageBuffer(stage, 0, 0, offset, written);
         return cache.channel_state->storage_buffers[stage][0];
     }
+    static bool CaptureConstants(Tegra::Engines::KeplerCompute& engine) {
+        engine.launch_constants.resize(1);
+        return engine.launch_constants.front().Capture(engine.launch_description,
+                                                       engine.memory_manager);
+    }
+    static Binding BindPacked(Cache& cache, bool replay) {
+        auto& engine = *cache.kepler_compute;
+        engine.replay_constants = replay ? &engine.launch_constants.front() : nullptr;
+        cache.BindComputeStorageBuffer(0, 0, 0, true, ~0U, {}, true);
+        engine.replay_constants = nullptr;
+        return cache.channel_state->compute_storage_buffers[0];
+    }
+    /// The binding of a native program's written pointer and the bytes marked GPU-written.
+    static std::pair<Binding, u32> BindNative(Cache& cache, bool replay,
+                                              const Shader::StorageWriteExtent& extent) {
+        auto& engine = *cache.kepler_compute;
+        engine.native_mode = true;
+        engine.replay_constants = replay ? &engine.launch_constants.front() : nullptr;
+        cache.BindComputeStorageBuffer(0, 0, 0, true, ~0U, extent);
+        engine.replay_constants = nullptr;
+        return {cache.channel_state->compute_storage_buffers[0],
+                cache.channel_state->compute_storage_write_marks[0]};
+    }
     template <class C>
     static BufferId Add(C& cache, DAddr address, u32 size, bool mapped = false) {
         const auto id = cache.slot_buffers.insert(cache.runtime, address, size, mapped);
@@ -457,6 +482,18 @@ struct BufferCacheTestAccess {
         cache.gpu_memory = &channel.gpu_memory;
         channel.uniform_buffers[0][0] = {.device_addr = address, .size = size, .buffer_id = id};
         cache.BindHostGraphicsUniformBuffer(0, 0, 0, true);
+    }
+    /// A draw's stage binds slot 0 of a bank as large as its shader reads.
+    static void StageUniform(Cache& cache, BufferCacheChannelInfo& channel, size_t stage,
+                             BufferId id, DAddr address) {
+        UseChannel(cache, channel);
+        channel.uniform_buffers[stage][0] = {
+            .device_addr = address, .size = 0x10000, .buffer_id = id};
+        cache.BindHostGraphicsUniformBuffer(stage, 0, 0, true);
+    }
+    /// A draw binds uniform slot `index` as Configure does, leaving its binding untouched.
+    static void BindUniform(Cache& cache, u32 index) {
+        cache.BindHostGraphicsUniformBuffer(0, index, 0, true);
     }
     /// Engines (DMACopy) run on `channel`.
     template <class C>
@@ -642,6 +679,25 @@ struct BasicFixture {
 
 using Fixture = BasicFixture<Runtime, Cache>;
 
+struct PayloadRuntime {
+    using RuntimeType = PayloadRuntime;
+    static constexpr DAddr Base = 0x10000;
+    std::array<u64, 2> host{};
+    VideoCommon::GuestStreamer<PayloadRuntime> streamer{0, *this};
+
+    VideoCommon::StreamerInterface* GetStreamerInterface(VideoCommon::QueryType type) {
+        return type == VideoCommon::QueryType::Payload ? &streamer : nullptr;
+    }
+    void Barriers(bool) {}
+    void Bind3DEngine(Tegra::Engines::Maxwell3D*) {}
+    template <typename T>
+    void SyncValues(std::span<T> values) {
+        for (const auto& value : values) {
+            host.at((value.address - Base) / sizeof(u64)) = value.value;
+        }
+    }
+};
+
 void SetEnv(const char* name, const char* value) {
 #ifdef _WIN32
     _putenv_s(name, value ? value : "");
@@ -777,6 +833,38 @@ private:
 
 } // namespace
 
+TEST_CASE("A texture buffer index past a stage's table leaves the next stage alone",
+          "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    f.Draw(nullptr); // Binds the channel BindGraphicsTextureBuffer uses.
+    using VideoCore::Surface::PixelFormat;
+    constexpr u32 past_the_end = VideoCommon::NUM_TEXTURE_BUFFERS;
+    f.channel->texture_buffers[1][0] = {};
+    f.channel->texture_buffers[1][0].device_addr = 0x1234;
+    f.cache->BindGraphicsTextureBuffer(0, past_the_end, 0x100000, 0x100,
+                                       PixelFormat::A8B8G8R8_UNORM, true, true);
+    REQUIRE(f.channel->texture_buffers[1][0].device_addr == 0x1234);
+    REQUIRE(f.channel->enabled_texture_buffers[0] == 0);
+    REQUIRE(f.channel->written_texture_buffers[0] == 0);
+
+    f.cache->BindGraphicsTextureBuffer(0, past_the_end - 1, 0x100000, 0x100,
+                                       PixelFormat::A8B8G8R8_UNORM, false, false);
+    REQUIRE(f.channel->enabled_texture_buffers[0] == 1U << (past_the_end - 1));
+    REQUIRE(f.channel->texture_buffers[0][past_the_end - 1].device_addr == 0x10000);
+}
+
+TEST_CASE("Graphics texture and image buffers share the per-stage limit", "[buffer_cache]") {
+    Shader::Info info{};
+    REQUIRE(VideoCommon::FitsGraphicsTextureBufferLimit(info));
+
+    info.texture_buffer_descriptors.push_back({.count = 16});
+    info.image_buffer_descriptors.push_back({.count = 16});
+    REQUIRE(VideoCommon::FitsGraphicsTextureBufferLimit(info));
+
+    info.image_buffer_descriptors.push_back({.count = 1});
+    REQUIRE_FALSE(VideoCommon::FitsGraphicsTextureBufferLimit(info));
+}
+
 TEST_CASE("Storage ranges with a gap are not remembered as one segment", "[buffer_ports]") {
     BasicFixture<MultiRangeRuntime, MultiRangeCache> f;
     constexpr GPUVAddr base = 0x200000;
@@ -875,6 +963,108 @@ TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[bu
     REQUIRE(f.memory->MapSerial() == serial);
     REQUIRE(f.memory->GetID() != owner);
     REQUIRE(f.Bind(true).device_addr == 0x30000);
+}
+
+TEST_CASE("Inline writes supersede pending payload timestamps before or after handoff",
+          "[buffer_ports][query_cache]") {
+    Fixture f;
+    const bool previous = Settings::CurrentProgramIsSwitch2();
+    SCOPE_EXIT { Settings::SetCurrentProgramIsSwitch2(previous); };
+    Settings::SetCurrentProgramIsSwitch2(true);
+    constexpr DAddr base = PayloadRuntime::Base;
+    constexpr u64 timestamp = 0x12345678;
+    constexpr u64 replacement = 0xfeedfacecafebabeULL;
+    for (const bool posted : {false, true}) {
+        for (const bool sync_on_back : {false, true}) {
+            CAPTURE(posted, sync_on_back);
+            PayloadRuntime runtime;
+            VideoCommon::QueryCacheBase<PayloadRuntime> queries{f.gpu, f.rasterizer, f.device,
+                                                               runtime};
+            const auto handoff = [&] {
+                if (sync_on_back) {
+                    runtime.host[0] = 42;
+                } else {
+                    queries.AddPayloadSync(base, 42, 8);
+                }
+            };
+            queries.WriteImmediate(0x100000, base, 42, true, false, timestamp);
+            handoff();
+            queries.NotifyWFI();
+            REQUIRE(runtime.host[1] == timestamp);
+
+            queries.WriteImmediate(0x100000, base, 42, true, false, timestamp);
+            if (!posted) {
+                handoff();
+            }
+            runtime.host[1] = replacement;
+            queries.InvalidateRegion(base + 8, sizeof(replacement));
+            if (posted) {
+                handoff();
+            }
+            queries.NotifyWFI();
+            CHECK(runtime.host[0] == 42);
+            CHECK(runtime.host[1] == replacement);
+            CHECK_FALSE(queries.HasPendingSync());
+        }
+    }
+}
+
+TEST_CASE("Deferred compute binds the packed descriptor captured before cbuf reuse",
+          "[buffer_ports]") {
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    f.cache->CreateChannel(state);
+    f.cache->BindToChannel(state.bind_id);
+    auto& engine = state.payload->kepler_compute;
+    auto& launch = engine.launch_description;
+    launch.const_buffer_enable_mask.Assign(1);
+    launch.const_buffer_config[0].address_low = 0x100000;
+    launch.const_buffer_config[0].size.Assign(16);
+    f.Descriptor((0x102000ULL >> 4) | (0x10ULL << 45), 0);
+    REQUIRE(Access::CaptureConstants(engine));
+    f.Descriptor((0x104000ULL >> 4) | (0x20ULL << 45), 0);
+
+    const auto replay = Access::BindPacked(*f.cache, true);
+    CHECK(replay.device_addr == 0x12000);
+    CHECK(replay.size == 0x100);
+    const auto live = Access::BindPacked(*f.cache, false);
+    CHECK(live.device_addr == 0x14000);
+    CHECK(live.size == 0x200);
+}
+
+TEST_CASE("Deferred compute marks writes from the pointer captured before cbuf reuse",
+          "[buffer_ports]") {
+    Fixture f;
+    f.runtime.alignment = 0x100;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    f.cache->CreateChannel(state);
+    f.cache->BindToChannel(state.bind_id);
+    auto& engine = state.payload->kepler_compute;
+    auto& launch = engine.launch_description;
+    launch.block_dim_x.Assign(1);
+    launch.block_dim_y.Assign(1);
+    launch.block_dim_z.Assign(1);
+    launch.grid_dim_x.Assign(1);
+    launch.grid_dim_y.Assign(1);
+    launch.grid_dim_z.Assign(1);
+    launch.const_buffer_enable_mask.Assign(1);
+    launch.const_buffer_config[0].address_low = 0x100000;
+    launch.const_buffer_config[0].size.Assign(16);
+    const Shader::StorageWriteExtent extent{.bounded = true, .const_end = 0x20};
+    f.Descriptor(0x102008, 0);
+    REQUIRE(Access::CaptureConstants(engine));
+    f.Descriptor(0x101010, 0);
+
+    const auto [replay, replay_mark] = Access::BindNative(*f.cache, true, extent);
+    CHECK(replay.device_addr == 0x12000);
+    CHECK(replay_mark == 0x28);
+    const auto [live, live_mark] = Access::BindNative(*f.cache, false, extent);
+    CHECK(live.device_addr == 0x11000);
+    CHECK(live_mark == 0x30);
 }
 
 TEST_CASE("Native NVN descriptor slots extend read-only bindings to their declared size",
@@ -1111,6 +1301,49 @@ TEST_CASE("Command page readers remain ordered during batch completion", "[buffe
     REQUIRE(f.runtime.downloads == 1);
 }
 
+TEST_CASE("A constant past a smaller stage's part of a bank reaches the stage that reads it",
+          "[buffer_ports]") {
+    constexpr DAddr Bank = 0x20000;
+    constexpr u32 VertexSize = 0x1800;
+    constexpr u32 FragmentSize = 0x1810;
+    constexpr u32 LargerSize = 0x1900;
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    channel.uniform_buffer_sizes = &sizes;
+    const auto id = Access::Add(*f.cache, Bank, 0x10000);
+    const auto draw = [&](u32 vertex_size, u32 fragment_size) {
+        sizes[0][0] = vertex_size;
+        sizes[4][0] = fragment_size;
+        Access::StageUniform(*f.cache, channel, 0, id, Bank);
+        Access::StageUniform(*f.cache, channel, 4, id, Bank);
+    };
+    const auto write_constant = [&](u32 offset, u32 value) {
+        std::memcpy(f.bytes + (Bank - 0x10000) + offset, &value, sizeof(value));
+        f.cache->WriteMemory(Bank + offset, sizeof(value), true, true);
+    };
+    const auto host_constant = [&](u32 offset) {
+        u32 value{};
+        std::memcpy(&value, Access::Get(*f.cache, id).bytes.data() + offset, sizeof(value));
+        return value;
+    };
+
+    write_constant(VertexSize, 1);
+    draw(LargerSize, LargerSize);
+    REQUIRE(host_constant(VertexSize) == 1);
+
+    write_constant(VertexSize, 2);
+    draw(VertexSize, FragmentSize);
+    REQUIRE(host_constant(VertexSize) == 2);
+
+    write_constant(VertexSize - 4, 3);
+    draw(VertexSize, FragmentSize);
+    REQUIRE(host_constant(VertexSize - 4) == 3);
+}
+
 TEST_CASE("Native uniform banks upload directly without overwriting GPU-owned bytes",
           "[buffer_ports]") {
     Fixture f;
@@ -1168,6 +1401,34 @@ TEST_CASE("Native uniform uploads stop at holes and keep unaligned bank boundari
     REQUIRE(data[0x10122] == 0x6b);
     REQUIRE(data[0x10fff] == 0x6b);
     REQUIRE(data[0x11000] == 0);
+}
+
+TEST_CASE("An enabled uniform slot the guest never binds resolves to the null buffer",
+          "[buffer_ports]") {
+    Fixture f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    VideoCommon::UniformBufferSizes sizes{};
+    sizes[0][3] = 0x100;
+    channel.uniform_buffer_sizes = &sizes;
+    Access::UseChannel(*f.cache, channel);
+    // The shader reads constant buffer 3; the guest never binds it.
+    std::array<u32, VideoCommon::NUM_STAGES> masks{};
+    masks[0] = 1U << 3;
+    f.cache->SetUniformBuffersState(masks, &sizes);
+    f.cache->UpdateGraphicsBuffers(false);
+    REQUIRE(channel.uniform_buffers[0][3].buffer_id == VideoCommon::NULL_BUFFER_ID);
+    // Before the slot was resolved its default id indexed the buffer slots past their end.
+    Access::BindUniform(*f.cache, 3);
+    // A slot no earlier draw enabled keeps its unresolved bit until a pipeline adds it.
+    sizes[0][5] = 0x80;
+    masks[0] |= 1U << 5;
+    f.cache->SetUniformBuffersState(masks, &sizes);
+    f.cache->UpdateGraphicsBuffers(false);
+    REQUIRE(channel.uniform_buffers[0][5].buffer_id == VideoCommon::NULL_BUFFER_ID);
+    Access::BindUniform(*f.cache, 5);
 }
 
 TEST_CASE("Downloads keep CPU writes collected and not yet applied", "[buffer_ports]") {
@@ -3333,6 +3594,55 @@ TEST_CASE("A command list page is copied again after a DMA clear", "[buffer_port
     REQUIRE(f.CopyHolds(ListPageFixture::Page, 9));
 }
 
+TEST_CASE("A command list page is copied again when a later run of a DMA clear joins its buffer",
+          "[buffer_ports]") {
+    ListPageFixture f;
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    constexpr DAddr list_page = 0x28000;
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, 0x40000, page_size, Tegra::PTEKind::PITCH, true);
+    Tegra::Nx2MarkCommandListPage(list_page);
+    // Holds the first run and only half of the second, whose lookup replaces it.
+    (void)Access::Add(*f.cache, 0x20000, 0x28000);
+
+    f.Work([&] {
+        REQUIRE(f.cache->DMAClear(gpu_begin, 2 * page_size / sizeof(u32), 0x09090909));
+        // A write into the joined buffer reaches the copy only when it is taken from there.
+        const auto [joined, offset] = f.cache->ObtainCPUBuffer(
+            list_page, 0x20, VideoCommon::ObtainBufferSynchronize::NoSynchronize,
+            VideoCommon::ObtainBufferOperation::DoNothing);
+        REQUIRE(joined->SizeBytes() == 0x30000);
+        std::fill_n(joined->bytes.begin() + offset, 0x20, u8{5});
+    });
+    REQUIRE(f.CopyHolds(list_page, 5));
+}
+
+TEST_CASE("A DMA clear survives a later run of it that deletes the buffer", "[buffer_ports]") {
+    ListPageFixture f;
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    constexpr DAddr list_page = 0x28000;
+    // Too large to be joined by a range that shares a page with its end: it is deleted instead.
+    constexpr u32 large_size = 0x8000000;
+    constexpr DAddr second_run = 0x20000 + large_size - page_size;
+    f.device.Map(second_run, 0x30000, 2 * page_size, f.asid);
+    SCOPE_EXIT { f.device.Unmap(second_run, 2 * page_size); };
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, second_run, 2 * page_size, Tegra::PTEKind::PITCH, true);
+    Tegra::Nx2MarkCommandListPage(list_page);
+    (void)Access::Add(*f.cache, 0x20000, large_size);
+
+    f.Work([&] { REQUIRE(f.cache->DMAClear(gpu_begin, 3 * page_size / sizeof(u32), 0x09090909)); });
+    const auto [buffer, offset] = f.cache->ObtainCPUBuffer(
+        0x20000, page_size, VideoCommon::ObtainBufferSynchronize::NoSynchronize,
+        VideoCommon::ObtainBufferOperation::DoNothing);
+    REQUIRE(buffer->SizeBytes() < large_size);
+    REQUIRE(std::ranges::all_of(std::span{buffer->bytes}.subspan(offset, page_size),
+                                [](u8 byte) { return byte == 0x09; }));
+    REQUIRE(f.CopyHolds(list_page, 9));
+}
+
 TEST_CASE("A command list page's copy holds the CPU's bytes the buffer had not taken yet",
           "[buffer_ports]") {
     ListPageFixture f;
@@ -3398,4 +3708,50 @@ TEST_CASE("A DMA copy names the destination ranges whose GPU-written bytes guest
     REQUIRE(invalidated);
     REQUIRE(gpu_written.empty());
     REQUIRE(std::all_of(f.bytes + 0x7000, f.bytes + 0x7020, [](u8 b) { return b == 7; }));
+}
+
+TEST_CASE("A DMA clear reaches a tracked buffer in a discontiguous device run",
+          "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    f.Draw(nullptr); // Bind a channel for FindBuffer and possible overlap cleanup.
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    // Two adjacent GPU pages, backed by nonadjacent physical allocations.
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, 0x40000, page_size, Tegra::PTEKind::PITCH, true);
+    const auto second = Access::Add(*f.cache, 0x40000, page_size);
+    auto& bytes = Access::Get(*f.cache, second).bytes;
+    std::ranges::fill(bytes, u8{0x42});
+
+    // The previous one-translation implementation checked 0x20000..0x40000 for
+    // registered buffers, missing the tracked page at 0x40000 altogether.
+    REQUIRE(f.cache->DMAClear(gpu_begin, 2 * page_size / sizeof(u32), 0x09090909));
+    REQUIRE(std::ranges::all_of(bytes, [](u8 byte) { return byte == 0x09; }));
+}
+
+TEST_CASE("A DMA clear leaves the device memory between its runs alone", "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    f.Draw(nullptr); // Binds the channel DMAClear uses.
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, 0x40000, page_size, Tegra::PTEKind::PITCH, true);
+    const auto first = Access::Add(*f.cache, 0x20000, page_size);
+    // Not part of the clear: it follows the first page in device memory only.
+    const auto other = Access::Add(*f.cache, 0x30000, page_size);
+    for (const auto id : {first, other}) {
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x42});
+    }
+
+    REQUIRE(f.cache->DMAClear(gpu_begin, 2 * page_size / sizeof(u32), 0x09090909));
+    constexpr auto no_sync = VideoCommon::ObtainBufferSynchronize::NoSynchronize;
+    constexpr auto no_operation = VideoCommon::ObtainBufferOperation::DoNothing;
+    const auto [cleared, cleared_offset] =
+        f.cache->ObtainCPUBuffer(0x20000, page_size, no_sync, no_operation);
+    REQUIRE(std::ranges::all_of(std::span{cleared->bytes}.subspan(cleared_offset, page_size),
+                                [](u8 byte) { return byte == 0x09; }));
+    const auto [kept, kept_offset] =
+        f.cache->ObtainCPUBuffer(0x30000, page_size, no_sync, no_operation);
+    REQUIRE(std::ranges::all_of(std::span{kept->bytes}.subspan(kept_offset, page_size),
+                                [](u8 byte) { return byte == 0x42; }));
 }

@@ -256,6 +256,8 @@ public:
     bool GetButton(const PadIdentifier& identifier, int button) const;
     bool GetHatButton(const PadIdentifier& identifier, int button, u8 direction) const;
     f32 GetAxis(const PadIdentifier& identifier, int axis) const;
+    /// Returns true if a device listens to the button
+    bool IsButtonBound(const PadIdentifier& identifier, int button) const;
     Common::Input::BatteryLevel GetBattery(const PadIdentifier& identifier) const;
     Common::Input::BodyColorStatus GetColor(const PadIdentifier& identifier) const;
     BasicMotion GetMotion(const PadIdentifier& identifier, int motion) const;
@@ -295,14 +297,12 @@ private:
     void TriggerOnButtonChange(const PadIdentifier& identifier, int button, bool value);
     void TriggerOnHatButtonChange(const PadIdentifier& identifier, int button, u8 value);
     void TriggerOnAxisChange(const PadIdentifier& identifier, int axis, f32 value);
-    void TriggerOnBatteryChange(const PadIdentifier& identifier, Common::Input::BatteryLevel value);
-    void TriggerOnColorChange(const PadIdentifier& identifier,
-                              Common::Input::BodyColorStatus value);
+    void TriggerOnBatteryChange(const PadIdentifier& identifier);
+    void TriggerOnColorChange(const PadIdentifier& identifier);
     void TriggerOnMotionChange(const PadIdentifier& identifier, int motion,
                                const BasicMotion& value);
-    void TriggerOnCameraChange(const PadIdentifier& identifier,
-                               const Common::Input::CameraStatus& value);
-    void TriggerOnNfcChange(const PadIdentifier& identifier, const Common::Input::NfcStatus& value);
+    void TriggerOnCameraChange(const PadIdentifier& identifier);
+    void TriggerOnNfcChange(const PadIdentifier& identifier);
 
     bool IsInputIdentifierEqual(const InputIdentifier& input_identifier,
                                 const PadIdentifier& identifier, EngineInputType type,

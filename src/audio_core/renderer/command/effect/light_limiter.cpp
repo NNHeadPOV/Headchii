@@ -8,24 +8,13 @@
 
 namespace AudioCore::Renderer {
 /**
- * Update the LightLimiterInfo state according to the given parameters.
- * A no-op.
+ * Initialize a new LightLimiterInfo state according to the given parameters.
  *
  * @param params - Input parameters to update the state.
  * @param state  - State to be updated.
  */
-static void UpdateLightLimiterEffectParameter(const LightLimiterInfo::ParameterVersion2& params,
-                                              LightLimiterInfo::State& state) {}
-
-/**
- * Initialize a new LightLimiterInfo state according to the given parameters.
- *
- * @param params     - Input parameters to update the state.
- * @param state      - State to be updated.
- * @param workbuffer - Game-supplied memory for the state. (Unused)
- */
 static void InitializeLightLimiterEffect(const LightLimiterInfo::ParameterVersion2& params,
-                                         LightLimiterInfo::State& state, const CpuAddr workbuffer) {
+                                         LightLimiterInfo::State& state) {
     state = {};
     state.samples_average.fill(0.0f);
     state.compression_gain.fill(1.0f);
@@ -153,20 +142,14 @@ void LightLimiterVersion1Command::Process(const AudioRenderer::CommandListProces
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
     for (u32 i = 0; i < parameter.channel_count; i++) {
-        input_buffers[i] = processor.mix_buffers.subspan(inputs[i] * processor.sample_count,
-                                                         processor.sample_count);
-        output_buffers[i] = processor.mix_buffers.subspan(outputs[i] * processor.sample_count,
-                                                          processor.sample_count);
+        input_buffers[i] = processor.GetMixBuffer(inputs[i]);
+        output_buffers[i] = processor.GetMixBuffer(outputs[i]);
     }
 
     auto state_{reinterpret_cast<LightLimiterInfo::State*>(state)};
 
-    if (effect_enabled) {
-        if (parameter.state == LightLimiterInfo::ParameterState::Updating) {
-            UpdateLightLimiterEffectParameter(parameter, *state_);
-        } else if (parameter.state == LightLimiterInfo::ParameterState::Initialized) {
-            InitializeLightLimiterEffect(parameter, *state_, workbuffer);
-        }
+    if (effect_enabled && parameter.state == LightLimiterInfo::ParameterState::Initialized) {
+        InitializeLightLimiterEffect(parameter, *state_);
     }
 
     LightLimiterInfo::StatisticsInternal* statistics{nullptr};
@@ -196,20 +179,14 @@ void LightLimiterVersion2Command::Process(const AudioRenderer::CommandListProces
     std::array<std::span<s32>, MaxChannels> output_buffers{};
 
     for (u32 i = 0; i < parameter.channel_count; i++) {
-        input_buffers[i] = processor.mix_buffers.subspan(inputs[i] * processor.sample_count,
-                                                         processor.sample_count);
-        output_buffers[i] = processor.mix_buffers.subspan(outputs[i] * processor.sample_count,
-                                                          processor.sample_count);
+        input_buffers[i] = processor.GetMixBuffer(inputs[i]);
+        output_buffers[i] = processor.GetMixBuffer(outputs[i]);
     }
 
     auto state_{reinterpret_cast<LightLimiterInfo::State*>(state)};
 
-    if (effect_enabled) {
-        if (parameter.state == LightLimiterInfo::ParameterState::Updating) {
-            UpdateLightLimiterEffectParameter(parameter, *state_);
-        } else if (parameter.state == LightLimiterInfo::ParameterState::Initialized) {
-            InitializeLightLimiterEffect(parameter, *state_, workbuffer);
-        }
+    if (effect_enabled && parameter.state == LightLimiterInfo::ParameterState::Initialized) {
+        InitializeLightLimiterEffect(parameter, *state_);
     }
 
     auto statistics{reinterpret_cast<LightLimiterInfo::StatisticsInternal*>(result_state)};

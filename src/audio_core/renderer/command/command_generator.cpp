@@ -47,9 +47,7 @@ void CommandGenerator::GenerateDataSourceCommand(VoiceInfo& voice_info,
             u32 dest_id{0};
             while (destination != nullptr) {
                 if (destination->IsConfigured()) {
-                    auto mix_id{destination->GetMixId()};
-                    if (mix_id < mix_context.GetCount() && mix_id != UnusedSplitterId) {
-                        auto mix_info{mix_context.GetInfo(mix_id)};
+                    if (const auto* mix_info{mix_context.FindInfo(destination->GetMixId())}) {
                         command_buffer.GenerateDepopPrepareCommand(
                             voice_info.node_id, voice_state, render_context.depop_buffer,
                             mix_info->buffer_count, mix_info->buffer_offset,
@@ -60,8 +58,7 @@ void CommandGenerator::GenerateDataSourceCommand(VoiceInfo& voice_info,
                 destination = splitter_context.GetDestinationData(voice_info.splitter_id, dest_id);
             }
         }
-    } else {
-        auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
+    } else if (const auto* mix_info{mix_context.FindInfo(voice_info.mix_id)}) {
         command_buffer.GenerateDepopPrepareCommand(
             voice_info.node_id, voice_state, render_context.depop_buffer, mix_info->buffer_count,
             mix_info->buffer_offset, voice_info.was_playing);
@@ -138,7 +135,7 @@ void CommandGenerator::GenerateVoiceMixCommand(std::span<const f32> mix_volumes,
             const auto prev_samples{render_context.memory_pool_info->Translate(
                 CpuAddr(&voice_state.previous_samples[i]), sizeof(s32))};
 
-            command_buffer.GenerateMixRampCommand(node_id, buffer_count, input_index, output_index,
+            command_buffer.GenerateMixRampCommand(node_id, input_index, output_index,
                                                   mix_volumes[i], prev_mix_volumes[i], prev_samples,
                                                   precision);
         }
@@ -151,6 +148,35 @@ void CommandGenerator::GenerateBiquadFilterCommandForVoice(VoiceInfo& voice_info
                                                            const s32 node_id) {
     const bool both_biquads_enabled{voice_info.biquads[0].enabled && voice_info.biquads[1].enabled};
     const auto use_float_processing{render_context.behavior->UseBiquadFilterFloatProcessing()};
+
+    if (render_context.behavior->IsVoiceBiquadFilterCrossFadeCurveSupported()) {
+        const auto& fade{voice_context.GetBiquadFade(voice_info.id)};
+        std::array<bool, MaxBiquadFilters> fade_filter{};
+        if (fade.curve == BiquadFadeCurve::Linear || fade.curve == BiquadFadeCurve::SquareRoot) {
+            for (u32 i = 0; i < MaxBiquadFilters; i++) {
+                const auto& last{fade.last_biquads[i]};
+                const auto& biquad{voice_info.biquads_float[i]};
+                fade_filter[i] =
+                    last.enabled && biquad.enabled &&
+                    (last.numerator != biquad.numerator || last.denominator != biquad.denominator);
+            }
+        }
+
+        if (fade_filter[0] || fade_filter[1]) {
+            for (u32 i = 0; i < MaxBiquadFilters; i++) {
+                if (fade_filter[i]) {
+                    command_buffer.GenerateBiquadFilterCrossFadeCommand(
+                        node_id, voice_info, voice_state, fade.last_biquads[i], fade.curve,
+                        buffer_count, channel, i);
+                } else if (voice_info.biquads[i].enabled) {
+                    command_buffer.GenerateBiquadFilterCommand(node_id, voice_info, voice_state,
+                                                               buffer_count, channel, i,
+                                                               use_float_processing);
+                }
+            }
+            return;
+        }
+    }
 
     if (both_biquads_enabled && render_context.behavior->UseMultiTapBiquadFilterProcessing() &&
         use_float_processing) {
@@ -239,10 +265,8 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
                 auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
                 while (destination != nullptr) {
                     if (destination->IsConfigured()) {
-                        const auto mix_id{destination->GetMixId()};
-                        if (mix_id < mix_context.GetCount() &&
-                            static_cast<s32>(mix_id) != UnusedSplitterId) {
-                            auto mix_info{mix_context.GetInfo(mix_id)};
+                        if (const auto* mix_info{
+                                mix_context.FindInfo(destination->GetMixId())}) {
                             GenerateVoiceMixCommand(
                                 destination->GetMixVolume(), destination->GetMixVolumePrev(),
                                 voice_state, mix_info->buffer_offset, mix_info->buffer_count,
@@ -254,10 +278,9 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
                     destination = splitter_context.GetDestinationData(voice_info.splitter_id, i);
                 }
             }
-        } else {
+        } else if (const auto* mix_info{mix_context.FindInfo(voice_info.mix_id)}) {
             DetailAspect volume_mix_detail_aspect(*this, PerformanceEntryType::Voice,
                                                   voice_info.node_id, PerformanceDetailType::Unk3);
-            auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
             GenerateVoiceMixCommand(channel_resource.mix_volumes, channel_resource.prev_mix_volumes,
                                     voice_state, mix_info->buffer_offset, mix_info->buffer_count,
                                     render_context.mix_buffer_count + channel, voice_info.node_id);
@@ -271,6 +294,12 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
         }
         voice_info.biquad_initialized[0] = voice_info.biquads[0].enabled;
         voice_info.biquad_initialized[1] = voice_info.biquads[1].enabled;
+
+        // Every channel fades from the same filters, so keep them until the last one is done.
+        if (channel == voice_info.channel_count - 1 &&
+            render_context.behavior->IsVoiceBiquadFilterCrossFadeCurveSupported()) {
+            voice_context.GetBiquadFade(voice_info.id).last_biquads = voice_info.biquads_float;
+        }
     }
 }
 
@@ -312,7 +341,7 @@ void CommandGenerator::GenerateBufferMixerCommand(const s16 buffer_offset,
             if (parameter.volumes[i] != 0.0f) {
                 command_buffer.GenerateMixCommand(node_id, buffer_offset + parameter.inputs[i],
                                                   buffer_offset + parameter.outputs[i],
-                                                  buffer_offset, parameter.volumes[i], precision);
+                                                  parameter.volumes[i], precision);
             }
         }
     }
@@ -607,9 +636,8 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                 splitter_context.GetDestinationData(mix_info.dst_splitter_id, dest_id)};
             while (destination != nullptr) {
                 if (destination->IsConfigured()) {
-                    auto splitter_mix_id{destination->GetMixId()};
-                    if (splitter_mix_id < mix_context.GetCount()) {
-                        auto splitter_mix_info{mix_context.GetInfo(splitter_mix_id)};
+                    if (const auto* splitter_mix_info{
+                            mix_context.FindInfo(destination->GetMixId())}) {
                         const s16 input_index{static_cast<s16>(mix_info.buffer_offset +
                                                                (dest_id % mix_info.buffer_count))};
                         for (s16 i = 0; i < splitter_mix_info->buffer_count; i++) {
@@ -617,8 +645,7 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                             if (volume != 0.0f) {
                                 command_buffer.GenerateMixCommand(
                                     mix_info.node_id, input_index,
-                                    splitter_mix_info->buffer_offset + i, mix_info.buffer_offset,
-                                    volume, precision);
+                                    splitter_mix_info->buffer_offset + i, volume, precision);
                             }
                         }
                     }
@@ -628,15 +655,14 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
                     splitter_context.GetDestinationData(mix_info.dst_splitter_id, dest_id);
             }
         }
-    } else {
-        auto dest_mix_info{mix_context.GetInfo(mix_info.dst_mix_id)};
+    } else if (const auto* dest_mix_info{mix_context.FindInfo(mix_info.dst_mix_id)}) {
         for (s16 i = 0; i < mix_info.buffer_count; i++) {
             for (s16 j = 0; j < dest_mix_info->buffer_count; j++) {
                 auto volume{mix_info.volume * mix_info.mix_volumes[i][j]};
                 if (volume != 0.0f) {
                     command_buffer.GenerateMixCommand(mix_info.node_id, mix_info.buffer_offset + i,
-                                                      dest_mix_info->buffer_offset + j,
-                                                      mix_info.buffer_offset, volume, precision);
+                                                      dest_mix_info->buffer_offset + j, volume,
+                                                      precision);
                 }
             }
         }

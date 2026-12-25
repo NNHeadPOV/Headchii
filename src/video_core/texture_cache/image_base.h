@@ -172,7 +172,8 @@ struct ImageBase {
     /// after it are bytes it holds older copies of, unless it rendered over them itself (which the
     /// cache can't tell from a render elsewhere in it).
     u64 load_tick = 0;
-    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
+    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it since the guest
+    /// last did, or 0.
     u64 first_written_frame = 0;
     bool xenoblade_gob_view = false;
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest

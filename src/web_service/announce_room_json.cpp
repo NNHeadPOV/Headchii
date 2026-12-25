@@ -114,9 +114,15 @@ WebService::WebResult RoomJson::Register() {
     if (result.result_code != WebService::WebResult::Code::Success) {
         return result;
     }
-    auto reply_json = nlohmann::json::parse(result.returned_data);
-    room = reply_json.get<AnnounceMultiplayerRoom::Room>();
-    room_id = reply_json.at("id").get<std::string>();
+    try {
+        auto reply_json = nlohmann::json::parse(result.returned_data);
+        room = reply_json.get<AnnounceMultiplayerRoom::Room>();
+        room_id = reply_json.at("id").get<std::string>();
+    } catch (const nlohmann::json::exception& e) {
+        LOG_ERROR(WebService, "Couldn't parse the lobby register reply: {}", e.what());
+        return WebService::WebResult{WebService::WebResult::Code::LibError,
+                                     "Couldn't parse the lobby reply", ""};
+    }
     return WebService::WebResult{WebService::WebResult::Code::Success, "", room.verify_uid};
 }
 
@@ -129,7 +135,16 @@ AnnounceMultiplayerRoom::RoomList RoomJson::GetRoomList() {
     if (reply.empty()) {
         return {};
     }
-    return nlohmann::json::parse(reply).at("rooms").get<AnnounceMultiplayerRoom::RoomList>();
+    return ParseRoomListReply(reply);
+}
+
+AnnounceMultiplayerRoom::RoomList ParseRoomListReply(const std::string& reply) {
+    try {
+        return nlohmann::json::parse(reply).at("rooms").get<AnnounceMultiplayerRoom::RoomList>();
+    } catch (const nlohmann::json::exception& e) {
+        LOG_ERROR(WebService, "Couldn't parse the room list reply: {}", e.what());
+        return {};
+    }
 }
 
 void RoomJson::Delete() {
@@ -139,7 +154,7 @@ void RoomJson::Delete() {
         // This jthread won't be destroyed until after the dtor has been ran
         // Once the thread finishes it will stay resident on the vector -- destroyed and freed by dtor()
         // this is still valid while in dtor, so... yeah
-        detached_tasks.emplace_back([this](std::stop_token stop_token) {
+        detached_tasks.emplace_back([this] {
             client.DeleteJson(fmt::format("/lobby/{}", room_id), "", false);
         });
     }

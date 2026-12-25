@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <filesystem>
 #include <system_error>
 #include <QCheckBox>
@@ -13,6 +14,8 @@
 #include <QHelpEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMessageBox>
+#include <QPointer>
 #include <QPushButton>
 #include <QRawFont>
 #include <QScrollArea>
@@ -22,21 +25,46 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
+#include <SDL3/SDL.h>
 #include "common/fs/path_util.h"
 #include "common/fs/profile_migration.h"
+#include "common/net/net.h"
 #include "common/scope_exit.h"
 #include <QTextLayout>
 #include "common/settings.h"
+#include "core/core.h"
+#include "core/internal_network/network_interface.h"
 #include "frontend_common/profile_import.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/hid_core.h"
+#include "input_common/drivers/keyboard.h"
+#include "input_common/main.h"
+#include "lichii/bug_report_dialog.h"
+#include "lichii/bug_report_privacy_dialog.h"
+#include "lichii/hotkeys.h"
+#include "lichii/multiplayer/host_room.h"
+#include "lichii/multiplayer/state.h"
+#include "lichii/util/controller_navigation.h"
+#include "lichii/configuration/configure_audio.h"
 #include "lichii/configuration/shared_widget.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
 #include "lichii/spotlight/settings_page.h"
+#include "network/network.h"
 #include "qt_common/config/qt_config.h"
 #include "qt_common/config/uisettings.h"
+#include "qt_common/game_list/game_list_p.h"
+#include "tests/qt_text_contrast.h"
 #include "lichii/spotlight/theme.h"
+#include "lichii/updater/update_dialog.h"
+
+bool MultiplayerState::OnCloseRoom() {
+    return true;
+}
 
 namespace {
 
@@ -53,6 +81,199 @@ class SettingsTests final : public QObject {
     Q_OBJECT
 
 private slots:
+    void GamepadNavigation() {
+        using namespace Common::FS;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const std::filesystem::path root{temp.path().toStdU16String()};
+        const auto nand = GetEdenPath(EdenPath::NANDDir);
+        const auto sdmc = GetEdenPath(EdenPath::SDMCDir);
+        std::filesystem::create_directories(nand);
+        std::filesystem::create_directories(sdmc);
+        SetEdenPath(EdenPath::NANDDir, root);
+        SetEdenPath(EdenPath::SDMCDir, root);
+        SCOPE_EXIT {
+            SetEdenPath(EdenPath::NANDDir, nand);
+            SetEdenPath(EdenPath::SDMCDir, sdmc);
+        };
+        const bool old = Settings::values.controller_navigation.GetValue();
+        Settings::values.controller_navigation = false;
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+            Settings::values.controller_navigation = old;
+        };
+        Core::System system;
+        QTimer pump;
+        connect(&pump, &QTimer::timeout, &pump, [&] { input.PumpEvents(); });
+        pump.start(16);
+        ControllerNavigation nav(system.HIDCore());
+        QList<ControllerNavAction> actions;
+        connect(&nav, &ControllerNavigation::TriggerAction, &nav,
+                [&](ControllerNavAction action) { actions.append(action); });
+        nav.SetBigPictureEnabled(true, input);
+        SDL_VirtualJoystickDesc desc;
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.vendor_id = 0x054c;
+        desc.product_id = 0x0ce6;
+        desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        const auto id = SDL_AttachVirtualJoystick(&desc);
+        QVERIFY(id);
+        auto* joystick = SDL_OpenJoystick(id);
+        SCOPE_EXIT {
+            SDL_CloseJoystick(joystick);
+            SDL_DetachVirtualJoystick(id);
+        };
+        QVERIFY(joystick);
+        input.PumpEvents();
+        const auto tap = [&](SDL_GamepadButton button) {
+            QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, true));
+            input.PumpEvents();
+            QVERIFY(SDL_SetJoystickVirtualButton(joystick, button, false));
+            input.PumpEvents();
+        };
+        tap(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+        QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, -26000));
+        input.PumpEvents();
+        QVERIFY(SDL_SetJoystickVirtualAxis(joystick, SDL_GAMEPAD_AXIS_LEFTY, 0));
+        input.PumpEvents();
+        tap(SDL_GAMEPAD_BUTTON_START);
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        tap(SDL_GAMEPAD_BUTTON_GUIDE);
+        using A = ControllerNavAction;
+        const QList<A> expected{A::Right, A::Up, A::Settings, A::Confirm, A::Back, A::Guide};
+        QTRY_COMPARE(actions, expected);
+        auto* p1 = system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+        p1->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+        const auto device = input.GetGamepadDevice(id);
+        const auto mapping = input.GetButtonMappingForDevice(device);
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::A));
+        actions.clear();
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::Y));
+        actions.clear();
+        tap(SDL_GAMEPAD_BUTTON_WEST);
+        tap(SDL_GAMEPAD_BUTTON_DPAD_DOWN);
+        tap(SDL_GAMEPAD_BUTTON_SOUTH);
+        tap(SDL_GAMEPAD_BUTTON_EAST);
+        QTRY_COMPARE(actions, (QList<A>{A::Search, A::Down, A::Back, A::Confirm}));
+        p1->SetButtonParam(Settings::NativeButton::A, mapping.at(Settings::NativeButton::A));
+        using Core::HID::ControllerInputMode;
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::Overlay);
+        actions.clear();
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true));
+        input.PumpEvents();
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::BigPictureGameplay);
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false));
+        input.PumpEvents();
+        QVERIFY(!p1->GetNpadButtons().a.Value());
+        actions.clear();
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, true));
+        input.PumpEvents();
+        QTRY_COMPARE(actions, QList<A>{A::Confirm});
+        QVERIFY(p1->GetNpadButtons().a.Value());
+        QVERIFY(SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, false));
+        input.PumpEvents();
+        system.HIDCore().SetControllerInputMode(ControllerInputMode::Normal);
+        nav.SetBigPictureEnabled(false, input);
+        tap(SDL_GAMEPAD_BUTTON_START);
+        QCoreApplication::processEvents();
+        QCOMPARE(actions, QList<A>{A::Confirm});
+    }
+
+    void HeldControllerHotkeyFiresOnce() {
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+        };
+        Core::HID::EmulatedController controller(Core::HID::NpadIdType::Player1);
+        const auto bind = [&](Settings::NativeButton::Values button, Qt::Key key) {
+            controller.SetButtonParam(
+                button, Common::ParamPackage{InputCommon::GenerateKeyboardParam(key)});
+        };
+        bind(Settings::NativeButton::Screenshot, Qt::Key_P);
+        bind(Settings::NativeButton::A, Qt::Key_C);
+        ControllerShortcut shortcut(&controller);
+        shortcut.SetKey(std::string("Screenshot"));
+        QSignalSpy activated(&shortcut, &ControllerShortcut::Activated);
+        auto* const keyboard = input.GetKeyboard();
+
+        keyboard->PressKey(Qt::Key_P);
+        QCOMPARE(activated.size(), 1);
+        for (int i = 0; i < 10; ++i) {
+            keyboard->PressKey(Qt::Key_C);
+            keyboard->ReleaseKey(Qt::Key_C);
+        }
+        QCOMPARE(activated.size(), 1);
+
+        keyboard->ReleaseKey(Qt::Key_P);
+        keyboard->PressKey(Qt::Key_P);
+        QCOMPARE(activated.size(), 2);
+
+        // A hotkey can open the settings, so its button may be released while they are open.
+        controller.EnableConfiguration();
+        keyboard->ReleaseKey(Qt::Key_P);
+        controller.DisableConfiguration();
+        keyboard->PressKey(Qt::Key_P);
+        QCOMPARE(activated.size(), 3);
+        keyboard->ReleaseKey(Qt::Key_P);
+    }
+
+    void ControllerHotkeyCombinationRepeatsPerPress() {
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+        };
+        Core::HID::EmulatedController controller(Core::HID::NpadIdType::Player1);
+        const auto bind = [&](Settings::NativeButton::Values button, Qt::Key key) {
+            controller.SetButtonParam(
+                button, Common::ParamPackage{InputCommon::GenerateKeyboardParam(key)});
+        };
+        bind(Settings::NativeButton::Home, Qt::Key_H);
+        bind(Settings::NativeButton::DUp, Qt::Key_Up);
+        bind(Settings::NativeButton::A, Qt::Key_C);
+        ControllerShortcut shortcut(&controller);
+        shortcut.SetKey(std::string("Home+Dpad_Up"));
+        QSignalSpy activated(&shortcut, &ControllerShortcut::Activated);
+        auto* const keyboard = input.GetKeyboard();
+
+        // Volume Up: Home stays held and every press of Up counts.
+        keyboard->PressKey(Qt::Key_H);
+        QCOMPARE(activated.size(), 0);
+        for (int i = 1; i <= 3; ++i) {
+            keyboard->PressKey(Qt::Key_Up);
+            QCOMPARE(activated.size(), i);
+            keyboard->PressKey(Qt::Key_C);
+            keyboard->ReleaseKey(Qt::Key_C);
+            QCOMPARE(activated.size(), i);
+            keyboard->ReleaseKey(Qt::Key_Up);
+        }
+    }
+
+    void BigPictureDefaults() {
+        QVERIFY(!UISettings::values.big_picture_mode.GetDefault());
+        const auto& hotkeys = UISettings::default_hotkeys;
+        const auto menu = std::ranges::find(hotkeys, "In-game Menu", &UISettings::Shortcut::name);
+        QVERIFY(menu != hotkeys.end());
+        QCOMPARE(menu->shortcut.keyseq, std::string("Ctrl+G"));
+        QVERIFY(menu->shortcut.controller_keyseq.empty());
+        const auto toggle =
+            std::ranges::find(hotkeys, "Toggle Big Picture Mode", &UISettings::Shortcut::name);
+        QVERIFY(toggle != hotkeys.end());
+        QVERIFY(toggle->shortcut.keyseq.empty());
+        QVERIFY(toggle->shortcut.controller_keyseq.empty());
+    }
+
     void PresetsAndInheritance() {
         Settings::SetConfiguringGlobal(false);
         QWidget source;
@@ -106,6 +327,59 @@ private slots:
         Settings::SetConfiguringGlobal(true);
     }
 
+    void RestoreGlobalAudioEngine() {
+        auto& values = Settings::values;
+        const auto original = values.sink_id.GetValue(true);
+        const auto original_device = values.audio_output_device_id.GetValue(true);
+        SCOPE_EXIT {
+            values.sink_id.SetGlobal(true);
+            values.audio_output_device_id.SetGlobal(true);
+            values.audio_input_device_id.SetGlobal(true);
+            values.sink_id.SetValue(original);
+            values.audio_output_device_id.SetValue(original_device);
+            Settings::SetConfiguringGlobal(true);
+        };
+        // Cubeb and auto open the PC's sound system, which a build machine doesn't have.
+        const auto global = QStringLiteral("sdl3");
+        const std::string unplugged = "Unplugged headset";
+        values.sink_id.SetValue(Settings::AudioEngine::Sdl3);
+        values.audio_output_device_id.SetValue(unplugged);
+        Settings::SetConfiguringGlobal(false);
+
+        Core::System system;
+        QWidget parent;
+        ConfigurationShared::Builder builder(&parent, true);
+        auto group = std::make_shared<std::vector<ConfigurationShared::Tab*>>();
+        ConfigureAudio audio(system, group, builder, &parent);
+        QComboBox* engines = nullptr;
+        for (auto* combo : audio.findChildren<QComboBox*>()) {
+            if (combo->findText(global) >= 0) {
+                engines = combo;
+            }
+        }
+        QVERIFY(engines);
+        QCOMPARE(engines->currentText(), global);
+        engines->setCurrentText(QStringLiteral("null"));
+        QVERIFY(!values.sink_id.UsingGlobal());
+
+        auto* restore = engines->parentWidget()->findChild<QPushButton*>();
+        QVERIFY(restore);
+        restore->click();
+        QCOMPARE(engines->currentText(), global);
+        QVERIFY(values.sink_id.UsingGlobal());
+        QVERIFY(values.audio_output_device_id.UsingGlobal());
+        QVERIFY(values.audio_input_device_id.UsingGlobal());
+
+        audio.ApplyConfiguration();
+        QCOMPARE(values.sink_id.GetValue(true), Settings::AudioEngine::Sdl3);
+        QCOMPARE(values.audio_output_device_id.GetValue(true), unplugged);
+
+        engines->setCurrentText(QStringLiteral("null"));
+        audio.ApplyConfiguration();
+        QCOMPARE(values.sink_id.GetValue(), Settings::AudioEngine::Null);
+        QCOMPARE(values.sink_id.GetValue(true), Settings::AudioEngine::Sdl3);
+    }
+
     void UnlimitedSpeedInheritance() {
         auto& values = Settings::values;
         const auto limited = values.use_speed_limit.GetValue(true);
@@ -125,6 +399,70 @@ private slots:
         QCOMPARE(status->text(), QStringLiteral("Changed · Global: Unlimited"));
         Settings::SetConfiguringGlobal(true);
         values.use_speed_limit.SetValue(limited);
+    }
+
+    void HostRoomUsesShownPort_data() {
+        QTest::addColumn<int>("saved");
+        QTest::addColumn<QString>("typed");
+        QTest::addColumn<int>("hosted");
+        QTest::newRow("restored custom") << 26001 << QString{} << 26001;
+        QTest::newRow("restored default") << 24872 << QString{} << 24872;
+        QTest::newRow("restored zero") << 0 << QString{} << 24872;
+        QTest::newRow("typed custom") << 24872 << QStringLiteral("26002") << 26002;
+        QTest::newRow("typed zero") << 26001 << QStringLiteral("0") << 24872;
+    }
+
+    void HostRoomUsesShownPort() {
+        QFETCH(int, saved);
+        QFETCH(QString, typed);
+        QFETCH(int, hosted);
+        if (!Network::GetSelectedNetworkInterface()) {
+            QSKIP("Hosting needs a network interface");
+        }
+
+        QVERIFY(Network::Init());
+        SCOPE_EXIT {
+            Network::Shutdown();
+        };
+        auto& values = UISettings::values;
+        values.multiplayer_room_port = static_cast<u16>(saved);
+        values.multiplayer_room_nickname = std::string{"Player"};
+        values.multiplayer_room_name = std::string{"Port test"};
+        values.multiplayer_host_type = u8{1};
+
+        QStandardItemModel library;
+        auto* game = new QStandardItem;
+        game->setData(QVariant::fromValue(GameListItemType::Game), GameListItem::TypeRole);
+        game->setData(QStringLiteral("Game"), GameListItemPath::TitleRole);
+        game->setData(QVariant::fromValue(qulonglong{1}), GameListItemPath::ProgramIdRole);
+        library.appendRow(game);
+
+        Core::System system;
+        QWidget parent;
+        HostRoomWindow window(&parent, &library, nullptr, system);
+        auto* port = window.findChild<QLineEdit*>(QStringLiteral("port"));
+        auto* host = window.findChild<QPushButton*>(QStringLiteral("host"));
+        QVERIFY(port && host);
+        QCOMPARE(port->text(), QString::number(saved));
+        if (!typed.isEmpty()) {
+            port->clear();
+            QTest::keyClicks(port, typed);
+        }
+        QString error;
+        QTimer::singleShot(0, &window, [&error] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                error = box->text();
+                box->close();
+            }
+        });
+        host->click();
+        QCOMPARE(error, QString{});
+
+        const auto member = Network::GetRoomMember().lock();
+        QVERIFY(member);
+        QTRY_VERIFY(member->IsConnected());
+        QCOMPARE(int{Network::GetRoom().lock()->GetRoomInformation().port}, hosted);
+        QCOMPARE(int{values.multiplayer_room_port.GetValue()}, hosted);
     }
 
     void AliasDestinations() {
@@ -210,6 +548,76 @@ private slots:
         {
             QtConfig reloaded_true{"qt-config", Config::ConfigType::GlobalConfig};
             QCOMPARE(UISettings::values.show_library_banner.GetValue(), true);
+        }
+    }
+
+    void ShowConsoleBadgesPersistence() {
+        QTemporaryDir temp_dir;
+        QVERIFY(temp_dir.isValid());
+        const std::filesystem::path root{temp_dir.path().toStdU16String()};
+        const auto orig_eden = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
+        const auto orig_config = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir);
+        auto& setting = UISettings::values.show_console_badges;
+        const bool orig_badges = setting.GetValue();
+        SCOPE_EXIT {
+            Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, orig_eden);
+            Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, orig_config);
+            setting.SetValue(orig_badges);
+        };
+        QVERIFY(std::filesystem::create_directories(root / "eden"));
+        QVERIFY(std::filesystem::create_directories(root / "config"));
+        Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root / "eden");
+        Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, root / "config");
+        Common::FS::ProfileMigration::MarkFresh(FrontendCommon::ProfileImportStateDirectory());
+
+        QVERIFY(setting.GetDefault());
+        setting.SetValue(false);
+        {
+            QtConfig config{"qt-config", Config::ConfigType::GlobalConfig};
+            QVERIFY(setting.GetValue());
+            setting.SetValue(false);
+            config.SaveAllValues();
+        }
+        setting.SetValue(true);
+        QtConfig reloaded{"qt-config", Config::ConfigType::GlobalConfig};
+        QVERIFY(!setting.GetValue());
+    }
+
+    void UpdateDialogReadable_data() {
+        QTest::addColumn<bool>("light");
+        QTest::addColumn<bool>("big_picture");
+        QTest::newRow("dark") << false << false;
+        QTest::newRow("light") << true << false;
+        QTest::newRow("dark, Big Picture") << false << true;
+        QTest::newRow("light, Big Picture") << true << true;
+    }
+
+    void UpdateDialogReadable() {
+        QFETCH(bool, light);
+        QFETCH(bool, big_picture);
+        const bool old_light = Spotlight::IsLight();
+        const bool old_big_picture = Spotlight::IsBigPictureActive();
+        SCOPE_EXIT {
+            Spotlight::SetLight(old_light);
+            Spotlight::SetBigPictureActive(old_big_picture);
+        };
+        Spotlight::SetLight(light);
+        Spotlight::SetBigPictureActive(big_picture);
+
+        Common::Net::Release release{};
+        release.title = "Build 900";
+        release.tag = "nx2-build-900";
+        release.html_url = "https://example.invalid/release";
+        release.body = "Plain text of the release notes.\n\n- One fix\n";
+        UpdateDialog dialog(release, false, QStringLiteral("Build 899"));
+        dialog.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+        for (const char* name : {"body", "url", "notesTitle"}) {
+            const auto* const widget = dialog.findChild<QWidget*>(QLatin1String(name));
+            QVERIFY(widget && widget->isVisible());
+            const double contrast = TextContrast(dialog, *widget);
+            QVERIFY2(contrast >= 4.5,
+                     qPrintable(QStringLiteral("%1: %2").arg(QLatin1String(name)).arg(contrast)));
         }
     }
 
@@ -330,6 +738,96 @@ private slots:
             QtConfig reloaded;
             QCOMPARE(UISettings::values.show_fullscreen_hint.GetValue(), false);
         }
+    }
+
+    void BugReportPrivacyFromPanelAndSettings() {
+        const auto shown = [](QWidget& parent) {
+            const auto open = parent.findChildren<BugReportPrivacyDialog*>();
+            return open.size() == 1 && open.first()->isVisible() ? open.first() : nullptr;
+        };
+        const auto text = [](QWidget& dialog) {
+            QString all;
+            for (const auto* const label : dialog.findChildren<QLabel*>()) {
+                all += label->text() + QLatin1Char('\n');
+            }
+            return all;
+        };
+        QWidget window;
+        window.resize(900, 700);
+        window.show();
+        for (const bool can_send : {true, false}) {
+            QPointer<BugReportDialog> panel =
+                new BugReportDialog({.can_send = can_send}, &window, &window);
+            panel->show();
+            auto* const description = panel->findChild<QLineEdit*>();
+            QVERIFY(description);
+            description->setText(QStringLiteral("The water is pink"));
+            QSignalSpy submitted(panel, &BugReportDialog::Submitted);
+            auto* const link = panel->findChild<QLabel*>(QStringLiteral("BugReportPrivacyLink"));
+            QVERIFY(link && link->isVisible());
+            QTest::mouseClick(link, Qt::LeftButton, {}, QPoint{8, link->height() / 2});
+            QPointer<BugReportPrivacyDialog> privacy = shown(*panel);
+            QVERIFY(privacy);
+            const QString page = text(*privacy);
+            for (const char* const part : {"not anonymous", "Cloudflare", "Capy", "90 days",
+                                           "github.com/zortos293"}) {
+                QVERIFY2(page.contains(QLatin1String(part)), part);
+            }
+            privacy->resize(privacy->width(), 320);
+            QTRY_VERIFY(privacy->findChild<QScrollArea*>()->verticalScrollBar()->maximum() > 0);
+            privacy->reject();
+            QTRY_VERIFY(!privacy);
+            QVERIFY(panel && panel->isVisible());
+            QCOMPARE(description->text(), QStringLiteral("The water is pink"));
+            QCOMPARE(submitted.count(), 0);
+            description->setFocus();
+            QTest::keyClick(description, Qt::Key_Return);
+            QCOMPARE(submitted.count(), 1);
+            QCOMPARE(submitted.first().first().toString(), QStringLiteral("The water is pink"));
+            QTRY_VERIFY(!panel);
+        }
+
+        Spotlight::SettingsPage page(nullptr, true);
+        const int category = page.AddCategory(QStringLiteral("Diagnostics"), {},
+                                              QStringLiteral("bug"), Qt::magenta);
+        page.SetAdvancedSections(
+            category, {{QStringLiteral("Sent bug reports"),
+                        {},
+                        {QString::fromLatin1(BugReportPrivacyDialog::SettingsKey)},
+                        QStringLiteral("Logging")}});
+        page.SetAdvancedBuilder(
+            category, [&] { BugReportPrivacyDialog::AddSettingsRow(page, category); });
+        page.resize(900, 700);
+        page.show();
+        page.SetCategory(category);
+        QAbstractButton* read{};
+        QTRY_VERIFY((read = FindButton(page, QStringLiteral("Read"))));
+        read->click();
+        QVERIFY(shown(page));
+    }
+
+    // The first search builds the pages, and a list that it builds has to hear the search too.
+    void SearchReachesListsItBuilds() {
+        Spotlight::SettingsPage page(nullptr, false);
+        page.AddCategory(QStringLiteral("General"), {}, QStringLiteral("gear"), Qt::magenta);
+        const int category =
+            page.AddCategory(QStringLiteral("Diagnostics"), {}, QStringLiteral("bug"), Qt::magenta);
+        page.SetAdvancedSections(
+            category,
+            {{{}, {}, {QStringLiteral("automatic_reports")}, QStringLiteral("Bug reports")}});
+        QString heard;
+        page.SetAdvancedBuilder(category, [&] {
+            auto* const list = new QWidget;
+            list->setProperty("searchText", QStringLiteral("LR-7K2M-4QHX"));
+            connect(&page, &Spotlight::SettingsPage::Searched, list,
+                    [&heard](const QString& text) { heard = text; });
+            page.AddToTab(category, QStringLiteral("Bug reports"), list);
+        });
+        page.resize(900, 700);
+        page.show();
+        page.SetCategory(0);
+        page.findChild<QLineEdit*>()->setText(QStringLiteral("7K2M"));
+        QTRY_COMPARE(heard, QStringLiteral("7K2M"));
     }
 
     void AddonsLongMetadataStaysWithinViewport() {

@@ -14,10 +14,13 @@
 #include <QLocale>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QResizeEvent>
+#include <QTimer>
 #include <QWindow>
 
 #include "common/settings.h"
 #include "core/core.h"
+#include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/theme.h"
 #include "main_window.h"
 #include "qt_common/config/shared_translation.h"
@@ -100,7 +103,24 @@ PerformanceOverlay::PerformanceOverlay(MainWindow* parent, QWidget* anchor)
     m_anchor->installEventFilter(this);
     connect(parent, &MainWindow::positionChanged, this, &PerformanceOverlay::ResetPosition);
     connect(parent, &MainWindow::statsUpdated, this, &PerformanceOverlay::updateStats);
+    SetBigPictureMode(IsBigPictureActive());
     ResetPosition();
+}
+
+void PerformanceOverlay::SetBigPictureMode(bool enabled) {
+    if (!QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+        return;
+    }
+    const auto type = enabled ? Qt::ToolTip : Qt::Tool;
+    if (windowType() == type) {
+        return;
+    }
+    const bool visible = isVisible();
+    setParent(m_anchor->window(), type | Qt::FramelessWindowHint);
+    setAttribute(Qt::WA_TranslucentBackground);
+    setAttribute(Qt::WA_ShowWithoutActivating);
+    ResetPosition();
+    setVisible(visible);
 }
 
 QRect PerformanceOverlay::Card() const {
@@ -259,6 +279,13 @@ void PerformanceOverlay::resizeEvent(QResizeEvent* event) {
     for (int spread = 12; spread > 0; spread -= 2) {
         painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
                                 CardRadius + spread, CardRadius + spread);
+    }
+
+    // A Wayland configure sent before the compositor saw the latest height carries the old one, and
+    // Qt applies it even to a fixed size.
+    if (event->spontaneous() && size() != minimumSize() &&
+        QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+        QTimer::singleShot(0, this, [this] { resize(minimumSize()); });
     }
 }
 

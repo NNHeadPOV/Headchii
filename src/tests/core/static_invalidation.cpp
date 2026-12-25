@@ -186,8 +186,8 @@ TEST_CASE("Static: a runtime replacement cannot earn credit for unentered code",
         CHECK(stats.compiled == 1);
         CHECK(stats.executed == 0);
         CHECK(stats.jit_compiled == 1);
-        CHECK(stats.invalidations == (cleared ? 0 : 1));
-        CHECK(stats.cache_clears == (cleared ? 1 : 0));
+        CHECK(stats.invalidations == (cleared ? 0u : 1u));
+        CHECK(stats.cache_clears == (cleared ? 1u : 0u));
     }
     Cpu fresh{text};
     CHECK(fresh.jit.GetStaticStats(Base).compiled == 0);

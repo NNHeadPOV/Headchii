@@ -16,13 +16,19 @@
 namespace WebService {
 
 /**
+ * Parses a /lobby reply into a room list. A reply that is not the expected JSON (a proxy or
+ * error page, a truncated body) logs and yields an empty list instead of throwing.
+ */
+AnnounceMultiplayerRoom::RoomList ParseRoomListReply(const std::string& reply);
+
+/**
  * Implementation of AnnounceMultiplayerRoom::Backend that (de)serializes room information into/from
  * JSON, and submits/gets it to/from the Lichii web service
  */
 class RoomJson : public AnnounceMultiplayerRoom::Backend {
 public:
     RoomJson(const std::string& host_, const std::string& username_, const std::string& token_)
-        : client(host_, username_, token_), host(host_), username(username_), token(token_) {}
+        : client(host_, username_, token_) {}
     ~RoomJson() = default;
     void SetRoomInformation(const std::string& name, const std::string& description, const u16 port,
                             const u32 max_player, const u32 net_version, const bool has_password,
@@ -38,9 +44,6 @@ private:
     std::vector<std::jthread> detached_tasks;
     AnnounceMultiplayerRoom::Room room;
     Client client;
-    std::string host;
-    std::string username;
-    std::string token;
     std::string room_id;
 };
 
