@@ -302,6 +302,15 @@ Result ILibraryAppletCreator::CreateStorage(Out<SharedPointer<IStorage>> out_sto
         R_THROW(ResultUnknown);
     }
 
+    // The size is guest controlled and backs a host allocation. Without a cap a huge value
+    // throws std::length_error / std::bad_alloc out of the service handler.
+    constexpr s64 MaxBufferStorageSize = 0x10000000; // 256 MiB
+    if (size > MaxBufferStorageSize) {
+        LOG_ERROR(Service_AM, "size {:#x} is larger than the maximum {:#x}", size,
+                  MaxBufferStorageSize);
+        R_THROW(ResultUnknown);
+    }
+
     *out_storage = std::make_shared<IStorage>(system, AM::CreateStorage(std::vector<u8>(size)));
     R_SUCCEED();
 }

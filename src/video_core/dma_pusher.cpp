@@ -46,6 +46,7 @@
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
 #include "video_core/nx2_list_macro_trace.h"
+#include "video_core/query_dma.h"
 #include "video_core/rasterizer_interface.h"
 
 namespace Tegra {
@@ -300,6 +301,10 @@ namespace {
 
 static_assert(DmaPusher::DmaRegisterCount == Engines::MaxwellDMA::RegisterCount);
 static_assert(DmaPusher::InlineToMemoryRegisterCount == Engines::KeplerMemory::Regs::NUM_REGS);
+
+bool IsUnsupportedFermi2DMethod(Engines::EngineTypes type, u32 method) {
+    return type == Engines::EngineTypes::Fermi2D && method >= Engines::Fermi2D::Regs::NUM_REGS;
+}
 
 /// What the back writes running `method` of an engine the front sends methods to as they are
 /// (GpuSplit::Writes). A method the engine only keeps for later (its method sink) writes nothing
@@ -913,6 +918,8 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                         while (batch_count < available &&
                                (dma_state.method + batch_count) <
                                    subchannel->execution_mask.size() &&
+                               !IsUnsupportedFermi2DMethod(subchannel_type[dma_state.subchannel],
+                                                           dma_state.method + batch_count) &&
                                !subchannel->execution_mask[dma_state.method + batch_count]) {
                             ++batch_count;
                         }
@@ -1202,6 +1209,9 @@ void DmaPusher::CallMethod(u32 argument) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
+        if (IsUnsupportedFermi2DMethod(engine_type, dma_state.method)) {
+            return;
+        }
         if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
             split.FrontMacros()) {
             auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
@@ -1270,6 +1280,9 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
+        if (IsUnsupportedFermi2DMethod(engine_type, dma_state.method)) {
+            return;
+        }
         if (engine_type == Engines::EngineTypes::Maxwell3D && split.Active() &&
             split.FrontMacros()) {
             auto* const maxwell3d = static_cast<Engines::Maxwell3D*>(subchannel);
@@ -1333,9 +1346,7 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
 
 void DmaPusher::ShadowEngineMethod(Engines::EngineTypes type, u32 method, u32 argument) {
     if (type == Engines::EngineTypes::MaxwellDMA) {
-        if (method < dma_registers.size()) {
-            dma_registers[method] = argument;
-        }
+        Engines::MaxwellDMA::WriteRegister(dma_registers, method, argument);
     } else if (type == Engines::EngineTypes::KeplerMemory) {
         if (method < inline_to_memory_registers.size()) {
             inline_to_memory_registers[method] = argument;
@@ -1671,14 +1682,23 @@ bool DmaPusher::FlushCachedCommands(GPUVAddr address, size_t size, bool live) {
     }
     bool image_written = false;
     split.Run(
-        [memory = &memory_manager, address, size, live, image_written = &image_written] {
+        [this, address, size, live, image_written = &image_written] {
             using VideoCommon::CacheType;
-            *image_written = memory->IsMemoryDirty(address, size, CacheType::TextureCache);
+            // An acquire before this list may have passed on a release still to land: the images
+            // and reports written before it land first.
+            VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer);
+            *image_written = memory_manager.IsMemoryDirty(address, size, CacheType::TextureCache);
             if (*image_written) {
-                memory->FlushRegion(address, size, CacheType::All);
+                memory_manager.FlushRegion(address, size, CacheType::All);
             } else if (live) {
-                memory->FlushRegion(address, size, CacheType::TextureCache | CacheType::QueryCache);
+                memory_manager.FlushRegion(address, size,
+                                           CacheType::TextureCache | CacheType::QueryCache);
+            } else {
+                return;
             }
+            // The flush leaves out counters whose host results are still to come, such as the
+            // byte count of a transform feedback the list draws. The GPU wrote them by now.
+            VideoCommon::QueryDma::FlushPending(memory_manager, *rasterizer, address, size);
         },
         VideoCommon::DrainSite::SafeRead);
     static std::atomic<u64> flushes{};

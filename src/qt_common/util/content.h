@@ -40,7 +40,7 @@ void InstallFirmware();
 void InstallFirmwareZip();
 
 // Keys //
-void InstallKeys();
+bool InstallKeys();
 
 // Content //
 void VerifyGameContents(const std::string& game_path);
@@ -56,6 +56,4 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& 
 // Loader //
 void configureFilesystemProvider(const std::string& filepath);
 
-// Profiles //
-void FixProfiles();
 } // namespace QtCommon::Content

@@ -21,6 +21,7 @@
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/host_room.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
 #include "lichii/spotlight/theme.h"
@@ -104,6 +105,47 @@ HostRoomWindow::HostRoomWindow(QWidget* parent, QStandardItemModel* list,
 
 HostRoomWindow::~HostRoomWindow() = default;
 
+void HostRoomWindow::PrepareForShow() {
+    if (room_form) {
+        room_form.reset();
+        ui->port->setFixedWidth(125);
+        ui->game_list->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        ui->room_description->setMaximumHeight(62);
+        host_type->SetControlHeight(38);
+        SetIcon(u"plus", Spotlight::Color::Success());
+    }
+    if (!Spotlight::IsBigPictureActive()) {
+        return;
+    }
+    const Multiplayer::RoomMetrics metrics(parentWidget()->window()->size());
+    SetIcon(u"plus", Spotlight::Color::Accent());
+    room_form = std::make_unique<Multiplayer::RoomForm>(this, metrics, 1100, 700);
+    ui->port->setMinimumWidth(0);
+    ui->port->setMaximumWidth(QWIDGETSIZE_MAX);
+    ui->game_list->setAccessibleName(ui->label_3->text());
+    ui->game_list->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    ui->room_description->setMaximumHeight(QWIDGETSIZE_MAX);
+    room_form->Field(0, 0, 1, ui->label, ui->room_name, ui->room_name_hint);
+    room_form->Field(0, 1, 1, ui->label_6, ui->username, ui->username_hint);
+    room_form->Field(1, 0, 1, ui->label_3, ui->game_list);
+    room_form->Field(1, 1, 1, ui->label_2, ui->max_player, ui->max_player_hint);
+    const int span = metrics.Phone() ? 2 : 1;
+    room_form->Field(2, 0, span, ui->label_4, ui->port);
+    room_form->Field(1 + span, 2 - span, span, ui->label_5, ui->password);
+    room_form->Field(2 + span, 0, 2, ui->label_7, ui->room_description);
+    host_type->SetControlHeight(metrics.Pixels(54, 36, 34));
+    auto* visibility = new QHBoxLayout;
+    visibility->addWidget(new QLabel(tr("Visibility")));
+    visibility->addStretch();
+    visibility->addWidget(room_form->Take(host_type));
+    room_form->grid->addLayout(visibility, 3 + span, 0, 1, 2);
+    room_form->grid->addWidget(room_form->Take(ui->load_ban_list), 4 + span, 0, 1, 2);
+    room_form->grid->setRowStretch(5 + span, 1);
+    room_form->buttons->addWidget(room_form->Take(ui->host));
+    room_form->Finish(metrics);
+    ui->game_list->setFocus();
+}
+
 void HostRoomWindow::UpdateGameList(QStandardItemModel* list) {
     Lichii::CopyLibraryGames(*game_list, *list);
     for (int row = 0; row < game_list->rowCount(); ++row) {
@@ -176,8 +218,8 @@ void HostRoomWindow::Host() {
             .name = ui->game_list->currentData(Qt::DisplayRole).toString().toStdString(),
             .id = ui->game_list->currentData(GameListItemPath::ProgramIdRole).toULongLong(),
         };
-        const auto port =
-            ui->port->isModified() ? ui->port->text().toInt() : Network::DefaultRoomPort;
+        const int shown_port = ui->port->text().toInt();
+        const u16 port = shown_port == 0 ? Network::DefaultRoomPort : static_cast<u16>(shown_port);
         const auto password = ui->password->text().toStdString();
         const bool is_public = host_type->CurrentIndex() == 0;
         Network::Room::BanList ban_list{};
@@ -251,11 +293,7 @@ void HostRoomWindow::Host() {
         UISettings::values.multiplayer_max_player = ui->max_player->value();
 
         UISettings::values.multiplayer_host_type = host_type->CurrentIndex();
-        if (ui->port->isModified() && !ui->port->text().isEmpty()) {
-            UISettings::values.multiplayer_room_port = ui->port->text().toInt();
-        } else {
-            UISettings::values.multiplayer_room_port = Network::DefaultRoomPort;
-        }
+        UISettings::values.multiplayer_room_port = port;
         UISettings::values.multiplayer_room_description =
             ui->room_description->toPlainText().toStdString();
         ui->host->setEnabled(true);

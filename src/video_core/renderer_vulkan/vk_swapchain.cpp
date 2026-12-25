@@ -19,6 +19,7 @@
 
 #include "common/display_hdr.h"
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/thread.h"
@@ -302,6 +303,7 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
                                                        *present_semaphores[frame_index],
                                                        VK_NULL_HANDLE, &image_index);
     }();
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, began);
     switch (ClassifyAcquire(result)) {
     case AcquireAction::Present:
         is_suboptimal |= result == VK_SUBOPTIMAL_KHR;
@@ -376,11 +378,13 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         .pResults = nullptr,
     };
     const WaitScope waiting{*this, "vkQueuePresentKHR", image_index, scheduler.CurrentTick()};
+    const Common::Nx2Activity::WorkScope presenting{Common::Nx2Activity::Work::Present};
     const auto use_lock = LockForUse();
     std::scoped_lock lock{scheduler.submit_mutex};
     bool accepted = false;
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Present, began);
     const PresentResult outcome = ClassifyPresent(result);
     is_outdated |= RecreateAfterPresent(outcome);
     switch (outcome) {
@@ -389,6 +393,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
             LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
         }
         accepted = true;
+        Common::Nx2Activity::NoteHostPresent();
         break;
     case PresentResult::OutOfDate:
     case PresentResult::NotQueued:

@@ -39,6 +39,7 @@
 
 #include "lichii/spotlight/startup_prompt.h"
 #include "lichii/spotlight/theme.h"
+#include "file_open_queue.h"
 #include "main_window.h"
 
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
@@ -246,15 +247,11 @@ int main(int argc, char* argv[]) {
 #endif
 
     bool has_broken_vulkan = false;
-    bool is_child = false;
-    if (CheckEnvVars(&is_child)) {
+    if (CheckEnvVars()) {
         return 0;
     }
 
-    if (StartupChecks(argv[0], &has_broken_vulkan,
-                      Settings::values.perform_vulkan_check.GetValue())) {
-        return 0;
-    }
+    StartupChecks(argv[0], &has_broken_vulkan, Settings::values.perform_vulkan_check.GetValue());
 
 #ifdef LICHII_CRASH_DUMPS
     Breakpad::InstallCrashHandler();
@@ -322,9 +319,6 @@ int main(int argc, char* argv[]) {
     QCoreApplication::setAttribute(Qt::AA_DisableWindowContextHelpButton);
 #endif
 
-    // Enables the core to make the qt created contexts current on std::threads
-    QCoreApplication::setAttribute(Qt::AA_DontCheckOpenGLContextThreadAffinity);
-
 #ifdef _WIN32
     // A native window (the render widget's, for the graphics surface) would otherwise make its
     // siblings native too: the loading screen and the game list, next to GRenderWindow. In
@@ -366,9 +360,14 @@ int main(int argc, char* argv[]) {
     // generating shaders
     setlocale(LC_ALL, "C");
 
+    FileOpenQueue file_open_queue;
+    app.installEventFilter(&file_open_queue);
+
     try {
         MainWindow main_window{has_broken_vulkan};
         main_window.show();
+        file_open_queue.SetTarget([&] { return main_window.CanOpenFile(); },
+                                  [&](const QString& file) { main_window.OpenFile(file); });
         app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
                     &MainWindow::OnAppFocusStateChanged);
         return app.exec();

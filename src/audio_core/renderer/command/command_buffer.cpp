@@ -261,6 +261,27 @@ void CommandBuffer::GenerateBiquadFilterCommand(const s32 node_id, VoiceInfo& vo
     GenerateEnd<BiquadFilterCommand>(cmd);
 }
 
+void CommandBuffer::GenerateBiquadFilterCrossFadeCommand(
+    const s32 node_id, const VoiceInfo& voice_info, const VoiceState& voice_state,
+    const VoiceInfo::BiquadFilterParameter2& old_biquad, const BiquadFadeCurve curve,
+    const s16 buffer_count, const s8 channel, const u32 biquad_index) {
+    auto& cmd{
+        GenerateStart<BiquadFilterCrossFadeCommand, CommandId::BiquadFilterCrossFade>(node_id)};
+
+    cmd.input = buffer_count + channel;
+    cmd.output = buffer_count + channel;
+
+    const auto& new_biquad{voice_info.biquads_float[biquad_index]};
+    cmd.old_biquad = {old_biquad.numerator, old_biquad.denominator};
+    cmd.new_biquad = {new_biquad.numerator, new_biquad.denominator};
+    cmd.curve = curve;
+
+    cmd.state = memory_pool->Translate(CpuAddr(voice_state.biquad_states[biquad_index].data()),
+                                       MaxBiquadFilters * sizeof(VoiceState::BiquadFilterState));
+
+    GenerateEnd<BiquadFilterCrossFadeCommand>(cmd);
+}
+
 void CommandBuffer::GenerateBiquadFilterCommand(const s32 node_id, EffectInfoBase& effect_info,
                                                 const s16 buffer_offset, const s8 channel,
                                                 const bool needs_init,
@@ -307,8 +328,8 @@ void CommandBuffer::GenerateBiquadFilterCommand(const s32 node_id, EffectInfoBas
 }
 
 void CommandBuffer::GenerateMixCommand(const s32 node_id, const s16 input_index,
-                                       const s16 output_index, const s16 buffer_offset,
-                                       const f32 volume, const u8 precision) {
+                                       const s16 output_index, const f32 volume,
+                                       const u8 precision) {
     auto& cmd{GenerateStart<MixCommand, CommandId::Mix>(node_id)};
 
     cmd.input_index = input_index;
@@ -319,11 +340,10 @@ void CommandBuffer::GenerateMixCommand(const s32 node_id, const s16 input_index,
     GenerateEnd<MixCommand>(cmd);
 }
 
-void CommandBuffer::GenerateMixRampCommand(const s32 node_id,
-                                           [[maybe_unused]] const s16 buffer_count,
-                                           const s16 input_index, const s16 output_index,
-                                           const f32 volume, const f32 prev_volume,
-                                           const CpuAddr prev_samples, const u8 precision) {
+void CommandBuffer::GenerateMixRampCommand(const s32 node_id, const s16 input_index,
+                                           const s16 output_index, const f32 volume,
+                                           const f32 prev_volume, const CpuAddr prev_samples,
+                                           const u8 precision) {
     if (volume == 0.0f && prev_volume == 0.0f) {
         return;
     }

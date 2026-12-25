@@ -3,7 +3,9 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
+#include <string_view>
 #include <fmt/ranges.h>
 
 #include "common/fs/file.h"
@@ -195,6 +197,11 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(const std::string& filename) {
         return Info::NotAnAmiibo;
     }
 
+    const std::string_view contents{reinterpret_cast<const char*>(data.data()), data.size()};
+    if (contents.starts_with("Filetype: Flipper NFC device")) {
+        return Info::NotAnAmiibo;
+    }
+
     file_path = filename;
     return LoadAmiibo(data);
 }
@@ -208,7 +215,7 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(std::span<u8> data) {
     case AmiiboSize:
     case AmiiboSizeWithoutPassword:
     case AmiiboSizeWithSignature:
-        nfc_data.resize(AmiiboSize);
+        nfc_data.assign(AmiiboSize, 0);
         status.tag_type = 1U << 1;
         status.uuid_length = 7;
         break;
@@ -224,8 +231,9 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(std::span<u8> data) {
     status.uuid = {};
     status.protocol = 1;
     state = State::TagNearby;
-    status.state = Common::Input::NfcState::NewAmiibo,
-    memcpy(nfc_data.data(), data.data(), data.size_bytes());
+    status.state = Common::Input::NfcState::NewAmiibo;
+    // The optional signature follows the tag payload and is not stored.
+    memcpy(nfc_data.data(), data.data(), std::min(nfc_data.size(), data.size_bytes()));
     memcpy(status.uuid.data(), nfc_data.data(), status.uuid_length);
     SetNfc(identifier, status);
     return Info::Success;
