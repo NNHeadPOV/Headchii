@@ -35,7 +35,8 @@ type problemRow struct {
 	id                                              int64
 	kind, title, reason, note, status, issue, fixed string
 	reopened                                        string
-	statusAt                                        int64
+	statusAt, answerAt                              int64
+	players                                         outcome
 	facts                                           []fact
 }
 
@@ -47,6 +48,8 @@ type insight struct {
 	problems []*problemRow
 	// game counts all reports per program and build, to tell what is new in a build.
 	game map[[2]string]int
+	// titles has a title for each program. An automatic report about an unlisted game has none, so it comes from others.
+	titles map[string]string
 }
 
 func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, error) {
@@ -55,11 +58,12 @@ func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, er
 		return nil, err
 	}
 	defer tx.Rollback()
-	in := &insight{now: s.now().In(zone), game: map[[2]string]int{}}
+	in := &insight{now: s.now().In(zone), game: map[[2]string]int{}, titles: map[string]string{}}
 	if in.builds, err = loadBuilds(ctx, tx); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, kind, title, reason, note, status, issue, fixed_in, reopened_in, status_at FROM problems`)
+	rows, err := tx.QueryContext(ctx, `SELECT p.id, p.kind, p.title, p.reason, p.note, p.status, p.issue, p.fixed_in, p.reopened_in, p.status_at, p.answer_at, `+
+		outcomeColumns+" FROM problems p"+outcomeJoins)
 	if err != nil {
 		return nil, err
 	}
@@ -67,9 +71,12 @@ func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, er
 	byID := map[int64]*problemRow{}
 	for rows.Next() {
 		p := &problemRow{}
-		if err := rows.Scan(&p.id, &p.kind, &p.title, &p.reason, &p.note, &p.status, &p.issue, &p.fixed, &p.reopened, &p.statusAt); err != nil {
+		var players outcomeRow
+		if err := rows.Scan(append([]any{&p.id, &p.kind, &p.title, &p.reason, &p.note, &p.status, &p.issue, &p.fixed, &p.reopened, &p.statusAt,
+			&p.answerAt}, players.fields()...)...); err != nil {
 			return nil, err
 		}
+		p.players = players.outcome()
 		byID[p.id] = p
 		in.problems = append(in.problems, p)
 	}
@@ -89,8 +96,12 @@ func (s *server) insight(ctx context.Context, zone *time.Location) (*insight, er
 			&f.driver, &f.os, &f.system, &f.stored, &f.screenshot); err != nil {
 			return nil, err
 		}
+		f.title = cmp.Or(listedTitle(f.program), f.title)
 		in.facts = append(in.facts, f)
 		in.game[[2]string{f.program, f.tag}]++
+		if f.title != "" {
+			in.titles[f.program] = f.title
+		}
 		if p := byID[f.problem]; p != nil {
 			p.facts = append(p.facts, f)
 		}
@@ -143,28 +154,32 @@ type startedIn struct {
 }
 
 type problemItem struct {
-	ID         int64      `json:"id"`
-	Title      string     `json:"title"`
-	Kind       string     `json:"kind"`
-	Happened   string     `json:"happened"`
-	Reason     string     `json:"reason"`
-	Note       string     `json:"note"`
-	Status     string     `json:"status"`
-	StatusAt   string     `json:"status_at"`
-	FixedIn    string     `json:"fixed_in"`
-	ReopenedIn string     `json:"reopened_in"`
-	Issue      string     `json:"issue"`
-	Game       *gameRef   `json:"game"`
-	Reports    int        `json:"reports"`
-	Today      int        `json:"reports_today"`
-	Recent     int        `json:"reports_7_days"`
-	Days       []int      `json:"days"`
-	FirstSeen  string     `json:"first_seen"`
-	LastSeen   string     `json:"last_seen"`
-	Builds     buildRange `json:"builds"`
-	StartedIn  *startedIn `json:"started_in"`
-	Vendors    []count    `json:"gpu_vendors"`
-	ZIPs       int        `json:"zips"`
+	ID         int64  `json:"id"`
+	Title      string `json:"title"`
+	Kind       string `json:"kind"`
+	Happened   string `json:"happened"`
+	Reason     string `json:"reason"`
+	Note       string `json:"note"`
+	Status     string `json:"status"`
+	StatusAt   string `json:"status_at"`
+	FixedIn    string `json:"fixed_in"`
+	ReopenedIn string `json:"reopened_in"`
+	Issue      string `json:"issue"`
+	// Players is what Lichii gets for a report in this problem.
+	Players  outcome `json:"players"`
+	AnswerAt *string `json:"answer_at"`
+
+	Game      *gameRef   `json:"game"`
+	Reports   int        `json:"reports"`
+	Today     int        `json:"reports_today"`
+	Recent    int        `json:"reports_7_days"`
+	Days      []int      `json:"days"`
+	FirstSeen string     `json:"first_seen"`
+	LastSeen  string     `json:"last_seen"`
+	Builds    buildRange `json:"builds"`
+	StartedIn *startedIn `json:"started_in"`
+	Vendors   []count    `json:"gpu_vendors"`
+	ZIPs      int        `json:"zips"`
 }
 
 // happened is the short word the dashboard shows for a kind.
@@ -176,6 +191,8 @@ func happened(kind string) string {
 		return "froze"
 	case "loading":
 		return "stuck_at_loading"
+	case kindLaunchFailed:
+		return "failed_to_start"
 	}
 	return "player_report"
 }
@@ -190,8 +207,12 @@ func (in *insight) day(at int64) int {
 
 func (in *insight) item(p *problemRow) problemItem {
 	item := problemItem{ID: p.id, Title: p.title, Kind: p.kind, Happened: happened(p.kind), Reason: p.reason, Note: p.note, Status: p.status,
-		StatusAt: timestamp(p.statusAt), FixedIn: p.fixed, ReopenedIn: p.reopened, Issue: p.issue, Reports: len(p.facts),
+		StatusAt: timestamp(p.statusAt), FixedIn: p.fixed, ReopenedIn: p.reopened, Issue: p.issue, Players: p.players, Reports: len(p.facts),
 		Days: make([]int, trendDays), Vendors: countBy(p.facts, func(f fact) string { return f.vendor })}
+	if p.answerAt != 0 && p.players.Answer != "" {
+		at := timestamp(p.answerAt)
+		item.AnswerAt = &at
+	}
 	if len(p.facts) == 0 {
 		return item
 	}
@@ -245,7 +266,7 @@ func (in *insight) gameTitle(facts []fact, program string) string {
 		return f.title
 	})
 	if len(titles) == 0 {
-		return ""
+		return in.titles[program]
 	}
 	return titles[0].Name
 }

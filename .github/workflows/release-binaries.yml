@@ -175,6 +175,10 @@ jobs:
       # Baked into the binaries: the update checker compares release tags against it.
       LICHII_BUILD_TAG: ${{ inputs.nightly && 'nightly' || format('build-{0}', github.run_number) }}
       LICHII_BUILD_LABEL: ${{ needs.prepare-release.outputs.label }}
+      # Report a Bug sends to this server. Runs started on nx2 get it, published or not; forks and
+      # other branches leave it empty, and then a report is only saved on the PC. So do scheduled
+      # runs: they have no "Test build" label, so their reports would say they are stable builds.
+      LICHII_BUG_REPORT_URL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/nx2' && github.repository == 'zortos293/lichii' && 'https://lichii-bugs.zortos.me' || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content
@@ -573,6 +577,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG"
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL"
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL"
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES"
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }}
             -DUSE_DISCORD_PRESENCE=ON
@@ -691,6 +696,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \
@@ -734,6 +740,7 @@ jobs:
             -DENABLE_UPDATE_CHECKER=ON \
             "-DLICHII_BUILD_TAG=$LICHII_BUILD_TAG" \
             "-DLICHII_BUILD_LABEL=$LICHII_BUILD_LABEL" \
+            "-DLICHII_BUG_REPORT_URL=$LICHII_BUG_REPORT_URL" \
             "-DLICHII_USE_PENDING_RELEASE_NOTES=$LICHII_USE_PENDING_RELEASE_NOTES" \
             -DLICHII_BUILD_PLATFORM=${{ matrix.platform }} \
             -DUSE_DISCORD_PRESENCE=ON \
@@ -902,7 +909,10 @@ jobs:
       - name: Build fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
         shell: bash
-        run: bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
+        # fsr4-vk links the Vulkan loader, which no other step installs for linking.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev
+          bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
 
       - name: Save fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
@@ -971,6 +981,8 @@ jobs:
             cp -r build/release/bin/licenses/renhdrum AppDir/usr/share/licenses/
           fi
           cp build/release/bin/nx2_switches.txt AppDir/usr/bin/
+          mkdir -p AppDir/usr/share/lichii
+          cp -r build/release/bin/fonts AppDir/usr/share/lichii/
           # The emulator loads fsr4-vk from <exe dir>/../lib (FfxRuntime::PortLibrary).
           fsr4=amd_fidelityfx_upscaler_vk.so
           fsr4_library=()
@@ -1033,7 +1045,7 @@ jobs:
         if: startsWith(matrix.platform, 'windows')
         shell: pwsh
         run: |
-          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE') {
+          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE', 'fonts/OFL.txt', 'fonts/noto_sans_jp.ttf', 'fonts/noto_sans_kr.ttf', 'fonts/noto_sans_sc.ttf', 'fonts/noto_sans_tc.ttf') {
             if (-not (Test-Path "build/release/bin/$file" -PathType Leaf)) {
               throw "build/release/bin/$file was not produced"
             }
@@ -1069,6 +1081,7 @@ jobs:
           test -x build/release/bin/eden-cli
           cmp dist/nx2_switches.txt "$app/Contents/Resources/nx2_switches.txt"
           test ! -e "$app/Contents/MacOS/nx2_switches.txt"
+          diff -r build/release/bin/fonts "$app/Contents/Resources/fonts"
           python3 tools/nx2/test_switches.py SwitchDiscovery.test_signed_macos_resources_and_precedence
           # strip -S then drops only the debug map that points at the build's object files.
           mkdir -p build/release/symbols

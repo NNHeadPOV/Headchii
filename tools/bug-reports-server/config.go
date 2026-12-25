@@ -19,10 +19,13 @@ const (
 	addressUnfinished = 3
 	addressPerHour    = 10
 	addressPerDay     = 30
+	automaticPerHour  = 10
+	automaticPerDay   = 20
 	uploadExpiry      = 7 * 24 * time.Hour
 	silentUpload      = time.Hour
 	partSlots         = 24
 	partsPerReport    = 2
+	defaultGitHubAPI  = "https://api.github.com/repos/zortos293/lichii"
 )
 
 type config struct {
@@ -35,15 +38,19 @@ type config struct {
 	partBytes     int64
 	storeBytes    int64
 	dailyBytes    int64
-	minFree       int64
-	retention     time.Duration
-	accessTeam    string
-	accessAUD     string
-	localLogin    bool
+	// automaticDaily is how many automatic reports the server takes in a day, and 0 turns them off.
+	automaticDaily int
+	minFree        int64
+	retention      time.Duration
+	accessTeam     string
+	accessAUD      string
+	localLogin     bool
 	// capyWebhook is a password: whoever has it can start paid runs. Empty turns sending off.
 	capyWebhook string
 	capyPerDay  int
 	capyTimeout time.Duration
+	// githubAPI is where the releases are looked up. Empty turns that off.
+	githubAPI string
 }
 
 var (
@@ -77,11 +84,19 @@ func configFromEnv() (config, error) {
 	c.maxBytes = number("MAX_ZIP_MIB", 256, 1<<20, protocolMaxBytes>>20)
 	c.storeBytes = number("STORE_GIB", 20, 1<<30, math.MaxInt32)
 	c.dailyBytes = number("DAILY_GIB", 10, 1<<30, math.MaxInt32)
+	if env("AUTOMATIC_PER_DAY", "") != "0" {
+		c.automaticDaily = int(number("AUTOMATIC_PER_DAY", 2000, 1, 100000))
+	}
 	c.minFree = number("MIN_FREE_GIB", 15, 1<<30, math.MaxInt32)
 	c.retention = time.Duration(number("RETENTION_DAYS", 90, 1, 3650)) * 24 * time.Hour
 	c.capyPerDay = int(number("CAPY_PER_DAY", 5, 1, 100))
 	if c.capyWebhook != "" && !validWebhook(c.capyWebhook) {
 		errs = append(errs, errors.New("BUGREPORTS_CAPY_WEBHOOK_URL must look like https://api.capy.ai/webhooks/automations/..."))
+	}
+	if c.githubAPI = env("GITHUB_API", defaultGitHubAPI); c.githubAPI == "0" {
+		c.githubAPI = ""
+	} else if !validGitHubAPI(c.githubAPI) {
+		errs = append(errs, errors.New("BUGREPORTS_GITHUB_API must look like "+defaultGitHubAPI+", or be 0"))
 	}
 	flag := func(name string) bool {
 		value := env(name, "0")

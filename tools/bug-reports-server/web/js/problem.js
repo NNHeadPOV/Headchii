@@ -1,16 +1,17 @@
-import { capyDialog, issueDialog, markFixed, problemMenu, quickly, setStatus, unlinkIssue } from "./actions.js";
+import { capyDialog, issueDialog, markFixed, problemMenu, quickly, setStatus, statusButton, unlinkIssue } from "./actions.js";
+import { answerCard, noteCard } from "./answer.js";
 import { filePath, get, query, zipPath, zoned } from "./api.js";
 import { clean, h, icon } from "./dom.js";
 import { ago, count, dayTime, plural } from "./format.js";
 import { logLine } from "./log.js";
-import { button, buttonLink, happened, iconButton, meter, outside, sectionHead, select, tile, time } from "./parts.js";
+import { button, buttonLink, happened, iconButton, meter, outside, sectionHead, tile, time } from "./parts.js";
 import { reportRow } from "./reports.js";
-import { buildDetail, buildName, fixedIn, gameName, gpuName, HAPPENED_KIND, inText, issueName, onlyVendor, quote, STATUS } from "./words.js";
+import { buildDetail, buildName, fixedIn, gameName, gpuName, HAPPENED_KIND, inText, issueName, onlyVendor, playerWords, quote, STATUS } from "./words.js";
 
 const NEWEST = 5;
 const SHOWN_FRAMES = 7;
 const SHOWN_SHARES = 6;
-const KIND_TITLE = { crashed: "Where it crashed", froze: "Where it froze", stuck_at_loading: "What the log says", player_report: "What the log says" };
+const KIND_TITLE = { crashed: "Where it crashed", froze: "Where it froze", stuck_at_loading: "What the log says", failed_to_start: "Why it didn't start", player_report: "What the log says" };
 
 function builds(problem) {
   const start = problem.started_in;
@@ -47,7 +48,7 @@ function stackPanel(problem, failure) {
       h("span", { class: "grow" }), code && h("span", { class: "mono quiet" }, code)),
     failure.frames.length ? list : h("p", { class: "log-lines untrusted pad" }, clean(failure.line)),
     h("div", { class: "panel-foot" }, more, h("span", { class: "grow" }),
-      h("span", { class: "quiet" }, failure.frames.length ? "Module and offset only. Function names aren't available yet" : `Line ${count(failure.line_number)} of the ${failure.session === "previous" ? "previous" : "current"} session's log`)));
+      h("span", { class: "quiet" }, failure.frames.length ? "Module and offset only. Function names aren't available yet" : failure.session === "automatic" ? "From an automatic report, which has no log" : `Line ${count(failure.line_number)} of the ${failure.session === "previous" ? "previous" : "current"} session's log`)));
 }
 
 /** The few log lines around the failure, read when the tab opens. */
@@ -66,6 +67,7 @@ function failureSection(problem) {
     return h("section", { class: "section" }, sectionHead(title), h("div", { class: "missing" }, icon("info", 22, "secondary"),
       h("p", { class: "body" }, "None of the logs name a known failure. ", problem.happened === "stuck_at_loading" || problem.happened === "froze" ? "What each thread was waiting for isn't recorded yet." : "Open a report to read its log.")));
   }
+  if (failure.session === "automatic") return h("section", { class: "section" }, sectionHead(title), stackPanel(problem, failure));
   const body = h("div", {}, stackPanel(problem, failure));
   const tabs = [["stack", failure.frames.length ? "Stack" : "Failure"], ["log", "Log from the ZIP"]].map(([key, label], i) =>
     h("button", { type: "button", "aria-pressed": i ? "false" : "true", on: { click: async () => {
@@ -117,15 +119,6 @@ function issueCard(ctx, problem) {
       problem.issue && button("Unlink", { kind: "small-button ghost", on: { click: quickly(() => unlinkIssue(ctx, problem)) } }))));
 }
 
-function progress(problem) {
-  const working = problem.status === "investigating";
-  if (!working && !problem.note) return null;
-  return h("section", { class: "card progress", "aria-label": working ? "In progress" : "Note" },
-    h("div", { class: "kind" }, icon(working ? "clock" : "chat-circle", 20, "purple"), h("span", { class: "strong grow" }, working ? "In progress" : "Note"), working && h("span", { class: "small soft" }, time(problem.status_at))),
-    h("p", { class: "body untrusted lines" }, problem.note ? clean(problem.note) : "Nobody has added a note yet."),
-    working && problem.issue && [h("hr", {}), linkedIssue(problem)]);
-}
-
 function reportList(ctx, problem, reports) {
   return h("section", { class: "section" }, sectionHead("Reports",
     h("a", { class: "link", href: `/reports?problem=${problem.id}` }, `All ${count(problem.reports)}${problem.zips < problem.reports ? `, ${count(problem.zips)} with a ZIP` : ""}`, icon("caret-right", 14))),
@@ -148,16 +141,19 @@ export async function problemPage(ctx, id) {
   const step = (to, name, label) => (order.problems[to] ? h("a", { class: "button round small-button", href: `/problems/${order.problems[to].id}`, "aria-label": label, title: label, "data-key": name }, icon(name, 16))
     : h("span", { class: "button round small-button", "aria-disabled": "true" }, icon(name, 16)));
   const title = h("h1", { class: "untrusted" }, clean(problem.title));
-  const card = progress(problem);
+  const words = playerWords(problem.players, "nightly");
+  const playersRead = h("span", { class: "quiet" }, `Players read “${[words.title, words.detail && `${words.detail}.`].filter(Boolean).join(". ")}”`);
+  const answer = answerCard(ctx, problem, reports.find((r) => r.state !== "uploading"));
+  const note = noteCard(ctx, problem);
   const common = { title: clean(problem.title), page: "problem", refresh: 60e3, data: [problem, reports, at] };
 
   if (ctx.phone) {
     return { ...common, nodes: [
       h("nav", { class: "crumbs", "aria-label": "Breadcrumb" }, h("a", { class: "button round", href: "/", "aria-label": "Back to the problems" }, icon("arrow-left", 17)), h("span", { class: "grow" }), ctx.badge(), dots),
       h("div", { class: "problem-head" }, h("div", { class: "phone-game" }, tile(problem.game, 44), h("div", { class: "two" }, h("span", { class: "strong untrusted" }, gameName(problem.game)), h("span", { class: "small" }, kind))), title,
-        problem.status !== "investigating" && problem.status !== "new" && h("div", { class: "tags" }, h("span", { class: "chip" }, h("span", { class: `dot tone-${tone}` }), problem.fixed_in ? `Fixed in ${fixedIn(problem, ctx.builds)}` : STATUS[problem.status][0]))),
+        h("div", { class: "tags" }, statusButton(ctx, problem), playersRead)),
       h("dl", { class: "numbers" }, number(count(problem.reports), "reports"), number(count(problem.reports_today), "today"), number(count(problem.builds.count), problem.builds.count === 1 ? "build" : "builds"), number(ago(problem.last_seen).replace(/ ago$/, ""), "since last")),
-      h("div", { class: "stack phone-stack" }, card, failureSection(problem), builds(problem), screenshot(problem), whereItHappens(ctx, problem), reportList(ctx, problem, reports), !(card && problem.issue) && issueCard(ctx, problem)),
+      h("div", { class: "stack phone-stack" }, answer, note, failureSection(problem), builds(problem), screenshot(problem), whereItHappens(ctx, problem), reportList(ctx, problem, reports), issueCard(ctx, problem)),
       h("div", { class: "bottom-bar" },
         problem.status === "fixed" ? button("Mark as new", { kind: "primary large stretch", icon: "arrow-counter-clockwise", on: { click: quickly(() => setStatus(ctx, problem, "new")) } })
           : button("Mark fixed in build", { kind: "primary large stretch", icon: "check-circle", on: { click: () => markFixed(ctx, problem) } }),
@@ -173,11 +169,7 @@ export async function problemPage(ctx, id) {
       h("div", { class: "meta" }, kind, h("span", { class: "soft untrusted" }, gameName(problem.game) + version), problem.game && h("span", { class: "mono quiet" }, clean(problem.game.program_id))),
       title,
       h("div", { class: "tags" },
-        select("Status", Object.entries(STATUS).map(([key, [label]]) => [key, key === "fixed" && problem.fixed_in ? `Fixed in ${fixedIn(problem, ctx.builds)}` : label]), problem.status, async (value) => {
-          await quickly(() => setStatus(ctx, problem, value))();
-          const field = document.querySelector("[data-key=status]");
-          if (field && value === "fixed") field.value = problem.status;
-        }, { kind: "status", before: h("span", { class: `dot tone-${tone}` }), "data-key": "status" }),
+        statusButton(ctx, problem), playersRead,
         start && h("span", { class: "chip started", title: buildDetail(problem.started_in.build) }, icon("arrow-up", 14), `Started in ${inText(start)}`),
         problem.status === "new" && problem.reopened_in && h("span", { class: "chip started" }, `Came back in ${inText(buildName(ctx.builds.find((b) => b.tag === problem.reopened_in) ?? { tag: problem.reopened_in }))}`)))),
     h("div", { class: "action-bar" },
@@ -188,7 +180,7 @@ export async function problemPage(ctx, id) {
       dots, h("span", { class: "grow" }), h("span", { class: "quiet" }, "The brief for Capy has the failure, the builds and the newest report summaries")),
     h("dl", { class: "numbers" }, number(count(problem.reports), problem.reports === 1 ? "report" : "reports"), number(count(problem.reports_today), "of them today"),
       number(count(problem.builds.count), problem.builds.count === 1 ? "build affected" : "builds affected"), number(dayTime(problem.first_seen), "first seen"), number(time(problem.last_seen), "last seen")),
-    h("div", { class: "columns" }, h("div", { class: "stack" }, builds(problem), failureSection(problem), reportList(ctx, problem, reports)),
-      h("div", { class: "stack" }, card, screenshot(problem), whereItHappens(ctx, problem), issueCard(ctx, problem))),
+    h("div", { class: "columns" }, h("div", { class: "stack" }, answer, failureSection(problem), builds(problem), reportList(ctx, problem, reports)),
+      h("div", { class: "stack" }, note, issueCard(ctx, problem), screenshot(problem), whereItHappens(ctx, problem))),
   ] };
 }

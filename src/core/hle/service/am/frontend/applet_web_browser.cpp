@@ -203,13 +203,21 @@ void ExtractSharedFonts(Core::System& system) {
             continue;
         }
 
-        std::vector<u32> font_data_u32(font_file->GetSize() / sizeof(u32));
-        font_file->ReadBytes<u32>(font_data_u32.data(), font_file->GetSize());
+        // The magic and the size come before the font.
+        const auto font_size = font_file->GetSize();
+        if (font_size < 2 * sizeof(u32)) {
+            LOG_ERROR(Service_AM, "SharedFont file \"{}\" is only {} bytes!", font.second,
+                      font_size);
+            continue;
+        }
+
+        std::vector<u32> font_data_u32(font_size / sizeof(u32));
+        font_file->ReadBytes<u32>(font_data_u32.data(), font_data_u32.size() * sizeof(u32));
 
         std::transform(font_data_u32.begin(), font_data_u32.end(), font_data_u32.begin(),
                        Common::swap32);
 
-        std::vector<u8> decrypted_data(font_file->GetSize() - 8);
+        std::vector<u8> decrypted_data(font_size - 8);
 
         NS::DecryptSharedFontToTTF(font_data_u32, decrypted_data);
 
@@ -365,7 +373,10 @@ void WebBrowser::ExtractOfflineRomFS() {
     const auto temp_dir = system.GetFilesystem()->CreateDirectory(
         Common::FS::PathToUTF8String(offline_cache_dir), FileSys::OpenMode::ReadWrite);
 
-    FileSys::VfsRawCopyD(extracted_romfs_dir, temp_dir);
+    if (!FileSys::VfsRawCopyD(extracted_romfs_dir, temp_dir)) {
+        LOG_ERROR(Service_AM, "Failed to extract all of the offline RomFS to {}",
+                  Common::FS::PathToUTF8String(offline_cache_dir));
+    }
 }
 
 void WebBrowser::WebBrowserExit(WebExitReason exit_reason, std::string last_url) {

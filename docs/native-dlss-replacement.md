@@ -139,8 +139,10 @@ matched by shader hash, and stop matching when the lowering of their program cha
   stored 200 disables sharpening). HUD handling
   and the Max Resolution 1440p-to-4K presentation composition are shared with #606.
 - FXAA and SMAA are skipped on frames either temporal backend drew.
-- Any unexpected input, a busy frame slot, a rescaled image (resolution scale other than 1x) or
-  a failed evaluation leaves the game's pass to run. The log names the reason as
+- With a resolution setting other than 1x neither backend is used (`Ocarina temporal: off, the
+  resolution setting is not 1x`): the scene is rescaled, which the upscaler does not take.
+- Any unexpected input, a busy frame slot or a failed evaluation leaves the game's pass to run. The
+  log names the reason as
   `Ocarina temporal: the game's upscale draws frame N (reason)`.
   `EDEN_NX2_DLSS_CONTRACT_TRACE=1` logs every FSR evaluation and scheduler writeback;
   otherwise periodic evaluation/writeback messages avoid a per-frame logging cost.

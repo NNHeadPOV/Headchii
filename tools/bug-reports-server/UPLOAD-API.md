@@ -25,7 +25,7 @@ Why these numbers: Cloudflare Free and Pro refuse a request body over 100 MB, so
 There is no secret in the app. For each report the app makes 32 random bytes from the system's secure generator, encodes them as base64url without padding (43 characters), and sends `Authorization: Bearer <key>` on every call for that report.
 
 - The server stores only the SHA-256 of the key.
-- The key allows upload, status and deletion for that one report. Nothing else.
+- The key allows upload, status, "Still happens" and deletion for that one report. Nothing else.
 - Store it in the local queue with the report ID. Never put it in the ZIP, the log or the UI.
 - Make a new key for every report. Never reuse one, or it becomes an install ID.
 
@@ -69,7 +69,7 @@ JSON, at most 64 KiB. Send it when the ZIP is finished, because it needs the fin
 | `schema`, `kind`, `created_at`, `build`, `platform.os`, `platform.arch`, `file` | Required |
 | `kind` | `manual` |
 | `description` | Optional, at most 4,000 characters |
-| `build.channel` | `stable`, `nightly` or `dev` |
+| `build.channel` | `stable`, `nightly` or `dev`. `dev` is any build that isn't published, also one with a `build-771` tag. The server stores its `nightly-` tag as `dev-` |
 | `platform.os` | `windows`, `linux`, `macos` or `android` |
 | `game` | `null` when no game is loaded. `program_id` is 16 upper-case hex digits |
 | `gpu` | `null` when unknown |
@@ -92,6 +92,34 @@ No file name, path or user name. Unknown fields are ignored.
 ```
 
 Use `part_bytes` from this answer, not from `/v1/status`. If a repeated create returns `received`, the upload is already done.
+
+### 2b. `POST /v1/auto-reports`: an automatic report
+
+One request, at most 16 KiB, without a ZIP. The key works as in `POST /v1/reports`.
+
+```json
+{
+  "schema": 1,
+  "kind": "crash",
+  "day": "2026-12-24",
+  "build": { "tag": "nightly-0123456789", "commit": "0123456789abcdef0123456789abcdef01234567", "channel": "nightly", "id": "ad2b305fb4d2bac5fb34002797a6f92ed1fb65d7" },
+  "platform": { "os": "windows", "os_version": "Windows 11 26200", "arch": "x86_64" },
+  "game": { "program_id": "0400C3F00006E000", "version": "1.4.0" },
+  "state": "running",
+  "hardware": { "cpu": "AMD Ryzen 5 5600", "memory_gib": 16, "gpu": "NVIDIA GeForce RTX 3060", "gpu_driver": "621.47.0.0", "gpu_api": "1.4.312" },
+  "failure": { "code": "0xc0000005", "where": "", "thread": "GPU", "frames": [{ "module": "lichii.exe", "offset": "0x1c4e7a2" }] },
+  "settings": { "use_vsync": 2, "mesh_shaders": false }
+}
+```
+
+- `kind` is `crash`, `device_lost`, `out_of_memory` or `launch_failed`. `state` is `menu`, `loading` or `running`. `game` can be null.
+- `failure.code` of a `device_lost` is empty, or `queries_missing` when query results never came and no driver call returned the loss.
+- A frame's module is `guest` for the game's own code. There are at most 64 frames.
+- `build.id` is the program's build ID. It can be empty.
+- A setting is a switch or a number. Any other field, any free text and any build that isn't published is refused with **400** `invalid_request`: see `automatic.go` for the exact form of each value.
+- **201** or, for a repeated request with the same key and body, **200**: `{ "id", "state": "received", "delete_after" }`. The same key with another body gives **409** `key_reused`.
+- An address can send 10 an hour and 20 a day, apart from its limit for other reports. Past `BUGREPORTS_AUTOMATIC_PER_DAY` for all senders together, the answer is **503** `not_accepting` until midnight UTC.
+- `DELETE /v1/reports/{id}` works as for other reports.
 
 ### 3. `PUT /v1/reports/{id}/parts/{n}`
 
@@ -118,6 +146,30 @@ Server note: Cloudflare may pass the body on as chunked without `Content-Length`
 
 `received` and `rejected` answers have no part fields. `received` has `delete_after`. The server opens the ZIP after `complete`, so `rejected` can only show up later. The app does not have to poll for it.
 
+Every answer to this call also has `outcome`: what happened to the problem that the report is about. A server from before
+that leaves it out, so without it the app keeps showing what it knew.
+
+```json
+"outcome": { "status": "should_be_fixed", "answer": "Turn off the mod, then start the game again.",
+  "nightly": { "tag": "nightly-66ed645124", "date": "2026-12-24T04:43:00Z" }, "stable": null, "reopened_in": null }
+```
+
+| `status` | Meaning |
+|---|---|
+| `received` | Nobody has looked at it yet |
+| `in_progress` | Someone is working on it |
+| `should_be_fixed` | The fix is merged. Never call it "fixed" without "should be" |
+| `not_fixed` | It was marked fixed and came back. `reopened_in` is the build where, or `null` when that isn't a published build |
+| `closed` | No change is planned. With an `answer`, the answer is what the player needs |
+
+- `answer` is plain text from the maintainers, at most 280 characters, or empty. It can come with any status. Show it as text.
+- `nightly` and `stable` are the first releases with the fix, or `null` while there is none. `date` is `null` when the
+  server doesn't know the release. Pick one by the player's update channel. A build that is the same or newer has the fix.
+- A status the app doesn't know counts as `received`.
+- **Ask about one report at a time, at most once a day, and spread the calls out.** Reports asked about together could be
+  linked to one PC. The server writes nothing down about these calls.
+- The answer never has the maintainers' private note, the problem's title or its linked issue.
+
 ### 5. `POST /v1/reports/{id}/complete`
 
 Empty body. The server joins the parts and checks the size and hash.
@@ -128,7 +180,15 @@ Repeating it gives the same answer. Only after this may the app show "Sent" and 
 
 ### 6. `DELETE /v1/reports/{id}`
 
-Deletes the report and its files, in any state. **204**. A later call gives 404, which the app treats as deleted. Copies in backups go when the backup expires.
+Deletes the report and its files, in any state. **204**. The server clears old copies from its database's log right after, or as soon as the database is free. A later call gives 404, which the app treats as deleted. Copies in backups go when the backup expires.
+
+### 7. `POST /v1/reports/{id}/still-happens`
+
+`{ "build": "nightly-66ed645124" }`: the build the player has now. When that build should have the fix, the problem opens again
+and `outcome.status` becomes `not_fixed`. In any other state nothing changes, so repeating it is safe.
+
+**200** with the same body as endpoint 4. **400** `invalid_request` when `build` isn't the tag of a published build. A server from
+before this call answers **404** `not_found`, so use it only when endpoint 4 gave an `outcome`.
 
 ## Errors
 
@@ -144,7 +204,7 @@ Cloudflare can answer first with an HTML page. If the body is not this JSON, act
 |---|---|---|
 | 400 | `invalid_request` | Stop. A bug in the app |
 | 401 | `key_required` | Stop. The key header is missing or malformed |
-| 404 | `not_found` | Unknown ID, wrong key, deleted or expired (all look the same). Create again once with a **new** key, then stop |
+| 404 | `not_found` | Unknown ID, wrong key, deleted or expired (all look the same). While sending, create again once with a **new** key, then stop. When asking about a sent report, it is no longer on the server |
 | 409 | `key_reused` | Same key, different file. Make a new key and create again |
 | 409 | `parts_missing` | Send `missing_parts`, then complete again |
 | 409 | `already_complete` | A part sent after completion. Treat the report as sent |
@@ -201,13 +261,9 @@ A ZIP that breaks a rule becomes `rejected`. The summary from the create call st
 
 This report is **not anonymous** and the app must not say so. It has a screenshot, logs, and the game's textures and shaders. Remove user names and paths from text files, as today. Reports are kept for 90 days after arrival (`delete_after`).
 
-## Automatic reports later
+## Automatic reports
 
-Not part of version 1 of the app. Reserved so nothing has to change:
-
-- They get their own endpoint, `POST /v1/auto-reports`: one request, at most 256 KiB, no ZIP and no parts.
-- `kind` will be `crash`, `freeze`, `no_first_frame`, `device_lost`, `out_of_memory`, `launch_failed` or `unclean_exit`.
-- Their schema is strict. Unknown fields are refused, so nothing unplanned can leak in.
-- They have a separate budget and store, so a flood of them cannot block Ctrl+F12.
-- They use the same kind of one-time key for deletion. No install ID, and no field that links one to a Ctrl+F12 report.
+- Only `POST /v1/auto-reports` takes them, so a flood of them cannot block Ctrl+F12.
+- Freezes are not reported yet. Nightlies only log what they would report. Freezes will get their own `kind`.
+- They have no install ID and no field that links one to a Ctrl+F12 report.
 - They need their own opt-in. Pressing Send on a Ctrl+F12 report never turns them on.

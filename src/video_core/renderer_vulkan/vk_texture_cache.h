@@ -107,11 +107,19 @@ public:
                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
     ~TextureCacheRuntime();
 
+    /// Tests throw from it, as a lack of host memory would, before the group of layers of a batched
+    /// transcode that starts at this layer.
+    void (*before_transcode_group)(u32 first_layer){};
+
     void Finish();
 
+    /// Throws std::bad_alloc when the device has no memory for it.
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
+
+    /// A deferred one, or nothing when there is no memory for it.
+    std::optional<StagingBufferRef> TryDownloadStagingBuffer(size_t size);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -309,15 +317,22 @@ public:
         bool up_to_date = false;
     };
 
-    [[nodiscard]] VkImageView GetOrCreateResolveShadow(VkImage msaa_image, VkFormat format,
-                                                       VkExtent2D extent, u32 layers,
-                                                       VkImageAspectFlags aspect_mask);
+    /// The framebuffer made with the shadow keeps it: one of another size may replace it here
+    /// while that framebuffer is still cached.
+    [[nodiscard]] std::shared_ptr<ResolveShadow> GetOrCreateResolveShadow(
+        VkImage msaa_image, VkFormat format, VkExtent2D extent, u32 layers,
+        VkImageAspectFlags aspect_mask);
 
     [[nodiscard]] const ResolveShadow* GetValidResolveShadow(VkImage msaa_image) const;
 
     void InvalidateResolveShadow(VkImage msaa_image);
 
-    void MarkResolveShadowUpToDate(VkImage msaa_image);
+    /// A render pass resolves the image into `shadow`: the one valid from here on.
+    void MarkResolveShadowUpToDate(VkImage msaa_image,
+                                   const std::shared_ptr<ResolveShadow>& shadow);
+
+    /// Makes `shadow` the image's, retiring the one before it.
+    void SetResolveShadow(VkImage msaa_image, std::shared_ptr<ResolveShadow> shadow);
 
     void EraseResolveShadow(VkImage msaa_image);
 
@@ -357,6 +372,7 @@ public:
     Scheduler& scheduler;
     MemoryAllocator& memory_allocator;
     StagingBufferPool& staging_buffer_pool;
+    StagingFailureLog upload_failure_log;
     BlitImageHelper& blit_image_helper;
     RenderPassCache& render_pass_cache;
     DescriptorPool& descriptor_pool;
@@ -419,6 +435,7 @@ public:
     } temporal_history;
 
     std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
+    std::optional<DepthStencilReinterpretPass> depth_stencil_reinterpret_pass;
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
     std::optional<AstcBcPass> astc_bc_pass;
@@ -485,8 +502,8 @@ public:
     };
 
     std::vector<MsaaScratchImage> msaa_scratch_images;
-    ::Common::unordered_map<VkImage, ResolveShadow> resolve_shadows;
-    std::vector<std::pair<u64, ResolveShadow>> pending_resolve_shadows;
+    ::Common::unordered_map<VkImage, std::shared_ptr<ResolveShadow>> resolve_shadows;
+    std::vector<std::pair<u64, std::shared_ptr<ResolveShadow>>> pending_resolve_shadows;
 
     struct PendingByteAddressedShadow {
         u64 tick;
@@ -499,6 +516,7 @@ public:
     struct ColorFeedbackSnapshot {
         vk::Image image;
         vk::ImageView view;
+        VkFormat format;
         VideoCommon::Extent3D size;
         VkComponentMapping swizzle;
         u64 tick{};
@@ -648,6 +666,12 @@ public:
         return misses_attachment;
     }
 
+    /// The depth buffer was left out because its sample count is not the color targets'. A
+    /// framebuffer of it alone can still be cleared.
+    [[nodiscard]] bool LeavesOutDepth() const noexcept {
+        return leaves_out_depth;
+    }
+
     /// Its render pass resolves the MSAA color attachments (tilers).
     [[nodiscard]] bool ResolvesColor() const noexcept {
         return render_pass_key.resolve_color;
@@ -683,7 +707,9 @@ private:
     bool has_stencil{};
     bool is_rescaled{};
     bool misses_attachment{};
+    bool leaves_out_depth{};
     std::array<VkImage, 9> resolve_shadow_images{};
+    std::array<std::shared_ptr<TextureCacheRuntime::ResolveShadow>, 9> resolve_shadows{};
     u32 num_resolve_shadows = 0;
     TextureCacheRuntime* runtime_ptr{nullptr};
     RenderPassKey render_pass_key{};

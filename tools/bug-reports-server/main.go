@@ -44,6 +44,8 @@ func serve(c config) error {
 		s.work(stopping)
 	}()
 	go s.sweepEvery(stopping, 10*time.Minute)
+	go s.clearDeleted(stopping, 10*time.Second)
+	go s.followReleases(stopping)
 	servers := []*http.Server{newHTTPServer(s.uploadHandler()), newHTTPServer(s.dashboardHandler())}
 	errs := make(chan error, len(servers))
 	go func() { errs <- servers[0].Serve(uploads) }()

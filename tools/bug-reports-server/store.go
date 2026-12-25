@@ -29,7 +29,24 @@ CREATE TABLE IF NOT EXISTS problems (
     status_at INTEGER NOT NULL,
     fixed_in TEXT NOT NULL DEFAULT '',
     reopened_in TEXT NOT NULL DEFAULT '',
-    issue TEXT NOT NULL DEFAULT ''
+    issue TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL DEFAULT '',
+    answer_at INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS releases (
+    tag TEXT PRIMARY KEY,
+    commit_sha TEXT NOT NULL,
+    name TEXT NOT NULL,
+    at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS fixes (
+    problem_id INTEGER PRIMARY KEY REFERENCES problems(id) ON DELETE CASCADE,
+    status_at INTEGER NOT NULL,
+    issue TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    commit_at INTEGER NOT NULL,
+    nightly TEXT NOT NULL,
+    stable TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS rules (
     fingerprint TEXT PRIMARY KEY,
@@ -91,6 +108,7 @@ CREATE TABLE IF NOT EXISTS reports (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS reports_registered ON reports(registered_at);
 CREATE INDEX IF NOT EXISTS reports_problem ON reports(problem_id);
+CREATE INDEX IF NOT EXISTS reports_program ON reports(program_id, game_title);
 CREATE TABLE IF NOT EXISTS parts (
     report_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
     n INTEGER NOT NULL,
@@ -136,16 +154,19 @@ type server struct {
 	db *sql.DB
 	// mu serializes every change to the database and the ZIP directory, so storage accounting, eviction and
 	// deletion never race. Bodies are read before it is taken.
-	mu      sync.Mutex
-	limits  *limiter
-	slots   chan struct{}
-	active  map[string]int
-	slotMu  sync.Mutex
-	wake    chan struct{}
-	now     func() time.Time
-	free    func() (int64, error)
-	login   login
-	readZIP func(context.Context, *os.File) (reading, error)
+	mu     sync.Mutex
+	limits *limiter
+	// automaticLimits is separate, so automatic reports can't use up a player's Ctrl+F12 reports.
+	automaticLimits *limiter
+	slots           chan struct{}
+	active          map[string]int
+	slotMu          sync.Mutex
+	wake            chan struct{}
+	deleted         chan struct{}
+	now             func() time.Time
+	free            func() (int64, error)
+	login           login
+	readZIP         func(context.Context, *os.File) (reading, error)
 }
 
 func openDatabase(path string) (*sql.DB, error) {
@@ -169,8 +190,9 @@ func openServer(c config) (*server, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(8)
-	s := &server{config: c, db: db, limits: newLimiter(), slots: make(chan struct{}, partSlots),
-		active: map[string]int{}, wake: make(chan struct{}, 1), now: time.Now, readZIP: readInChild}
+	s := &server{config: c, db: db, limits: newLimiter(addressPerHour, addressPerDay),
+		automaticLimits: newLimiter(automaticPerHour, automaticPerDay), slots: make(chan struct{}, partSlots),
+		active: map[string]int{}, wake: make(chan struct{}, 1), deleted: make(chan struct{}, 1), now: time.Now, readZIP: readInChild}
 	s.free = func() (int64, error) {
 		var fs syscall.Statfs_t
 		if err := syscall.Statfs(dir, &fs); err != nil {
@@ -186,9 +208,11 @@ func openServer(c config) (*server, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := addFailedBuild(db); err != nil {
-		db.Close()
-		return nil, err
+	for _, upgrade := range []func(*sql.DB) error{addFailedBuild, addAnswer} {
+		if err := upgrade(db); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if err := s.reconcile(context.Background()); err != nil {
 		db.Close()
@@ -201,8 +225,21 @@ func openServer(c config) (*server, error) {
 // log. It is null when the failure counts for the report's own build, and empty when that log doesn't name one. Stored
 // ZIPs are read again and fill it in. Without its ZIP, a report keeps an unknown build.
 func addFailedBuild(db *sql.DB) error {
+	return addColumn(db, "reports", "failed_build",
+		"ALTER TABLE reports ADD COLUMN failed_build TEXT",
+		"UPDATE reports SET failed_build='' WHERE matched_line<>'' AND json_extract(summary, '$.log.failure') IS NULL")
+}
+
+// addAnswer upgrades a database from before problems had an answer for players.
+func addAnswer(db *sql.DB) error {
+	return addColumn(db, "problems", "answer",
+		"ALTER TABLE problems ADD COLUMN answer TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE problems ADD COLUMN answer_at INTEGER NOT NULL DEFAULT 0")
+}
+
+func addColumn(db *sql.DB, table, column string, queries ...string) error {
 	var known bool
-	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM pragma_table_info('reports') WHERE name='failed_build')").Scan(&known); err != nil || known {
+	if err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name=?)", table, column).Scan(&known); err != nil || known {
 		return err
 	}
 	tx, err := db.Begin()
@@ -210,10 +247,7 @@ func addFailedBuild(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, query := range []string{
-		"ALTER TABLE reports ADD COLUMN failed_build TEXT",
-		"UPDATE reports SET failed_build='' WHERE matched_line<>'' AND json_extract(summary, '$.log.failure') IS NULL",
-	} {
+	for _, query := range queries {
 		if _, err := tx.Exec(query); err != nil {
 			return err
 		}
@@ -437,8 +471,50 @@ func (s *server) deleteReport(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	select {
+	case s.deleted <- struct{}{}:
+	default:
+	}
 	s.limits.finish(id)
 	return s.removeZIP(id)
+}
+
+// clearDeleted empties the write-ahead log after a delete. secure_delete clears a deleted report in the database, but the
+// log still has its pages as they were. The first run is for a server that stopped before it got to this.
+func (s *server) clearDeleted(ctx context.Context, retry time.Duration) {
+	for {
+		empty, err := s.emptyLog(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("could not empty the database's log: %v", err)
+		}
+		var again <-chan time.Time
+		if !empty {
+			again = time.After(retry)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.deleted:
+		case <-again:
+		}
+	}
+}
+
+// emptyLog reports false when the database is in use. It doesn't wait for that, because uploads would wait with it.
+func (s *server) emptyLog(ctx context.Context) (bool, error) {
+	db, err := openDatabase(filepath.Join(s.dir, databaseName))
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "PRAGMA busy_timeout=0"); err != nil {
+		return false, err
+	}
+	var busy bool
+	var frames, copied int
+	err = db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &copied)
+	return err == nil && !busy, err
 }
 
 func (s *server) sweep(ctx context.Context) error {
@@ -467,7 +543,7 @@ func (s *server) sweep(ctx context.Context) error {
 		log.Printf("%s: expired", id)
 	}
 	_, err = s.db.ExecContext(ctx, `DELETE FROM builds WHERE NOT EXISTS (SELECT 1 FROM reports r WHERE builds.tag IN (r.build_tag, r.failed_build))
-	    AND NOT EXISTS (SELECT 1 FROM problems p WHERE p.fixed_in=builds.tag)`)
+	    AND NOT EXISTS (SELECT 1 FROM problems p WHERE builds.tag IN (p.fixed_in, p.reopened_in))`)
 	return err
 }
 

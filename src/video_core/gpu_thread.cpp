@@ -100,6 +100,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         while (!stop_token.stop_requested()) {
             Profile::Report();
             split.MaybeStart(system);
+            split.ReportLendStats();
             if (VideoCommon::g_acquire_counting) {
                 split.ReportAcquire();
             }

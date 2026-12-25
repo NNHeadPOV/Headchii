@@ -6,6 +6,7 @@ export const HAPPENED = {
   crash: ["Crashed", "warning-circle", "accent-light"],
   freeze: ["Froze", "pause", "info"],
   stuck: ["Stuck at loading", "circle-notch", "warning"],
+  launch: ["Didn't start", "x", "warning"],
   player: ["Player report", "chat-circle", "purple"],
 };
 
@@ -40,7 +41,7 @@ export function tile(game, size) {
   const { short, background } = gameTile(game?.program_id, clean(game?.title));
   const dark = background === "#12131a";
   const big = size >= 88;
-  const name = clean(game?.title) || "No game";
+  const name = clean(game?.title) || (game?.program_id ? "Unknown game" : "No game");
   const text = big ? name : short;
   const font = big ? (text.length > 22 ? 12 : 15) : Math.round(size * (short.length > 3 ? 0.27 : 0.31));
   return h("span", {
@@ -93,10 +94,11 @@ export async function copy(text, done) {
   }
 }
 
-/** Menu under a button. Items are `[label, icon, run]`; a falsy item is skipped. */
+/** Menu under a button. Items are `[label, icon, run]`, with a second line and whether it is picked for a choice; a falsy item is skipped. */
 export function openMenu(anchor, items) {
-  const menu = h("div", { class: "menu", popover: "auto", role: "menu" }, items.filter(Boolean).map(([label, name, run]) =>
-    h("button", { type: "button", role: "menuitem", on: { click: () => { menu.hidePopover(); run(); } } }, icon(name, 17, "soft"), label)));
+  const menu = h("div", { class: "menu", popover: "auto", role: "menu" }, items.filter(Boolean).map(([label, lead, run, hint, picked]) =>
+    h("button", { type: "button", role: picked === undefined ? "menuitem" : "menuitemradio", "aria-checked": picked === undefined ? undefined : String(picked), on: { click: () => { menu.hidePopover(); run(); } } },
+      typeof lead === "string" ? icon(lead, 17, "soft") : lead, hint ? h("span", { class: "two" }, label, h("span", { class: "small soft" }, hint)) : label)));
   document.getElementById("main").append(menu);
   anchor.setAttribute("aria-expanded", "true");
   menu.addEventListener("toggle", (event) => {
@@ -119,7 +121,7 @@ export function openMenu(anchor, items) {
   const box = anchor.getBoundingClientRect();
   menu.style.top = `${Math.min(box.bottom + 8, innerHeight - menu.offsetHeight - 8)}px`;
   menu.style.left = `${Math.max(8, Math.min(box.left, innerWidth - menu.offsetWidth - 8))}px`;
-  menu.querySelector("button")?.focus();
+  (menu.querySelector("[aria-checked=true]") ?? menu.querySelector("button"))?.focus();
 }
 
 /** Opens a modal dialog. `build(close)` returns its contents; the dialog is gone once closed. */

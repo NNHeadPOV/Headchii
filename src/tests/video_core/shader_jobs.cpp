@@ -294,6 +294,13 @@ TEST_CASE("Shader job budget admits by in-flight bytes", "[video_core][shader_jo
         },
         60));
     first_entered.get_future().wait();
+    // The other workers are kept busy until both later jobs are queued, so the first one that is
+    // free sees both.
+    Gate worker_gate;
+    std::vector<ShaderJobHandle> blockers;
+    for (int i = 0; i < 3; ++i) {
+        blockers.push_back(Block(scheduler, worker_gate));
+    }
     std::atomic<int> entered{};
     const auto second = scheduler.Submit(CpuJob(
         Soon,
@@ -309,7 +316,15 @@ TEST_CASE("Shader job budget admits by in-flight bytes", "[video_core][shader_jo
             later_gate.Wait();
         },
         30));
-    std::this_thread::sleep_for(50ms);
+    worker_gate.Open();
+    for (const auto& blocker : blockers) {
+        blocker.Wait();
+    }
+    for (const auto until = std::chrono::steady_clock::now() + 20s;
+         scheduler.Stats().budget_stalls == 0 && entered == 0 &&
+         std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+    }
     const auto held = scheduler.Stats();
     const bool both_queued =
         second.Status() == ShaderJobStatus::Queued && third.Status() == ShaderJobStatus::Queued;

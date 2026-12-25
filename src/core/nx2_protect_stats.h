@@ -142,7 +142,7 @@ inline void ReadSwitch() {
 /// before that and still sees the count of the previous session, so the calls counted in between
 /// are dropped and the first interval starts at present 0.
 inline void RestartPresentCount() {
-    Core::g_nx2_present_count = 0;
+    Core::ResetGuestPresents();
     if (Enabled()) [[unlikely]] {
         ResetCounters(0);
     }

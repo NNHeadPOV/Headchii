@@ -46,7 +46,7 @@ void FrontendApplet::Initialize() {
     const auto common_data = common->GetData();
 
     ASSERT(common_data.size() >= sizeof(CommonArguments));
-    std::memcpy(&common_args, common_data.data(), sizeof(CommonArguments));
+    ReadArgument(common_args, common_data);
 
     initialized = true;
 }
@@ -72,6 +72,7 @@ void FrontendApplet::PushInteractiveOutData(std::shared_ptr<IStorage> storage) {
 }
 
 void FrontendApplet::Exit() {
+    picture_hold.End();
     auto applet_ = applet.lock();
     {
         std::scoped_lock lk{applet_->lock};

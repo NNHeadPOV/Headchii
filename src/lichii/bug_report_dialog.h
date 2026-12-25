@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <QImage>
 #include <QPointer>
 #include <QString>
@@ -20,6 +22,12 @@ namespace Spotlight {
 class CircleButton;
 class PillButton;
 } // namespace Spotlight
+
+class ReportNews;
+
+namespace BugReports {
+struct SentReport;
+}
 
 /// The Report a Bug panel in the corner of the game (Paper: 08 · Lichii · Ctrl+F12): the
 /// screenshot, one optional line of text and Send, or Save in a build without a report server. The
@@ -87,14 +95,31 @@ public:
     void ShowSaved(const QString& text);
     void ShowCancelled();
     void ShowFailed(const QString& text, bool can_retry);
+    /// An automatic report that goes in a few seconds (Paper: 10 · Lichii · After a crash).
+    void ShowReporting(const QString& what_happened, int seconds);
+    void ShowReported(const QString& what_was_reported, const QString& id);
 
     /// Whether it shows a report that is not finished.
     bool IsBusy() const;
+    /// The game shows nothing new. Nothing is sent.
+    void ShowStuck(const QString& heading, const QString& body);
+    /// Takes the place of ShowStuck if the player hasn't closed it.
+    void ShowMovesAgain(const QString& heading, const QString& body);
+    void HideStuck();
+    /// The fixes that came with an update (Paper: 18). Stays until the player closes it.
+    void ShowFixed(ReportNews& news, const std::vector<BugReports::SentReport>& reports);
+    void ShowThanks(const QString& body);
+    bool IsAboutFixes() const;
 
 signals:
     void CancelRequested();
     void RetryRequested();
     void OpenFolderRequested();
+    void ViewRequested();
+    void ReportRequested();
+    void FixedClosed();
+    void StillHappensRequested();
+    void SeeReportsRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -103,7 +128,21 @@ protected:
 private:
     class Track;
     class IdRow;
-    enum class Kind { Preparing, Sending, Waiting, Sent, Saved, Cancelled, Failed };
+    enum class Kind {
+        Preparing,
+        Sending,
+        Waiting,
+        Sent,
+        Saved,
+        Cancelled,
+        Failed,
+        Reporting,
+        Reported,
+        Stuck,
+        MovesAgain,
+        Fixed,
+        Thanks,
+    };
 
     void Present(Kind kind, const QString& title, const QString& text, const QString& id);
     void ApplyScale();
@@ -125,5 +164,11 @@ private:
     QWidget* actions{};
     Spotlight::PillButton* retry{};
     Spotlight::PillButton* open_folder{};
+    Spotlight::PillButton* view{};
+    Spotlight::PillButton* report{};
     Spotlight::PillButton* cancel{};
+    /// For several fixes
+    QWidget* fixes{};
+    Spotlight::PillButton* still_happens{};
+    Spotlight::PillButton* see_reports{};
 };

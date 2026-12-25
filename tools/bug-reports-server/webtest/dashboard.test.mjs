@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -7,7 +8,7 @@ import { chromium } from "playwright-core";
 import { publicIssue } from "../web/js/issue.js";
 import { gameTile } from "../web/js/games.js";
 import { captures } from "../web/js/report.js";
-import { buildName, buildRange, gpuName, issueName } from "../web/js/words.js";
+import { buildName, buildRange, gameOptions, gpuName, issueName, playerWords } from "../web/js/words.js";
 import { startServer } from "./server.mjs";
 
 const axe = await readFile(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
@@ -58,6 +59,7 @@ describe("words", () => {
     assert.equal(buildName({ tag: "nightly-1", name: "Nightly · 22 Dec 2026 · 20:42 UTC" }), "Nightly 22 Dec");
     assert.equal(buildName({ tag: "build-731", name: "Lichii 2026.12.2" }), "2026.12.2");
     assert.equal(buildName({ tag: "build-731", name: "" }), "build-731");
+    assert.equal(buildName({ tag: "build-771", name: "", channel: "dev" }), "Test build 771");
     const nightly = (d) => ({ tag: d, name: `Nightly · ${d} Dec 2026 · 00:41 UTC` });
     assert.equal(buildRange({ count: 2, first: nightly(22), last: nightly(23) }), "Nightly 22 Dec, 23 Dec");
     assert.equal(buildRange({ count: 5, first: { tag: "build-731", name: "Lichii 2026.12.2" }, last: nightly(23) }), "2026.12.2 to nightly 23 Dec");
@@ -70,7 +72,31 @@ describe("words", () => {
     assert.equal(issueName("javascript:alert(1)"), "");
     assert.equal(gameTile("0400C3F00006E000", "").short, "MKW");
     assert.equal(gameTile("0400000000000000", "The Legend of Zelda: Ocarina of Time").short, "LZOT");
+    assert.equal(gameTile("0100DCA0064A6000", "Luigi's Mansion 3").short, "LM3");
+    assert.equal(gameTile("0400E95004038001", "Xenoblade Chronicles 2 – Nintendo Switch 2 Edition").short, "XC2");
     assert.equal(gameTile("", "").short, "?");
+  });
+
+  it("tells players the same as Lichii does", () => {
+    const read = (players, channel = "nightly") => { const { title, detail } = playerWords({ answer: "", nightly: null, stable: null, reopened_in: null, ...players }, channel); return [title, detail].filter(Boolean).join(" / "); };
+    const nightly = { tag: "nightly-0123456789", date: "2026-12-04T23:41:00Z" };
+    const stable = { tag: "build-780", date: "2026-12-24T01:00:00Z" };
+    const fixed = { status: "should_be_fixed", nightly };
+    assert.equal(read({ status: "received" }), "Received / Nobody has looked at it yet");
+    assert.equal(read({ status: "should_be_fixed" }), "Should be fixed in the next nightly / Not out yet");
+    assert.equal(read(fixed), "Should be fixed in nightly 4 Dec / You have an older nightly");
+    assert.equal(read(fixed, "stable"), "Should be fixed in the next release / Not out yet");
+    assert.equal(read({ ...fixed, stable }, "stable"), "Should be fixed in build 780 / You have an older build");
+    assert.equal(read({ status: "not_fixed", reopened_in: nightly }), "Not fixed yet / It came back in nightly 4 Dec");
+    assert.equal(read({ status: "not_fixed", reopened_in: nightly }, "stable"), "Not fixed yet / It came back in a newer version");
+    assert.equal(read({ status: "closed" }), "Closed / We looked at it and don’t plan a change");
+    assert.equal(read({ status: "closed", answer: "Turn off the mod." }), "Answered");
+  });
+
+  it("tells games with the same name apart in the filter", () => {
+    const games = [["01003BC0000A0000", "Splatoon 2"], ["", ""], ["0100F8F0000A2000", "Splatoon 2"], ["0100C2500FC20000", "Splatoon 3"]];
+    assert.deepEqual(gameOptions(games.map(([program_id, title]) => ({ program_id, title }))), [["", "All games"],
+      ["01003BC0000A0000", "Splatoon 2 (01003BC0000A0000)"], ["0100F8F0000A2000", "Splatoon 2 (0100F8F0000A2000)"], ["0100C2500FC20000", "Splatoon 3"]]);
   });
 
   it("only shows capture images from the frame folder", () => {
@@ -162,7 +188,15 @@ describe("dashboard with sample reports", () => {
   it("changes status, marks a fix build and opens the problem again", async () => {
     const id = server.sample.problems.fence;
     const { page, done } = await open(server, `/problems/${id}`, { allow: ["400"] });
-    await page.getByLabel("Status").selectOption("investigating");
+    const status = async (from, to) => {
+      await button(page, `Status: ${from}`).click();
+      await page.getByRole("menuitemradio", { name: to }).click();
+    };
+    await button(page, "Status: New").click();
+    assert.equal(await page.getByRole("menuitemradio", { checked: true }).textContent(), "NewPlayers read: Received");
+    await audit(page);
+    await page.keyboard.press("Escape");
+    await status("New", "In progress");
     await page.getByText("Marked as in progress").waitFor();
     assert.equal((await api(server, `/problems/${id}`)).status, "investigating");
 
@@ -180,9 +214,60 @@ describe("dashboard with sample reports", () => {
     await page.locator("[data-key=status]", { hasText: "Fixed in build-740" }).waitFor();
     assert.equal((await api(server, `/problems/${id}`)).fixed_in, "build-740");
 
-    await page.getByLabel("Status").selectOption("new");
+    await status("Fixed in build-740", "New");
     await page.getByText("Marked as new").waitFor();
     await done();
+  });
+
+  it("publishes an answer for players apart from the private note", async () => {
+    const id = server.sample.problems.copy;
+    for (const viewport of [DESKTOP, PHONE]) {
+      const { page, done } = await open(server, `/problems/${id}`, { viewport });
+      const shot = async (name) => { if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/answer-${name}-${viewport.width}.png`, fullPage: true }); };
+      const answer = page.getByRole("region", { name: "Answer for players" });
+      const note = page.getByRole("region", { name: "Private note" });
+      await page.getByText("Players read “Closed. We looked at it and don’t plan a change.”").waitFor();
+      await button(note, "Add a note").click();
+      await note.getByText("Players never see this.").waitFor();
+      await note.getByRole("textbox").fill("Private words");
+      await button(answer, "Write an answer").click();
+      const field = answer.getByRole("textbox", { name: "What can they do, or what should they know?" });
+      assert.equal(await field.inputValue(), "");
+      assert.ok(await button(answer, "Publish to 4 reports").isDisabled());
+      await field.fill("é".repeat(281));
+      await answer.getByText("281 of 280").waitFor();
+      assert.ok(await button(answer, "Publish to 4 reports").isDisabled());
+      await field.fill("Turn off the mod <b>Better Camera</b>, then start the game again.");
+      await answer.locator(".player-status", { hasText: "Answered" }).waitFor();
+      await answer.locator(".player-card", { hasText: "<b>Better Camera</b>" }).waitFor();
+      await audit(page);
+      await shot("writing");
+      await page.route("**/problems/*", async (route) => {
+        if (route.request().method() === "PATCH") await note.getByRole("textbox").fill("Private words, and more");
+        await route.continue();
+      });
+      await button(note, "Save note").click();
+      await page.getByText("Saved the note").waitFor();
+      await page.unroute("**/problems/*");
+      assert.equal((await api(server, `/problems/${id}`)).note, "Private words");
+      assert.equal(await note.getByRole("textbox").inputValue(), "Private words, and more");
+      await button(note, "Cancel").click();
+      await note.getByText("Private words").waitFor();
+      assert.match(await field.inputValue(), /^Turn off the mod/);
+      assert.equal((await api(server, `/problems/${id}`)).players.answer, "");
+      await button(answer, "Publish to 4 reports").click();
+      await answer.getByText("On 4 reports, published just now").waitFor();
+      await page.getByText("Players read “Answered”").waitFor();
+      const saved = await api(server, `/problems/${id}`);
+      assert.equal(saved.players.answer, "Turn off the mod <b>Better Camera</b>, then start the game again.");
+      assert.equal(saved.note, "Private words");
+      await audit(page);
+      await shot("published");
+      await button(answer, "Take back").click();
+      await answer.getByText("None yet. Players only read the status.").waitFor();
+      await patch(server, `/problems/${id}`, { note: "" });
+      await done();
+    }
   });
 
   it("links and unlinks an issue, and refuses other links", async () => {
@@ -475,6 +560,59 @@ describe("sending to Capy", () => {
     await button(page, "Send to Capy").click();
     await page.getByRole("dialog", { name: "Brief for Capy" }).getByText("Today's limit of 2 sends is reached.").waitFor();
     assert.equal(calls.length, 3);
+    await done();
+  });
+});
+
+describe("automatic reports", () => {
+  let server;
+  let crash;
+  let launch;
+  before(async () => {
+    server = await startServer({ seed: false });
+    const send = async (change) => {
+      const body = { schema: 1, kind: "crash", day: new Date().toISOString().slice(0, 10), build: { tag: "nightly-0123456789", commit: "0123456789".repeat(4), channel: "nightly", id: "ab".repeat(20) },
+        platform: { os: "linux", os_version: "Ubuntu 24.04", arch: "x86_64" }, game: { program_id: "0400C3F00006E000", version: "1.4.0" }, state: "running",
+        hardware: { cpu: "AMD Ryzen 5 5600", memory_gib: 16, gpu: "NVIDIA GeForce RTX 3060", gpu_driver: "621.47", gpu_api: "1.4.312" },
+        failure: { code: "SIGSEGV", where: "", thread: "GPU", frames: [{ module: "lichii", offset: "0x1c4e7a2" }, { module: "libc.so", offset: "0x10" }] }, settings: { use_vsync: 2, mesh_shaders: false }, ...change };
+      const answer = await fetch(`${server.uploads}/v1/auto-reports`, { method: "POST", headers: { Authorization: `Bearer ${randomBytes(32).toString("base64url")}`, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      assert.equal(answer.status, 201, await answer.clone().text());
+      return (await answer.json()).id;
+    };
+    crash = await send({});
+    launch = await send({ kind: "launch_failed", state: "loading", failure: { code: "video_core", where: "", thread: "", frames: [] }, settings: {} });
+  });
+  after(() => server?.stop());
+
+  it("shows what they hold and asks for no ZIP, log or screenshot", async () => {
+    for (const viewport of [DESKTOP, PHONE]) {
+      const { page, done } = await open(server, `/reports/${crash}`, { viewport });
+      await page.getByRole("heading", { level: 1, name: "Crash at lichii+0x1c4e7a2" }).waitFor();
+      await page.getByText("Sent automatically").waitFor();
+      await page.getByText("AMD Ryzen 5 5600").waitFor();
+      await page.getByText("16 GiB RAM").waitFor();
+      await page.locator(".frames .hot", { hasText: "+0x1c4e7a2" }).waitFor();
+      await page.locator(".settings", { hasText: "mesh_shaders" }).waitFor();
+      assert.equal(await page.getByText("Download ZIP").count(), 0);
+      assert.equal(await page.getByText("The screenshot went with the ZIP").count(), 0);
+      await audit(page);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/automatic-${viewport.width}.png`, fullPage: true });
+      await done();
+    }
+  });
+
+  it("lists them and shows their problems without a log", async () => {
+    const { page, done } = await open(server, "/reports");
+    assert.equal(await page.locator(".report-row", { hasText: "Automatic report" }).count(), 2);
+    for (const [id, title, what] of [[crash, "Where it crashed", "Crashed"], [launch, "Why it didn't start", "Didn't start"]]) {
+      const { problem } = await api(server, `/reports/${id}`);
+      await page.goto(`${server.url}/problems/${problem.id}`);
+      await page.getByRole("heading", { name: title }).waitFor();
+      await page.locator(".happened", { hasText: what }).first().waitFor();
+      assert.equal(await page.getByRole("button", { name: "Log from the ZIP" }).count(), 0);
+      await audit(page);
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/automatic-problem-${what}.png`, fullPage: true });
+    }
     await done();
   });
 });
