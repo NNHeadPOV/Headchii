@@ -363,6 +363,8 @@ TEST_CASE("HostMemory: A failed working set query after a partial lock", "[commo
     constexpr size_t Page = 0x1000;
     HostMemory mem(1_MiB, 1_MiB);
     REQUIRE(mem.BackingBasePointer() != nullptr);
+    // No view maps it: commit it (Windows reserves guest memory).
+    REQUIRE(mem.CommitBacking(0, 2 * Page));
     u8* const backing = mem.BackingBasePointer();
     for (const bool fail_single : {false, true}) {
         // Refuse a run after locking just its first page. A reader brought in the second.
@@ -438,6 +440,8 @@ TEST_CASE("HostMemory: WarmBacking leaves nothing locked and takes nothing out w
     constexpr size_t ProbePages = 16;        // As many as WarmBacking locks in one call at first
     HostMemory mem(BACKING_SIZE, VIRTUAL_SIZE);
     REQUIRE(mem.BackingBasePointer() != nullptr);
+    // ProbeOffset has no view: commit the probe and refusal pages (Windows reserves guest memory).
+    REQUIRE(mem.CommitBacking(ProbeOffset, 2 * ProbePages * Page));
     mem.Map(ViewOffset, BackingOffset, Pages * Page, PERMS, HEAP);
     u8* const view = mem.VirtualBasePointer() + ViewOffset;
     u8* const backing = mem.BackingBasePointer() + BackingOffset;
@@ -900,6 +904,8 @@ TEST_CASE("HostMemory: Trim zero pages keeps contents", "[common]") {
     std::memset(view, 0, Page);
     std::memset(view + Page, 0x5a, Page);
     std::memset(view + 2 * Page, 0, 2 * Page);
+    // No view maps it: commit it (Windows reserves guest memory).
+    REQUIRE(mem.CommitBacking(0x400000, Page));
     std::memset(backing + 0x400000, 0, Page);
 
     const auto resident = [](const void* address) {

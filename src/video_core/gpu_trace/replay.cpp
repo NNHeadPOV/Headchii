@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -144,6 +145,9 @@ private:
 
     std::unique_ptr<HeadlessWindow> window;
     bool powered = false;
+    /// Whether the GPU worker runs: only then can Shutdown wait for it to be idle. A bring-up
+    /// that fails before it starts would wait forever for a worker that never ran.
+    bool gpu_started = false;
     std::unique_ptr<Kernel::KProcess> process;
     Core::Asid asid{};
     std::unordered_map<u32, std::shared_ptr<Tegra::MemoryManager>> memory_managers;
@@ -155,7 +159,14 @@ private:
     Clock::time_point last_frame;
     u32 presents = 0;
     bool stop = false;
+    /// Set on the GPU thread when a write or SMMU map was dropped; read after WaitForIdle.
+    std::atomic<bool> memory_dropped{false};
 };
+
+/// The error of a replay that dropped guest memory: the GPU would read zeros where the trace had
+/// data, so its frames wouldn't be the trace's.
+constexpr const char* DroppedMemoryError =
+    "guest memory for an SMMU map or a memory record could not be committed";
 
 bool Replayer::Run(std::string& error) {
     if (!reader.Error().empty()) {
@@ -268,7 +279,9 @@ bool Replayer::BringUp(std::string& error) {
         return false;
     }
     const bool switch2 = config.value("switch2", true);
-    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    Settings::values.renderer_backend.SetValue(options.null_renderer
+                                                   ? Settings::RendererBackend::Null
+                                                   : Settings::RendererBackend::Vulkan);
     Settings::values.use_asynchronous_gpu_emulation.SetValue(true);
     Settings::values.use_multi_core.SetValue(false);
     Settings::values.memory_layout_mode.SetValue(
@@ -291,7 +304,11 @@ bool Replayer::BringUp(std::string& error) {
         error = "the GPU could not start (is a Vulkan device available?)";
         return false;
     }
+    // Before anything below can fail: Shutdown then still shuts the System down.
     powered = true;
+    if (options.on_system_up) {
+        options.on_system_up(system);
+    }
 
     auto& backing = system.DeviceMemory().buffer;
     for (const MemoryRecord& memory : start_memory) {
@@ -302,6 +319,11 @@ bool Replayer::BringUp(std::string& error) {
         }
         if (memory.physical_address + memory.size > backing.BackingSize()) {
             error = fmt::format("memory at {:#x} is outside guest memory", memory.physical_address);
+            return false;
+        }
+        // No kernel allocated these pages: commit them (Windows reserves guest memory).
+        if (!backing.CommitBacking(memory.physical_address, memory.size)) {
+            error = fmt::format("memory at {:#x} could not be committed", memory.physical_address);
             return false;
         }
         std::memcpy(backing.BackingBasePointer() + memory.physical_address, bytes->data(),
@@ -318,6 +340,12 @@ bool Replayer::BringUp(std::string& error) {
     asid = smmu.RegisterProcess(&process->GetMemory());
     for (const SmmuMapRecord& map : smmu_maps) {
         MapSmmu(map);
+    }
+    // MapSmmu runs on this thread here, before the GPU starts: a map it dropped fails the bring-up
+    // now, instead of letting the replay render frames over the missing memory.
+    if (memory_dropped) {
+        error = DroppedMemoryError;
+        return false;
     }
 
     for (const AddressSpaceRecord& space : spaces) {
@@ -358,6 +386,7 @@ bool Replayer::BringUp(std::string& error) {
     }
 
     system.GPU().Start();
+    gpu_started = true;
     if (!states.empty()) {
         std::promise<void> rebound;
         system.GPU().RunInOrder([this, &rebound] {
@@ -396,7 +425,22 @@ void Replayer::MapGmmu(const GmmuMapRecord& map) {
 
 void Replayer::MapSmmu(const SmmuMapRecord& map) {
     auto& table = process->GetPageTable().GetImpl();
-    auto* const base = system.DeviceMemory().buffer.BackingBasePointer();
+    auto& backing = system.DeviceMemory().buffer;
+    if (map.physical_address > backing.BackingSize() ||
+        map.size > backing.BackingSize() - map.physical_address) {
+        LOG_ERROR(HW_GPU, "GPU trace replay: SMMU map of {:#x}+{:#x} is outside guest memory",
+                  map.physical_address, map.size);
+        memory_dropped = true;
+        return;
+    }
+    // The GPU reads these pages, zero ones the trace skipped included: commit them.
+    if (!backing.CommitBacking(map.physical_address, map.size)) {
+        LOG_ERROR(HW_GPU, "GPU trace replay: SMMU map of {:#x}+{:#x} could not be committed",
+                  map.physical_address, map.size);
+        memory_dropped = true;
+        return;
+    }
+    auto* const base = backing.BackingBasePointer();
     for (u64 offset = 0; offset < map.size; offset += PageSize) {
         const u64 physical = map.physical_address + offset;
         table.entries.GetAndFault(physical >> PageBits)
@@ -430,8 +474,15 @@ void Replayer::InvalidateDevice(u64 physical, u64 size) {
 }
 
 void Replayer::WriteMemory(const MemoryRecord& record, const std::vector<u8>& bytes) {
-    u8* const pointer =
-        system.DeviceMemory().buffer.BackingBasePointer() + record.physical_address;
+    auto& backing = system.DeviceMemory().buffer;
+    // False past the end of guest memory too: the write is dropped, not made out of bounds.
+    if (!backing.CommitBacking(record.physical_address, bytes.size())) {
+        LOG_ERROR(HW_GPU, "GPU trace replay: memory at {:#x}+{:#x} could not be committed",
+                  record.physical_address, bytes.size());
+        memory_dropped = true;
+        return;
+    }
+    u8* const pointer = backing.BackingBasePointer() + record.physical_address;
     std::memcpy(pointer, bytes.data(), bytes.size());
     // The replay writes for the guest CPU: a recording of the replay sees it as one.
     NoteCpuWrite(pointer, bytes.size());
@@ -510,6 +561,12 @@ bool Replayer::Present(const Record& record, std::string& error) {
         nv_fences.push_back({fence.id, fence.value});
     }
     if (width == 0 || height == 0) {
+        // No capture, so no drain: a drop already made stops the replay before the composite,
+        // and Stream's end check sees a later one.
+        if (memory_dropped) {
+            error = DroppedMemoryError;
+            return false;
+        }
         system.GPU().RequestComposite(std::move(configs), std::move(nv_fences));
         return true;
     }
@@ -527,6 +584,12 @@ bool Replayer::Present(const Record& record, std::string& error) {
     std::promise<void> drained;
     system.GPU().RunInOrder([&drained] { drained.set_value(); });
     drained.get_future().wait();
+    // Every write and map queued before this present has run: one dropped means the frame would
+    // show zeros where the trace had data. Stop before compositing or capturing it.
+    if (memory_dropped) {
+        error = DroppedMemoryError;
+        return false;
+    }
 
     std::vector<u8> pixels(size_t{width} * height * 4);
     std::promise<bool> captured;
@@ -680,6 +743,16 @@ bool Replayer::Stream(std::string& error) {
         error = "GPU sync request failed while replaying";
         return false;
     }
+    // WaitForIdle's request can run at a tick that comes before the queued memory writes and
+    // maps: an ordered callback runs after them, as in Present.
+    std::promise<void> drained;
+    gpu.RunInOrder([&drained] { drained.set_value(); });
+    drained.get_future().wait();
+    // The GPU then read zeros where the trace had data: the replay's output isn't the trace's.
+    if (memory_dropped) {
+        error = DroppedMemoryError;
+        return false;
+    }
     if (!options.record.empty()) {
         // The recorder ends at the GPU thread's next command.
         StopRecording();
@@ -703,7 +776,10 @@ void Replayer::Shutdown() {
         return;
     }
     powered = false;
-    (void)system.GPU().WaitForIdle();
+    if (gpu_started) {
+        gpu_started = false;
+        (void)system.GPU().WaitForIdle();
+    }
     channels.clear();
     system.ShutdownMainProcess();
     memory_managers.clear();

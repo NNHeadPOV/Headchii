@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <optional>
+#include <string_view>
 #include "common/common_types.h"
 
 namespace Core {
@@ -25,6 +26,14 @@ class GPU;
 namespace VideoCore {
 
 class RendererBase;
+
+/// Why the last CreateGPU gave no GPU, as far as the renderer knows.
+struct StartFailure {
+    std::string_view vulkan_error; ///< A VkResult's name
+    std::optional<u32> graphics_cards;
+};
+inline StartFailure g_start_failure;
+
 void CreateGPU(std::optional<Tegra::GPU>& gpu, Core::Frontend::EmuWindow& emu_window,
                Core::System& system, u64 program_id);
 

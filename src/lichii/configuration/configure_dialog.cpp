@@ -14,12 +14,15 @@
 #include <utility>
 #include <QAbstractSlider>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFontMetrics>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -44,6 +47,8 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "core/core.h"
+#include "frontend_common/bug_report_upload.h"
+#include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_applets.h"
 #include "lichii/configuration/configure_audio.h"
@@ -68,6 +73,7 @@
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/configuration/vibration_strengths.h"
 #include "lichii/hotkeys.h"
+#include "lichii/sent_reports.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/menu.h"
@@ -356,10 +362,11 @@ bool IsBuiltInFolder(const UISettings::GameDir& folder) {
 ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
                                  InputCommon::InputSubsystem* input_subsystem_,
                                  std::vector<VkDeviceInfo::Record>& vk_device_records,
-                                 Core::System& system_, QtConfig& config_, bool enable_web_config)
+                                 Core::System& system_, QtConfig& config_, bool enable_web_config,
+                                 ReportNews* news_)
     : QDialog(parent), ui{std::make_unique<Ui::ConfigureDialog>()}, registry(registry_),
       config{config_}, auto_preset{config.IsAutoGraphicsPreset()}, system{system_},
-      devices{vk_device_records}, input_subsystem{input_subsystem_},
+      devices{vk_device_records}, input_subsystem{input_subsystem_}, news{news_},
       builder{std::make_unique<ConfigurationShared::Builder>(this, !system_.IsPoweredOn())},
       applets_tab{
           [this] { return std::make_unique<ConfigureApplets>(system, nullptr, *builder, this); }},
@@ -457,6 +464,11 @@ void ConfigureDialog::ApplyConfiguration() {
     if (big_picture_boot_animation != nullptr) {
         UISettings::values.big_picture_boot_animation = big_picture_boot_animation->isChecked();
     }
+    if (automatic_reports != nullptr &&
+        automatic_reports->isChecked() != UISettings::values.automatic_reports.GetValue()) {
+        UISettings::values.automatic_reports = automatic_reports->isChecked();
+        UISettings::values.automatic_reports_asked = true;
+    }
     if (auto* tab = system_tab.Built()) {
         tab->ApplyConfiguration();
     }
@@ -506,7 +518,7 @@ void ConfigureDialog::ApplyConfiguration() {
     if (auto* tab = applets_tab.Built()) {
         tab->ApplyConfiguration();
     }
-    if (start_fullscreen != nullptr && start_fullscreen->isEnabled() &&
+    if (start_fullscreen != nullptr &&
         UISettings::values.fullscreen.GetValue() != start_fullscreen->isChecked()) {
         UISettings::values.fullscreen.SetValue(start_fullscreen->isChecked());
         emit FullscreenOnStartChanged(start_fullscreen->isChecked());
@@ -585,6 +597,10 @@ void ConfigureDialog::ShowProfiles() {
     settings_page->SetTab(system_category, tr("Profiles"));
 }
 
+void ConfigureDialog::ShowBugReports() {
+    settings_page->SetTab(diagnostics_category, tr("Bug reports"));
+}
+
 void ConfigureDialog::BuildSettings() {
     Spotlight::UseClientFrame(this);
     settings_page = new SettingsPage(this, false);
@@ -616,8 +632,17 @@ void ConfigureDialog::BuildSettings() {
     const int general = general_category;
     const int hotkeys = settings_page->AddCategory(tr("Hotkeys"), {}, QStringLiteral("keyboard"),
                                                    Color::AccentLight());
-    const int diagnostics =
+    diagnostics_category =
         settings_page->AddCategory(tr("Diagnostics"), {}, QStringLiteral("bug"), Tints::Gold());
+    const int diagnostics = diagnostics_category;
+    if (news) {
+        // Until the list of reports is built and counts them itself
+        const auto show_dot = [this, diagnostics] {
+            settings_page->SetBadge(diagnostics, {}, news->HasUnseen());
+        };
+        show_dot();
+        news_dot = connect(news, &ReportNews::Changed, settings_page, show_dot);
+    }
     auto* reset = general_tab->findChild<QPushButton*>(QStringLiteral("button_reset_defaults"));
     settings_page->ResetButton()->setEnabled(!system.IsPoweredOn() && reset->isEnabled());
     connect(settings_page->ResetButton(), &QAbstractButton::clicked, reset,
@@ -785,8 +810,7 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                              QStringLiteral("aspect_ratio|%1").arg(tr("Aspect ratio")),
                              QStringLiteral("fullscreen_mode|%1").arg(tr("Fullscreen mode")),
                              QStringLiteral("fullscreen_on_start"),
-                             QStringLiteral("backend|%1|%2")
-                                 .arg(tr("Graphics API"), tr("OpenGL is for Switch 1 only.")),
+                             QStringLiteral("backend|%1").arg(tr("Graphics API")),
                              QStringLiteral("vulkan_device|%1").arg(tr("GPU"))},
                             main},
             AdvancedSection{
@@ -1492,8 +1516,10 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
         QStringLiteral("gui_hide_backend_warning"),
         QStringLiteral("theme_combobox"),
         QStringLiteral("folder_icon_size_combobox"),
-        QStringLiteral("toggle_discordrpc"),
     };
+#ifndef USE_DISCORD_PRESENCE
+    removed.append(QStringLiteral("toggle_discordrpc"));
+#endif
 #ifndef ENABLE_UPDATE_CHECKER
     removed.append(QStringLiteral("check_for_updates"));
     removed.append(QStringLiteral("update_channel"));
@@ -1609,6 +1635,15 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                 {QStringLiteral("edit_username|%1|%2").arg(tr("Username"), tr("4–20 characters")),
                  QStringLiteral("edit_token")},
                 web_tab_name},
+#ifdef USE_DISCORD_PRESENCE
+            AdvancedSection{
+                tr("Discord Presence"),
+                {},
+                {QStringLiteral("toggle_discordrpc|%1|%2")
+                     .arg(tr("Show Current Game in your Discord Status"),
+                          tr("Requires a running Discord desktop client"))},
+                web_tab_name},
+#endif
             AdvancedSection{
                 tr("Mod Store"), {}, {QStringLiteral("edit_mod_store_api_url")}, web_tab_name},
 
@@ -1898,6 +1933,7 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
 #ifndef _WIN32
     removed.append(QStringLiteral("toggle_console"));
 #endif
+    const QString bug_reports = tr("Bug reports");
     settings_page->SetAdvancedSections(
         diagnostics,
         {
@@ -1916,6 +1952,11 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
                  QStringLiteral("censor_username|%1").arg(tr("Hide your user name in logs")),
                  QStringLiteral("fs_access_log|%1|%2").arg(tr("FS access log"), tr("For modders"))},
                 tr("Logging")},
+            AdvancedSection{{},
+                            {},
+                            {QStringLiteral("automatic_reports"),
+                             QString::fromLatin1(BugReportPrivacyDialog::SettingsKey)},
+                            bug_reports},
             AdvancedSection{tr("Debugger"),
                             {},
                             {QStringLiteral("toggle_gdbstub|%1|%2")
@@ -1964,6 +2005,40 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
         settings_page->AddAdvancedRow(diagnostics, QStringLiteral("open_log_button"),
                                       tr("Log folder"), {},
                                       SettingsPage::BindButton(open, tr("Open")));
+    }
+    if (BugReports::CanReportAutomatically()) {
+        automatic_reports = new Spotlight::ToggleSwitch;
+        automatic_reports->setChecked(UISettings::values.automatic_reports.GetValue());
+        settings_page->AddAdvancedRow(
+            diagnostics, QStringLiteral("automatic_reports"), tr("Send automatic reports"),
+            tr("A small anonymized report when a game crashes or doesn’t start"),
+            automatic_reports);
+    }
+    BugReportPrivacyDialog::AddSettingsRow(*settings_page, diagnostics);
+    if (news) {
+        disconnect(news_dot);
+        auto* const list = new SentReportsList(*news);
+        list->setProperty("searchText", list->SearchText());
+        if (automatic_reports) {
+            list->SetAutomatic(automatic_reports->isChecked());
+            connect(automatic_reports, &QAbstractButton::toggled, list,
+                    &SentReportsList::SetAutomatic);
+        }
+        connect(settings_page, &SettingsPage::Searched, list, &SentReportsList::SetSearch);
+        connect(list, &SentReportsList::NewsCountChanged, this, [this, list, bug_reports] {
+            list->setProperty("searchText", list->SearchText());
+            settings_page->SetBadge(diagnostics_category, bug_reports, list->NewsCount());
+        });
+        const auto leave = [this](FollowUp next) {
+            follow_up = next;
+            accept();
+        };
+        connect(list, &SentReportsList::UpdateRequested, this,
+                [leave] { leave(FollowUp::CheckForUpdates); });
+        connect(list, &SentReportsList::ReportRequested, this,
+                [leave] { leave(FollowUp::ReportBug); });
+        settings_page->AddToTab(diagnostics, bug_reports, list);
+        settings_page->SetBadge(diagnostics, bug_reports, list->NewsCount());
     }
     const auto graphics_editor =
         [this](const Settings::BasicSetting& setting) -> ConfigurationShared::Widget* {
@@ -2087,7 +2162,6 @@ void ConfigureDialog::BuildGraphics(int graphics) {
     }
     start_fullscreen = new Spotlight::ToggleSwitch;
     start_fullscreen->setChecked(UISettings::values.fullscreen.GetValue());
-    start_fullscreen->setEnabled(!system.IsPoweredOn());
     settings_page->AddAdvancedRow(graphics, QStringLiteral("fullscreen_on_start"),
                                   tr("Fullscreen when a game starts"), {}, start_fullscreen);
 

@@ -139,6 +139,21 @@ constexpr u32 NUM_TEXTURE_BUFFERS = 32;
 constexpr u32 NUM_STAGES = 5;
 
 static_assert(NUM_GRAPHICS_UNIFORM_BUFFERS <= 32, "fast bitmask must fit u32");
+static_assert(NUM_TEXTURE_BUFFERS <= 32, "texture binding masks must fit u32");
+
+inline bool FitsGraphicsTextureBufferLimit(const Shader::Info& info) {
+    u32 remaining = NUM_TEXTURE_BUFFERS;
+    const auto fits = [&remaining](const auto& descriptors) {
+        for (const auto& desc : descriptors) {
+            if (desc.count > remaining) {
+                return false;
+            }
+            remaining -= desc.count;
+        }
+        return true;
+    };
+    return fits(info.texture_buffer_descriptors) && fits(info.image_buffer_descriptors);
+}
 
 using UniformBufferSizes = std::array<std::array<u32, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
 using ComputeUniformBufferSizes = std::array<u32, NUM_COMPUTE_UNIFORM_BUFFERS>;
@@ -177,6 +192,9 @@ struct MultiRangeSegment {
 
 struct TextureBufferBinding : Binding {
     PixelFormat format;
+    /// For a range in several pieces, the bytes from gpu_addr to the end of the last one.
+    /// device_addr and size then cover only the piece at gpu_addr.
+    u32 split_size{};
 };
 
 static constexpr Binding NULL_BINDING{
@@ -224,7 +242,11 @@ public:
     std::array<TextureBufferBinding, NUM_TEXTURE_BUFFERS> compute_texture_buffers;
 
     std::array<u32, NUM_STAGES> enabled_uniform_buffer_masks{};
-    std::array<u32, NUM_STAGES> unresolved_uniform_buffers{};
+    /// Every slot starts unresolved: a slot a shader enables without a bind resolves to the null
+    /// buffer before it is used (BindHostGraphicsUniformBuffer).
+    std::array<u32, NUM_STAGES> unresolved_uniform_buffers{
+        ~u32{0}, ~u32{0}, ~u32{0}, ~u32{0}, ~u32{0},
+    };
     u32 enabled_compute_uniform_buffer_mask = 0;
 
     const UniformBufferSizes* uniform_buffer_sizes{};
@@ -236,6 +258,9 @@ public:
     u64 written_compute_storage_buffers = 0;
     // Bound by a native (Switch 2) compute program, whose pointers carry no size.
     u64 native_compute_storage_buffers = 0;
+    // Written compute storage bindings whose write mark is an exact bound rather than a
+    // speculative native pointer range.
+    u64 exact_compute_storage_write_marks = 0;
     // Bytes from each compute storage binding's start that a dispatch marks GPU-written.
     std::array<u32, NUM_STORAGE_BUFFERS> compute_storage_write_marks{};
 
@@ -275,7 +300,6 @@ class BufferCache : public VideoCommon::ChannelSetupCaches<BufferCacheChannelInf
 #endif
     static constexpr u64 CACHING_PAGESIZE = u64{1} << CACHING_PAGEBITS;
 
-    static constexpr bool IS_OPENGL = P::IS_OPENGL;
     static constexpr bool HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS =
         P::HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS;
     static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT =
@@ -671,6 +695,9 @@ public:
                                   const Shader::StorageWriteExtent& write_extent = {},
                                   bool is_bindless_cbuf = false);
 
+    template <typename Func>
+    void ForEachWrittenComputeStorageBuffer(Func&& func) const;
+
     void UnbindComputeTextureBuffers();
 
     void BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_addr, u32 size, PixelFormat format,
@@ -954,32 +981,28 @@ public:
     }
 
     [[nodiscard]] bool Nx2IsListPageRange(DAddr device_addr, u64 size) const noexcept {
-        if constexpr (IS_OPENGL) {
-            return false;
-        } else {
-            if (size == 0 || !Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
-                !Tegra::g_nx2_has_command_list_pages.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            constexpr u64 page_bits = Tegra::Nx2WrittenPageBits;
-            const u64 last = (std::min<u64>)((device_addr + size - 1) >> page_bits,
-                                             Tegra::g_nx2_command_list_pages.size() * 64 - 1);
-            for (u64 page = device_addr >> page_bits; page <= last;) {
-                const u64 word =
-                    Tegra::g_nx2_command_list_pages[page / 64].load(std::memory_order_relaxed) >>
-                    (page % 64);
-                if (word == 0) {
-                    page = (page / 64 + 1) * 64;
-                    continue;
-                }
-                const u64 hit = page + static_cast<u64>(std::countr_zero(word));
-                if (hit <= last) {
-                    return true;
-                }
-                break;
-            }
+        if (size == 0 || !Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
+            !Tegra::g_nx2_has_command_list_pages.load(std::memory_order_relaxed)) {
             return false;
         }
+        constexpr u64 page_bits = Tegra::Nx2WrittenPageBits;
+        const u64 last = (std::min<u64>)((device_addr + size - 1) >> page_bits,
+                                         Tegra::g_nx2_command_list_pages.size() * 64 - 1);
+        for (u64 page = device_addr >> page_bits; page <= last;) {
+            const u64 word =
+                Tegra::g_nx2_command_list_pages[page / 64].load(std::memory_order_relaxed) >>
+                (page % 64);
+            if (word == 0) {
+                page = (page / 64 + 1) * 64;
+                continue;
+            }
+            const u64 hit = page + static_cast<u64>(std::countr_zero(word));
+            if (hit <= last) {
+                return true;
+            }
+            break;
+        }
+        return false;
     }
 
     Common::SpinRecursiveMutex mutex;
@@ -1291,7 +1314,15 @@ private:
                            const Binding& binding);
 
     [[nodiscard]] TextureBufferBinding GetTextureBufferBinding(GPUVAddr gpu_addr, u32 size,
-                                                               PixelFormat format);
+                                                               PixelFormat format, bool is_written);
+
+    /// Finds the buffers of a texture buffer range in several pieces.
+    void ResolveSplitTextureBuffer(TextureBufferBinding& binding,
+                                   std::vector<MultiRangeSegment>& pool);
+
+    /// Binds the pieces as one range, with zeros in the holes. False if the binding has one piece.
+    bool BindSplitTextureBuffer(const TextureBufferBinding& binding, bool is_image,
+                                std::span<const MultiRangeSegment> pool);
 
     [[nodiscard]] std::span<const u8> ImmediateBufferWithData(DAddr device_addr, size_t size);
 
@@ -1402,62 +1433,56 @@ private:
     std::array<BindMemo, NUM_STORAGE_BUFFERS> compute_storage_bind_memo{};
     [[nodiscard]] bool BindMemoSyncHit(BindMemo& memo, BufferId buffer_id, DAddr device_addr,
                                        u32 size) const noexcept {
-        if constexpr (IS_OPENGL) {
+        if (!memo.valid || memo.channel != channel_state || memo.buffer_id != buffer_id ||
+            memo.device_addr != device_addr || memo.size != size ||
+            memo.deletions != buffer_deletions || memo.frame != frame_tick) {
             return false;
-        } else {
-            if (!memo.valid || memo.channel != channel_state || memo.buffer_id != buffer_id ||
-                memo.device_addr != device_addr || memo.size != size ||
-                memo.deletions != buffer_deletions || memo.frame != frame_tick) {
-                return false;
-            }
-            const u64 cur_gpu = memory_tracker.GpuDirtySerial();
-            if (memo.gpu_serial != cur_gpu) {
-                if (memo.may_be_gpu_written ||
-                    memo.gpu_written_gen != Tegra::Nx2GpuWrittenGeneration()) {
-                    return false;
-                }
-                memo.gpu_serial = cur_gpu;
-            }
-            if (!memory_tracker.CleanSince(memo.ext_cpu_serial, memo.tracked_write_serial,
-                                           device_addr, size)) {
-                return false;
-            }
-            memo.tracked_write_serial = memory_tracker.TrackedWriteSerial();
-            return true;
         }
+        const u64 cur_gpu = memory_tracker.GpuDirtySerial();
+        if (memo.gpu_serial != cur_gpu) {
+            if (memo.may_be_gpu_written ||
+                memo.gpu_written_gen != Tegra::Nx2GpuWrittenGeneration()) {
+                return false;
+            }
+            memo.gpu_serial = cur_gpu;
+        }
+        if (!memory_tracker.CleanSince(memo.ext_cpu_serial, memo.tracked_write_serial,
+                                       device_addr, size)) {
+            return false;
+        }
+        memo.tracked_write_serial = memory_tracker.TrackedWriteSerial();
+        return true;
     }
     void BindMemoNote(BindMemo& memo, BufferId buffer_id, DAddr device_addr, u32 size,
                       u64 ext_cpu_before, u64 tracked_before, bool usage_marked,
                       bool owes, bool native_checked = false) noexcept {
-        if constexpr (!IS_OPENGL) {
-            if (owes || memory_tracker.ExternalCpuDirtySerial() != ext_cpu_before ||
-                memory_tracker.TrackedWriteSerial() != tracked_before) {
-                memo.valid = false;
-                return;
-            }
-            constexpr u32 MaxGpuWrittenScanSize = 256 * 1024;
-            const u64 written_gen = Tegra::Nx2GpuWrittenGeneration();
-            const bool may_gpu = !Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
-                                 size > MaxGpuWrittenScanSize ||
-                                 Tegra::Nx2MayBeGpuWritten(device_addr, size);
-            memo = BindMemo{
-                .channel = channel_state,
-                .buffer_id = buffer_id,
-                .device_addr = device_addr,
-                .size = size,
-                .deletions = buffer_deletions,
-                .ext_cpu_serial = ext_cpu_before,
-                .tracked_write_serial = tracked_before,
-                .gpu_serial = memory_tracker.GpuDirtySerial(),
-                .gpu_written_gen = written_gen,
-                .frame = frame_tick,
-                .tick = runtime.CurrentTick(),
-                .may_be_gpu_written = may_gpu,
-                .valid = true,
-                .usage_marked = usage_marked,
-                .native_checked = native_checked,
-            };
+        if (owes || memory_tracker.ExternalCpuDirtySerial() != ext_cpu_before ||
+            memory_tracker.TrackedWriteSerial() != tracked_before) {
+            memo.valid = false;
+            return;
         }
+        constexpr u32 MaxGpuWrittenScanSize = 256 * 1024;
+        const u64 written_gen = Tegra::Nx2GpuWrittenGeneration();
+        const bool may_gpu = !Tegra::g_nx2_ampere.load(std::memory_order_relaxed) ||
+                             size > MaxGpuWrittenScanSize ||
+                             Tegra::Nx2MayBeGpuWritten(device_addr, size);
+        memo = BindMemo{
+            .channel = channel_state,
+            .buffer_id = buffer_id,
+            .device_addr = device_addr,
+            .size = size,
+            .deletions = buffer_deletions,
+            .ext_cpu_serial = ext_cpu_before,
+            .tracked_write_serial = tracked_before,
+            .gpu_serial = memory_tracker.GpuDirtySerial(),
+            .gpu_written_gen = written_gen,
+            .frame = frame_tick,
+            .tick = runtime.CurrentTick(),
+            .may_be_gpu_written = may_gpu,
+            .valid = true,
+            .usage_marked = usage_marked,
+            .native_checked = native_checked,
+        };
     }
     void TouchBufferOnce(TouchMemo& memo, Buffer& buffer, BufferId buffer_id) noexcept;
     void TouchBufferOnce(TouchMemo& memo, BufferId buffer_id) noexcept;
@@ -1479,6 +1504,11 @@ private:
         u32 size{};
     };
     std::array<SingleRangeMemo, 1024> single_ranges{};
+    /// Texture buffer ranges found in one piece (GetTextureBufferBinding).
+    struct TextureRangeMemo : SingleRangeMemo {
+        DAddr device_addr{};
+    };
+    std::array<TextureRangeMemo, 1024> texture_ranges{};
     /// Ranges proven clean by UploadModifiedMemory at `(ext_cpu_serial, tracked_write_serial)`.
     struct CleanUploadMemo {
         u64 ext_cpu_serial{};
@@ -1946,6 +1976,7 @@ private:
     Common::LeastRecentlyUsedCache<LRUItemParams> lru_cache;
     VirtualRangeCache virtual_ranges;
     std::vector<MultiRangeSegment> graphics_segments;
+    std::vector<MultiRangeSegment> graphics_texture_segments;
     std::vector<MultiRangeSegment> compute_segments;
     u64 frame_tick = 0;
     /// Buffers created since the last TickFrame; ResolveOverlaps does not cut these

@@ -10,7 +10,7 @@ This handbook primarily describes such knobs and toggles. Normal configuration o
 
 The emulator is demanding on hardware and requires a mid-range or better PC/device (Switch 2 titles also need sufficient RAM and swap/pagefile; see [Troubleshooting](Troubleshoot.md)).
 
-The CPU must support FMA for an optimal gameplay experience. The GPU needs to support OpenGL 4.6 ([compatibility list](https://opengl.gpuinfo.org/)), or Vulkan 1.1 ([compatibility list](https://vulkan.gpuinfo.org/)).
+The CPU must support FMA for an optimal gameplay experience. The GPU needs to support Vulkan 1.1 ([compatibility list](https://vulkan.gpuinfo.org/)).
 
 If your GPU doesn't support or is just behind by a minor version on Linux/*nix, see Mesa environment variables in [Graphics](Graphics.md#mesa-environment-variable-hacks).
 

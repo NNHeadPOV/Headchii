@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <latch>
 #include <thread>
 #include <utility>
@@ -40,6 +41,10 @@ public:
     bool image_written{};
     DAddr report_address{};
     std::vector<std::pair<DAddr, CacheType>> flushes;
+    std::function<void()> land_report; ///< What a wait for the host results writes
+    /// A fenced release's: a forced fence release lands it.
+    VideoCommon::GpuSplit::FencedHold fenced_hold;
+    u32 fence_releases{};
 
     bool MayHoldImagesOrReports(DAddr addr, u64 size) override {
         return (addr < image_end && image_begin < addr + size) ||
@@ -51,6 +56,11 @@ public:
     }
     void FlushRegion(DAddr addr, u64, CacheType which) override {
         flushes.emplace_back(addr, which);
+    }
+    void FlushQueryResults(DAddr addr, u64 size) override {
+        if (land_report && report_address < addr + size && addr < report_address + 16) {
+            std::exchange(land_report, {})();
+        }
     }
 
     void Draw(bool, u32) override {}
@@ -66,7 +76,10 @@ public:
     void SyncOperation(std::function<void()>&&) override {}
     void SignalSyncPoint(u32) override {}
     void SignalReference() override {}
-    void ReleaseFences(bool) override {}
+    void ReleaseFences(bool) override {
+        ++fence_releases;
+        fenced_hold.Release();
+    }
     void FlushAll() override {}
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
         return {addr, addr + size, false};
@@ -143,6 +156,48 @@ TEST_CASE("Safe command list reads on the split flush what the texture and query
     REQUIRE(rasterizer.flushes[2] == std::pair{DAddr{0x12f00}, texture_and_queries});
 }
 
+TEST_CASE("Safe command list reads on the split wait for the counters in the list",
+          "[video_core][dma_pusher][safe_command_reads]") {
+    REQUIRE_FALSE(VideoCommon::GpuSplit::Get().Active());
+    ScopedSystemTestContext context;
+    Core::System system;
+    Core::DeviceMemory physical;
+    Tegra::MaxwellDeviceMemoryManager device_memory{physical};
+    CacheRasterizer rasterizer;
+    Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31};
+    memory.BindRasterizer(&rasterizer);
+    memory.Map(0x100000, 0x10000, 0x4000, Tegra::PTEKind::PITCH, false);
+    Tegra::Control::ChannelState channel{0};
+    Tegra::DmaPusher pusher{system, memory, channel};
+    pusher.BindRasterizer(&rasterizer);
+
+    // The list is one word that transform feedback reported its byte count to. The host counted
+    // it, but its result is only written with the next fence.
+    bool landed = false;
+    const auto report = [&](DAddr address) {
+        landed = false;
+        rasterizer.report_address = address;
+        rasterizer.land_report = [&] { landed = true; };
+    };
+    report(0x11010);
+    REQUIRE_FALSE(pusher.FlushCachedCommands(0x101010, sizeof(u32), true));
+    CHECK(landed);
+
+    // Not for a list on another page, nor for one parsed from its submit-time copy.
+    report(0x11010);
+    REQUIRE_FALSE(pusher.FlushCachedCommands(0x102010, sizeof(u32), true));
+    CHECK_FALSE(landed);
+    REQUIRE_FALSE(pusher.FlushCachedCommands(0x101010, sizeof(u32), false));
+    CHECK_FALSE(landed);
+
+    // A list an image was written over is read from memory too.
+    rasterizer.image_begin = 0x11000;
+    rasterizer.image_end = 0x12000;
+    rasterizer.image_written = true;
+    REQUIRE(pusher.FlushCachedCommands(0x101010, sizeof(u32), false));
+    CHECK(landed);
+}
+
 TEST_CASE("Safe command list reads on the split see an image the back registers before the sync",
           "[video_core][dma_pusher][safe_command_reads]") {
     auto& split = VideoCommon::GpuSplit::Get();
@@ -183,6 +238,26 @@ TEST_CASE("Safe command list reads on the split see an image the back registers 
     REQUIRE(pusher.FlushCachedCommands(0x101000, 0x100, false));
     REQUIRE(rasterizer.flushes.size() == 1);
     REQUIRE(rasterizer.flushes[0] == std::pair{DAddr{0x11000}, CacheType::All});
+    REQUIRE(rasterizer.fence_releases == 0);
+
+    // An acquire passed on a release whose fence has yet to run: what was written before the
+    // release lands before a list the caches hold is read, and other lists don't wait.
+    split.Defer([rasterizer = &rasterizer] {
+        rasterizer->fenced_hold = VideoCommon::GpuSplit::Get().TrackFencedWrite();
+    });
+    split.NoteSemaphoreWrite(0x13000, 1, true, false, VideoCommon::GpuSplit::Landing::Fenced);
+    const auto release = split.QueuedSemaphoreWriteAt(0x13000);
+    REQUIRE(release.has_value());
+    split.NoteAcquiredRelease(release->entry);
+    split.NoteSync(release->position);
+    REQUIRE_FALSE(pusher.FlushCachedCommands(0x100000, 0x100, true));
+    REQUIRE(rasterizer.fence_releases == 0);
+    REQUIRE_FALSE(split.AcquiredReleasesLanded());
+    REQUIRE(pusher.FlushCachedCommands(0x101000, 0x100, false));
+    REQUIRE(rasterizer.fence_releases == 1);
+    REQUIRE(split.AcquiredReleasesLanded());
+    REQUIRE(pusher.FlushCachedCommands(0x101000, 0x100, false));
+    REQUIRE(rasterizer.fence_releases == 1);
 }
 
 TEST_CASE("Back reads wait for posted payload writes before reading guest memory",

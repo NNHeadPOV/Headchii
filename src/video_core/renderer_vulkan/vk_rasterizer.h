@@ -27,11 +27,13 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
+#include "video_core/renderer_vulkan/vk_mesh_buffers.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -250,18 +252,23 @@ private:
     void PlayUnlentDispatch(UnlentDispatch& dispatch);
     /// The clear itself, from the engine's registers or GPURender's view of them.
     void ClearImpl(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count);
+    /// Records the parts of a clear asked for on `framebuffer`, one of the bound render targets'.
+    void ClearFramebuffer(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count,
+                          const Framebuffer* framebuffer, bool use_color, bool use_depth,
+                          bool use_stencil);
     /// Zeroes the storage buffers under the whole-surface zero clear ClearImpl just recorded.
     void ZeroBuffersUnderClear();
     /// The back: posts `op` to GPURender with the state tracker on the view's flags (its submits
     /// invalidate those, LendEnter hands them to the engine). False when `kind` is not posted.
     template <typename Op>
     bool PostRenderOp(VideoCommon::GpuSplit::PostedOp kind, Op&& op);
-    /// EDEN_NX2_RENDER_POST_FENCE: posts a clean immediate fence (`op` makes it on GPURender),
-    /// the closing gather run here first. False when it has to be lent.
+    /// EDEN_NX2_RENDER_POST_FENCE: posts a clean fence (`op` makes it on GPURender), the closing
+    /// gather run here first. False when it has to be lent, as a `forced` release of delayed
+    /// fences does.
     template <typename Op>
-    bool PostFence(Op&& op);
+    bool PostFence(Op&& op, bool forced = false);
     /// Whether a fence of the kind can be posted now (counts why not).
-    bool FencePostable(VideoCommon::GpuSplit::PostedOp kind);
+    bool FencePostable(VideoCommon::GpuSplit::PostedOp kind, bool forced = false);
     template <typename Op>
     void PostCheckedFence(VideoCommon::GpuSplit::PostedOp kind, Op&& op);
     /// The back: a report since the last lent fence owes the query sync (PostFence).
@@ -281,7 +288,8 @@ private:
     /// EDEN_NX2_RENDER_QUERY_SYNC_E (the back): a report since the last lent sync whose value
     /// GPURender syncs where the back named no buffer for it (a lent report).
     bool query_sync_lent_only{};
-    /// The back: the device addresses of the Z-pass reports it posted since the last sync.
+    /// The back: the device addresses of the Z-pass reports it posted, and of the payload releases
+    /// whose timestamps the query cache defers, since the last sync.
     std::vector<DAddr> samples_slots;
     /// 1-slot page cache for ZPassPixelCount64 reports on GPUBack.
     GPUVAddr last_zpass_gpu_page{~GPUVAddr{0}};
@@ -301,6 +309,8 @@ private:
     void CollectQuerySync(QuerySyncPacket& packet);
     /// The back: whether a sync made now has to be lent for its query values.
     [[nodiscard]] bool QuerySyncOwed() const;
+    /// The back: whether a report there overlaps a Z-pass report whose sync is not collected yet.
+    [[nodiscard]] bool OverlapsSamplesSlot(DAddr addr) const;
     /// The back, lending a fence: GPURender syncs everything pending there.
     void NoteSyncLent();
     /// EDEN_NX2_RENDER_POST_FENCE_REPORT: posts a fence-flagged payload report as a fence, its
@@ -327,6 +337,20 @@ private:
     void FlushWork(bool ends_pass = false);
 
     void TraceRenderState(bool is_indexed, const char* outcome, const Framebuffer* framebuffer);
+
+    struct ComputeStorageWrite {
+        VkBuffer buffer{};
+        VkDeviceSize buffer_offset{};
+        DAddr device_addr{};
+        GPUVAddr gpu_addr{};
+        u32 size{};
+        bool exact_size{};
+    };
+    using ComputeStorageWrites = boost::container::small_vector<ComputeStorageWrite, 4>;
+
+    void CollectComputeStorageWrites(ComputeStorageWrites& writes) const;
+    bool PrepareComputeStorageWrites(const ComputeStorageWrites& writes);
+    void SyncComputeStorageWrites(const ComputeStorageWrites& writes);
 
     /// Records the copies of the command list pages the work just recorded wrote and submits, so
     /// the GPU makes them now (BufferCache::Nx2CopyListPages).
@@ -579,28 +603,12 @@ private:
         bool pending{};
     } mesh_probe;
     void ReadMeshEmulationProbe();
-    /// Mesh emulation with a task program: the output arena every task draw of a submission
-    /// allocates its mesh workgroups from, and its host-visible counter of allocated words.
-    struct MeshArena {
-        vk::Buffer buffer;
-        vk::Buffer counter;
-        u64 size{};
-        u64 tick{};
-        bool counted{}; ///< the counter of its last submission was read
-    };
-    std::vector<MeshArena> mesh_arenas;
-    size_t mesh_arena_current{~size_t{}};
-    u64 mesh_arena_size{64ULL << 20};
-    /// The current submission's arena, after its counter is reset.
-    const MeshArena& AcquireMeshArena();
-    /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
-    /// Configure can submit (an ASTC decode, a full descriptor buffer ring), so the tick when
-    /// they were requested may be older than the submission that writes them.
-    boost::container::small_vector<StagingBufferRef, 4> mesh_draw_buffers;
-    bool mesh_arena_used{};
+    MeshBuffers mesh_buffers;
     bool mesh_chunking_logged{};
-    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
-    void ReleaseMeshEmulationBuffers();
+    /// Any thread: how PrepareMeshEmulation splits the draw, nothing if it can't be drawn.
+    [[nodiscard]] std::optional<MeshFallbackPlan> PlanMeshEmulation(
+        const GraphicsPipeline& pipeline, u32 groups) const;
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups);
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.
     struct ReusableDraw {

@@ -102,6 +102,19 @@ void KeplerCompute::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) 
     upload_state.BindRasterizer(rasterizer);
 }
 
+void KeplerCompute::LandAcquiredReleases(GPUVAddr address, u64 size) {
+    if (rasterizer != nullptr) {
+        VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer, memory_manager, address,
+                                                          size);
+    }
+}
+
+void KeplerCompute::NoteFencedWord(GPUVAddr address) {
+    if (const auto device = memory_manager.GpuToCpuAddress(address)) {
+        VideoCommon::GpuSplit::Get().NoteFencedWrite(*device, sizeof(u32));
+    }
+}
+
 void KeplerCompute::ConsumeSinkImpl(Core::System& system) {
     for (auto [method, value] : method_sink) {
         if (method < Regs::NUM_REGS) {
@@ -131,6 +144,7 @@ void KeplerCompute::ProcessNativeReportSemaphore(u32 argument) {
     }
     if ((argument >> 3) & 1) {
         const u32 reduction = (argument >> 9) & 7;
+        NoteFencedWord(address);
         rasterizer->SignalFence([this, address, payload, reduction] {
             memory_manager.Write<u32>(address, ReduceSemaphore(reduction, false,
                                                                memory_manager.Read<u32>(address), payload));
@@ -216,6 +230,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 const size_t read_bytes = size_t{words} * sizeof(u32);
                 const bool owns_caches = !VideoCommon::GpuSplit::Get().Active() ||
                                          VideoCommon::GpuSplit::OnBackThread();
+                LandAcquiredReleases(source, read_bytes);
                 if (owns_caches && rasterizer != nullptr) {
                     VideoCommon::QueryDma::FlushPending(memory_manager, *rasterizer, source,
                                                         read_bytes);
@@ -245,6 +260,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     for (u32 i = 0; i < words; ++i) {
                         dma_words[i] = ram + i < dram.size() ? dram[ram + i] : 0U;
                     }
+                    LandAcquiredReleases(dest, size_t{words} * sizeof(u32));
                     memory_manager.WriteBlock(dest, dma_words.data(), size_t{words} * sizeof(u32));
                 }
             } else if (address == DmaReduction) {
@@ -255,6 +271,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                 const u32 ram = native_registers[DataRamAddress];
                 const bool is_64 = ((value >> 8) & 1) != 0;
                 const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
+                LandAcquiredReleases(dest, bytes);
                 const bool owns_caches = !VideoCommon::GpuSplit::Get().Active() ||
                                          VideoCommon::GpuSplit::OnBackThread();
                 if (owns_caches && rasterizer != nullptr) {
@@ -467,6 +484,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
         const auto error = native_qmd.Signal(qmd_address, argument,
             [&](u64 address, NativeQmdScheduler::Descriptor& descriptor) {
                 if (!memory_manager.IsFullyMappedRange(address, sizeof(descriptor))) return false;
+                LandAcquiredReleases(address, sizeof(descriptor));
                 memory_manager.ReadBlockUnsafe(address, descriptor.data(), sizeof(descriptor));
                 if (checked) {
                     DrainCheck::NoteBackRead(address, descriptor);
@@ -503,6 +521,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     checked ? memory_manager.GpuToCpuAddress(address) : std::nullopt;
                 if (flags & (1U << 26)) {
                     const DrainCheck::BackRelease check{checked_device};
+                    NoteFencedWord(address);
                     rasterizer->SignalFence([this, address, payload, flags] {
                         const auto combine = [&](u32 current) {
                             return ReduceSemaphore((flags >> 20) & 7, (flags >> 24) & 1, current, payload);
@@ -512,9 +531,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         memory_manager.Write<u32>(address, value);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
-                            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
-                                *device, Tegra::Nx2MirrorShadow::Get().NoteCombinedRelease(
-                                             *device, address, guest, value, combine));
+                            Tegra::Nx2DirectReleaseWords::Get().Note(address);
+                            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*device, value);
                         }
                         static const u64 watch = [] {
                             const char* text = std::getenv("EDEN_NX2_SEM_WATCH");
@@ -541,6 +559,7 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                     // releases also advance: a plain write would move it backwards and leave
                     // GEQ acquires waiting forever.
                     const DrainCheck::BackRelease check{checked_device};
+                    NoteFencedWord(address);
                     rasterizer->SignalFence([this, address, payload] {
                         const auto combine = [payload](u32 current) { return (std::max)(current, payload); };
                         const u32 guest = memory_manager.Read<u32>(address);
@@ -548,9 +567,8 @@ bool KeplerCompute::ProcessNativeMethod(Core::System& system, u32 method, u32 ar
                         memory_manager.Write<u32>(address, value);
                         VideoCommon::Nx2DrainCheck::BackReleased(value);
                         if (const auto device = memory_manager.GpuToCpuAddress(address)) {
-                            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(
-                                *device, Tegra::Nx2MirrorShadow::Get().NoteCombinedRelease(
-                                             *device, address, guest, value, combine));
+                            Tegra::Nx2DirectReleaseWords::Get().Note(address);
+                            Tegra::Nx2SemaphoreWaiters::Get().OnWrite(*device, value);
                         }
                     });
                 } else {
@@ -766,6 +784,16 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
     if (!launch_description.block_dim_x || !launch_description.block_dim_y || !launch_description.block_dim_z)
         return false;
     dlss_chain.output_pass = false;
+    // Settle an outstanding prefix before any other replacement can take this launch.
+    const bool continuing = !deferred_launches.empty();
+    if (continuing) {
+        if (!dlss_chain.active && ProcessOutputMotionChain(qmd)) {
+            return true;
+        }
+        if (!ReplayOutputMotionChain() && DependsOnOutputMotionChain()) {
+            return false;
+        }
+    }
     // Fortune's Weave's evaluation is 13 dispatches. Bound incomplete evaluations, including
     // skipped dispatches, so a missing output pass cannot keep the chain active indefinitely.
     constexpr u32 max_dispatches = 64;
@@ -926,6 +954,11 @@ bool KeplerCompute::DispatchNativeCompute(const NativeQmdScheduler::Descriptor& 
         }
     }
     if (BypassOotBaseNetwork()) {
+        return true;
+    }
+    if (!continuing && !dlss_chain.active &&
+        Settings::GetCurrentProgramID() == VideoCommon::DlssContract::HogwartsProgramId &&
+        ProcessOutputMotionChain(qmd)) {
         return true;
     }
     bool dispatched = true;
@@ -1934,6 +1967,263 @@ void KeplerCompute::TryLegendsZAUpscale() {
         ZA::MotionScale(jitter->width, jitter->height), true, region);
 }
 
+namespace {
+bool OutputMotionReplacementEnabled() {
+    namespace DC = VideoCommon::DlssContract;
+    static const char* const mode = std::getenv("EDEN_NX2_DLSS_REPLACEMENT");
+    return DC::HogwartsPreference(Settings::values.nvidia_dlss.GetValue(), mode ? mode : "") !=
+           DC::HogwartsUpscaler::Native;
+}
+} // Anonymous namespace
+
+std::optional<KeplerCompute::OutputMotionPass> KeplerCompute::DecodeOutputMotionPass() const {
+    using VideoCore::Surface::PixelFormat;
+    constexpr u32 output_offset = 0x26c;
+    // The replacement pass is a full-viewport 16x16 dispatch with one z group.
+    if (launch_description.block_dim_x != 16 || launch_description.block_dim_y != 16 ||
+        launch_description.block_dim_z != 1 || launch_description.grid_dim_z != 1) {
+        return std::nullopt;
+    }
+    const auto& cb = launch_description.const_buffer_config[0];
+    if (!(launch_description.const_buffer_enable_mask & 1) || cb.size.Value() < output_offset + 4 ||
+        !memory_manager.IsFullyMappedRange(cb.Address(), output_offset + 4)) {
+        return std::nullopt;
+    }
+    const auto word = [&](u32 offset) { return memory_manager.Read<u32>(cb.Address() + offset); };
+    // Require a full-frame 2x reconstruction with no viewport or crop offset.
+    if (word(0x198) != 0x40000000 || word(0x19c) != 0x40000000 || word(0x1c0) ||
+        word(0x1c4) || word(0x1d0) || word(0x1d4) || word(0x1e0) || word(0x1e4)) {
+        return std::nullopt;
+    }
+    const u32 width = word(0x1e8);
+    const u32 height = word(0x1ec);
+    const auto params = VideoCommon::DlssContract::DecodeOutputMotion(
+        {launch_description.grid_dim_x.Value(), launch_description.grid_dim_y.Value()},
+        {word(0x1c8), word(0x1cc)}, {word(0x1d8), word(0x1dc)}, {width, height},
+        {std::bit_cast<float>(word(0x170)), std::bit_cast<float>(word(0x174))});
+    if (!params) {
+        return std::nullopt;
+    }
+    const auto input = ConstBuffer0Image(0x220);
+    const auto motion = ConstBuffer0Image(0x240);
+    const auto depth = ConstBuffer0Image(0x244);
+    const auto output = ConstBuffer0Image(output_offset);
+    const auto valid = [](const std::optional<Texture::TICEntry>& image, PixelFormat format,
+                          u32 w, u32 h) {
+        return image && VideoCommon::FireEmblemUpscale::PlainImage(*image) &&
+               image->Width() == w && image->Height() == h &&
+               VideoCommon::TryPixelFormatFromTextureInfo(
+                   image->format, image->r_type, image->g_type, image->b_type, image->a_type,
+                   image->srgb_conversion != 0) == format;
+    };
+    if (!valid(input, PixelFormat::B10G11R11_FLOAT, width / 2, height / 2) ||
+        !valid(depth, PixelFormat::D24_UNORM_S8_UINT, width / 2, height / 2) ||
+        !valid(motion, PixelFormat::R16G16_FLOAT, width, height) ||
+        !valid(output, PixelFormat::R16G16B16A16_FLOAT, width, height) ||
+        output->Address() == input->Address() || output->Address() == motion->Address() ||
+        output->Address() == depth->Address()) {
+        return std::nullopt;
+    }
+    // The temporal blit reads the underlying surfaces without TIC swizzles.
+    using Texture::SwizzleSource;
+    if (input->x_source != SwizzleSource::R || input->y_source != SwizzleSource::G ||
+        input->z_source != SwizzleSource::B || motion->x_source != SwizzleSource::R ||
+        motion->y_source != SwizzleSource::G) {
+        return std::nullopt;
+    }
+    return OutputMotionPass{
+        .jitter = params->jitter,
+        .scale = params->scale,
+        .input = *input,
+        .motion = *motion,
+        .depth = *depth,
+        .output = *output,
+        .width = width,
+        .height = height,
+    };
+}
+
+bool KeplerCompute::TryOutputMotionUpscale(const OutputMotionPass& pass) {
+    const bool done = rasterizer->AccelerateTemporalUpscale(
+        UpscaleSurface(pass.input, RenderTargetFormat::B10G11R11_FLOAT),
+        UpscaleSurface(pass.output, RenderTargetFormat::R16G16B16A16_FLOAT),
+        UpscaleSurface(pass.motion, RenderTargetFormat::R16G16_FLOAT), &pass.depth, pass.jitter,
+        pass.scale, true);
+    static bool logged{};
+    if (!logged) {
+        LOG_INFO(HW_GPU, "Output-resolution motion upscale {}x{} to {}x{}: {}", pass.width / 2,
+                 pass.height / 2, pass.width, pass.height,
+                 done ? "applied" : "retained guest output");
+        logged = true;
+    }
+    return done;
+}
+
+void KeplerCompute::LearnOutputMotionChain(const OutputMotionDispatch& output) {
+    output_motion_program = output.program;
+    output_motion_chain.clear();
+    std::vector<OutputMotionDispatch> chain;
+    bool bounded{};
+    for (u32 i = 0; i < output_motion_recent_count && chain.size() < OutputMotionHistory; ++i) {
+        const u32 index = static_cast<u32>(
+            (output_motion_recent_head + OutputMotionHistory - 1 - i) % OutputMotionHistory);
+        const auto& recent = output_motion_recent[index];
+        if (recent.program == output.program && recent.grid == output.grid &&
+            recent.block == output.block) {
+            break;
+        }
+        if (recent.publishes_completion) {
+            bounded = true;
+            break;
+        }
+        const auto& handles = NativeImageHandles(recent.program);
+        if (!handles.second.empty()) {
+            bounded = true;
+            break;
+        }
+        chain.push_back(recent);
+    }
+    // Only the observed feature extraction and twelve neural layers can be omitted.
+    if (!bounded || chain.size() != 13 ||
+        chain.back().grid != std::array<u32, 3>{64, 10, 1} ||
+        chain.back().block != std::array<u32, 3>{16, 16, 1}) {
+        static bool warned = false;
+        if (!std::exchange(warned, true)) {
+            LOG_WARNING(HW_GPU,
+                        "Output-resolution motion upscale: unrecognized network, running guest passes");
+        }
+        return;
+    }
+    std::reverse(chain.begin(), chain.end());
+    output_motion_chain = std::move(chain);
+}
+
+bool KeplerCompute::LaunchConstants::Capture(const LaunchParams& launch, MemoryManager& memory) {
+    active = launch.const_buffer_enable_mask.Value();
+    bytes.clear();
+    for (u32 bits = active; bits; bits &= bits - 1) {
+        const auto i = std::countr_zero(bits);
+        const auto& cb = launch.const_buffer_config[i];
+        const u32 size = cb.size.Value();
+        if (!size) {
+            active &= ~(1U << i);
+            continue;
+        }
+        if (!memory.IsFullyMappedRange(cb.Address(), size)) {
+            return false;
+        }
+        const auto offset = static_cast<u32>(bytes.size());
+        ranges[i] = {cb.Address(), offset, size};
+        bytes.resize(offset + size);
+        memory.ReadBlockUnsafe(cb.Address(), bytes.data() + offset, size);
+    }
+    return true;
+}
+
+bool KeplerCompute::ProcessOutputMotionChain(const NativeQmdScheduler::Descriptor& qmd) {
+    const OutputMotionDispatch current{
+        .program = regs.code_loc.Address() + launch_description.program_start,
+        .grid = {launch_description.grid_dim_x.Value(), launch_description.grid_dim_y.Value(),
+                 launch_description.grid_dim_z.Value()},
+        .block = {launch_description.block_dim_x.Value(), launch_description.block_dim_y.Value(),
+                  launch_description.block_dim_z.Value()},
+        .publishes_completion = NativeQmdScheduler::PublishesCompletion(qmd),
+    };
+    const auto record = [&] {
+        output_motion_recent[output_motion_recent_head] = current;
+        output_motion_recent_head = (output_motion_recent_head + 1) % OutputMotionHistory;
+        output_motion_recent_count =
+            (std::min)(output_motion_recent_count + 1, static_cast<u32>(OutputMotionHistory));
+    };
+    if (!OutputMotionReplacementEnabled() || indirect_compute || indirect_list_slot) {
+        output_motion_recent_count = 0;
+        return false;
+    }
+    const auto next = deferred_launches.size();
+    if (const auto pass = DecodeOutputMotionPass()) {
+        // A partial match must run natively even if the output could be replaced.
+        if ((next == 0 || next == output_motion_chain.size()) && TryOutputMotionUpscale(*pass)) {
+            if (next == 0) {
+                LearnOutputMotionChain(current);
+                output_motion_chain_ready = !output_motion_chain.empty();
+                deferred_launches.reserve(output_motion_chain.size());
+                launch_constants.resize(output_motion_chain.size());
+            }
+            if (next != 0) {
+                static bool logged{};
+                if (!std::exchange(logged, true)) {
+                    LOG_INFO(HW_GPU, "Skipping the {}-pass Hogwarts reconstruction network", next);
+                }
+            }
+            deferred_launches.clear();
+            record();
+            return true;
+        }
+        output_motion_chain_ready = false;
+    } else if (output_motion_chain_ready && !current.publishes_completion &&
+               next < output_motion_chain.size() && current == output_motion_chain[next]) {
+        if (!launch_constants[next].Capture(launch_description, memory_manager)) {
+            output_motion_chain_ready = false;
+            record();
+            return false;
+        }
+        deferred_launches.push_back(
+            {launch_description, regs.code_loc, regs.tic, regs.tsc, regs.tex_cb_index});
+        record();
+        return true;
+    }
+    record();
+    return false;
+}
+
+bool KeplerCompute::DependsOnOutputMotionChain() const {
+    // A rejected replay must not suppress an unrelated launch. Check the program
+    // even if changed constants or dimensions now prevent output decoding.
+    const GPUVAddr program = regs.code_loc.Address() + launch_description.program_start;
+    return program == output_motion_program || DecodeOutputMotionPass().has_value() ||
+           std::any_of(output_motion_chain.begin(), output_motion_chain.end(),
+                       [program](const auto& entry) { return entry.program == program; });
+}
+
+bool KeplerCompute::ReplayOutputMotionChain() {
+    if (deferred_launches.empty()) {
+        return true;
+    }
+    output_motion_chain_ready = false;
+    const DeferredLaunch current{launch_description, regs.code_loc, regs.tic, regs.tsc,
+                                 regs.tex_cb_index};
+    const auto indirect = std::exchange(indirect_compute, std::nullopt);
+    const auto slot = std::exchange(indirect_list_slot, std::nullopt);
+    const auto restore = [&](const DeferredLaunch& saved) {
+        launch_description = saved.launch;
+        regs.code_loc = saved.code;
+        regs.tic = saved.tic;
+        regs.tsc = saved.tsc;
+        regs.tex_cb_index = saved.tex_cb_index;
+    };
+    SCOPE_EXIT {
+        replay_constants = nullptr;
+        restore(current);
+        indirect_compute = indirect;
+        indirect_list_slot = slot;
+        deferred_launches.clear();
+    };
+    bool success = true;
+    for (size_t i = 0; i < deferred_launches.size(); ++i) {
+        restore(deferred_launches[i]);
+        replay_constants = &launch_constants[i];
+        try {
+            rasterizer->DispatchCompute();
+        } catch (const VideoCommon::FireEmblemUpscale::DispatchReplaced&) {
+            continue;
+        } catch (const Shader::Exception& error) {
+            LOG_ERROR(HW_GPU, "Output motion replay failed: {}", error.what());
+            success = false;
+        }
+    }
+    return success;
+}
+
 bool KeplerCompute::TryScarletUpscale() {
     namespace Scarlet = VideoCommon::ScarletUpscale;
     using VideoCore::Surface::PixelFormat;
@@ -2688,6 +2978,7 @@ void KeplerCompute::FrontNoteReport(VideoCommon::GpuSplit& split, const FrontSta
     const bool one_word = ((control >> 28) & 1) != 0;
     const auto landing = reduction ? VideoCommon::GpuSplit::FenceLanding()
                                    : VideoCommon::GpuSplit::ReportLanding(one_word);
+    split.NoteReport(reduction || one_word);
     split.NoteSemaphoreWrite(*device, fs.registers[0x6c2], !reduction, false, landing);
     if (!reduction && !one_word) {
         // 64 bits (a timestamp follows).
@@ -2865,6 +3156,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
             const u32 words = std::min<u32>(value, 0x1000);
             const size_t read_bytes = size_t{words} * sizeof(u32);
             split.WaitForWrites(memory_manager, source, read_bytes);
+            LandAcquiredReleases(source, read_bytes);
             if (memory_manager.IsMemoryDirty(source, read_bytes,
                                              VideoCommon::CacheType::BufferCache) ||
                 (rasterizer != nullptr &&
@@ -2907,6 +3199,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
             if (words > 0) {
                 const size_t write_bytes = size_t{words} * sizeof(u32);
                 split.WaitForWrites(memory_manager, dest, write_bytes);
+                LandAcquiredReleases(dest, write_bytes);
                 if (memory_manager.IsMemoryDirty(dest, write_bytes,
                                                  VideoCommon::CacheType::BufferCache)) {
                     split.Run(
@@ -2938,6 +3231,7 @@ void KeplerCompute::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& s
             const bool is_64 = ((value >> 8) & 1) != 0;
             const size_t bytes = is_64 ? sizeof(u64) : sizeof(u32);
             split.WaitForWrites(memory_manager, dest, bytes);
+            LandAcquiredReleases(dest, bytes);
             if (memory_manager.IsMemoryDirty(dest, bytes, VideoCommon::CacheType::BufferCache) ||
                 (rasterizer != nullptr &&
                  VideoCommon::QueryDma::HoldsReports(memory_manager, *rasterizer, dest, bytes))) {

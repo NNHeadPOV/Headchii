@@ -7,6 +7,7 @@
 #include <chrono>
 #include <thread>
 
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/common_funcs.h"
@@ -39,6 +40,7 @@ Result IStorage::Read(
 
     R_UNLESS(length >= 0, FileSys::ResultInvalidSize);
     R_UNLESS(offset >= 0, FileSys::ResultInvalidOffset);
+    R_UNLESS(static_cast<u64>(length) <= out_bytes.size(), FileSys::ResultInvalidSize);
 
     if (throttle.bytes_per_second > 0) {
         const auto now = std::chrono::steady_clock::now();
@@ -51,7 +53,7 @@ Result IStorage::Read(
 
     // Read the data from the Storage backend
     const ReadTraceScope trace{ReadTraceSource::Storage, length};
-    backend->Read(out_bytes.data(), length, offset);
+    Common::Nx2Activity::NoteGuestRead(backend->Read(out_bytes.data(), length, offset));
 
     R_SUCCEED();
 }

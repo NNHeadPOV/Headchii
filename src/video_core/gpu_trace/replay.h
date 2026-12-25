@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <string>
 
 #include "common/common_types.h"
@@ -25,6 +26,11 @@ struct ReplayOptions {
     std::filesystem::path record;
     u32 record_from = 0;
     u32 record_presents = 0;
+
+    /// Tests: called once the System is up, before the snapshot's memory is loaded.
+    std::function<void(Core::System&)> on_system_up;
+    /// Tests: the null renderer instead of Vulkan, so no device is needed.
+    bool null_renderer = false;
 };
 
 /// Replays a GPU trace without a window: restores the snapshot, feeds the recorded records

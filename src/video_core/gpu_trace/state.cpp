@@ -295,6 +295,8 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
         } else if (!cursor.Get(pusher.dma_registers) ||
                    !cursor.Get(pusher.inline_to_memory_registers)) {
             return false;
+        } else {
+            Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(pusher.dma_registers);
         }
         if (!cursor.Get(pusher.puller.regs) || !cursor.Get(pusher.puller.bound_engines) ||
             !cursor.Done()) {
@@ -377,7 +379,12 @@ bool StateAccess::Restore(const Record& record, u32 version, ChannelState* chann
     case StateKind::Fermi2D:
         return GetRegs(cursor, channel->payload->fermi_2d.regs);
     case StateKind::MaxwellDMA:
-        return GetRegs(cursor, channel->payload->maxwell_dma.regs);
+        if (!GetRegs(cursor, channel->payload->maxwell_dma.regs)) {
+            return false;
+        }
+        Tegra::Engines::MaxwellDMA::SyncLegacyOrigins(
+            channel->payload->maxwell_dma.regs.reg_array);
+        return true;
     case StateKind::KeplerMemory:
         return GetRegs(cursor, channel->payload->kepler_memory.regs);
     case StateKind::MacroContext: {

@@ -16,6 +16,7 @@
 #include "common/display_hdr.h"
 #include "common/logging.h"
 #include <ranges>
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
@@ -37,6 +38,7 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/video_core.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_address_map.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
@@ -146,14 +148,23 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
 
 } // Anonymous namespace
 
-Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
+VkPhysicalDevice SelectPhysicalDevice(const vk::Instance& instance) {
     const std::vector<VkPhysicalDevice> devices = instance.EnumeratePhysicalDevices();
-    const u32 device_index = Settings::values.vulkan_device.GetValue();
-    if (device_index >= u32(devices.size())) {
-        LOG_ERROR(Render_Vulkan, "Invalid device index {}!", device_index);
+    VideoCore::g_start_failure.graphics_cards = static_cast<u32>(devices.size());
+    if (devices.empty()) {
+        LOG_ERROR(Render_Vulkan, "No Vulkan devices were found");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
     }
-    const vk::PhysicalDevice physical_device(devices[device_index], dld);
+    const u32 device_index = Settings::values.vulkan_device.GetValue();
+    if (device_index >= devices.size()) {
+        LOG_WARNING(Render_Vulkan, "Device index {} is out of range, using device 0", device_index);
+        return devices.front();
+    }
+    return devices[device_index];
+}
+
+Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
+    const vk::PhysicalDevice physical_device(SelectPhysicalDevice(instance), dld);
     return Device(*instance, physical_device, surface, dld);
 }
 
@@ -272,6 +283,7 @@ try
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
+    VideoCore::g_start_failure.vulkan_error = exception.what();
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
 
@@ -288,6 +300,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         VideoCommon::GpuSplit::Get().LendRender([&] { Composite(framebuffers); });
         return;
     }
+    const Common::Nx2Activity::WorkScope compositing{Common::Nx2Activity::Work::Composite};
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
