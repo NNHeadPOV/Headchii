@@ -33,7 +33,10 @@ public:
                              const FrontendCommon::SettingsTransfer::ImportPlan& plan);
     static void ShowImportFailed(QWidget* parent);
 
-    /// Asks whether to put back the settings from before the last import.
+    /// The settings can't be copied before a reset. True when the user resets them all the same.
+    static bool AskResetWithoutCopy(QWidget* parent);
+
+    /// Asks whether to put back the settings from before the last import or reset.
     static bool AskUndo(QWidget* parent);
     static void ShowUndone(QWidget* parent, bool restored);
 };

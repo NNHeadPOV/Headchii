@@ -100,17 +100,21 @@ struct ImportPlan {
 /// this install's tokens, passwords and API keys.
 [[nodiscard]] ImportPlan Plan(const Bundle& bundle);
 
+/// Keeps a copy of the current settings for RestoreBackup, in place of an earlier one. Returns
+/// false, with the earlier copy still there, when a current file can't be copied.
+[[nodiscard]] bool KeepCopy();
+
 /// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
 /// and input profiles the file does not carry keep their settings. Returns false, with the
 /// settings as they were, when a current file can't be copied or a write fails.
 bool Apply(const ImportPlan& plan);
 
-/// Whether a copy from before the last import exists.
+/// Whether a copy from before the last import or reset exists.
 [[nodiscard]] bool HasBackup();
 
-/// Puts back the settings from before the last import, exactly as they were (games the import
-/// added lose their settings again), and removes the copy. Nothing changes when the copy or the
-/// current files can't be read.
+/// Puts back the settings from before the last import or reset, exactly as they were (games the
+/// import added lose their settings again), and removes the copy. Nothing changes when the copy or
+/// the current files can't be read.
 bool RestoreBackup();
 
 } // namespace FrontendCommon::SettingsTransfer

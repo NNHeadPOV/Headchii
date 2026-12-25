@@ -628,7 +628,7 @@
   </action>
   <action name="action_Undo_Settings_Import">
    <property name="text">
-    <string>&amp;Undo Settings Import</string>
+    <string>&amp;Undo Settings Import or Reset</string>
    </property>
   </action>
   <action name="action_Mod_Store">

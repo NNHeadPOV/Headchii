@@ -103,7 +103,9 @@ void ConfigureGeneral::ResetDefaults() {
         470,
         tr("Reset all settings?"),
         tr("This removes your global settings and all per-game overrides. It does not delete "
-           "your games or saves. A running game must stop first."),
+           "your games or saves. A running game must stop first.\n\n"
+           "Lichii keeps a copy of your current settings: Tools \u203a Undo Settings Import or "
+           "Reset puts them back."),
         tr("Reset all settings"),
         tr("Cancel")};
     if (confirmation.exec() != QDialog::Accepted) {

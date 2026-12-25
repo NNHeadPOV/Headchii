@@ -212,6 +212,36 @@ TEST_CASE("Settings import merges game settings and undo puts the previous ones 
     CHECK_FALSE(ST::HasBackup());
 }
 
+TEST_CASE("Settings come back after a reset", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", "[Renderer]\nvalue=1\n");
+    install.Write("custom/A.ini", "[Cpu]\nvalue=1\n");
+    REQUIRE(ST::KeepCopy());
+    CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=1\n");
+
+    // What a reset does: the files go, and the defaults are written.
+    fs::remove(install.Config() / "custom/A.ini");
+    install.Write("qt-config.ini", "[Renderer]\nvalue=0\n");
+    REQUIRE(ST::HasBackup());
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=1\n");
+    CHECK(install.Read("custom/A.ini") == "[Cpu]\nvalue=1\n");
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("A settings copy that can't be made leaves the earlier one", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", "[Renderer]\nvalue=1\n");
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", "[Renderer]\nvalue=2\n");
+    // A file in the place of the folder with the games' settings: it can't be listed.
+    install.Write("custom", "a file");
+    CHECK_FALSE(ST::KeepCopy());
+    fs::remove(install.Config() / "custom");
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=1\n");
+}
+
 TEST_CASE("Settings import moves the source install's folders and drops missing ones",
           "[settings_transfer]") {
     const Install install;

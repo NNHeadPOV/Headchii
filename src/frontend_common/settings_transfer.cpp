@@ -742,16 +742,15 @@ ImportPlan Plan(const Bundle& bundle) {
     return plan;
 }
 
-bool Apply(const ImportPlan& plan) {
-    const auto live = Live();
+bool KeepCopy() {
     const auto backup = Backup();
     Location staging{backup.root, {}};
     staging.root += ".tmp";
     staging.switches = staging.root / SwitchesFile;
     std::error_code ec;
     fs::remove_all(staging.root, ec);
-    // Every current settings file goes into the copy, or nothing is imported.
-    const auto current = ReadFiles(live);
+    // Every current settings file goes into the copy, or there is none.
+    const auto current = ReadFiles(Live());
     bool copied = current && fs::create_directories(staging.root, ec);
     if (copied) {
         MakePrivate(staging.root, true);
@@ -763,16 +762,22 @@ bool Apply(const ImportPlan& plan) {
         copied = !ec;
     }
     if (!copied) {
-        LOG_ERROR(Config, "Could not keep a copy of the current settings; nothing was imported");
+        LOG_ERROR(Config, "Could not keep a copy of the current settings");
         fs::remove_all(staging.root, ec);
+    }
+    return copied;
+}
+
+bool Apply(const ImportPlan& plan) {
+    if (!KeepCopy()) {
         return false;
     }
-    if (!WriteFiles(live, plan.files)) {
+    if (!WriteFiles(Live(), plan.files)) {
         RestoreBackup();
         return false;
     }
     LOG_INFO(Config, "Imported {} settings files; the previous ones are in {}", plan.files.size(),
-             Common::FS::PathToUTF8String(backup.root));
+             Common::FS::PathToUTF8String(Backup().root));
     return true;
 }
 
@@ -807,7 +812,7 @@ bool RestoreBackup() {
     }
     std::error_code ec;
     fs::remove_all(Backup().root, ec);
-    LOG_INFO(Config, "Restored the {} settings files from before the import", files->size());
+    LOG_INFO(Config, "Restored the {} settings files of the copy", files->size());
     return true;
 }
 

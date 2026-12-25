@@ -6229,6 +6229,13 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
     } else {
         result = configure_dialog.exec();
     }
+    if (result != QDialog::Accepted && UISettings::values.reset_to_defaults) {
+        // As they were before this dialog, so without controller edits that were not applied.
+        configure_dialog.RestoreInputConfiguration();
+        config->SaveAllValues();
+        UISettings::values.reset_to_defaults = FrontendCommon::SettingsTransfer::KeepCopy() ||
+                                               SettingsTransferDialog::AskResetWithoutCopy(this);
+    }
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied &&
         !UISettings::values.reset_to_defaults) {
         // Runs if the user hit Cancel or closed the window, and did not ever press the Apply button
