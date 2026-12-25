@@ -80,10 +80,24 @@ server and the upload API are in `tools/bug-reports-server/`.
 - The zip is deleted only after the server confirms the whole file. When it can't be sent, it stays in
   `<log dir>/bug-reports/`.
 - **Cancel** stops the upload and asks the server to delete what it has.
-- The server gives the report its ID, `LR-XXXX-XXXX`. It is safe to post. The last ones are in
-  **Settings → Diagnostics**.
+- The server gives the report its ID, `LR-XXXX-XXXX`. It is safe to post. The last 50 are in
+  **Settings → Diagnostics → Bug reports**, where the player can also delete them.
 - Besides the zip, the server gets the description, the build, the OS, the game's title, ID and
   version, the GPU and driver, `state`, and the zip's size and SHA-256.
+
+## What happened to a report
+
+Lichii shows the player what happened to each sent report: received, in progress, should be fixed and in which build, not
+fixed yet, closed, or an answer from the maintainers. `src/frontend_common/bug_report_outcome.h` turns the server's
+answer into what the player reads, and `OutcomeWatch` in `bug_report_upload.h` asks for it.
+
+- It asks about each report at most once a day, from 20 s after the start, and when the player opens the list. Each
+  question has its own connection, in random order and about 40 s apart, so the questions don't show that the reports
+  come from one PC. The page above tells the player so.
+- **Still happens** opens the problem again on the server. Without a connection it is kept and sent later.
+- After an update, a card says once per build which reported problems should be fixed now. In Big Picture it is a window.
+  It never shows over a game. The update window names the reports that the update should fix.
+- A server that doesn't tell what happened leaves every report at "Sent".
 
 ## Files
 
@@ -104,7 +118,7 @@ Parts are added in this order while they fit; those before the screenshot are sm
 | `refused_shaders.json` | While a game runs: the shaders Lichii could not translate since it started, schema below. Their draws and dispatches are skipped. It holds no shader code. |
 | `events.txt` | What happened since Lichii started: boots, failed loads, pauses, changed settings and sleep, with times in UTC. |
 | `threads-host.txt` | Every named thread (Windows) or every thread (Linux, macOS) of Lichii, looked at three times 0.5 s apart: CPU use and each different call stack. Frames are `module+0xoffset`; resolve them with `tools/nx2/symbolize.py` and the build, platform and build ID in `bundle.json` (see [symbols.md](symbols.md)). A list of the modules with their build IDs follows the stacks. On Linux, frames are return addresses found on the stack, so a few can be left over from earlier calls. |
-| `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder) and its call stack. |
+| `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder, kernel objects) and its call stack. See [What a guest thread waits for](#what-a-guest-thread-waits-for). |
 | `crashes/<time>.txt` | Earlier sessions that ended in a crash or a lost GPU, at most five: build, game, crash lines and the last 48 KiB of the log. Lichii makes them at its next start and keeps them in `<log dir>/crash-records/`. |
 | `screenshot.png` | The presented frame, at most 1080 lines. |
 | `frame/manifest.jsonl` | The frame dump manifest (`EDEN_NX2_FRAME_DUMP` with `_SAMPLED`, see [debugging-tools.md](debugging-tools.md)). Previews are JPEGs (`"png": null, "preview": "<name>.jpg"`) of at most 512 pixels a side; stats come from the full-precision data. `.raw.zst` files are not written (`"raw": null`). Sampled textures keep every level of their view, BCn and ASTC decoded for the preview (`"decoded"`). They take at most half the 1 GiB capture budget and none more than 64 MiB, so the passes after them still fit: a mip chain that does not fit loses its finest levels first (`"levels_skipped_for_size"`), and one whose coarsest level does not fit is listed with `"skipped": "size"`. `gpu_written` says whether the graphics card wrote a sampled image: false means that no draw, dispatch, clear or copy did, or that the game replaced it from the CPU since. A write through a buffer over the same memory does not count, and a dispatch that was set up but then skipped does. |
@@ -115,6 +129,25 @@ Parts are added in this order while they fit; those before the screenshot are sm
 | `frame/shaders/spirv/` | The SPIR-V each stage was built from: `<pipeline>-<stage>.spv`, `<shader>-cs.spv`. SPIR-V is there only for pipelines already built (`built` in `shaders.jsonl`). |
 | `frame/*.jpg` | The present source, pass colour targets, compute storage images, then sampled textures ordered nearest the present first (see the size limit above). |
 | `logs/eden_log.txt.old` | The previous session's log (`<log>.old.txt` on disk), trimmed the same way. |
+
+## What a guest thread waits for
+
+A thread in `Waiting (Synchronization)` has a line with the kernel objects it waits for. Any one of them wakes it. Without that line it waits for no object, only for its timeout or for another thread to cancel the wait.
+
+```
+t157 prio 44 core 0: Waiting (Synchronization) "VideoDecoderThread"
+    waits for KReadableEvent #3 or KReadableEvent #4 "nx2:vdecsvc:Ready"
+t88 prio 44 core 0: Waiting (Synchronization) "MainThread"
+    waits for KThread #5 (exit of t91)
+```
+
+- `#4` is the same object wherever it appears in this file. It means nothing in another report.
+- The name is the one Lichii's service gave the event. An event without a name was made by the game, or its service has closed it.
+- Lichii names the thread that ends the wait only where the kernel knows it: a thread waited on to exit, or the holder of a lock (`lock 0x... held by t91`). Any thread or service can signal an event, so an event has none.
+- Threads that wait on the same condition variable or arbiter show the same `key`.
+- `Waiting (IPC)` waits for a service's reply or, in a thread that serves a light session, for the next request. The report doesn't say which service or session; the call stack often does.
+
+The objects are read when the report is made. Nothing is recorded while the game runs. Like the rest of the thread list, this needs the scheduler lock, so a game that is stuck with that lock held has no `threads-guest.txt`, and `bundle.json` lists it under `incomplete`.
 
 ## bundle.json
 
@@ -176,19 +209,20 @@ In `frame_times.json`, over the same seconds as the frame times:
                   "mean": { "free_frame_ms": 1.37, "acquire_ms": 4.13, "present_ms": 0.13 } }
 ```
 
-- **`gpu_load`**: once a second, Lichii times the host GPU's work for one frame, as the performance
-  overlay shows it. `percent` is that work's share of the frame's time, averaged over the samples.
-  It leaves out the final copy to the window and other programs. Near 100 the card is the limit;
-  well below it, look at the display wait and the threads.
+- **`gpu_load`**: while the performance overlay is open, Lichii times the host GPU's work for one
+  frame at each of the overlay's updates. `percent` is that work's share of the frame's time,
+  averaged over the samples. It leaves out the final copy to the window and other programs. Near 100
+  the card is the limit; well below it, look at the display wait and the threads.
 - **`display_wait`**: one entry for each entry of `intervals_ms`, with the waits that ended in that
   interval. `free_frame_ms` is the renderer waiting for a frame to draw into, which the presenter or
   the GPU still used. `acquire_ms` is the wait for a free image of the window, and for the previous
   frame to be shown when the display paces the game. `present_ms` is the driver's present call. With
   a present thread, the last two hold the game back only through the first, so don't add them up.
   `null` means no such wait ended in that interval. `mean` is per game frame.
-- `"not available"` stands in place of a number or a list that Lichii couldn't measure: the driver
-  has no GPU timestamps, the renderer isn't Vulkan, or no frame was shown in those seconds. It is never
-  0 for that. `gpu_load_percent` in `bundle.json` does the same.
+- `"not available"` stands in place of a number or a list that Lichii couldn't measure: the
+  performance overlay was closed (`gpu_load` only), the driver has no GPU timestamps, the renderer
+  isn't Vulkan, or no frame was shown in those seconds. It is never 0 for that. `gpu_load_percent`
+  in `bundle.json` does the same.
 
 ## mod_files.json
 

@@ -2078,34 +2078,46 @@ bool BufferCache<P>::DMACopy(
 
 template <class P>
 bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
-    const std::optional<DAddr> cpu_dst_address = gpu_memory->GpuToCpuAddress(dst_address);
-    if (!cpu_dst_address) {
+    // amount counts 32-bit words, while FindBuffer takes a 32-bit byte count.
+    if (amount > std::numeric_limits<u32>::max() / sizeof(u32)) {
         return false;
     }
-    // amount counts words: the range is checked in bytes, as it is cleared.
-    const size_t size = amount * sizeof(u32);
-    const bool dest_dirty = IsRegionRegistered(*cpu_dst_address, size);
-    if (!dest_dirty) {
-        return false;
+    const size_t size = static_cast<size_t>(amount) * sizeof(u32);
+    // GPU pages that follow each other can be apart in device memory: each run is cleared on its
+    // own, as the guest memory write is.
+    auto device_runs = gpu_memory->GetSubmappedDeviceRange(dst_address, size);
+    device_runs.erase(std::remove_if(device_runs.begin(), device_runs.end(),
+                                     [this](const auto& run) {
+                                         return !IsRegionRegistered(run.first, run.second);
+                                     }),
+                      device_runs.end());
+    for (const auto& [device_address, run_size] : device_runs) {
+        ClearDownload(device_address, run_size);
+        gpu_modified_ranges.Subtract(device_address, run_size);
+        NoteUniformWrite(device_address, run_size);
     }
-
-    ClearDownload(*cpu_dst_address, size);
-    gpu_modified_ranges.Subtract(*cpu_dst_address, size);
-    NoteUniformWrite(*cpu_dst_address, size);
-
-    const BufferId buffer = FindBuffer(*cpu_dst_address, static_cast<u32>(size), false);
-    Buffer& dest_buffer = slot_buffers[buffer];
-    // As DMACopy: the CPU's bytes on these pages reach the buffer first. A command list page is
-    // copied from the buffer whole after the clear (Nx2CopyListPages).
-    SynchronizeBuffer(dest_buffer, *cpu_dst_address, static_cast<u32>(size),
-                      Tegra::Nx2ListIndirect::OwedReader::Bind, false);
-    const u32 offset = dest_buffer.Offset(*cpu_dst_address);
-    runtime.ClearBuffer(dest_buffer, offset, size, value);
-    dest_buffer.MarkUsage(offset, size);
-    if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
-        Nx2NoteListWrite(buffer, *cpu_dst_address, size);
+    // Before any clear: finding a run's buffer can delete another run's.
+    do {
+        channel_state->has_deleted_buffers = false;
+        for (const auto& [device_address, run_size] : device_runs) {
+            (void)FindBuffer(device_address, static_cast<u32>(run_size), false);
+        }
+    } while (channel_state->has_deleted_buffers);
+    for (const auto& [device_address, run_size] : device_runs) {
+        const BufferId buffer = FindBuffer(device_address, static_cast<u32>(run_size), false);
+        Buffer& dest_buffer = slot_buffers[buffer];
+        // As DMACopy: the CPU's bytes on these pages reach the buffer first. A command list page
+        // is copied from the buffer whole after the clear (Nx2CopyListPages).
+        SynchronizeBuffer(dest_buffer, device_address, static_cast<u32>(run_size),
+                          Tegra::Nx2ListIndirect::OwedReader::Bind, false);
+        const u32 offset = dest_buffer.Offset(device_address);
+        runtime.ClearBuffer(dest_buffer, offset, run_size, value);
+        dest_buffer.MarkUsage(offset, run_size);
+        if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
+            Nx2NoteListWrite(buffer, device_address, run_size);
+        }
     }
-    return true;
+    return !device_runs.empty();
 }
 
 template <class P>
@@ -2589,6 +2601,10 @@ template <class P>
 void BufferCache<P>::BindGraphicsTextureBuffer(size_t stage, size_t tbo_index, GPUVAddr gpu_addr,
                                                u32 size, PixelFormat format, bool is_written,
                                                bool is_image) {
+    if (stage >= NUM_STAGES || tbo_index >= NUM_TEXTURE_BUFFERS) {
+        LOG_ERROR(HW_GPU, "Invalid graphics texture buffer stage {} or index {}", stage, tbo_index);
+        return;
+    }
     channel_state->enabled_texture_buffers[stage] |= 1U << tbo_index;
     channel_state->enabled_texture_buffers_stage_mask |= u8{1} << stage;
     channel_state->written_texture_buffers[stage] |= (is_written ? 1U : 0U) << tbo_index;
@@ -4472,7 +4488,15 @@ void BufferCache<P>::UpdateIndexBuffer() {
     const GPUVAddr gpu_addr_end = index_buffer_ref.EndAddress();
     const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin);
     const u32 draw_size = (index_buffer_ref.count + index_buffer_ref.first) * u32(index_buffer_ref.FormatSizeInBytes());
-    const u32 size = (std::min)(address_size, draw_size);
+    u32 size = (std::min)(address_size, draw_size);
+    // An end address below the start wraps address_size to ~4 GiB, and a bogus index count
+    // does the same to draw_size: the draw then creates a multi-GiB buffer the guest never
+    // has, and VRAM grows until the machine locks up (Metroid Prime Remastered's Morph
+    // Ball, eden-emulator/Issue-Reports#763). Clamp to the mapped range, as
+    // UpdateVertexBuffer already does.
+    if (!gpu_memory->IsWithinGPUAddressRange(gpu_addr_begin + size) || size >= 64_MiB) {
+        size = static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr_begin, size));
+    }
     if (size == 0) {
         channel_state->index_buffer = NULL_BINDING;
         return;
@@ -4772,6 +4796,7 @@ void BufferCache<P>::MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u3
     if (needs_sync) {
         Buffer& buffer = slot_buffers[buffer_id];
         buffer.setWriteTick(runtime.CurrentTick());
+        buffer.setWriteStamp(runtime.WriteStamp());
     }
     Nx2WidenOverOwed(slot_buffers[buffer_id], device_addr, size);
     Nx2ForgetOwed(device_addr, size);
@@ -5258,10 +5283,7 @@ BufferId BufferCache<P>::FindBuffer(DAddr device_addr, u32 size, bool sparse_com
 
 template <class P>
 void BufferCache<P>::SynchronizeBufferWrites(Buffer& buffer) {
-    const u64 buffer_tick = buffer.getWriteTick();
-    if (!runtime.IsFree(buffer_tick)) {
-        runtime.Wait(buffer_tick);
-    }
+    runtime.WaitForWrite(buffer.getWriteStamp());
 }
 
 template <class P>

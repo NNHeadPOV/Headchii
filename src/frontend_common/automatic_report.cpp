@@ -41,7 +41,10 @@ constexpr auto SettingNames = std::to_array<std::string_view>({
     // Core and processor
     "use_multi_core", "memory_layout_mode", "use_speed_limit", "speed_limit", "sync_core_speed",
     "cpu_backend", "cpu_accuracy", "use_custom_cpu_ticks", "cpu_ticks", "yield_backoff",
-    "static_cpu", "fast_cpu_time", "fast_gpu_time", "use_docked_mode",
+#ifdef ARCHITECTURE_x86_64
+    "static_cpu",
+#endif
+    "fast_cpu_time", "fast_gpu_time", "use_docked_mode",
     "cpuopt_page_tables", "cpuopt_block_linking", "cpuopt_return_stack_buffer",
     "cpuopt_fast_dispatcher", "cpuopt_context_elimination", "cpuopt_const_prop", "cpuopt_misc_ir",
     "cpuopt_reduce_misalign_checks", "cpuopt_fastmem", "cpuopt_fastmem_exclusives",
@@ -314,7 +317,8 @@ json Report(const SessionFacts& facts) {
 std::string Code(std::string_view text) {
     constexpr auto names = std::to_array<std::string_view>({"SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE",
                                                             "SIGTRAP", "SIGABRT", "abort()",
-                                                            "CRT invalid-parameter failure"});
+                                                            "CRT invalid-parameter failure",
+                                                            "queries_missing"});
     const bool exception = text.size() == 10 && text.starts_with("0x") && IsHex(text.substr(2));
     return exception || Holds(names, text) ? std::string{text} : std::string{};
 }

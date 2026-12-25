@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -49,13 +50,15 @@ struct Read {
 };
 
 // Reads of cx[UR4] under the guard given in bits 12-15.
-constexpr std::array<Read, 4> Reads(u32 guard) {
+constexpr std::array<Read, 5> Reads(u32 guard) {
     const u32 bits = guard << 12;
     return {{
         {"MOV R4, cx[UR4][0x24]", {{0x00040a02 | bits, 0x00000904, 0x08000f00, 0}}},
         {"FFMA R4, R2, R3, cx[UR4][0x20]", {{0x02040623 | bits, 0x00000804, 0x08010003, 0}}},
         {"FFMA R4, R2, cx[UR4][0x28], R3", {{0x02040a23 | bits, 0x00000a04, 0x08010003, 0}}},
         {"FMUL R4, R2, cx[UR4][0x14]", {{0x02040a20 | bits, 0x00000504, 0x08410000, 0}}},
+        {"SHF.R.W.S32.HI R4, RZ, cx[UR4][0x12c], R2",
+         {{0xff040a19 | bits, 0x00004b04, 0x08011c02, 0}}},
     }};
 }
 
@@ -141,6 +144,87 @@ IR::Program Translate(const std::vector<u64>& instructions,
     return Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host_info);
 }
 
+// The value the program stores, with every bound constant buffer word reading `cbuf` and every
+// bindless one `bindless`.
+u64 Evaluate(const IR::Value& value, u32 cbuf, u32 bindless) {
+    if (value.IsImmediate()) {
+        return value.U32();
+    }
+    const IR::Inst& inst = *value.InstRecursive();
+    const auto wide = [&](size_t index) { return Evaluate(inst.Arg(index), cbuf, bindless); };
+    const auto arg = [&](size_t index) { return static_cast<u32>(wide(index)); };
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::GetCbufU32:
+        return cbuf;
+    case IR::Opcode::LoadStorage32:
+        return bindless;
+    case IR::Opcode::BitwiseAnd32:
+        return arg(0) & arg(1);
+    case IR::Opcode::UMin32:
+        return (std::min)(arg(0), arg(1));
+    case IR::Opcode::ShiftRightArithmetic32:
+        REQUIRE(arg(1) < 32);
+        return static_cast<u32>(static_cast<s32>(arg(0)) >> arg(1));
+    case IR::Opcode::ShiftRightLogical32:
+        REQUIRE(arg(1) < 32);
+        return arg(0) >> arg(1);
+    case IR::Opcode::ShiftLeftLogical64:
+        REQUIRE(arg(1) < 64);
+        return wide(0) << arg(1);
+    case IR::Opcode::ShiftRightLogical64:
+        REQUIRE(arg(1) < 64);
+        return wide(0) >> arg(1);
+    case IR::Opcode::CompositeConstructU32x2:
+        return wide(0) | (wide(1) << 32);
+    case IR::Opcode::PackUint2x32:
+    case IR::Opcode::UnpackUint2x32:
+        return wide(0);
+    case IR::Opcode::CompositeExtractU32x2:
+        return static_cast<u32>(wide(0) >> (arg(1) * 32));
+    case IR::Opcode::ULessThan:
+        return arg(0) < arg(1);
+    case IR::Opcode::SelectU32: {
+        const IR::Value condition = inst.Arg(0);
+        const bool taken = condition.IsImmediate() ? condition.U1() : arg(0) != 0;
+        return arg(taken ? 1 : 2);
+    }
+    default:
+        throw std::logic_error(std::string{IR::NameOf(inst.GetOpcode())});
+    }
+}
+
+u32 Shift(const Instruction& shift, u32 source, u32 amount) {
+    // MOV Rs, c[0x0][0x10] and ULDC.64 URn, c[0x0][0x140]
+    const u32 low = shift.Bits(24, 8), high = shift.Bits(64, 8);
+    Instruction load_source{LoadCondition};
+    load_source.words[0] = 0x00007a02 | ((low == 255 ? high : low) << 16);
+    Instruction load_pointer{LoadPointer};
+    load_pointer.words[0] = 0x00007ab9 | (shift.Bits(32, 6) << 16);
+    Instruction store{StoreResult};
+    store.words[1] = 0x00001000 | shift.Bits(16, 8);
+    // STS [RZ+0x10], Rd
+    store.words[0] = 0xff007388;
+    const auto lowered =
+        LowerToMaxwell(std::array{load_source, load_pointer, shift, store, Exit});
+    INFO(std::string{lowered.error});
+    REQUIRE(static_cast<bool>(lowered));
+    Shader::ObjectPool<IR::Inst> inst_pool{8192};
+    Shader::ObjectPool<IR::Block> block_pool{32};
+    const IR::Program program =
+        Translate(lowered.instructions, {.min_ssbo_alignment = 16, .support_int64 = true},
+                  inst_pool, block_pool);
+    REQUIRE(Count(program, IR::Opcode::LoadStorage32) == 1);
+    REQUIRE(Count(program, IR::Opcode::WriteSharedU32) == 1);
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (inst.GetOpcode() == IR::Opcode::WriteSharedU32) {
+                return static_cast<u32>(Evaluate(inst.Arg(1), source, amount));
+            }
+        }
+    }
+    return 0;
+}
+
 // Loads the word at byte R8 of the constant buffer whose descriptor is entry R2 of the table at
 // c[bank][offset]
 std::array<Instruction, 11> TableRead(u32 bank, u32 offset) {
@@ -194,6 +278,69 @@ TEST_CASE("Ampere guarded bindless constant buffer reads bind their buffer",
             CHECK(buffers[0].is_bindless_cbuf);
         }
     }
+}
+
+TEST_CASE("Ampere SHF takes its amount from a bindless constant buffer", "[video_core][ampere]") {
+    // SHF.R.W.S32.HI Rd, RZ, cx[URn][0x12c], Rs, as nvdisasm (SM86) prints them, from the fragment
+    // programs that draw Mario in Super Mario Galaxy 2 (Switch 2).
+    constexpr std::array<Instruction, 5> logged{{
+        {{0xff097a19, 0x00004b06, 0x08011c05, 0x000fe400}},
+        {{0xff0b7a19, 0x00004b06, 0x08011c0b, 0x000fc800}},
+        {{0xff0a7a19, 0x00004b06, 0x08011c04, 0x000fe200}},
+        {{0xff047a19, 0x00004b04, 0x08011c04, 0x000fe400}},
+        {{0xff037a19, 0x00004b04, 0x08011c00, 0x001fe200}},
+    }};
+    constexpr std::array<u32, 5> sources{0U, 1U, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFE00U};
+    constexpr std::array<u32, 8> amounts{0U, 1U, 2U, 31U, 32U, 33U, 63U, 0xFFFFFFFFU};
+    const auto arithmetic = [](u32 value, u32 amount) {
+        return static_cast<u32>(static_cast<s32>(value) >> amount);
+    };
+    for (const Instruction& wrapped : logged) {
+        INFO("word 0 " << std::hex << wrapped.words[0]);
+        Instruction clamped{wrapped};
+        clamped.words[2] &= ~0x800U;
+        // SHF.R.W.U32.HI
+        Instruction logical{wrapped};
+        logical.words[2] |= 0x200U;
+        for (const u32 source : sources) {
+            for (const u32 amount : amounts) {
+                INFO("source " << source << " amount " << amount);
+                CHECK(Shift(wrapped, source, amount) == arithmetic(source, amount & 31));
+                CHECK(Shift(clamped, source, amount) ==
+                      arithmetic(source, (std::min)(amount, 31U)));
+                CHECK(Shift(logical, source, amount) == source >> (amount & 31));
+            }
+        }
+    }
+
+    // SHF.R.U32 R9, R5, cx[UR6][0x12c], RZ, with and without .W
+    constexpr Instruction low{{0x05097a19, 0x00004b06, 0x080016ff, 0}};
+    Instruction low_wrapped{low};
+    low_wrapped.words[2] |= 0x800U;
+    // SHF.L.U32 R9, R5, cx[UR6][0x12c], RZ
+    Instruction left{low};
+    left.words[2] &= ~0x1000U;
+    for (const u32 amount : amounts) {
+        INFO("amount " << amount);
+        CHECK(Shift(low, 0x80000001U, amount) == (amount < 32 ? 0x80000001U >> amount : 0U));
+        CHECK(Shift(low_wrapped, 0x80000001U, amount) == 0x80000001U >> (amount & 31));
+        CHECK(Shift(left, 0x80000001U, amount) == (amount < 32 ? 0x80000001U << amount : 0U));
+    }
+
+    const auto refused = [](Instruction instruction, u32 word, u32 bits) {
+        instruction.words[word] ^= bits;
+        return !LowerToMaxwell(std::array{LoadPointer, instruction, Exit});
+    };
+    CHECK_FALSE(refused(logged[0], 0, 0));
+    CHECK(refused(logged[0], 0, 0x0a000000)); // a low word that is not RZ
+    CHECK(refused(logged[0], 1, 0x00000001)); // an odd descriptor register
+    CHECK(refused(logged[0], 1, 0x00400000)); // a bank next to the descriptor
+    CHECK(refused(logged[0], 1, 0x80000000));
+    CHECK(refused(logged[0], 2, 0x00000400)); // .S64
+    CHECK(refused(logged[0], 2, 0x00000600)); // .U64
+    CHECK(refused(logged[0], 2, 0x00001000)); // a left shift
+    CHECK(refused(logged[0], 2, 0x00010000)); // the low word of a signed shift
+    CHECK(refused(logged[0], 2, 0x04000000));
 }
 
 TEST_CASE("Ampere bindless constant buffer tables bind the slots an index can reach",

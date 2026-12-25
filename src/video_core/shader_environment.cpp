@@ -9,6 +9,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <limits>
 #include <thread>
 #include <filesystem>
 #include <cstring>
@@ -46,6 +47,7 @@
 #include "video_core/shader_cache_v2/cache.h"
 #include "video_core/shader_cache_v2/records.h"
 #include "video_core/shader_environment.h"
+#include "video_core/shader_handle_program.h"
 #include "video_core/shader_stage_translation.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
@@ -253,6 +255,12 @@ u64 GenericEnvironment::ReadInstruction(u32 address) {
     return gpu_memory->Read<u64>(program_base + address);
 }
 
+u32 GenericEnvironment::ProgramSizeLimit() const {
+    // A lowered native program is read only inside its cached code (ReadInstruction throws past
+    // it), and lowering can make it longer than a Maxwell program's limit.
+    return native_source_size ? std::numeric_limits<u32>::max() : Shader::MAX_PROGRAM_SIZE;
+}
+
 u32 GenericEnvironment::TranslateProgramAddress(u32 address) const {
     if (const auto translated = Shader::Ampere::NativeProgramAddress(code, address)) return *translated;
     if (native_source_size || Shader::Ampere::HasNativeAddressMap(code))
@@ -374,6 +382,11 @@ size_t GenericEnvironment::ReadSizeBytes() const noexcept {
     return read_highest - read_lowest + INST_SIZE;
 }
 
+bool GenericEnvironment::ReadInsideProgram() const noexcept {
+    return read_lowest >= start_address &&
+           u64{read_highest} + INST_SIZE <= u64{start_address} + Shader::MAX_PROGRAM_SIZE;
+}
+
 bool GenericEnvironment::CanBeSerialized() const noexcept {
     // Read properties, the texture markers and the local layout are four more values.
     return !has_unbound_instructions &&
@@ -478,7 +491,8 @@ void GenericEnvironment::Serialize(std::ostream& file, u32 read_properties) cons
 
 std::optional<u64> GenericEnvironment::TryFindSize() {
     static constexpr size_t BLOCK_SIZE = 0x1000;
-    static constexpr size_t MAXIMUM_SIZE = 0x100000;
+    // Control flow analysis gives up at the same size (ProgramSizeLimit).
+    static constexpr size_t MAXIMUM_SIZE = Shader::MAX_PROGRAM_SIZE;
 
     static constexpr u64 SELF_BRANCH_A = 0xE2400FFFFF87000FULL;
     static constexpr u64 SELF_BRANCH_B = 0xE2400FFFFF07000FULL;
@@ -1691,6 +1705,12 @@ bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, 
     return it->second != 0;
 }
 
+u32 FileEnvironment::ProgramSizeLimit() const {
+    // Only the recorded range is read (ReadInstruction throws outside it), and a lowered native
+    // program it replays may be longer than a Maxwell program's limit.
+    return std::numeric_limits<u32>::max();
+}
+
 u64 FileEnvironment::ReadInstruction(u32 address) {
     if (address < read_lowest || address > read_highest) {
         throw Shader::LogicError("Out of bounds address {}", address);
@@ -2176,6 +2196,62 @@ bool RetryComputeHandleBankRefusal(u32 refused_bound_buffer, u32 bound_buffer, u
     return bound_buffer != refused_bound_buffer &&
            bound_buffer < Tegra::Engines::KeplerCompute::NumConstBuffers &&
            retries < MaxComputeHandleBankRetries;
+}
+
+void ReadRectTextureHeaders(RectTextureHeaders& headers, const Shader::Info& info,
+                            const Tegra::Engines::Maxwell3D& maxwell3d,
+                            Tegra::MemoryManager& gpu_memory, size_t stage) {
+    const auto& regs{maxwell3d.regs};
+    const auto& cbufs{maxwell3d.state.shader_stages[stage].const_buffers};
+    const auto cbuf_address = [&](u32 index) -> CbufBinding {
+        if (index < cbufs.size() && cbufs[index].enabled) {
+            return {cbufs[index].address, cbufs[index].size};
+        }
+        if (index == 17 && maxwell3d.root_tables.loaded) {
+            const auto& tables{maxwell3d.root_tables.tables};
+            return {0, static_cast<u32>(sizeof(tables)),
+                    reinterpret_cast<const u8*>(tables.data())};
+        }
+        return {};
+    };
+    const auto read_word = [&](u32 index, u32 offset) {
+        return VideoCommon::ReadCbufValue<u32>(
+            cbuf_address, index, offset,
+            [&](GPUVAddr address) { return gpu_memory.Read<u32>(address); });
+    };
+    const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
+    const bool byte_offsets{Tegra::Texture::UsesHeaderByteOffsetHandles(
+        gpu_memory.UsesNativeTiling(), Settings::GetCurrentProgramID())};
+    for (const Shader::TextureDescriptor& desc : info.rect_textures) {
+        if (headers.count == 32) {
+            return;
+        }
+        const u32 bit{1U << headers.count++};
+        u32 raw{read_word(desc.cbuf_index, desc.cbuf_offset)};
+        if (desc.has_secondary) {
+            raw = (raw << desc.shift_left) |
+                  (read_word(desc.secondary_cbuf_index, desc.secondary_cbuf_offset)
+                   << desc.secondary_shift_left);
+        }
+        const u32 index{Tegra::Texture::TextureHeaderIndex(
+            Tegra::Texture::TexturePair(raw, via_header_index).first, regs.tex_header.limit,
+            byte_offsets)};
+        if (index > regs.tex_header.limit) {
+            continue;
+        }
+        Tegra::Texture::TICEntry entry;
+        gpu_memory.ReadBlock(regs.tex_header.Address() + index * sizeof(entry), &entry,
+                             sizeof(entry));
+        const Shader::TextureType type{ConvertTextureType(entry)};
+        if (type == Shader::TextureType::Color2DRect) {
+            headers.rect |= bit;
+        } else if (type != Shader::TextureType::Color2D) {
+            continue;
+        }
+        if (entry.Address() != 0) {
+            headers.bound |= bit;
+        }
+    }
 }
 
 void CheckComputeHandleBanks(const Shader::Info& info) {

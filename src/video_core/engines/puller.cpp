@@ -98,6 +98,7 @@ void NoteRelease(DmaPusher& dma_pusher, GPUVAddr address, u32 payload, bool four
         return;
     }
     split.NoteSemaphoreWrite(*device, payload, true, false, landing);
+    split.NoteReport(!four_words);
     if (four_words) {
         // The payload as 64 bits (a timestamp follows).
         split.NoteSemaphoreWrite(*device + 4, 0, true, false, landing);
@@ -107,6 +108,7 @@ void NoteRelease(DmaPusher& dma_pusher, GPUVAddr address, u32 payload, bool four
 
 // Whether the back writes a payload release to memory when it runs it (CounterReport): below
 // High GPU accuracy, with fences that run their operations at once (FenceManager::SignalFence).
+// Otherwise the release lands once the host GPU passed its fence.
 bool ReleasesLandAtOnce() {
     const bool delay_fence =
         Settings::IsGPUFenceBehaviorDefault()
@@ -130,11 +132,15 @@ enum class AcquireCheck {
 // may also go down: only what it holds once the back ran everything sent so far decides one
 // (GpuSplit::SettledWordAt), and where the front can't tell that, or it doesn't meet it, it
 // drains as before.
+//
+// A release that waits for its fence meets an acquire too: the back runs the acquiring channel's
+// work after it, in the order the host GPU gets it. What the game can see at once must not
+// overtake it (GpuSplit::NoteAcquiredRelease).
 AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcquire& acquire,
                                u64& release, bool resumed_poll = false) {
     auto& split = VideoCommon::GpuSplit::Get();
     auto& stats = VideoCommon::g_acquire_stats;
-    if (!split.Active() || !split.FrontMacros() || !ReleasesLandAtOnce()) {
+    if (!split.Active() || !split.FrontMacros()) {
         VideoCommon::Count(stats.drain_settings);
         return AcquireCheck::Drain;
     }
@@ -220,6 +226,9 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
     };
     if (queued) {
         if (queued->known && acquire.Matches(queued->payload)) {
+            if (queued->fenced && !ReleasesLandAtOnce()) {
+                split.NoteAcquiredRelease(queued->entry);
+            }
             release = queued->position;
             return AcquireCheck::MetByQueued;
         }
@@ -248,6 +257,16 @@ AcquireCheck CheckWithoutDrain(DmaPusher& dma_pusher, const Puller::PendingAcqui
         }
     }
     return acquire.Matches(read_current()) ? AcquireCheck::Met : AcquireCheck::NotMet;
+}
+
+// An acquire goes on, or its channel waits, without the forced fence release a drain ends with. A
+// report with no fence of its own lands with the next fence, and none may come: make one.
+void FenceReports(DmaPusher& dma_pusher) {
+    auto& split = VideoCommon::GpuSplit::Get();
+    if (ReleasesLandAtOnce() || !split.TakeReportWithoutFence()) {
+        return;
+    }
+    OnBack([rasterizer = dma_pusher.rasterizer] { rasterizer->KickPendingFences(); }, FenceWrites);
 }
 
 // EDEN_NX2_ACQUIRE_VERIFY=1: drains anyway and counts where the word after the drain disagrees
@@ -323,6 +342,7 @@ bool Puller::CanResumeAcquire(DmaPusher& dma_pusher) {
     case AcquireCheck::MetByQueued:
         // What the front reads after the acquire waits for the work sent before the release.
         VideoCommon::GpuSplit::Get().NoteSync(release);
+        FenceReports(dma_pusher);
         VideoCommon::Count(stats.by_queued);
         [[fallthrough]];
     case AcquireCheck::Met:
@@ -492,6 +512,7 @@ void Puller::ProcessFenceActionMethod(DmaPusher& dma_pusher) {
     case Puller::FenceOperation::Increment: {
         const u32 syncpoint_id = static_cast<u32>(regs.fence_action.syncpoint_id.Value());
         OnBack([rasterizer = dma_pusher.rasterizer, id = syncpoint_id] {
+            VideoCommon::GpuSplit::Get().LandAcquiredReleases(*rasterizer);
             rasterizer->SignalSyncPoint(id);
         }, VideoCommon::GpuSplit::Writes::Noted);
         if (auto& split = VideoCommon::GpuSplit::Get(); split.Active()) {
@@ -588,6 +609,7 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
                 // What the front reads after the acquire waits for the work sent before the
                 // release (GpuSplit::NoteSync).
                 VideoCommon::GpuSplit::Get().NoteSync(release);
+                FenceReports(dma_pusher);
                 VideoCommon::Count(stats.by_queued);
             }
             VideoCommon::Count(stats.passed);
@@ -631,6 +653,8 @@ void Puller::ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher) {
         }
         if (!skip_not_met_drain) {
             ReleaseFences(dma_pusher);
+        } else {
+            FenceReports(dma_pusher);
         }
         if (!waiters.Latched(this) && !acquire.Matches(ReadSemaphoreWord(dma_pusher, acquire.address))) {
             // The valve counts from the end of this drain and its fences (CanResumeAcquire).

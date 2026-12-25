@@ -87,6 +87,24 @@ inline constexpr u32 ClearAnySlot = ~0U;
     return scissor.min_x == 0 && scissor.max_x >= width && min_y <= 0 && max_y >= s64{height};
 }
 
+/// What decides whether a clear can wait to be the load operation of the next render pass.
+struct ClearDeferral {
+    bool covers_render_area{};
+    bool covers_all_layers{};
+    /// It writes every channel or aspect it asks for.
+    bool writes_all{};
+    bool in_render_pass{};
+    /// Host conditional rendering decides on the GPU whether the clear runs.
+    bool conditional{};
+};
+
+/// Vulkan predicates draws, dispatches and vkCmdClearAttachments, never a load operation: a
+/// conditional clear has to be recorded inside the pass, or it runs with its condition false too.
+[[nodiscard]] constexpr bool CanDeferClear(const ClearDeferral& clear) {
+    return clear.covers_render_area && clear.covers_all_layers && clear.writes_all &&
+           !clear.in_render_pass && !clear.conditional;
+}
+
 /// Whether a host render area (rescaled: `(size * up_scale) >> down_shift`) spans a `width` x
 /// `height` target. A smaller attachment bound with the target narrows the render area, and the
 /// clear with it, where the guest's registers still cover the target.

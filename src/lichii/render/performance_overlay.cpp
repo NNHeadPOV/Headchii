@@ -14,6 +14,8 @@
 #include <QLocale>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QResizeEvent>
+#include <QTimer>
 #include <QWindow>
 
 #include "common/settings.h"
@@ -201,6 +203,7 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
     m_cpuSnapshot = cpu_snapshot;
 
     auto& renderer = system.GPU().Renderer();
+    renderer.RequestGpuBusySample();
     const auto gpu_ms = renderer.GetGpuBusyMs();
     m_gpuPercent.reset();
     if (gpu_ms && m_frameMs && *m_frameMs > 0) {
@@ -276,6 +279,13 @@ void PerformanceOverlay::resizeEvent(QResizeEvent* event) {
     for (int spread = 12; spread > 0; spread -= 2) {
         painter.drawRoundedRect(card.adjusted(-spread, -spread, spread, spread),
                                 CardRadius + spread, CardRadius + spread);
+    }
+
+    // A Wayland configure sent before the compositor saw the latest height carries the old one, and
+    // Qt applies it even to a fixed size.
+    if (event->spontaneous() && size() != minimumSize() &&
+        QGuiApplication::platformName().startsWith(QStringLiteral("wayland"))) {
+        QTimer::singleShot(0, this, [this] { resize(minimumSize()); });
     }
 }
 

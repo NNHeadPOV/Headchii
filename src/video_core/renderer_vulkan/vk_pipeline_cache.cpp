@@ -1262,6 +1262,55 @@ void PipelineCache::SaveUsedPipelines() {
 }
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
+    GraphicsPipeline* const pipeline{LookupGraphicsPipeline(key_unchanged)};
+    if (pipeline != nullptr && pipeline->SamplesRectTextures()) {
+        last_lookup_kept = false;
+        return PipelineForRectTextures(pipeline);
+    }
+    return pipeline;
+}
+
+GraphicsPipeline* PipelineCache::PipelineForRectTextures(GraphicsPipeline* pipeline) {
+    constexpr size_t MaxVariants = 8;
+    const auto headers{pipeline->ReadRectTextureHeaders(*maxwell3d, *gpu_memory)};
+    if (headers.Fit(headers.AllRect())) {
+        return pipeline;
+    }
+    // A variant can sample more textures at pixel coordinates than the first translation did.
+    const auto fits{[&](const GraphicsPipeline::CoordinateVariant& candidate) {
+        if (!headers.Fit(candidate.rect)) {
+            return false;
+        }
+        if (!candidate.pipeline || !candidate.pipeline->SamplesRectTextures()) {
+            return true;
+        }
+        const auto own{candidate.pipeline->ReadRectTextureHeaders(*maxwell3d, *gpu_memory)};
+        return own.Fit(own.AllRect());
+    }};
+    const auto variants{pipeline->CoordinateVariants()};
+    const auto it{std::ranges::find_if(variants, fits)};
+    GraphicsPipeline* variant{};
+    if (it != variants.end()) {
+        variant = it->pipeline.get();
+    } else if (variants.size() < MaxVariants) {
+        LOG_INFO(Render_Vulkan,
+                 "Translating graphics pipeline {:016x} again: a texture it samples at pixel "
+                 "coordinates has normalized ones now",
+                 graphics_key.Hash());
+        variant = pipeline->AddCoordinateVariant(
+            headers.rect, CreateGraphicsPipeline(&pipeline->MappedPointers(), false));
+        if (variant != nullptr) {
+            variant->SetDepthFeedback(CurrentDepthFeedback());
+        }
+    }
+    if (variant == nullptr) {
+        return pipeline;
+    }
+    variant->MarkUsed(frame_count);
+    return variant->IsBuilt() ? variant : BuiltPipeline(variant);
+}
+
+GraphicsPipeline* PipelineCache::LookupGraphicsPipeline(bool key_unchanged) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentGraphicsPipeline");
 
     if (VideoCommon::GpuSplit::TracksGraphicsLookups()) {
@@ -2112,8 +2161,8 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     std::vector<ComputePrebuildEntry> deferred_compute;
     const auto make_compute_prebuild = [&records](const ComputePipelineCacheKey& key,
                                                   const std::vector<size_t>& indices,
-                                                  bool older_used, u8 age) {
-        ComputePrebuildEntry entry{.key = key, .older_used = older_used, .age = age};
+                                                  bool is_older_used, u8 age) {
+        ComputePrebuildEntry entry{.key = key, .older_used = is_older_used, .age = age};
         entry.records.reserve(indices.size());
         for (const size_t index : indices) {
             const CacheV2::LogRecord& record = *records[index];
@@ -4175,6 +4224,13 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
 
         Shader::IR::Program& program{programs[index]};
         const size_t stage_index{index - 1};
+        if (!VideoCommon::FitsGraphicsTextureBufferLimit(program.info)) {
+            LOG_WARNING(Render_Vulkan,
+                        "Skipping graphics pipeline {:016x}: stage {} exceeds {} texture and "
+                        "image buffer bindings",
+                        hash, stage_index, VideoCommon::NUM_TEXTURE_BUFFERS);
+            return nullptr;
+        }
         infos[stage_index] = &program.info;
         if (t_dropped_unmapped_pointer_word != nullptr &&
             program.info.binds_unmapped_pointer_word) {

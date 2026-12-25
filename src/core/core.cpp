@@ -7,7 +7,9 @@
 #include <chrono>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <stdexcept>
 #include <utility>
 
 #include "game_settings.h"
@@ -104,15 +106,57 @@ namespace Core {
 std::atomic<u64> g_nx2_present_count{};
 static_assert(std::atomic<u64>::is_always_lock_free);
 std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns{};
-std::atomic<void (*)(u64)> g_nx2_present_hook{};
+std::atomic<void (*)(GuestPresents)> g_nx2_present_hook{};
+
+namespace {
+
+/// Two vi2 sessions can present at the same time (AM serves them on several threads). Under this
+/// mutex the present numbers and their times have the same order.
+std::mutex g_present_mutex;
+u64 g_present_session = 1;
+
+u64 SteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+} // Anonymous namespace
+
+void ResetGuestPresents() {
+    std::scoped_lock lock{g_present_mutex};
+    // The clock keeps the number different after a restart of the emulator too.
+    g_present_session = (std::max)(g_present_session + 1, SteadyNs());
+    g_nx2_present_count.store(0, std::memory_order_relaxed);
+}
+
+GuestPresents ReadGuestPresents(u64 before_ns) {
+    std::scoped_lock lock{g_present_mutex};
+    const u64 newest = g_nx2_present_count.load(std::memory_order_relaxed);
+    const u64 capacity = g_nx2_present_times_ns.size();
+    u64 count = newest;
+    while (count > 0 && g_nx2_present_times_ns[count % capacity].load(std::memory_order_relaxed) >=
+                            before_ns) {
+        // At 0 every present of the session was looked at, so none is missing.
+        if (--count > 0 && count + capacity == newest) {
+            throw std::runtime_error{"the presents of that time are no longer kept"};
+        }
+    }
+    return {.session = g_present_session, .count = count};
+}
 
 void RecordGuestPresent() {
-    const u64 present = g_nx2_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    const u64 present_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
-    g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
-        present_ns, std::memory_order_relaxed);
+    GuestPresents present{};
+    u64 present_ns{};
+    {
+        std::scoped_lock lock{g_present_mutex};
+        present = {.session = g_present_session,
+                   .count = g_nx2_present_count.load(std::memory_order_relaxed) + 1};
+        present_ns = SteadyNs();
+        g_nx2_present_times_ns[present.count % g_nx2_present_times_ns.size()].store(
+            present_ns, std::memory_order_relaxed);
+        g_nx2_present_count.store(present.count, std::memory_order_relaxed);
+    }
     Common::Nx2Activity::NoteGuestPresent(present_ns);
     if (const auto hook = g_nx2_present_hook.load(std::memory_order_acquire)) {
         hook(present);
@@ -378,13 +422,23 @@ struct System::Impl {
 
     std::unique_lock<std::mutex> StallApplication() {
         std::unique_lock<std::mutex> lk(suspend_guard);
+        // Under the lock, as the un-stall decides: once shutdown has requested its stop, a stall
+        // neither suspends nor pauses. Shutdown has suspended the guest and resumed core timing
+        // already, or will once it gets the lock, and a pause made after that would never be
+        // undone (core timing would stay paused through the teardown).
+        if (stop_event.stop_requested()) {
+            return lk;
+        }
         kernel.SuspendEmulation(true);
         core_timing.SyncPause(true);
         return lk;
     }
 
     void UnstallApplication() {
-        if (!IsPaused()) {
+        // Under suspend_guard (the stall's lock, still held). Once shutdown has requested its
+        // stop, the guest stays suspended: shutdown suspends it itself and must find it so.
+        // IsShuttingDown would be too early: Qt sets it seconds before the teardown starts.
+        if (Core::ResumesAfterStall(IsPaused(), stop_event.stop_requested())) {
             core_timing.SyncPause(false);
             kernel.SuspendEmulation(false);
         }
@@ -568,7 +622,8 @@ struct System::Impl {
         // there skews every guest timer by a constant factor (#105), so record what was measured:
         // tsc vs the CPUID base/max frequency is a sanity check at a glance.
 #ifdef ARCHITECTURE_x86_64
-        LOG_INFO(Core, "Host clock: tsc {} Hz, cpu base {} MHz, max {} MHz, invariant {}",
+        LOG_INFO(Core, "Host clock: {}, tsc {} Hz, cpu base {} MHz, max {} MHz, invariant {}",
+                 Common::g_wall_clock.IsNative() ? "tsc" : "system",
                  Common::g_cpu_caps.tsc_frequency, Common::g_cpu_caps.base_frequency,
                  Common::g_cpu_caps.max_frequency, Common::g_cpu_caps.invariant_tsc);
 #endif
@@ -735,15 +790,33 @@ struct System::Impl {
             gpu_core->NotifyShutdown();
 
         stop_event.request_stop();
+        // An escalated nvdrv wait (IocCtrlEventWait) holds suspend_guard while it waits with the
+        // guest stalled, and the stop just requested ends it. Taking the lock waits until its
+        // UnstallApplication has run: that one saw the stop and left the guest suspended, or
+        // resumed it before the stop, and SuspendEmulation below suspends it again. A stall
+        // starting from now on sees the stop and does not wait. So no un-stall resumes the guest
+        // after this point.
+        {
+            std::scoped_lock lk{suspend_guard};
+        }
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
-        if (service_manager) {
+        const bool guest_cores_started = cpu_manager.GuestCoresStarted();
+        if (service_manager && !guest_cores_started) {
             // Services on host threads that still wait for one on the guest cores give up (after
             // a close during the boot shader load, the guest cores never started).
             service_manager->Close();
         }
         kernel.CloseServices();
+        if (guest_cores_started) {
+            // Services that are still starting wait for others on the host threads, so those give
+            // up only afterwards.
+            kernel.WaitForGuestServices();
+            if (service_manager) {
+                service_manager->Close();
+            }
+        }
         applet_manager.DropPendingProcess();
         kernel.ShutdownCores();
         // Each step done tells the frontend the teardown still moves (see
@@ -961,6 +1034,10 @@ std::unique_lock<std::mutex> System::StallApplication() {
 
 void System::UnstallApplication() {
     impl->UnstallApplication();
+}
+
+std::stop_token System::StopToken() const {
+    return impl->stop_event.get_token();
 }
 
 void System::SetNVDECActive(bool is_nvdec_active) {

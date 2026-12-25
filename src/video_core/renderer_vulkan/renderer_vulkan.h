@@ -39,6 +39,10 @@ class GPU;
 
 namespace Vulkan {
 
+/// Returns the device the settings choose, or the first one if the saved index is out of range.
+/// @throw Exception if there is no device.
+VkPhysicalDevice SelectPhysicalDevice(const vk::Instance& instance);
+
 Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld,
                     VkSurfaceKHR surface);
 
@@ -80,6 +84,10 @@ public:
 
     [[nodiscard]] std::vector<std::string> DescribeMemory() const override {
         return Vulkan::DescribeMemory(device);
+    }
+
+    void RequestGpuBusySample() override {
+        scheduler.RequestGpuBusySample();
     }
 
     [[nodiscard]] std::optional<double> GetGpuBusyMs() const override {

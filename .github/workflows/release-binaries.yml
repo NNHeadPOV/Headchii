@@ -909,7 +909,10 @@ jobs:
       - name: Build fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'
         shell: bash
-        run: bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
+        # fsr4-vk links the Vulkan loader, which no other step installs for linking.
+        run: |
+          sudo apt-get install -y --no-install-recommends libvulkan-dev
+          bash tools/fsr4-vk/build.sh "$RUNNER_TEMP/fsr4-vk-work" "$RUNNER_TEMP/fsr4-vk"
 
       - name: Save fsr4-vk
         if: startsWith(matrix.platform, 'linux-x86_64') && steps.fsr4-vk.outputs.cache-hit != 'true'

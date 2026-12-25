@@ -49,6 +49,9 @@ struct OverlapResult {
 
 [[nodiscard]] u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;
 
+/// False for a BCn, ETC2 or EAC image whose decoded texels CalculateConvertedSizeBytes can't count.
+[[nodiscard]] bool ConvertedSizeFits(const ImageInfo& info) noexcept;
+
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
 

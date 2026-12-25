@@ -182,7 +182,13 @@ struct Runtime {
         }
         completed_tick = (std::max)(completed_tick, tick);
     }
-    void Wait(u64 tick) {
+    u64 WriteStamp() const {
+        return CurrentTick();
+    }
+    void WaitForWrite(u64 tick) {
+        if (IsFree(tick)) {
+            return;
+        }
         if (before_completion) {
             before_completion();
         }
@@ -429,6 +435,13 @@ struct BufferCacheTestAccess {
         const auto id = cache.slot_buffers.insert(cache.runtime, address, size, false);
         cache.Register(id);
         return id;
+    }
+    /// A dispatch's write, and a later lookup of its range.
+    static void ShaderWrite(Cache& cache, BufferId id, DAddr address, u32 size) {
+        cache.MarkWrittenBuffer(id, address, size, true);
+    }
+    static BufferId Find(Cache& cache, DAddr address, u32 size) {
+        return cache.FindBuffer(address, size, false);
     }
     static void Dirty(Cache& cache, DAddr address, u64 size) {
         cache.memory_tracker.MarkRegionAsGpuModified(address, size);
@@ -832,6 +845,38 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("A texture buffer index past a stage's table leaves the next stage alone",
+          "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    f.Draw(nullptr); // Binds the channel BindGraphicsTextureBuffer uses.
+    using VideoCore::Surface::PixelFormat;
+    constexpr u32 past_the_end = VideoCommon::NUM_TEXTURE_BUFFERS;
+    f.channel->texture_buffers[1][0] = {};
+    f.channel->texture_buffers[1][0].device_addr = 0x1234;
+    f.cache->BindGraphicsTextureBuffer(0, past_the_end, 0x100000, 0x100,
+                                       PixelFormat::A8B8G8R8_UNORM, true, true);
+    REQUIRE(f.channel->texture_buffers[1][0].device_addr == 0x1234);
+    REQUIRE(f.channel->enabled_texture_buffers[0] == 0);
+    REQUIRE(f.channel->written_texture_buffers[0] == 0);
+
+    f.cache->BindGraphicsTextureBuffer(0, past_the_end - 1, 0x100000, 0x100,
+                                       PixelFormat::A8B8G8R8_UNORM, false, false);
+    REQUIRE(f.channel->enabled_texture_buffers[0] == 1U << (past_the_end - 1));
+    REQUIRE(f.channel->texture_buffers[0][past_the_end - 1].device_addr == 0x10000);
+}
+
+TEST_CASE("Graphics texture and image buffers share the per-stage limit", "[buffer_cache]") {
+    Shader::Info info{};
+    REQUIRE(VideoCommon::FitsGraphicsTextureBufferLimit(info));
+
+    info.texture_buffer_descriptors.push_back({.count = 16});
+    info.image_buffer_descriptors.push_back({.count = 16});
+    REQUIRE(VideoCommon::FitsGraphicsTextureBufferLimit(info));
+
+    info.image_buffer_descriptors.push_back({.count = 1});
+    REQUIRE_FALSE(VideoCommon::FitsGraphicsTextureBufferLimit(info));
+}
 
 TEST_CASE("Storage ranges with a gap are not remembered as one segment", "[buffer_ports]") {
     BasicFixture<MultiRangeRuntime, MultiRangeCache> f;
@@ -3562,6 +3607,55 @@ TEST_CASE("A command list page is copied again after a DMA clear", "[buffer_port
     REQUIRE(f.CopyHolds(ListPageFixture::Page, 9));
 }
 
+TEST_CASE("A command list page is copied again when a later run of a DMA clear joins its buffer",
+          "[buffer_ports]") {
+    ListPageFixture f;
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    constexpr DAddr list_page = 0x28000;
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, 0x40000, page_size, Tegra::PTEKind::PITCH, true);
+    Tegra::Nx2MarkCommandListPage(list_page);
+    // Holds the first run and only half of the second, whose lookup replaces it.
+    (void)Access::Add(*f.cache, 0x20000, 0x28000);
+
+    f.Work([&] {
+        REQUIRE(f.cache->DMAClear(gpu_begin, 2 * page_size / sizeof(u32), 0x09090909));
+        // A write into the joined buffer reaches the copy only when it is taken from there.
+        const auto [joined, offset] = f.cache->ObtainCPUBuffer(
+            list_page, 0x20, VideoCommon::ObtainBufferSynchronize::NoSynchronize,
+            VideoCommon::ObtainBufferOperation::DoNothing);
+        REQUIRE(joined->SizeBytes() == 0x30000);
+        std::fill_n(joined->bytes.begin() + offset, 0x20, u8{5});
+    });
+    REQUIRE(f.CopyHolds(list_page, 5));
+}
+
+TEST_CASE("A DMA clear survives a later run of it that deletes the buffer", "[buffer_ports]") {
+    ListPageFixture f;
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    constexpr DAddr list_page = 0x28000;
+    // Too large to be joined by a range that shares a page with its end: it is deleted instead.
+    constexpr u32 large_size = 0x8000000;
+    constexpr DAddr second_run = 0x20000 + large_size - page_size;
+    f.device.Map(second_run, 0x30000, 2 * page_size, f.asid);
+    SCOPE_EXIT { f.device.Unmap(second_run, 2 * page_size); };
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, second_run, 2 * page_size, Tegra::PTEKind::PITCH, true);
+    Tegra::Nx2MarkCommandListPage(list_page);
+    (void)Access::Add(*f.cache, 0x20000, large_size);
+
+    f.Work([&] { REQUIRE(f.cache->DMAClear(gpu_begin, 3 * page_size / sizeof(u32), 0x09090909)); });
+    const auto [buffer, offset] = f.cache->ObtainCPUBuffer(
+        0x20000, page_size, VideoCommon::ObtainBufferSynchronize::NoSynchronize,
+        VideoCommon::ObtainBufferOperation::DoNothing);
+    REQUIRE(buffer->SizeBytes() < large_size);
+    REQUIRE(std::ranges::all_of(std::span{buffer->bytes}.subspan(offset, page_size),
+                                [](u8 byte) { return byte == 0x09; }));
+    REQUIRE(f.CopyHolds(list_page, 9));
+}
+
 TEST_CASE("A command list page's copy holds the CPU's bytes the buffer had not taken yet",
           "[buffer_ports]") {
     ListPageFixture f;
@@ -3627,4 +3721,80 @@ TEST_CASE("A DMA copy names the destination ranges whose GPU-written bytes guest
     REQUIRE(invalidated);
     REQUIRE(gpu_written.empty());
     REQUIRE(std::all_of(f.bytes + 0x7000, f.bytes + 0x7020, [](u8 b) { return b == 7; }));
+}
+
+TEST_CASE("Only accurate fences wait for a buffer's last shader write in a lookup",
+          "[video_core][buffer_cache]") {
+    const auto fences = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT {
+        Settings::values.gpu_fence_behavior.SetValue(fences);
+    };
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x10000, 0x10000);
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+    REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    CHECK(f.runtime.waits == 0);
+    Access::ShaderWrite(*f.cache, id, 0x10000, 0x100);
+    const u64 stamp = f.runtime.WriteStamp();
+    f.runtime.submitted_tick = 5;
+    for (const auto behavior :
+         {Settings::GpuFenceBehavior::Default, Settings::GpuFenceBehavior::Immediate,
+          Settings::GpuFenceBehavior::Balanced}) {
+        Settings::values.gpu_fence_behavior.SetValue(behavior);
+        REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    }
+    CHECK(f.runtime.waits == 0);
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+    REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    CHECK(f.runtime.waits == 1);
+    CHECK(f.runtime.waited_tick == stamp);
+    f.runtime.Complete(stamp);
+    REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    CHECK(f.runtime.waits == 1);
+}
+
+TEST_CASE("A DMA clear reaches a tracked buffer in a discontiguous device run",
+          "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    f.Draw(nullptr); // Bind a channel for FindBuffer and possible overlap cleanup.
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    // Two adjacent GPU pages, backed by nonadjacent physical allocations.
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, 0x40000, page_size, Tegra::PTEKind::PITCH, true);
+    const auto second = Access::Add(*f.cache, 0x40000, page_size);
+    auto& bytes = Access::Get(*f.cache, second).bytes;
+    std::ranges::fill(bytes, u8{0x42});
+
+    // The previous one-translation implementation checked 0x20000..0x40000 for
+    // registered buffers, missing the tracked page at 0x40000 altogether.
+    REQUIRE(f.cache->DMAClear(gpu_begin, 2 * page_size / sizeof(u32), 0x09090909));
+    REQUIRE(std::ranges::all_of(bytes, [](u8 byte) { return byte == 0x09; }));
+}
+
+TEST_CASE("A DMA clear leaves the device memory between its runs alone", "[buffer_ports]") {
+    KeepFixture f{nullptr};
+    f.Draw(nullptr); // Binds the channel DMAClear uses.
+    constexpr GPUVAddr gpu_begin = 0x200000;
+    constexpr u64 page_size = 0x10000;
+    f.memory->Map(gpu_begin, 0x20000, page_size, Tegra::PTEKind::PITCH, true);
+    f.memory->Map(gpu_begin + page_size, 0x40000, page_size, Tegra::PTEKind::PITCH, true);
+    const auto first = Access::Add(*f.cache, 0x20000, page_size);
+    // Not part of the clear: it follows the first page in device memory only.
+    const auto other = Access::Add(*f.cache, 0x30000, page_size);
+    for (const auto id : {first, other}) {
+        std::ranges::fill(Access::Get(*f.cache, id).bytes, u8{0x42});
+    }
+
+    REQUIRE(f.cache->DMAClear(gpu_begin, 2 * page_size / sizeof(u32), 0x09090909));
+    constexpr auto no_sync = VideoCommon::ObtainBufferSynchronize::NoSynchronize;
+    constexpr auto no_operation = VideoCommon::ObtainBufferOperation::DoNothing;
+    const auto [cleared, cleared_offset] =
+        f.cache->ObtainCPUBuffer(0x20000, page_size, no_sync, no_operation);
+    REQUIRE(std::ranges::all_of(std::span{cleared->bytes}.subspan(cleared_offset, page_size),
+                                [](u8 byte) { return byte == 0x09; }));
+    const auto [kept, kept_offset] =
+        f.cache->ObtainCPUBuffer(0x30000, page_size, no_sync, no_operation);
+    REQUIRE(std::ranges::all_of(std::span{kept->bytes}.subspan(kept_offset, page_size),
+                                [](u8 byte) { return byte == 0x42; }));
 }

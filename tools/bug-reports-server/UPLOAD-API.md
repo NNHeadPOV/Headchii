@@ -113,6 +113,7 @@ One request, at most 16 KiB, without a ZIP. The key works as in `POST /v1/report
 ```
 
 - `kind` is `crash`, `device_lost`, `out_of_memory` or `launch_failed`. `state` is `menu`, `loading` or `running`. `game` can be null.
+- `failure.code` of a `device_lost` is empty, or `queries_missing` when query results never came and no driver call returned the loss.
 - A frame's module is `guest` for the game's own code. There are at most 64 frames.
 - `build.id` is the program's build ID. It can be empty.
 - A setting is a switch or a number. Any other field, any free text and any build that isn't published is refused with **400** `invalid_request`: see `automatic.go` for the exact form of each value.

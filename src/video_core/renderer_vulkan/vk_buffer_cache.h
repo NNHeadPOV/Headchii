@@ -285,7 +285,14 @@ public:
 
     bool IsFree(u64 tick);
 
-    void Wait(u64 tick);
+    /// Stamps a buffer write recorded now, for WaitForWrite.
+    [[nodiscard]] u64 WriteStamp() const noexcept {
+        return arena.Now();
+    }
+
+    void WaitForWrite(u64 stamp) {
+        arena.WaitForWrite(stamp);
+    }
 
     /// Waits for a submitted tick without flushing: safe on threads other than the GPU thread.
     void WaitSubmittedTick(u64 tick);
