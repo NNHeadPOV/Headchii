@@ -9,7 +9,7 @@
   <img src="dist/headchii.png" alt="Headchii" width="256">
 </p>
 
-# Headchii v1.5
+# Headchii v1.6
 
 **Headchii** is a modified build based on **Fritchii v6.5** (`61fa4fdda878f80337f538ead46ec6289e751a9c`) by Frizti, focused on *The Legend of Zelda: Ocarina of Time* on PC.
 
@@ -17,9 +17,74 @@ Headchii is an independent fork and is **not affiliated with or endorsed by Frit
 
 **Shader precompile system by Frizti (Fritchii)** (see [LICENSES/Fritchii-Additional-Terms.txt](LICENSES/Fritchii-Additional-Terms.txt)). **Fritchii's shader precompile recipe files (`*.nx2recipe`) are not included** (see [LICENSES/Fritchii-Recipe.txt](LICENSES/Fritchii-Recipe.txt)). Only use games and system files you have legally obtained; games, keys, firmware, and shader caches are not included.
 
+## New in 1.6
+
+**On NVIDIA cards, the first start of 1.6 prepares the shaders once more**, even if 1.5 had already finished. The faster number handling needs it, and it only works with NVIDIA’s driver. Let the preparation finish before you play. Later starts skip it. You do not have to delete anything.
+
+### Smoother quick turns
+
+- **Textures for a quick turn are loaded before you turn.** Headchii remembers which textures arrived together in a place and loads those early the next time you play there. They take up to 1 GB of graphics memory. This is on for every card, but we only measured it on one with 32 GB.
+- **Images and shader programs for that turn are ready too.** Headchii also remembers the large images and the shader programs the turn needed. This works from the second or third time you play, and holds up to 256 MiB of graphics memory.
+- **One hitch in the middle of a turn is gone.** Protecting a piece of memory had to wait while another processor core looked at the same memory. Now it does not wait.
+- **Less work for the graphics driver when textures are used again.** Setting up a texture takes one driver call instead of two, and a texture that is used again keeps its setup.
+- **The game’s memory is ready before the first turn.** Headchii prepares its view of the game’s memory early, not at the first use.
+- **Places you just saw stay on the graphics card.** Their geometry was thrown away after two seconds and loaded again when you turned back. This is on for cards with 16 GB or more. It can take up to 1 GB while there is room.
+
+### More fps and shorter slow frames
+
+- **Faster number handling in compute programs.** Some programs add decimal numbers in shared memory. The graphics card now does this with one instruction, not with a loop that tries again. This works on NVIDIA cards only.
+- **Two large images no longer hold up Hyrule Field.** The game reads back two screen-sized images in one frame. Headchii now gets the memory for them ready ahead of time and writes them straight into it.
+- **Groups of draws are prepared earlier.** Some draws take their size from the graphics card. Headchii now copies those sizes ahead of the drawing, so the drawing is interrupted less.
+- **A shorter loading screen.** Large copies to the graphics card are shared among up to eight idle processor threads.
+
+### Picture
+
+- **Real HDR with DLSS.** With **HDR output** on, everything brighter than your reference white was cut off before DLSS. Now the highlights stay. In our test, with a reference white of 250 nits and a peak of 550 nits, the brightest spots reached 556 nits in Hyrule Field and 550 nits in Castle Town instead of 250 (test version). These are small spots: on average 0.12% and 0.009% of the picture. The highlights also stay in fights and indoors: in a room of the Water Temple they were kept in all 69 frames we measured. There is no new setting. With HDR output off, which is the default, nothing changes. In HDR the picture is 1440p, also when you choose a higher output resolution, and FSR 3.1 or 4 as the upscaler in place of DLSS still cuts the highlights. The window filters FSR 1 and FSR 1 Soft are not used in HDR. We have not measured the fps cost. HDR uses other shaders, which are not prepared, so expect some hitches in the first minutes.
+- **Adult Link has his own motion in DLSS.** DLSS needs to know how things in the picture move. Until now only young Link had his own motion there. Now adult Link has it too. This is on by default with NVIDIA DLSS. In a fight and in Castle Town we measured no clear fps cost (test version), and in still pictures we saw no difference. `HEADCHI_DLSS_ACTORS=0` in `nx2_switches.txt` turns it off.
+- **Enemies have their own motion in DLSS.** This covers enemies, villagers and Epona. When figures of the same kind stand close together, some of them can go without it for a moment, and so can fast limbs in a group.
+- **DLSS preset M: the square blocks are repaired.** Preset M showed small square blocks in bright lights such as a shield parry. Headchii now marks those lights for DLSS. This is on by default and only acts with preset M. The other presets are unchanged. We checked pictures from a fight twice, both times without knowing which were repaired. Without the repair, 4 and 3 of 19 pictures with big lights and 6 and 7 of 41 with small glows had blocks. With it, none of 36 and none of 56 had any (test version). Edges did not shimmer clearly more. In a fight and in Hyrule Field we measured no clear change of the fps (test version).
+- **The first DLSS picture no longer freezes the game.** NVIDIA’s driver prepares the DLSS model once per PC. Before, the game stood still for that, about 9 seconds with preset K. Now it happens in the loading screen: 8.4 seconds with preset K, where a line on the screen says so, and 1.3 seconds with preset M. At the next start it took 0.07 seconds (test version). A new graphics driver may need it again.
+- **Less repeated work for DLSS.** Three small DLSS changes are on by default. The part that draws young Link’s motion is built once instead of again and again, and the graphics card waits for less (both after Lichii [#3166](https://github.com/zortos293/Lichii/pull/3166) by therealshulgin, still open there). There is also a second way to recognize the upscaling step of the game (Lichii [#1871](https://github.com/zortos293/Lichii/pull/1871) by Zortos). We checked the picture and saw no difference. We have not measured the fps.
+- **Cleaner picture in a small window.** When the picture is larger than the window or screen, FSR 1 made it grainy. The window filters **FSR 1** and **FSR 1 Soft** now switch to a plain filter in that case. Nothing changes when the window is as large as the picture. After Lichii [#3985](https://github.com/zortos293/Lichii/pull/3985) by Zortos.
+- **BC7, a better way to compress textures.** The list **ASTC Recompression Method** has a new choice, **BC7 (High quality)**. The graphics card makes these textures itself. In our test pictures they were closer to the original than BC3. BC7 needs less graphics memory than uncompressed textures and about 0.9 to 1.1 GB more than BC3. Against uncompressed textures, Castle Town went from 90.5 to 95.4 fps. A fight showed no clear difference, 93.6 and 93.3 fps (test version). With the other changes of 1.6 on, two more places showed no clear difference either. Against BC3 the average fps showed no clear difference.
+- **BC3 stays the default for every card.** Nothing changes unless you choose BC7 yourself. In our fight test the 1% low was lower with BC7: 64.1 and 61.7 fps against 69.9 and 75.8 with BC3 (test version). In Castle Town we saw no difference.
+
+| Most graphics memory in use, test version | Uncompressed | BC7 | BC3 |
+|---|---:|---:|---:|
+| Castle Town | 10,042 MiB | 8,024 MiB | 7,156 MiB |
+| Enemy fight | 8,568 MiB | 6,476 MiB | 5,335 MiB |
+
+### Playing
+
+- **Vibration for all supported controllers.** This includes the DualSense’s own haptics, which are on by default on Windows, and experimental support for the 2026 Steam Controller through the rumble mode **RenHDrum**, which is off by default. Your own vibration settings stay in control. **We have not tried any of this with a real controller yet.** Please report what works and what does not. Based on Lichii [#3487](https://github.com/zortos293/Lichii/pull/3487), [#1497](https://github.com/zortos293/Lichii/pull/1497) and [#1499](https://github.com/zortos293/Lichii/pull/1499) by Zortos, [#3162](https://github.com/zortos293/Lichii/pull/3162) by Suxto, [#1583](https://github.com/zortos293/Lichii/pull/1583) by samaBR85 and [#1965](https://github.com/zortos293/Lichii/pull/1965) by Lkubt. The haptics are adapted from [RenHDrum](https://github.com/trzz1214/RenHDrum) by Three-Dola.
+- **No slow motion when the fps drop below 20.** The game used to slow down below 20 fps. That limit is now 10 fps. Lichii [#584](https://github.com/zortos293/Lichii/pull/584) by Zortos, original change by ctgl1987. We tested it at 12 fps: the game kept its real speed, and without the change it ran at 60 % of it. We have not measured other rates.
+- **Motion controls stop when you stop.** The tilt no longer drifts for seconds after a swing. Aiming can feel different. We have not tried this with a real controller. Lichii [#1396](https://github.com/zortos293/Lichii/pull/1396) by Lancito01.
+- **No black flash when the item menu closes.** The scene behind the menu could flash black for a moment above 60 fps. In our own test the menu opened and closed without a flash, but we did not see the flash without the fix either. Lichii [#3899](https://github.com/zortos293/Lichii/pull/3899) by Zortos.
+
+### New in the graphics settings
+
+Restart Headchii after you change one of the first three.
+
+- **Performance profile:** Automatic, **16 GB or more** or **Under 16 GB**. Automatic goes by the memory of your graphics card. In 1.6 both profiles hold the same settings, so the choice makes no difference yet.
+- **Make textures ahead while loading:** off by default. It loads nearby textures a little at a time before you see them. The longest frame of the first turn went from 55.0 to 35.1 ms, and Headchii used about 6 GB more graphics memory (test version, uncompressed textures). Only turn it on with more than 16 GB.
+- **Keep freed buffers:** Automatic, On or Off. This is the setting for places you just saw. On Windows, Automatic turns it on from 16 GB up.
+- **ASTC Recompression Method:** has the new choice **BC7 (High quality)**. BC3 stays the default.
+
+If you set one of the new switches in your own `nx2_switches.txt`, your value wins over these settings.
+
+### Fixes
+
+- **Saves:** moving the save folder, importing, exporting and linking keep the old saves. A crash or a full disk no longer empties the settings or the list of users.
+- **Controllers:** controllers that connect late or while the PC is busy, Cancel in the controller settings, single Joy-Cons, held hotkeys, and Tab and Escape as buttons.
+- **Sound:** gaps with devices that ask for large blocks of sound, and the choice of the sound device per game.
+- **Starting and closing:** several crashes and hangs, a maximized window that shrank, and cut-off text in the status bar.
+- **AMD cards with less than 5 GB:** running out of graphics memory no longer closes Headchii in several places. Not tested on such a card.
+
+See [the change log](CHANGES.md#v16) for every fix with its author, the measurements and the switch behind each change.
+
 ## Download
 
-Prebuilt Windows x64 releases are available on the [Headchii Releases](https://github.com/nnheadpov/Headchii/releases) page. Unzip the entire archive into a folder and run `headchii.exe` (keep `nx2_switches.txt` and `recipes/` beside it). Games, keys, firmware, and shader caches are not included.
+Prebuilt Windows x64 releases are available on the [Headchii Releases](https://github.com/nnheadpov/Headchii/releases) page. Unzip the entire archive into a folder and run `headchii.exe` (keep `nx2_switches.txt`, `renhdrum.dll`, `recipes/` and `profiles/` beside it). Games, keys, firmware, and shader caches are not included.
 
 Report Headchii bugs or issues on the [Headchii Issue Tracker](https://github.com/nnheadpov/Headchii/issues) (please do not report Headchii issues to Fritchii or Lichii).
 
@@ -27,33 +92,31 @@ Support: https://buymeacoffee.com/nnheadpov
 
 ## Measured gains
 
-Each cell shows average fps / 1% low. The 1% low is the average of the slowest 1% of frames.
+Each cell shows average fps / 1% low / longest frame. The 1% low is the average of the slowest 1% of frames. The longest frame is the worst single hitch in either of the two runs, so less is better.
 
-| Scene | 1.5 | 1.4 | Lichii 2026.12.3 | Fritchii 6.5 |
-|---|---:|---:|---:|---:|
-| Castle Town, turning | 106.5 / 69.8 | 102.9 / 67.9 | 83.5 / 54.6 | 93.8 / 66.7 |
-| Castle Town fountain | 104.2 / 71.2 | 102.0 / 71.6 | 85.8 / 56.8 | 92.0 / 66.4 |
-| Hyrule Field, turning | 111.0 / 58.0 | 101.7 / 53.9 | 101.0 / 63.1 | 92.8 / 52.2 |
-| Enemy fight | 103.0 / 75.5 | 92.1 / 62.4 | 86.0 / 60.0 | 81.1 / 47.6 \* |
-
-The difference of 1.5 to each of the others, again average fps / 1% low:
-
-| Scene | against 1.4 | against Lichii 2026.12.3 | against Fritchii 6.5 |
+| Scene | 1.6 | 1.5 | Difference |
 |---|---:|---:|---:|
-| Castle Town, turning | +3.5% / +2.7% | +27.5% / +27.9% | +13.5% / +4.7% |
-| Castle Town fountain | +2.2% / −0.5% | +21.5% / +25.3% | +13.4% / +7.1% |
-| Hyrule Field, turning | +9.1% / +7.6% | +10.0% / −8.1% | +19.7% / +11.2% |
-| Enemy fight | +11.8% / +21.0% | +19.8% / +25.9% | +27.0% / +58.6% \* |
+| Castle Town, turning | 113.2 / 75.2 / 15.6 ms | 112.8 / 75.4 / 15.9 ms | +0.4% / −0.3% / −0.3 ms, no clear change |
+| Hyrule Field, turning | 112.8 / 74.2 / 23.8 ms | 110.8 / 64.9 / 28.4 ms | +1.8% / +14.3% / −4.6 ms |
+| Enemy fight | 106.4 / 71.9 / 20.3 ms | 102.2 / 60.8 / 28.1 ms | +4.0% / +18.3% / −7.8 ms |
+| First 180 degree turn after loading | 115.7 / 77.6 / 22.1 ms | 113.0 / 67.5 / 31.0 ms | +2.4% / +15.0% / −8.9 ms |
 
-\* This run of Fritchii 6.5 had one pause of 0.19 seconds. The pause pulls its 1% low far down and its average down by about 1%. So the 1% low gap in the fight is not a fair comparison.
+The finished 1.6 ran against the released 1.5, each two times per scene, on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Both had finished their shader preparation, and 1.6 had already learned these places from earlier runs, so this is not the first visit. We have not tested other hardware or games.
 
-Lichii 2026.12.3 is the [official release](https://github.com/zortos293/Lichii/releases/tag/build-753) of December 23. We used its Windows download with trained optimizations (`lichii-windows-x86_64-pgo.zip`). Fritchii 6.5 is the version Headchii is based on. We used its released Windows build.
+**Graphics memory in this test:** both versions kept their textures within 7,680 MiB, the built-in limit. That is close to all the memory of an 8 GB card, so the numbers show Headchii with limited texture memory, although our card has 32 GB. Headchii as a whole used more, with uncompressed textures: up to 8,831 MiB in 1.5 and up to 10,089 MiB in 1.6. We have not tested a real 8 GB card.
 
-We ran each release twice per scene on one PC (Intel Core i9-14900K and NVIDIA RTX 5090, 1440p DLAA), with the same save, inputs and settings. Before that, each program ran every scene without counting, so that its shaders were built. In the fight, the numbers for 1.4 and Fritchii 6.5 come from one run each, because the PC was busy with other work during the other one. An add-on kept Link alive in the other programs. It does not work with Lichii 2026.12.3, so Link lost hearts there, but no fight ended early. The 1.5 build was trained on the same four places. We have not tested other hardware or games.
+1.6 used about 1,150 to 1,600 MiB more than 1.5 at the peak. You can turn off the two features that take the most, each up to about 1 GB:
+
+- **Places you just saw:** set **Keep freed buffers** to Off in the graphics settings.
+- **Textures for a quick turn:** add the line `HEADCHI_TEXTURE_LEARN=0` to `nx2_switches.txt`.
+
+Restart Headchii after either change. Quick turns can then stutter more. We have not measured how much memory each one saves in the finished 1.6.
+
+The comparison of 1.5 with 1.4, Lichii 2026.12.3 and Fritchii 6.5 is in [the change log](CHANGES.md#v15).
 
 ### Settings used
 
-These were the same in all four programs, in every counted run. We read them from the logs of the runs.
+These were the same in both programs, in every counted run. In our 1.5 comparison the texture memory limit was off, so do not compare the numbers of the two tables with each other.
 
 | Setting | Value |
 |---|---|
@@ -65,6 +128,9 @@ These were the same in all four programs, in every counted run. We read them fro
 | ASTC decoder | GPU |
 | Anisotropic filtering | 16x |
 | Extra anti-aliasing filter | None |
+| Texture sharpness | Sharper |
+| Occlusion speed-up | Standard |
+| Texture memory limit | 7,680 MiB, the built-in default |
 | Graphics API | Vulkan |
 | GPU mode | Fast |
 | GPU fence behavior | Immediate |
@@ -82,30 +148,24 @@ These were the same in all four programs, in every counted run. We read them fro
 | Sound volume | 0% |
 | Window | In a window, not full screen |
 
-These differed, because the programs do not have the same options:
-
-| | Headchii 1.5 and 1.4 | Lichii 2026.12.3 | Fritchii 6.5 |
-|---|---|---|---|
-| Texture sharpness | Sharper | no such setting | Sharper |
-| Occlusion speed-up | Standard | no such setting | Standard |
-| Texture memory limit | Off | left at its default | Off |
-| Shaders before the counted runs | prepared by Headchii, then the uncounted runs | prepared by Lichii, then the uncounted runs | only the uncounted runs, its own preparation was off |
-| Extra logging | none | about 1,000 lines per run on memory use | none |
+Only 1.6 has these: performance profile **Automatic**, **Make textures ahead while loading** off, **Keep freed buffers** on Automatic.
 
 Test PC: Intel Core i9-14900K, 96 GB DDR5-6200, NVIDIA GeForce RTX 5090 with 32 GB, driver 621.40, Windows 11.
 
 ## DLSS presets
 
-A DLSS preset is the NVIDIA model that builds the picture. The default (Automatic) uses preset K. The first time DLSS starts with preset K, the game can stand still once for several seconds (about 8 seconds on our test PC) while NVIDIA’s driver prepares the model, and the next start did not repeat it.
+A DLSS preset is the NVIDIA model that builds the picture. The default (Automatic) uses preset K.
 
-Two presets showed a fault in our test pictures:
+The first time DLSS starts with preset K, NVIDIA’s driver prepares the model once. 1.6 does this in the loading screen, which took 8.4 seconds longer for it on our test PC and says what it is doing.
 
-- **Preset M: small square blocks** in the bright light of a shield parry. 1.4 shows them too. We are still working on it.
+Two presets showed a fault in our test pictures of 1.5:
+
+- **Preset M: small square blocks** in the bright light of a shield parry. 1.6 repairs this by default, see New in 1.6. The picture and the table below show 1.5, without the repair.
 - **Preset K: faint square patches** in the red glow around the fairy. They are hard to see at normal brightness, so the picture shows them brightened as well.
 
 ![The same fight with DLSS presets M, L and K](dist/dlss-presets.png)
 
-| | Preset M | Preset L | Preset K (default) |
+| Test version of 1.5 | Preset M | Preset L | Preset K (default) |
 |---|---:|---:|---:|
 | Pictures with square blocks | 8 of 27 | 0 of 27 | 0 of 36 |
 | Pictures with faint square patches in the red glow | 0 of 27 | 0 of 27 | 5 of 36 |
@@ -116,20 +176,34 @@ We tested with an NVIDIA RTX 5090 at 2560x1440 with DLSS at native size. Each pr
 
 ## Known issues and what we are working on
 
-These numbers come from our test PC and mostly from test versions, not from the finished 1.5.
+These numbers come from our test PC and mostly from test versions, not from the finished 1.6.
 
-- **A short hitch at the first quick turn.** When you turn 180 degrees for the first time after loading, for example with lock-on, the picture stutters for a moment. The longest frame took 43 to 66 ms in our last tests, while about 10 ms is normal. The game brings in many new textures at once, and Headchii has to load and set them up within a few frames. Later turns are much smoother. 1.5 makes the slowest frame a few milliseconds shorter, but the hitch is not gone. We are working on it.
-- **A dip when an enemy dies.** The fps can drop for about a second, for example from 88 to 55 in one test and from 80 to 71 in another. The game then draws and calculates 10 to 25% more, and the processor prepares it too slowly for the graphics card. In two tests, one of the changes in 1.5 raised the slowest second in such fights from 62 to 70 fps on average. We are working on the rest.
+- **A short hitch at the first quick turn.** When you turn 180 degrees for the first time after loading, for example with lock-on, the picture can stutter for a moment. About 10 ms per frame is normal. Once Headchii had learned the place, the longest frame took 18 to 22 ms in four runs of a test version. Before that it is longer, 39 ms in an earlier test. In our last tests of 1.5 it was 43 to 66 ms. We keep working on it.
+- **A dip when an enemy dies.** The fps can drop for about a second, for example from 88 to 55 in one test of 1.5 and from 80 to 71 in another. Several processor threads have more to do at the same moment. We looked for a single cause and found none, and 1.6 does not remove this dip. We keep working on it.
 - **Lower fps when you look at the distant houses in Castle Town.** At the fountain, 1.4 ran at about 80 fps in that direction and at about 90 in the others. About 40% more objects are drawn there, and the processor is the limit. We are reducing the work for each object.
+- **Hyrule Field: the slowest frames.** In 1.5 the 1% low was behind Lichii 2026.12.3, 58.0 against 63.1 fps. 1.6 shortens one cause of long frames there, two large images that the game reads back in one frame. We have not compared 1.6 with Lichii again.
+- **Faint square patches with DLSS preset K** in the red glow around the fairy. See DLSS presets.
+- **One texture memory limit for every card.** Textures stop at 7,680 MiB, also on cards with 16, 24 or 32 GB. The limit is from Fritchii. If your card has room, add the line `EDEN_NX2_TC_CEILING_MIB=0` to `nx2_switches.txt`, set **VRAM Usage Mode** to **Aggressive** and restart. The limit then follows the free memory of your card. In an older test we saw no clear change of the fps. For the next update we plan an **Automatic** choice in **VRAM Usage Mode** that follows the size of your card and is the default.
+- **A white window before the loading screen.** When you start a game, the window can be white and not answer for some seconds. On our test PC it was about 9 seconds at a first start and about 4 seconds later. 1.5 does this too. Headchii is still working, so wait for the loading screen.
 - **A freeze when a shader was not prepared.** The game can stop until the missing shader is built. The longest such freeze we recorded took 227 ms. It is rare on our PC after shader preparation. We keep looking for shaders that the preparation misses.
-- **A freeze while the game starts.** This happened twice in about 1,000 starts of our test versions, in two different places. We never saw it in the released 1.4. If it happens, close Headchii and start again. We do not know the cause yet. Our newer test versions record more, so that we can find it.
-- **Black figures for a moment with CPU Asynchronous.** With this ASTC decoder, characters can be black for a moment when you arrive in a place. 1.4 does the same. CPU Asynchronous V2 did not show it in our test, and GPU is the default.
-- **Cut-off text in the status bar.** When the window is small, some of the text at the bottom does not fit and is cut off.
-- **Graphics cards with 4 GB, reported by a player.** [Issue #1](https://github.com/NNHeadPOV/Headchii/issues/1) describes missing terrain and about 6.5 fps on an AMD Radeon RX 570 with 4 GB in version 1. We could reproduce missing terrain with similar limits on our own card, and 1.1 fixed it there, so that part is most likely solved. The low fps is not explained. The card’s memory was full in that report. We do not have such a card, so new reports with a log help.
+- **A freeze while the game starts.** In our last count, 1 of 707 starts never got past it, with a test version of 1.4. None of the 164 starts of 1.5 did that. If it happens, close Headchii and start again. We do not know the cause yet.
+- **Closing can take long in rare cases.** In our tests on December 24, 2 of 314 closes stalled. We do not know yet what they waited for.
+- **A failed install can lose the old mod or firmware.** This can happen when you add a mod under the name of an installed one, or install firmware. Headchii removes the old files before the new ones are complete. Keep your original files. Importing a ZIP in the Data Manager is safe since 1.6.
+- **Black figures for a moment with CPU Asynchronous.** With this ASTC decoder, characters can be black for a moment when you arrive in a place. CPU Asynchronous V2 did not show it in our test, and GPU is the default.
+- **Graphics cards with 4 GB, reported by a player.** [Issue #1](https://github.com/NNHeadPOV/Headchii/issues/1) describes missing terrain and about 6.5 fps on an AMD Radeon RX 570 with 4 GB in version 1. We could reproduce missing terrain with similar limits on our own card, and 1.1 fixed it there. The low fps is not explained. 1.6 handles full graphics memory better on such AMD cards, but we do not have one to test it. New reports with a log help.
 
-## New in 1.5
+We have only tested on an RTX 5090. We could not test AMD or Intel graphics cards, or real cards with 16 GB or less. We measured the gains with uncompressed textures and other settings than a new player starts with.
 
-**The first start of 1.5 prepares the shaders once more**, even if 1.4 had already finished. 1.5 changes some of them. Let it finish before you play. Later starts skip it. You do not have to delete anything.
+## Pull requests to Lichii
+
+As of December 25, 2026, Lichii has merged 30 of our 38 pull requests. The other 8 are open.
+
+- Merged since 1.5: [#3657](https://github.com/zortos293/Lichii/pull/3657), [#3659](https://github.com/zortos293/Lichii/pull/3659), [#3673](https://github.com/zortos293/Lichii/pull/3673), [#3677](https://github.com/zortos293/Lichii/pull/3677), [#3680](https://github.com/zortos293/Lichii/pull/3680), [#3681](https://github.com/zortos293/Lichii/pull/3681), [#3684](https://github.com/zortos293/Lichii/pull/3684), [#3689](https://github.com/zortos293/Lichii/pull/3689), [#3690](https://github.com/zortos293/Lichii/pull/3690), [#3691](https://github.com/zortos293/Lichii/pull/3691), [#3692](https://github.com/zortos293/Lichii/pull/3692), [#3693](https://github.com/zortos293/Lichii/pull/3693), [#3697](https://github.com/zortos293/Lichii/pull/3697), [#3699](https://github.com/zortos293/Lichii/pull/3699), [#3819](https://github.com/zortos293/Lichii/pull/3819), [#3824](https://github.com/zortos293/Lichii/pull/3824), [#3882](https://github.com/zortos293/Lichii/pull/3882) and [#3883](https://github.com/zortos293/Lichii/pull/3883).
+- Open: [#3676](https://github.com/zortos293/Lichii/pull/3676), [#3683](https://github.com/zortos293/Lichii/pull/3683), [#3694](https://github.com/zortos293/Lichii/pull/3694), [#3696](https://github.com/zortos293/Lichii/pull/3696), [#3755](https://github.com/zortos293/Lichii/pull/3755), [#3757](https://github.com/zortos293/Lichii/pull/3757), [#3758](https://github.com/zortos293/Lichii/pull/3758) and [#3818](https://github.com/zortos293/Lichii/pull/3818). [#3755](https://github.com/zortos293/Lichii/pull/3755) adds CPU Asynchronous V2.
+
+Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler) from 1.3, seven have merged and two remain open. Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii.
+
+## Changes in 1.5
 
 - **Graphics programs find their data faster.** Many programs in *Ocarina of Time* searched a list of buffers at every read, although the right buffer was already known. Now one check replaces the search. If the check fails, the old search runs.
 - **Compute programs start with fewer checks.** Headchii walked through up to 16 MiB of memory several times before each compute program. Now it remembers what it found and checks only what may have changed.
@@ -156,18 +230,6 @@ These numbers come from our test PC and mostly from test versions, not from the 
 
 See [the change log](CHANGES.md#v15) for the measurements and the switch behind each change.
 
-### Pull requests to Lichii
-
-As of December 24, 2026, Lichii has merged 12 of our 36 pull requests. The other 24 are open. The newest are these.
-
-- [#3755](https://github.com/zortos293/Lichii/pull/3755) adds CPU Asynchronous V2.
-- [#3757](https://github.com/zortos293/Lichii/pull/3757) avoids page faults when new textures come into view on Windows.
-- [#3758](https://github.com/zortos293/Lichii/pull/3758) uses shaders rebuilt at startup in the same session.
-- [#3818](https://github.com/zortos293/Lichii/pull/3818) and [#3819](https://github.com/zortos293/Lichii/pull/3819) add optional counters for memory protection calls and for waits on the render thread.
-- [#3824](https://github.com/zortos293/Lichii/pull/3824) corrects the distance check for direct calls from generated code.
-
-Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler), two have merged and seven remain open. Headchii is an independent fork where we test changes in *Ocarina of Time* and submit selected fixes to Lichii.
-
 ## Changes in 1.4
 
 - **CPU Asynchronous V2** is a fourth ASTC decoding method. It finishes each new texture before displaying it to prevent characters appearing black while textures load. It decodes solid-colour blocks and 5x5 textures faster on supported CPUs. GPU remains the default. See [Choosing an ASTC texture decoder](#choosing-an-astc-texture-decoder) for a starting point on your PC.
@@ -185,7 +247,7 @@ Of the nine [CPU recompiler pull requests](CHANGES.md#cpu-recompiler), two have 
 ## Changes in 1.2
 
 - Rebalanced the shared CPU code cache to reduce the risk of long pauses during combat in Hyrule Field. Lichii merged a [related fix in #3658](https://github.com/zortos293/Lichii/pull/3658) that keeps compiled code when only the far region fills.
-- The x64 JIT uses shorter instructions for some comparisons. [Lichii PR #3659](https://github.com/zortos293/Lichii/pull/3659) remains open as of December 24, 2026.
+- The x64 JIT uses shorter instructions for some comparisons. Lichii merged this in [#3659](https://github.com/zortos293/Lichii/pull/3659) on December 25, 2026.
 - Added 610 shader preparation records for Ocarina of Time. Update the whole folder, including `recipes/`, and keep your existing shader cache.
 
 ## Changes in 1.1
@@ -239,7 +301,7 @@ These are starting points. They have not been measured on each kind of PC.
 
 ## Measured performance
 
-The [change log](CHANGES.md#v15) has the results for 1.5 against 1.4 and Lichii.
+The change log has the results for [1.6](CHANGES.md#v16) and for [1.5](CHANGES.md#v15) against 1.4, Lichii and Fritchii.
 
 About +14% fps over Fritchii v6.5 at the Castle Town fountain on one PC (Intel Core i9-14900K + NVIDIA RTX 5090, 1440p DLAA, Max Resolution on in both builds): Headchii v1: 101.4 fps / 75.5 1% low; Fritchii v6.5: 88.9 fps / 65.6 1% low, 5 paired rounds. Not tested on other hardware or games.
 
@@ -249,7 +311,7 @@ Headchii reads `nx2_switches.txt` beside the executable at startup (and lets a u
 
 ### Enabled by default (28 switches in `dist/nx2_switches.txt`)
 
-The seven switches new in this list since 1.4 are `HEADCHI_ROUTE_DIRECT`, `HEADCHI_BIND_WALK`, `HEADCHI_COPY_REPLACE`, `HEADCHI_BACK_LINES`, `HEADCHI_CB_COUNT_LEAN`, `HEADCHI_LAND_PARALLEL` and `HEADCHI_ASTC_VIEW_OVERLAP`. They are also built into 1.5, so they are on even if you keep an older file. Set one to `0` to turn it off.
+The seven switches that 1.5 added to this list are `HEADCHI_ROUTE_DIRECT`, `HEADCHI_BIND_WALK`, `HEADCHI_COPY_REPLACE`, `HEADCHI_BACK_LINES`, `HEADCHI_CB_COUNT_LEAN`, `HEADCHI_LAND_PARALLEL` and `HEADCHI_ASTC_VIEW_OVERLAP`. They are also built into Headchii, so they are on even if you keep an older file. Set one to `0` to turn it off.
 
 | Switch | Default | What it does |
 |---|---:|---|
@@ -284,6 +346,32 @@ The seven switches new in this list since 1.4 are `HEADCHI_ROUTE_DIRECT`, `HEADC
 
 `dist/nx2_switches.txt` also keeps `EDEN_NX2_SPLIT=2`, `EDEN_NX2_FENCE_BATCH=1`, and `DISABLE_VK_LAYER_VALVE_steam_fossilize_1=1`.
 
+### Built into 1.6 (on without a line in the file)
+
+To turn one off, set it to `0` in `nx2_switches.txt`.
+
+| Switch | Default | What it does |
+|---|---:|---|
+| `EDEN_NX2_WARM_VIEW` | `1` | Prepares the view of the game’s memory early. |
+| `HEADCHI_COPY_SHARE` | `8` | Shares large copies to the graphics card among up to eight idle processor threads. |
+| `HEADCHI_LIST_AHEAD` | `2` | Prepares groups of draws earlier (with `HEADCHI_LIST_AHEAD_KNOWN=2` and `HEADCHI_LIST_AHEAD_CUT=1`). |
+| `HEADCHI_FLOAT_ATOMICS` | `1` | Lets an NVIDIA card add decimal numbers with one instruction. A change prepares the shaders once more. |
+| `HEADCHI_VIEW_ONCE` | `2` | Keeps the setup of textures that are used again. |
+| `HEADCHI_LAND_DIRECT` | `1` | Writes two large images straight into the game’s memory. |
+| `HEADCHI_LAND_TOUCH` | `1` | Gets the memory for those images ready ahead of time. |
+| `HEADCHI_RESERVED_FAST_FAULT` | `1` | Protects memory without waiting for another processor core. |
+| `HEADCHI_TEXTURE_LEARN` | `1024` | Remembers the textures of a place and loads them early, up to this many MiB. |
+| `HEADCHI_TARGET_LEARN` | `256` | Remembers the images of a quick turn, up to this many MiB. |
+| `HEADCHI_PROGRAM_LEARN` | `1` | Remembers the shader programs of a quick turn. |
+| `HEADCHI_BUFFER_GC_RETAIN` | `1536` | Keeps geometry you just saw. On from 16 GB of graphics memory (**Keep freed buffers**). |
+| `HEADCHI_FSR_SHRINK` | `1` | Uses a plain window filter when the picture is larger than the window. |
+| `HEADCHI_BC7` | `1` | Makes the choice **BC7 (High quality)** work. With `0` that choice acts as BC3. |
+| `HEADCHI_DLSS_WARM` | `1` | Prepares the DLSS model in the loading screen. |
+| `HEADCHI_DLSS_LINK_KEEP` | `1` | Builds the part that draws young Link’s motion for DLSS once. |
+| `HEADCHI_DLSS_WAITS` | `1` | Makes the graphics card wait for less around DLSS. |
+| `HEADCHI_DLSS_GUEST_KEY` | `1` | Second way to recognize the upscaling step of the game. |
+| `HEADCHI_DLSS_GLOW` | `3` | Repairs the square blocks of DLSS preset M. On with that preset only. |
+
 ### Notable opt-in switches (off by default)
 
 - `EDEN_NX2_TC_CEILING_MIB=0`: disables the built-in 7680 MiB texture-cache ceiling (commented out by default; only appropriate on GPUs with more than 16 GB VRAM).
@@ -307,7 +395,7 @@ A recipe lets Headchii prepare compatible graphics and compute pipelines before 
 
 **Let shader preparation finish before playing.** Choosing **Play now** can cause long freezes while the game waits for shaders. The progress bar counts skipped entries too. If the game still stalls or scenery is missing, [check the preparation summary](docs/RECIPES.md#checking-shader-preparation) before clearing any caches.
 
-**Standard in v1.5** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
+**Standard in v1.6** contains 14,124 records. Some describe different GPU capabilities, so a successful preparation normally skips part of the file. [Recipe details](docs/RECIPES.md) explain the counts.
 
 ### Earlier v1 measurements
 
@@ -338,6 +426,12 @@ These recipes are Headchii's own, made from shaders recorded in play. They conta
   - Additional bug-fix and memory ports: `9701b9ca2d` by Liam McFadden (*#2536*), `eec4e96443` (*#2746*) & `5c77177805` (*#1794*) by RomainROCH, `5e428570d2` (*#1586*), `26bf0e1131` (*#1591*), `58e418db65` (*#1783*), `57f54fbc6a` (*#1802*), `ae4ea4d430` (*#1896/#1911*), `0f13dd08c9` (*#3206*), `c8aa9e0a82` (*#3300*), `4e9c4cb4a1` (*#435*), `eadb9c5714` (*#1574*) by Zortos, `555e326e2a` by cerroverb (*#1568*), `bd8f2faa9d` by Agent Studio (merged in `68e035b450` by Zortos), `aec4f97c12` by Brett Tegart (*#333*), `117ed0285f` by Hutch (*#1105*), and `fe9004db79` (*kernel: close each core's main and idle thread at shutdown*) & `01bb6bac30` (*kernel: leave the cores' main and idle threads to Shutdown when initialization fails*) by danieljesus (merged in `bedfed238a` by Zortos).
   - Added in 1.5, by Zortos: `0379f4b14b` (*#2766*, based on a change by kraibse), `7969a392c2` (*#439*, based on a change by Brandon Bunnelle), `686317dac1` (*#1771*), `fd5437067d` (*#2250*), `c6ae335b6a` (*#2725*), `bce7acdb27` (*#2608*, based on a change by Mason) and parts of `3b9dd83337` (*#2634*) and `25622da506` (*#2767*).
   - Added in 1.5, by Daniel Jesús Martín Flores: `303ca32249` (*#2995*), `960bc90046` (*#2996*), `527625167f` (*#2621*), `3ceb12fec5` (*#2623*), `cdffafcc2f` (*#2624*) and `9be47e5824` (*#3025*). By Jay (PantACRO4life): `f3c341f6cd` (*#1417*). By Luke (GoatTech-42): `85476f3100` (*#3290*), `aeba751ffc` (*#3291*) and `a00a656ccc` (*#3292*).
+  - Added in 1.6, by Zortos: [#584](https://github.com/zortos293/Lichii/pull/584), [#1687](https://github.com/zortos293/Lichii/pull/1687), [#1728](https://github.com/zortos293/Lichii/pull/1728), [#1871](https://github.com/zortos293/Lichii/pull/1871), [#1904](https://github.com/zortos293/Lichii/pull/1904), [#2245](https://github.com/zortos293/Lichii/pull/2245), [#2292](https://github.com/zortos293/Lichii/pull/2292), [#2502](https://github.com/zortos293/Lichii/pull/2502), [#2662](https://github.com/zortos293/Lichii/pull/2662), [#2756](https://github.com/zortos293/Lichii/pull/2756), [#2931](https://github.com/zortos293/Lichii/pull/2931), [#3167](https://github.com/zortos293/Lichii/pull/3167), [#3213](https://github.com/zortos293/Lichii/pull/3213), [#3830](https://github.com/zortos293/Lichii/pull/3830), [#3846](https://github.com/zortos293/Lichii/pull/3846), [#3851](https://github.com/zortos293/Lichii/pull/3851), [#3852](https://github.com/zortos293/Lichii/pull/3852), [#3853](https://github.com/zortos293/Lichii/pull/3853), [#3859](https://github.com/zortos293/Lichii/pull/3859), [#3864](https://github.com/zortos293/Lichii/pull/3864), [#3867](https://github.com/zortos293/Lichii/pull/3867), [#3873](https://github.com/zortos293/Lichii/pull/3873), [#3877](https://github.com/zortos293/Lichii/pull/3877), [#3886](https://github.com/zortos293/Lichii/pull/3886), [#3889](https://github.com/zortos293/Lichii/pull/3889), [#3899](https://github.com/zortos293/Lichii/pull/3899), [#3901](https://github.com/zortos293/Lichii/pull/3901), [#3902](https://github.com/zortos293/Lichii/pull/3902), [#3903](https://github.com/zortos293/Lichii/pull/3903), [#3907](https://github.com/zortos293/Lichii/pull/3907), [#3914](https://github.com/zortos293/Lichii/pull/3914), [#3920](https://github.com/zortos293/Lichii/pull/3920), [#3948](https://github.com/zortos293/Lichii/pull/3948), [#3973](https://github.com/zortos293/Lichii/pull/3973), [#3974](https://github.com/zortos293/Lichii/pull/3974), [#3980](https://github.com/zortos293/Lichii/pull/3980), [#3985](https://github.com/zortos293/Lichii/pull/3985), [#3987](https://github.com/zortos293/Lichii/pull/3987), [#3989](https://github.com/zortos293/Lichii/pull/3989); by Daniel Jesús Martín Flores: [#891](https://github.com/zortos293/Lichii/pull/891), [#2392](https://github.com/zortos293/Lichii/pull/2392), [#2988](https://github.com/zortos293/Lichii/pull/2988); by Luke (GoatTech-42): [#2599](https://github.com/zortos293/Lichii/pull/2599), [#2638](https://github.com/zortos293/Lichii/pull/2638), [#2700](https://github.com/zortos293/Lichii/pull/2700), [#3074](https://github.com/zortos293/Lichii/pull/3074); by burgmarcos: [#3203](https://github.com/zortos293/Lichii/pull/3203); by cerroverb: [#850](https://github.com/zortos293/Lichii/pull/850); by myshadowww: [#1298](https://github.com/zortos293/Lichii/pull/1298); by Fandry96: [#3488](https://github.com/zortos293/Lichii/pull/3488); by AC-Storm-YT: [#2610](https://github.com/zortos293/Lichii/pull/2610); by Mendeln00: [#3733](https://github.com/zortos293/Lichii/pull/3733); by PockPock9: [#2956](https://github.com/zortos293/Lichii/pull/2956); by Wangdage666: [#484](https://github.com/zortos293/Lichii/pull/484); by Snyderen: [#2641](https://github.com/zortos293/Lichii/pull/2641); by Lancito01: [#1396](https://github.com/zortos293/Lichii/pull/1396); by therealshulgin: [#3166](https://github.com/zortos293/Lichii/pull/3166).
+  - Original authors behind changes in 1.6: ctgl1987 (#584), pabCMX (#1728), BrunoSilvestre00 (#1687), ashadrian96 (#2292) and Luke (GoatTech-42) (#3948, #3974).
+  - Graphics fixes added in 1.6: [#3828](https://github.com/zortos293/Lichii/pull/3828), [#3921](https://github.com/zortos293/Lichii/pull/3921) and [#3946](https://github.com/zortos293/Lichii/pull/3946) by Zortos (#3946 is based on a change by vibecodekun) and [#3783](https://github.com/zortos293/Lichii/pull/3783) by Daniel Jesús Martín Flores.
+  - Controller vibration in 1.6: [#3487](https://github.com/zortos293/Lichii/pull/3487), [#1497](https://github.com/zortos293/Lichii/pull/1497) and [#1499](https://github.com/zortos293/Lichii/pull/1499) by Zortos, [#3162](https://github.com/zortos293/Lichii/pull/3162) by Suxto, [#1583](https://github.com/zortos293/Lichii/pull/1583) by samaBR85 and [#1965](https://github.com/zortos293/Lichii/pull/1965) by Lkubt. #3487 adapts Eglantine’s RenHDrum integration by Octelly, samaBR85 and hermes and names kraibse for follow-up work. #1497 ports a change by pentalex (Eglantine).
+- **RenHDrum** by Three-Dola: the DualSense and Steam Controller haptics are adapted from [RenHDrum](https://github.com/trzz1214/RenHDrum). RenHDrum credits iafx and LiveHaptics for the Steam Controller grip protocol.
+- **Arizona-dev**: the fix for the endless “Closing software...” window (Fritchii [#57](https://github.com/Frizti/Fritchii/pull/57)).
 - Upstream emulator projects **Eglantine** (original developer **Camille LaVey**), **Eden**, **Lichii**, **yuzu**, and **Sudachi** and all their contributors (original copyright notices preserved in source files).
 
 ## License
