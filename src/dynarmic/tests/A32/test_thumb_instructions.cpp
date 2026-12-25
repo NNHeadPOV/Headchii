@@ -92,6 +92,7 @@ TEST_CASE("thumb: adc.w r0, r1, #0xffffffff with a carry known to be set", "[thu
         0xF141, 0x30FF,  // adc.w r0, r1, #0xffffffff
         0xE7FE,          // b +#0
     };
+    test_env.PadCodeMem();
 
     jit.Regs()[1] = 0x12345678;
     jit.Regs()[15] = 0;       // PC = 0
