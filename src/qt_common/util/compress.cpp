@@ -15,18 +15,13 @@
 /** This is a modified version of JlCompress **/
 namespace QtCommon::Compress {
 
-bool compressDir(QString fileCompressed, QString dir, const Options& options,
-                 QtCommon::QtProgressCallback callback) {
-    // Opening the zip replaces an earlier one, so check that there is something to put in it first.
-    if (!QDir(dir).exists()) {
-        return false;
-    }
+// A zip is written under its name plus this until it is complete.
+static const QString PartialSuffix = QStringLiteral(".part");
 
-    // Create zip
-    QuaZip zip(fileCompressed);
-    QDir().mkpath(QFileInfo(fileCompressed).absolutePath());
+static bool WriteZip(const QString& path, const QString& dir, const Options& options,
+                     const QtCommon::QtProgressCallback& callback) {
+    QuaZip zip(path);
     if (!zip.open(QuaZip::mdCreate)) {
-        QFile::remove(fileCompressed);
         return false;
     }
 
@@ -46,17 +41,45 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
 
     // Add the files and subdirectories
     if (!compressSubDir(&zip, dir, dir, options, total, progress, callback)) {
-        QFile::remove(fileCompressed);
         return false;
     }
 
     // Close zip
     zip.close();
-    if (zip.getZipError() != 0) {
-        QFile::remove(fileCompressed);
+    return zip.getZipError() == 0;
+}
+
+// Closing a zip does not report a last write that failed, so look for the record that ends it.
+// QuaZip can not be asked: it does not open a zip without entries.
+static bool HasEndRecord(const QString& path) {
+    constexpr qint64 EndRecordSize = 22;
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) && file.size() >= EndRecordSize &&
+           file.seek(file.size() - EndRecordSize) &&
+           file.read(4) == QByteArrayLiteral("PK\x05\x06");
+}
+
+bool compressDir(QString fileCompressed, QString dir, const Options& options,
+                 QtCommon::QtProgressCallback callback) {
+    if (!QDir(dir).exists()) {
         return false;
     }
+    QDir().mkpath(QFileInfo(fileCompressed).absolutePath());
 
+    // An earlier zip of that name stays until the new one is complete.
+    const QString partial = fileCompressed + PartialSuffix;
+    QFile::remove(partial);
+    if (!WriteZip(partial, dir, options, callback) || !HasEndRecord(partial)) {
+        QFile::remove(partial);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(std::filesystem::path{partial.toStdU16String()},
+                            std::filesystem::path{fileCompressed.toStdU16String()}, ec);
+    if (ec) {
+        QFile::remove(partial);
+        return false;
+    }
     return true;
 }
 
@@ -102,8 +125,10 @@ bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& op
     // For each file in directory
     QFileInfoList files = directory.entryInfoList(QDir::Hidden | QDir::Files);
     for (const auto& file : std::as_const(files)) {
-        // If it's not a file or it's the compressed file being created
-        if (!file.isFile() || file.absoluteFilePath() == zip->getZipName())
+        // If it's not a file or it's the compressed file being created or replaced
+        const QString path = file.absoluteFilePath();
+        if (!file.isFile() || path == zip->getZipName() ||
+            path + PartialSuffix == zip->getZipName())
             continue;
 
         // Create relative name for the compressed file
