@@ -49,12 +49,13 @@ private:
                 func(*value, values[i++]);
             }
         }
+        func(Stats::Get().report_session, values[i++]);
         func(Stats::Get().last_report_frame, values[i++]);
         func(Core::g_nx2_present_count, values[i]);
     }
 
     const bool enabled = Stats::Enabled();
-    std::array<u64, Stats::Roles * 8 + 2> values{};
+    std::array<u64, Stats::Roles * 8 + 3> values{};
 };
 
 void SetupProcessMemory(Core::System& system, Kernel::KProcess& process, u64 vaddr, u64 size,
@@ -162,22 +163,102 @@ TEST_CASE("Protect stats report a second session from its own first present", "[
         CHECK(last_report.load() == 0);
         CHECK(counts.protect_calls.load() == 1);
 
-        // With the switch off a due report and a restart leave the statistics alone.
         Core::g_nx2_present_count = 600;
-        Stats::SetEnabledForTest(false);
         Stats::ReportIfEnabled();
+        CHECK(last_report.load() == 600);
+        CHECK(counts.protect_calls.load() == 0);
+
+        // The next interval starts at that report.
+        Core::g_nx2_present_count = 1199;
+        Stats::ReportIfEnabled();
+        CHECK(last_report.load() == 600);
+        Core::g_nx2_present_count = 1200;
+        Stats::ReportIfEnabled();
+        CHECK(last_report.load() == 1200);
+    }
+}
+
+TEST_CASE("Protect stats drop a report that a session restart overtakes", "[core]") {
+    const StatsScope stats_scope;
+    const auto& last_report = Stats::Get().last_report_frame;
+    const auto& counts = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)];
+    Stats::SetEnabledForTest(true);
+
+    // The first game was due for its first report, or far past it.
+    for (const u64 first_game : {u64{600}, u64{5000}}) {
+        Stats::RestartPresentCount();
+        Core::g_nx2_present_count = first_game;
+        const Core::GuestPresents overtaken = Core::ReadGuestPresents();
+
+        // The composite read its count, then the next game starts before it reports.
+        Stats::RestartPresentCount();
+        Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+        Stats::MaybeReport(overtaken);
         CHECK(last_report.load() == 0);
         CHECK(counts.protect_calls.load() == 1);
-        Stats::RestartPresentCount();
-        CHECK(Core::g_nx2_present_count.load() == 0);
-        CHECK(counts.protect_calls.load() == 1);
 
+        // The new session still reports at its own 600th present.
         Core::g_nx2_present_count = 600;
-        Stats::SetEnabledForTest(true);
         Stats::ReportIfEnabled();
         CHECK(last_report.load() == 600);
         CHECK(counts.protect_calls.load() == 0);
     }
+
+    // The other way round: the count has restarted, the statistics have not yet.
+    Stats::RestartPresentCount();
+    Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+    Core::ResetGuestPresents();
+    Core::g_nx2_present_count = 600;
+    Stats::ReportIfEnabled();
+    CHECK(last_report.load() == 0);
+    CHECK(counts.protect_calls.load() == 1);
+}
+
+TEST_CASE("Protect stats report nothing before the first present", "[core]") {
+    const StatsScope stats_scope;
+    const auto& last_report = Stats::Get().last_report_frame;
+    const auto& counts = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)];
+    Stats::SetEnabledForTest(true);
+    Stats::RestartPresentCount();
+    Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+    REQUIRE(Core::ReadGuestPresents().count == 0);
+    Stats::ReportIfEnabled();
+    Stats::ReportIfEnabled();
+    CHECK(last_report.load() == 0);
+    CHECK(counts.protect_calls.load() == 1);
+}
+
+TEST_CASE("Protect stats switched off ignore a due report and a restart", "[core]") {
+    const StatsScope stats_scope;
+    const auto& last_report = Stats::Get().last_report_frame;
+    const auto& session = Stats::Get().report_session;
+    const auto& counts = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)];
+    Stats::RestartPresentCount();
+    Stats::ResetForTest();
+    Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+    const u64 first_session = session.load();
+    Core::g_nx2_present_count = 600;
+
+    Stats::SetEnabledForTest(false);
+    Stats::ReportIfEnabled();
+    CHECK(last_report.load() == 0);
+    CHECK(counts.protect_calls.load() == 1);
+
+    // The report was due: with the switch on the same state reports.
+    Stats::SetEnabledForTest(true);
+    Stats::ReportIfEnabled();
+    CHECK(last_report.load() == 600);
+    CHECK(counts.protect_calls.load() == 0);
+
+    // A restart still restarts the count, which input replay uses too.
+    Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+    Stats::SetEnabledForTest(false);
+    Stats::RestartPresentCount();
+    CHECK(Core::ReadGuestPresents().count == 0);
+    CHECK(Core::ReadGuestPresents().session > first_session);
+    CHECK(session.load() == first_session);
+    CHECK(last_report.load() == 600);
+    CHECK(counts.protect_calls.load() == 1);
 }
 
 TEST_CASE("Protect stats name a call with no kernel thread as other", "[core]") {

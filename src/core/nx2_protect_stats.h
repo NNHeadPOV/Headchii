@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <iterator>
+#include <mutex>
 #include <string>
 
 #include <fmt/format.h>
@@ -57,12 +58,16 @@ struct RoleCounts {
 
 struct Counters {
     std::array<RoleCounts, Roles> by_role{};
+    /// The session and the present the interval starts at. Written under g_report_mutex.
+    std::atomic<u64> report_session{};
     std::atomic<u64> last_report_frame{};
 };
 
 static_assert(std::atomic<u64>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 inline constinit Counters g_counters{};
+/// A report and a reset do not overlap. Only taken by a report with the switch on and by a reset.
+inline std::mutex g_report_mutex;
 
 inline Counters& Get() {
     return g_counters;
@@ -110,8 +115,11 @@ inline void RecordCall(Role role, bool cached, u64 pages, u64 host_calls) {
     return value.exchange(0, std::memory_order_relaxed);
 }
 
+/// Starts an interval at the given present of the current session.
 inline void ResetCounters(u64 frame) {
+    const u64 session = Core::ReadGuestPresents().session;
     Counters& counters = Get();
+    std::scoped_lock lock{g_report_mutex};
     for (RoleCounts& role : counters.by_role) {
         role.protect_calls.store(0, std::memory_order_relaxed);
         role.protect_pages.store(0, std::memory_order_relaxed);
@@ -122,6 +130,7 @@ inline void ResetCounters(u64 frame) {
         role.host_protect_calls.store(0, std::memory_order_relaxed);
         role.host_unprotect_calls.store(0, std::memory_order_relaxed);
     }
+    counters.report_session.store(session, std::memory_order_relaxed);
     counters.last_report_frame.store(frame, std::memory_order_relaxed);
 }
 
@@ -153,16 +162,19 @@ inline void SetEnabledForTest(bool enabled) {
 }
 
 /// One line at the first Vulkan composite at or after each 600-guest-present interval.
-inline void MaybeReport() {
+/// `present` was read before the lock: a new session can start in between, and a count of another
+/// session than the interval's must not become its start.
+inline void MaybeReport(Core::GuestPresents present) {
     constexpr u64 report_frames = 600;
-    const u64 frame = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+    const u64 frame = present.count;
     Counters& counters = Get();
-    u64 last = counters.last_report_frame.load(std::memory_order_relaxed);
-    if (frame < last || frame - last < report_frames ||
-        !counters.last_report_frame.compare_exchange_strong(last, frame,
-                                                            std::memory_order_relaxed)) {
+    std::unique_lock lock{g_report_mutex};
+    const u64 last = counters.last_report_frame.load(std::memory_order_relaxed);
+    if (present.session != counters.report_session.load(std::memory_order_relaxed) ||
+        frame < last || frame - last < report_frames) {
         return;
     }
+    counters.last_report_frame.store(frame, std::memory_order_relaxed);
 
     std::array<u64, Roles> protect_calls{};
     std::array<u64, Roles> protect_pages{};
@@ -199,6 +211,7 @@ inline void MaybeReport() {
         host_protect_all += host_protect_calls[i];
         host_unprotect_all += host_unprotect_calls[i];
     }
+    lock.unlock();
     const u64 frames = frame - last;
     const double elapsed = static_cast<double>(frames);
     std::string by_thread;
@@ -223,7 +236,7 @@ inline void MaybeReport() {
 /// Called by the Vulkan renderer after each composite.
 inline void ReportIfEnabled() {
     if (Enabled()) [[unlikely]] {
-        MaybeReport();
+        MaybeReport(Core::ReadGuestPresents());
     }
 }
 
