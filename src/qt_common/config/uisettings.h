@@ -254,6 +254,14 @@ struct Values {
     // before the settings load: keep the name and the category.
     Setting<bool> profiling_mode{linkage, false, "profiling_mode", Category::Ui};
 
+    // Graphics settings > Performance profile: 0 automatic, 1 16 GB or more, 2 under 16 GB
+    // (PerformanceProfile::Choice). Read by main.cpp the same way: keep the name and the category.
+    Setting<u32, true> performance_profile{linkage, 0, 0, 2, "performance_profile", Category::Ui};
+    // The two rows under it that cost card memory (MemoryOptions::Saved), read the same way.
+    // Keep freed buffers: 0 automatic, 1 on, 2 off.
+    Setting<bool> textures_ahead{linkage, false, "textures_ahead", Category::Ui};
+    Setting<u32, true> keep_freed_buffers{linkage, 0, 0, 2, "keep_freed_buffers", Category::Ui};
+
     // Size & File Types Column
     Setting<bool> show_size{linkage, true, "show_size", Category::UiGameList};
     Setting<bool> show_types{linkage, true, "show_types", Category::UiGameList};

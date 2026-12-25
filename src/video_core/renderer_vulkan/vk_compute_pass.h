@@ -15,6 +15,7 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/texture_cache/headchi_bc7.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -58,7 +59,8 @@ public:
                          vk::Span<VkDescriptorUpdateTemplateEntry> templates,
                          const DescriptorBankInfo& bank_info,
                          vk::Span<VkPushConstantRange> push_constants, std::span<const u32> code,
-                         std::optional<u32> optional_subgroup_size = std::nullopt);
+                         std::optional<u32> optional_subgroup_size = std::nullopt,
+                         bool saved_cache = true);
     ~ComputePass();
 
 protected:
@@ -215,6 +217,63 @@ public:
 private:
     Scheduler& scheduler;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+};
+
+/// HEADCHI_BC7: compresses an RGBA8 image level to BC7 blocks in a buffer (bc7_encoder.comp), and
+/// has the card write a timestamp before and after a picture's encodes.
+class Bc7EncoderPass final : public ComputePass {
+public:
+    /// The card time of one picture's encodes.
+    using Timed = VideoCommon::HeadchiBc7::TimedEncode;
+
+    explicit Bc7EncoderPass(const Device& device_, Scheduler& scheduler_,
+                            DescriptorPool& descriptor_pool_,
+                            ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
+    ~Bc7EncoderPass();
+
+    /// Encodes every layer of one level (`source` is its RGBA8 storage view) into `buffer`,
+    /// `out_offset` bytes (a multiple of 16) past `buffer_offset`; blocks are row-major, layer
+    /// after layer. `quality` is the shader's: 0, 1 or 2.
+    void Encode(VkImageView source, u32 width, u32 height, u32 layers, u32 quality,
+                VkBuffer buffer, VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+                VkDeviceSize out_offset);
+
+    /// Call before a picture's Encode calls and EndTimed after them. False, and nothing is
+    /// recorded, when the queue has no timestamps or all slots wait to be read: that picture is
+    /// encoded without being timed, and EndTimed must not be called. `loading` comes back with
+    /// the time.
+    [[nodiscard]] bool BeginTimed(u64 frame, u64 blocks, bool loading);
+    void EndTimed();
+
+    /// The next picture the card has finished, in the order they were recorded. False if there
+    /// is none yet. Does not wait.
+    [[nodiscard]] bool PollTimed(Timed& timed);
+
+    /// Pictures BeginTimed took whose timestamps were given up since the last call.
+    [[nodiscard]] u64 TakeLostTimed() noexcept {
+        return timed_queue.TakeLost();
+    }
+
+    [[nodiscard]] bool HasTimestamps() const noexcept {
+        return static_cast<bool>(timestamp_pool) && !timed_queue.HasFailed();
+    }
+
+    /// Whether a timed picture's result is still to come.
+    [[nodiscard]] bool HasTimedOutstanding() const noexcept {
+        return timed_queue.Any();
+    }
+
+private:
+    /// One frame of a town's loading screen ran out of 256.
+    static constexpr u32 TimedSlots = 1024;
+    using TimedQueue = VideoCommon::HeadchiBc7::TimedQueue<TimedSlots>;
+
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+    vk::QueryPool timestamp_pool;
+    u64 timestamp_mask{};
+    double timestamp_period_ns{};
+    TimedQueue timed_queue;
 };
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {

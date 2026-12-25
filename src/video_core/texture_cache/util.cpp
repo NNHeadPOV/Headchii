@@ -36,13 +36,18 @@
 #include "video_core/compatible_formats.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/guest_memory.h"
+#include "video_core/headchi_par_draw.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_perf.h"
+#include "video_core/one_follower.h"
+#include "video_core/rasterizer_download_area.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/decode_bc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
+#include "video_core/texture_cache/headchi_bc7.h"
+#include "video_core/texture_cache/land_direct.h"
 #include "video_core/texture_cache/land_parallel.h"
 #include "video_core/texture_cache/prefault_pages.h"
 #include "video_core/texture_cache/samples_helper.h"
@@ -458,6 +463,10 @@ template <u32 GOB_EXTENT>
         layers = 1;
     } else {
         layers = (std::max)(info.resources.layers, resources.layers + base->layer);
+        // Lichii #3828: the pitch at an interior mip is not that of this larger target.
+        if (base->level != 0 && new_info.layer_stride == 0 && layers > 1) {
+            return std::nullopt;
+        }
     }
     return OverlapResult{
         .gpu_addr = overlap.gpu_addr,
@@ -544,6 +553,84 @@ void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
     }
 }
 
+/// HEADCHI_LAND_DIRECT (land_direct.h): one level of one layer. False, with nothing written: the
+/// usual way has to do it.
+bool TryLandDirect(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, size_t guest_bytes,
+                   std::span<const u8> input, u32 bytes_per_block, const Extent3D& num_tiles,
+                   const Extent3D& block, Common::ScratchBuffer<u8>& tmp_buffer, u32 threads) {
+    if (threads < 2 || LandDirect::Mode() == 0 || OneFollower::OnEngineThread() ||
+        size_t{num_tiles.width} * num_tiles.height * num_tiles.depth * bytes_per_block <
+            LandDirect::MinBytes) {
+        return false;
+    }
+    auto& counts = LandDirect::g_counts;
+    const auto layout = LandDirect::MakeLayout(
+        bytes_per_block, num_tiles.width, num_tiles.height, num_tiles.depth, block.height,
+        block.depth, gpu_memory.UsesNativeTiling(), guest_bytes, input.size());
+    if (!layout) {
+        ++counts.shape;
+        return false;
+    }
+    if (gpu_memory.GetSpan(gpu_addr, guest_bytes) != nullptr) {
+        ++counts.in_place;
+        return false;
+    }
+    const auto pointer = [&gpu_memory](GPUVAddr address) { return gpu_memory.GetPointer(address); };
+    // As MemoryManager::WriteBlockUnsafe asks before each of its pages. It is what stores the
+    // pages where the answer is yes: only this thread may wait for such bytes.
+    const auto may_land = [&gpu_memory](GPUVAddr address, size_t size) {
+        if (VideoCore::g_read_downloads.load(std::memory_order_acquire) == 0) [[likely]] {
+            return false;
+        }
+        const auto device = gpu_memory.GpuToCpuAddress(address);
+        return !device || VideoCore::ReadDownloadsMayCover(*device, size);
+    };
+    const auto read = [&gpu_memory](GPUVAddr address, u8* data, size_t size) {
+        gpu_memory.ReadBlockUnsafe(address, data, size);
+    };
+    const auto store = [&gpu_memory](GPUVAddr address, const u8* data, size_t size) {
+        gpu_memory.WriteBlockUnsafe(address, data, size);
+    };
+    bool helped = false;
+    std::vector<u8> expected;
+    try {
+        LandDirect::Pages pages;
+        const auto found = pages.Find(gpu_addr, layout->GuestBytes(), pointer);
+        if (found != LandDirect::Pages::Found::Yes) {
+            ++(found == LandDirect::Pages::Found::Twice ? counts.twice : counts.no_memory);
+            return false;
+        }
+        tmp_buffer.resize_destructive(layout->GuestBytes());
+        if (LandDirect::Mode() == 2) {
+            expected.resize(layout->GuestBytes());
+            read(gpu_addr, expected.data(), expected.size());
+            layout->ConvertAll(expected, input);
+        }
+        Headchii::ParDraw::NoteGuestWrite(gpu_addr, layout->FullBytes());
+        helped = LandDirect::Write(
+            *layout, gpu_addr, input, std::span<u8>{tmp_buffer.data(), layout->GuestBytes()}, pages,
+            threads - 1, counts, pointer, may_land, read, store,
+            [](Common::UniqueFunction<void> task) {
+                return Tegra::Texture::GetThreadWorkers().TryQueueWork(std::move(task));
+            });
+    } catch (const std::bad_alloc&) {
+        ++counts.failed;
+        return false;
+    }
+    // As for a level that is converted in place.
+    gpu_memory.NoteHostStore(gpu_addr, layout->FullBytes());
+    ++counts.written;
+    counts.helped += helped ? 1 : 0;
+    if (!expected.empty()) {
+        // tmp_buffer is free again.
+        read(gpu_addr, tmp_buffer.data(), expected.size());
+        ++counts.compared;
+        counts.different +=
+            std::memcmp(tmp_buffer.data(), expected.data(), expected.size()) != 0 ? 1 : 0;
+    }
+    return true;
+}
+
 void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
                              const ImageInfo& info, const BufferImageCopy& copy,
                              std::span<const u8> input, Common::ScratchBuffer<u8>& tmp_buffer,
@@ -579,7 +666,9 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
 
     for (s32 layer = 0; layer < info.resources.layers; ++layer) {
         const std::span<const u8> src = input.subspan(host_offset);
-        {
+        if (counts == nullptr ||
+            !TryLandDirect(gpu_memory, gpu_addr + guest_offset, subresource_size, src,
+                           bytes_per_block, num_tiles, block, tmp_buffer, threads)) {
             Tegra::Memory::GpuGuestMemoryScoped<u8,
                                                 Tegra::Memory::GuestMemoryFlags::UnsafeReadWrite>
                 dst(gpu_memory, gpu_addr + guest_offset, subresource_size, &tmp_buffer);
@@ -630,6 +719,24 @@ u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
 
 bool AstcDataLooksOpaque(std::span<const u8> data) noexcept {
     return Tegra::Texture::ASTC::IsOpaque(data);
+}
+
+namespace {
+// HEADCHI_BC7: the processor never encodes BC7. An ASTC picture that comes here with BC7 on is
+// one that stays RGBA8, and is converted as with Uncompressed.
+[[nodiscard]] bool CpuKeepsRgba8(Settings::AstcRecompression recompression) noexcept {
+    return recompression == Settings::AstcRecompression::Uncompressed ||
+           recompression == Settings::AstcRecompression::Bc7;
+}
+} // Anonymous namespace
+
+bool AstcLooksTwoChannel(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                         size_t size) noexcept {
+    return HeadchiBc7::LooksTwoChannel(size, HeadchiBc7::TwoChannelSamples,
+                                       [&](size_t offset, std::array<u8, 16>& block) {
+                                           gpu_memory.ReadBlockUnsafe(gpu_addr + offset,
+                                                                      block.data(), block.size());
+                                       });
 }
 
 bool OpacityInPlaceEnabled() noexcept {
@@ -939,8 +1046,7 @@ u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
         return info.size.width * BytesPerBlock(info.format);
     }
     static constexpr Extent2D TILE_SIZE{1, 1};
-    if (IsPixelFormatASTC(info.format) &&
-        Settings::GetAstcRecompression() != Settings::AstcRecompression::Uncompressed) {
+    if (IsPixelFormatASTC(info.format) && !CpuKeepsRgba8(Settings::GetAstcRecompression())) {
         const u32 bpp_div =
             Settings::GetAstcRecompression() == Settings::AstcRecompression::Bc1 ||
                     info.astc_opaque
@@ -1718,7 +1824,7 @@ void ConvertedLayout(const ImageInfo& info, std::span<BufferImageCopy> copies) {
         const Extent3D mip_size = AdjustMipSize(info.size, copy.image_subresource.base_level);
         const u64 layers = static_cast<u64>(copy.image_subresource.num_layers) * copy.image_extent.depth;
         u64 size;
-        if (astc && recompression == Settings::AstcRecompression::Uncompressed) {
+        if (astc && CpuKeepsRgba8(recompression)) {
             size = u64{copy.image_extent.width} * copy.image_extent.height * layers *
                    BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
         } else if (astc) {
@@ -1761,7 +1867,7 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
         const bool v2 = Settings::values.accelerate_astc.GetValue() ==
                         Settings::AstcDecodeMode::CpuAsynchronousV2;
 
-        if (astc && recompression_setting == Settings::AstcRecompression::Uncompressed) {
+        if (astc && CpuKeepsRgba8(recompression_setting)) {
             const auto decompress =
                 v2 ? Tegra::Texture::ASTC::DecompressV2 : Tegra::Texture::ASTC::Decompress;
             decompress(
@@ -1893,6 +1999,7 @@ void MarkSubresourcesWrittenWhole(const ImageBase& dst, const ImageBase& src,
                                        ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles;
     if (dst.info.type != ImageType::e2D || src.info.type != ImageType::e2D ||
         src.info.format != dst.info.format || src.info.astc_opaque != dst.info.astc_opaque ||
+        src.info.astc_rgba8 != dst.info.astc_rgba8 ||
         True((src.flags | dst.flags) & excluded)) {
         return;
     }
@@ -2095,6 +2202,13 @@ bool IsLayerStrideCompatible(const ImageInfo& lhs, const ImageInfo& rhs) {
         return true;
     }
     return false;
+}
+
+void TakeLayerPitch(ImageInfo& joined, const ImageInfo& overlap) noexcept {
+    if (joined.layer_stride == 0 && joined.resources.layers > 1) {
+        joined.layer_stride = overlap.layer_stride;
+        joined.maybe_unaligned_layer_stride = overlap.maybe_unaligned_layer_stride;
+    }
 }
 
 std::optional<SubresourceBase> FindSubresource(const ImageInfo& candidate, const ImageBase& image,

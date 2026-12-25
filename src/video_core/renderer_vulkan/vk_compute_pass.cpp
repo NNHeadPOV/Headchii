@@ -20,6 +20,7 @@
 #include "common/vector_math.h"
 #include "video_core/host_shaders/astc_decoder_comp_spv.h"
 #include "video_core/host_shaders/bc_encoder_comp_spv.h"
+#include "video_core/host_shaders/bc7_encoder_comp_spv.h"
 #include "video_core/host_shaders/queries_prefix_scan_sum_comp_spv.h"
 #include "video_core/host_shaders/queries_prefix_scan_sum_nosubgroups_comp_spv.h"
 #include "video_core/host_shaders/resolve_conditional_render_comp_spv.h"
@@ -238,6 +239,16 @@ struct BcEncoderPushConstants {
     u32 out_offset; // in 8-byte units
 };
 
+// HEADCHI_BC7: bc7_encoder.comp's push constants.
+struct Bc7EncoderPushConstants {
+    u32 blocks_x;
+    u32 blocks_y;
+    u32 width;
+    u32 height;
+    u32 quality;
+    u32 out_offset; // in 16-byte units
+};
+
 struct QueriesPrefixScanPushConstants {
     u32 min_accumulation_base;
     u32 max_accumulation_base;
@@ -255,7 +266,7 @@ ComputePass::ComputePass(const Device& device_, Scheduler& scheduler, Descriptor
                          vk::Span<VkDescriptorUpdateTemplateEntry> templates,
                          const DescriptorBankInfo& bank_info,
                          vk::Span<VkPushConstantRange> push_constants, std::span<const u32> code,
-                         std::optional<u32> optional_subgroup_size)
+                         std::optional<u32> optional_subgroup_size, bool saved_cache)
     : device{device_} {
     descriptor_set_layout = device.GetLogical().CreateDescriptorSetLayout({
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -321,7 +332,7 @@ ComputePass::ComputePass(const Device& device_, Scheduler& scheduler, Descriptor
         .layout = *layout,
         .basePipelineHandle = {},
         .basePipelineIndex = 0,
-    }, device.StaticPipelineCache());
+    }, saved_cache ? device.StaticPipelineCache() : VkPipelineCache{});
 }
 
 ComputePass::~ComputePass() = default;
@@ -547,7 +558,9 @@ void ConditionalRenderingResolvePass::Resolve(VkBuffer dst_buffer, VkBuffer src_
     compute_pass_descriptor_queue.AddBuffer(dst_buffer, 0, sizeof(u32));
     const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
 
-    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.RequestOutsideRenderPassQueryWrites();
+    // The query cache's own buffer (hcr_resolve_buffer).
+    scheduler.NoteBufferWrite(dst_buffer, 0, VK_WHOLE_SIZE);
     scheduler.Record([this, descriptor_data, compare_to_zero](vk::CommandBuffer cmdbuf) {
         static constexpr VkMemoryBarrier read_barrier{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -619,7 +632,11 @@ void QueriesPrefixScanPass::Run(VkBuffer accumulation_buffer, VkBuffer dst_buffe
         size_t used_offset = offset;
         offset += runs_to_do;
 
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassQueryWrites();
+        // The query cache's own buffers, all three.
+        scheduler.NoteBufferWrite(src_buffer, 0, VK_WHOLE_SIZE);
+        scheduler.NoteBufferWrite(dst_buffer, 0, VK_WHOLE_SIZE);
+        scheduler.NoteBufferWrite(accumulation_buffer, 0, VK_WHOLE_SIZE);
         scheduler.Record([this, descriptor_data, min_accumulation_limit, max_accumulation_limit,
                           runs_to_do, used_offset, conditional_access](vk::CommandBuffer cmdbuf) {
             static constexpr VkMemoryBarrier read_barrier{
@@ -963,6 +980,147 @@ void BcEncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers
     });
 }
 
+// HEADCHI_BC7. The bindings are the BC1/BC3 encoder's: the RGBA8 level and the output buffer.
+Bc7EncoderPass::Bc7EncoderPass(const Device& device_, Scheduler& scheduler_,
+                               DescriptorPool& descriptor_pool_,
+                               ComputePassDescriptorQueue& compute_pass_descriptor_queue_)
+    : ComputePass(device_, scheduler_, descriptor_pool_, BC_ENCODER_DESCRIPTOR_SET_BINDINGS,
+                  BC_ENCODER_DESCRIPTOR_UPDATE_TEMPLATE, ASTC_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<sizeof(Bc7EncoderPushConstants)>,
+                  BC7_ENCODER_COMP_SPV, std::nullopt,
+                  // Not in the pipeline cache kept on disk: a session with BC7 leaves that file as
+                  // one without it does.
+                  false),
+      scheduler{scheduler_}, compute_pass_descriptor_queue{compute_pass_descriptor_queue_} {
+    const auto physical = device_.GetPhysical();
+    const u32 bits =
+        physical.GetQueueFamilyProperties()[device_.GetGraphicsFamily()].timestampValidBits;
+    timestamp_period_ns = physical.GetProperties().limits.timestampPeriod;
+    if (bits == 0 || bits > 64 || timestamp_period_ns <= 0) {
+        LOG_WARNING(Render_Vulkan, "HEADCHI_BC7: the graphics queue has no timestamps; the "
+                                   "encodes are not timed");
+        return;
+    }
+    timestamp_mask = bits == 64 ? ~u64{0} : (u64{1} << bits) - 1;
+    try {
+        timestamp_pool = device_.GetLogical().CreateQueryPool({
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = TimedSlots * 2,
+            .pipelineStatistics = 0,
+        });
+    } catch (const vk::Exception& error) {
+        LOG_WARNING(Render_Vulkan, "HEADCHI_BC7: no timestamp queries ({}); the encodes are not "
+                                   "timed",
+                    error.what());
+    }
+}
+
+Bc7EncoderPass::~Bc7EncoderPass() = default;
+
+void Bc7EncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers, u32 quality,
+                            VkBuffer buffer, VkDeviceSize buffer_offset, VkDeviceSize buffer_size,
+                            VkDeviceSize out_offset) {
+    scheduler.RequestOutsideRenderPassOperationContext();
+    compute_pass_descriptor_queue.Acquire(scheduler, 2);
+    compute_pass_descriptor_queue.AddImage(source);
+    compute_pass_descriptor_queue.AddBuffer(buffer, buffer_offset, buffer_size);
+    const void* const descriptor_data{compute_pass_descriptor_queue.UpdateData()};
+    const Bc7EncoderPushConstants uniforms{
+        .blocks_x = Common::DivCeil(width, 4U),
+        .blocks_y = Common::DivCeil(height, 4U),
+        .width = width,
+        .height = height,
+        .quality = quality,
+        .out_offset = static_cast<u32>(out_offset / 16),
+    };
+    const VkPipeline vk_pipeline = *pipeline;
+    scheduler.Record(
+        [this, vk_pipeline, uniforms, layers, descriptor_data](vk::CommandBuffer cmdbuf) {
+            const VkDescriptorSet set = descriptor_allocator.Commit();
+            device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptor_data);
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipeline);
+            // FRITCHII_SLOW_GPU: one texture encode pass.
+            vk::NoteBoundPass(VK_PIPELINE_BIND_POINT_COMPUTE, "bc7-encode", true);
+            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+            cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, uniforms);
+            cmdbuf.Dispatch(Common::DivCeil(uniforms.blocks_x, 8U),
+                            Common::DivCeil(uniforms.blocks_y, 8U), layers);
+        });
+}
+
+bool Bc7EncoderPass::BeginTimed(u64 frame, u64 blocks, bool loading) {
+    if (!HasTimestamps() || timed_queue.Full()) {
+        return false;
+    }
+    const u32 slot = timed_queue.Open(frame, blocks, loading);
+    scheduler.RequestOutsideRenderPassOperationContext();
+    const VkQueryPool pool = *timestamp_pool;
+    scheduler.Record([pool, slot](vk::CommandBuffer cmdbuf) {
+        // The two queries were read or given up (or never used): made unavailable again before
+        // the card writes them. BOTTOM_OF_PIPE: once everything recorded before has finished.
+        cmdbuf.ResetQueryPool(pool, slot * 2, 2);
+        cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, slot * 2);
+        // The stamp alone does not hold the encode back: its dispatches wait here for all that was
+        // recorded before them, the stamp included. So the time between the two stamps is the
+        // encode's own, without a part that ran before the first one and without waiting for
+        // other work. Order only, so no access: the decode's own barrier has made the texels
+        // visible. One memory barrier all the same: with vkCmdPipelineBarrier2 the wrapper hands
+        // the stages over in the barriers alone, and without one they would be lost.
+        static constexpr VkMemoryBarrier ORDER_ONLY{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = 0,
+            .dstAccessMask = 0,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, ORDER_ONLY);
+    });
+    return true;
+}
+
+void Bc7EncoderPass::EndTimed() {
+    const u32 slot = timed_queue.NextSlot();
+    const VkQueryPool pool = *timestamp_pool;
+    scheduler.Record([pool, slot](vk::CommandBuffer cmdbuf) {
+        cmdbuf.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, slot * 2 + 1);
+    });
+    // As the scratch picture's tick (TranscodeAstcToBcn): the card is done with this command
+    // buffer once the tick is free.
+    timed_queue.Close(scheduler.CurrentTick());
+}
+
+bool Bc7EncoderPass::PollTimed(Timed& timed) {
+    struct Result {
+        u64 value;
+        u64 available;
+    };
+    return timed_queue.Poll(
+        timed, [this](u64 tick) { return scheduler.IsFree(tick); },
+        [this](u32 slot, u64& ns) {
+            std::array<Result, 2> stamps{};
+            const VkResult result = device.GetLogical().GetQueryResults(
+                *timestamp_pool, slot * 2, 2, sizeof(stamps), stamps.data(), sizeof(Result),
+                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+            if (result != VK_SUCCESS && result != VK_NOT_READY) {
+                LOG_WARNING(Render_Vulkan,
+                            "HEADCHI_BC7: timestamp query result {}; the encodes are no longer "
+                            "timed, and those on their way count as not timed",
+                            static_cast<int>(result));
+                return TimedQueue::Read::Failed;
+            }
+            if (stamps[0].available == 0 || stamps[1].available == 0) {
+                // Done on the timeline but not visible yet: the queue looks again for some frames.
+                return TimedQueue::Read::NotYet;
+            }
+            const u64 ticks = (stamps[1].value - stamps[0].value) & timestamp_mask;
+            ns = static_cast<u64>(static_cast<double>(ticks) * timestamp_period_ns);
+            return TimedQueue::Read::Ready;
+        });
+}
+
 constexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;
 constexpr u32 BL3D_BINDING_OUTPUT_BUFFER = 1;
 
@@ -1176,9 +1334,11 @@ void BlockLinearUnswizzle3DPass::UnswizzleChunk(
             .subresourceRange = {aspect, 0, 1, 0, 1},
         };
 
-        // Single barrier handles both buffer and image
+        // Single barrier handles both buffer and image.
+        // Port of Lichii PR #3783 (danieljesus, commit 377d3aea): after the first chunk,
+        // pre_barrier's srcAccessMask includes the previous chunk's TRANSFER_WRITE.
         cmdbuf.PipelineBarrier(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT,
             0,
             nullptr, buffer_barrier, pre_barrier

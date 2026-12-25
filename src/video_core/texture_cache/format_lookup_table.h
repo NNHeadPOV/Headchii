@@ -12,4 +12,8 @@ VideoCore::Surface::PixelFormat PixelFormatFromTextureInfo(
     Tegra::Texture::ComponentType green_component, Tegra::Texture::ComponentType blue_component,
     Tegra::Texture::ComponentType alpha_component, bool is_srgb) noexcept;
 
+#ifdef HEADCHI_EARLY_TEXTURES
+/// As above, but unknown or partially written descriptors have no format.
+VideoCore::Surface::PixelFormat TryEarlyFormat(const Tegra::Texture::TICEntry& tic) noexcept;
+#endif
 } // namespace VideoCommon

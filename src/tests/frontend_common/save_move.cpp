@@ -1,0 +1,459 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Whatever step fails, and wherever the program ends, the old saves and those already at the new
+// place stay as they were, and no half of a copy is taken for saves.
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <map>
+#include <random>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
+
+#include "frontend_common/save_move.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+using FrontendCommon::SaveHook;
+using FrontendCommon::SavesFound;
+using FrontendCommon::SaveStep;
+using FrontendCommon::SaveTarget;
+using Contents = std::map<std::string, std::string>;
+
+/// Thrown from a step: the program ends there, and nothing after it runs.
+struct ProgramEnd {};
+
+const std::string Profile = "0000000000000000/00000000000000010000000000000000/";
+
+struct SaveDirs {
+    SaveDirs() {
+        fs::create_directories(from);
+        fs::create_directories(to);
+        Write(from, Profile + "0400486024DEC000/file.bin", "old zelda");
+        Write(from, Profile + "0100000000010000/deep/file.bin", "old other");
+    }
+    ~SaveDirs() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+    SaveDirs(const SaveDirs&) = delete;
+    SaveDirs& operator=(const SaveDirs&) = delete;
+
+    static void Write(const fs::path& directory, const std::string& name, const std::string& text) {
+        const fs::path path = FrontendCommon::SaveFolder(directory) / name;
+        fs::create_directories(path.parent_path());
+        std::ofstream{path, std::ios::binary} << text;
+    }
+
+    /// Every file of the saves with what is in it
+    static Contents Read(const fs::path& directory) {
+        Contents files;
+        const fs::path folder = FrontendCommon::SaveFolder(directory);
+        if (!fs::exists(folder)) {
+            return files;
+        }
+        for (const auto& entry : fs::recursive_directory_iterator{folder}) {
+            if (entry.is_regular_file()) {
+                std::ifstream file{entry.path(), std::ios::binary};
+                files[entry.path().lexically_relative(folder).generic_string()] =
+                    std::string(std::istreambuf_iterator<char>{file}, {});
+            }
+        }
+        return files;
+    }
+
+    /// Fills the new place too, with a save of the same game and one of another
+    void FillTarget() const {
+        Write(to, Profile + "0400486024DEC000/other name.bin", "there zelda");
+        Write(to, Profile + "01007EF00011E000/file.bin", "there third");
+    }
+
+    /// The names in a folder, sorted, with "copy" for the folder a copy is made in
+    static std::vector<std::string> Names(const fs::path& folder) {
+        std::vector<std::string> names;
+        for (const auto& entry : fs::directory_iterator{folder}) {
+            const std::string name = entry.path().filename().string();
+            names.push_back(name.starts_with(".headchii-copy-") ? "copy" : name);
+        }
+        std::ranges::sort(names);
+        return names;
+    }
+
+    const fs::path root =
+        fs::temp_directory_path() / fmt::format("headchii-save-move-{:08x}", std::random_device{}());
+    const fs::path from = root / u8"old ゼルダ";
+    const fs::path to = root / "new";
+    const Contents Old{{Profile + "0400486024DEC000/file.bin", "old zelda"},
+                       {Profile + "0100000000010000/deep/file.bin", "old other"}};
+    const Contents There{{Profile + "0400486024DEC000/other name.bin", "there zelda"},
+                         {Profile + "01007EF00011E000/file.bin", "there third"}};
+    // The save both have comes from the old place, not mixed of the two
+    const Contents Both{{Profile + "0400486024DEC000/file.bin", "old zelda"},
+                        {Profile + "0100000000010000/deep/file.bin", "old other"},
+                        {Profile + "01007EF00011E000/file.bin", "there third"}};
+};
+
+SaveHook FailAt(int number) {
+    return [count = 0, number](SaveStep) mutable { return ++count != number; };
+}
+
+SaveHook EndAt(int number) {
+    return [count = 0, number](SaveStep) mutable -> bool {
+        if (++count == number) {
+            throw ProgramEnd{};
+        }
+        return true;
+    };
+}
+
+using Names = std::vector<std::string>;
+
+/// Makes `link` lead to a folder. On Windows it is a junction, as only some users may make a
+/// symbolic link there.
+bool LinkFolder(const fs::path& folder, const fs::path& link) {
+    std::error_code ec;
+#ifdef _WIN32
+    const std::wstring shown = fs::canonical(folder).wstring();
+    const std::wstring leads_to = L"\\??\\" + shown;
+    const auto size = [](const std::wstring& text) {
+        return static_cast<WORD>(text.size() * sizeof(wchar_t));
+    };
+    // The rest of a REPARSE_DATA_BUFFER, which the Windows headers for programs do not have:
+    // where the two names are, and their sizes. A zero stands behind each name.
+    const WORD places[]{0, size(leads_to), static_cast<WORD>(size(leads_to) + sizeof(wchar_t)),
+                        size(shown)};
+    const std::wstring names = leads_to + L'\0' + shown + L'\0';
+    const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+    const WORD sizes[]{static_cast<WORD>(sizeof(places) + size(names)), 0};
+    std::string data;
+    data.append(reinterpret_cast<const char*>(&tag), sizeof(tag));
+    data.append(reinterpret_cast<const char*>(sizes), sizeof(sizes));
+    data.append(reinterpret_cast<const char*>(places), sizeof(places));
+    data.append(reinterpret_cast<const char*>(names.data()), size(names));
+
+    if (!fs::create_directory(link, ec)) {
+        return false;
+    }
+    const HANDLE file =
+        CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD unused{};
+    const BOOL made =
+        DeviceIoControl(file, FSCTL_SET_REPARSE_POINT, data.data(),
+                        static_cast<DWORD>(data.size()), nullptr, 0, &unused, nullptr);
+    CloseHandle(file);
+    return made != FALSE;
+#else
+    fs::create_directory_symlink(folder, link, ec);
+    return !ec;
+#endif
+}
+
+} // Anonymous namespace
+
+TEST_CASE("Saves are copied to a place without any", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    SECTION("Nothing there") {}
+    SECTION("An empty save folder there") {
+        fs::create_directories(FrontendCommon::SaveFolder(dirs.to));
+    }
+    std::string error;
+    CHECK(FrontendCommon::LookForSaves(dirs.from, error) == SavesFound::Some);
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) == SaveTarget::Free);
+    CHECK(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+    CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+    CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+    CHECK(SaveDirs::Names(dirs.to / "user") == Names{"save"});
+}
+
+TEST_CASE("A save move that fails at any step changes nothing", "[frontend_common][save_move]") {
+    // Two files copied, two compared, put in place
+    for (int number = 1; number <= 5; ++number) {
+        CAPTURE(number);
+        const SaveDirs dirs;
+        std::string error;
+        CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, FailAt(number), error));
+        CHECK_FALSE(error.empty());
+        CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+        CHECK(SaveDirs::Names(dirs.to / "user").empty());
+        CHECK(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+    }
+}
+
+TEST_CASE("Wherever the program ends, no half of a save move is used",
+          "[frontend_common][save_move]") {
+    for (int number = 1; number <= 5; ++number) {
+        CAPTURE(number);
+        const SaveDirs dirs;
+        std::string error;
+        CHECK_THROWS_AS(FrontendCommon::CopySaves(dirs.from, dirs.to, EndAt(number), error),
+                        ProgramEnd);
+        CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+        CHECK(SaveDirs::Names(dirs.to / "user") == Names{"copy"});
+        // It is not taken for saves, and trying again works. What was left stays there.
+        CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) == SaveTarget::Free);
+        CHECK(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+        CHECK(SaveDirs::Names(dirs.to / "user") == Names{"copy", "save"});
+    }
+}
+
+TEST_CASE("A copy of saves that change meanwhile is not used", "[frontend_common][save_move]") {
+    const std::string other = Profile + "0100000000010000/deep/file.bin";
+    // Before each step: two files copied, two compared, put in place (the last one there is)
+    for (int number = 1; number <= 5; ++number) {
+        for (const char* const name : {"new save.bin", "0400486024DEC000/file.bin"}) {
+            CAPTURE(number, name);
+            const SaveDirs dirs;
+            std::string error;
+            int count = 0;
+            CHECK_FALSE(FrontendCommon::CopySaves(
+                dirs.from, dirs.to,
+                [&](SaveStep) {
+                    if (++count == number) { // As a game in another window does
+                        SaveDirs::Write(dirs.from, Profile + name, "written just now");
+                    }
+                    return true;
+                },
+                error));
+            CHECK_FALSE(error.empty());
+            CHECK(SaveDirs::Names(dirs.to / "user").empty());
+            CHECK(SaveDirs::Read(dirs.from).at(Profile + name) == "written just now");
+            CHECK(SaveDirs::Read(dirs.from).at(other) == "old other");
+        }
+    }
+}
+
+TEST_CASE("Saves at the new place are never written to", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    dirs.FillTarget();
+    std::string error;
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) == SaveTarget::Filled);
+
+    SECTION("They are no free place") {
+        CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        CHECK_FALSE(error.empty());
+        CHECK(SaveDirs::Names(dirs.to / "user") == Names{"save"});
+    }
+
+    SECTION("Both are combined in a new folder") {
+        fs::create_directories(dirs.to / "Headchii saves"); // Another one's
+        const fs::path both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        CHECK((both == dirs.to / "Headchii saves (2)"));
+        CHECK(SaveDirs::Read(both) == dirs.Both);
+        CHECK(fs::is_empty(dirs.to / "Headchii saves"));
+        CHECK(SaveDirs::Names(dirs.to) == Names{"Headchii saves", "Headchii saves (2)", "user"});
+    }
+
+    CHECK(SaveDirs::Read(dirs.to) == dirs.There);
+    CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+}
+
+TEST_CASE("What appears at the new place meanwhile stays", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const fs::path target = FrontendCommon::SaveFolder(dirs.to);
+    const auto copy_while = [&dirs](const std::function<void()>& act) {
+        std::string error;
+        const bool copied = FrontendCommon::CopySaves(
+            dirs.from, dirs.to,
+            [&act](SaveStep step) {
+                if (step == SaveStep::PutInPlace) {
+                    act();
+                }
+                return true;
+            },
+            error);
+        CHECK(copied == error.empty());
+        return copied;
+    };
+    const auto check_the_rest = [&dirs] {
+        CHECK(SaveDirs::Names(dirs.to / "user") == Names{"save"});
+        CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+    };
+
+    SECTION("Saves") {
+        CHECK_FALSE(copy_while([&dirs] { dirs.FillTarget(); }));
+        CHECK(SaveDirs::Read(dirs.to) == dirs.There);
+        check_the_rest();
+    }
+    SECTION("A file") {
+        CHECK_FALSE(copy_while([&target] { std::ofstream{target} << "a file"; }));
+        CHECK(fs::is_regular_file(target));
+        CHECK(fs::file_size(target) == 6);
+        check_the_rest();
+    }
+    SECTION("An empty file") {
+        CHECK_FALSE(copy_while([&target] { std::ofstream{target}; }));
+        CHECK(fs::is_regular_file(target));
+        check_the_rest();
+    }
+    SECTION("A link to an empty folder") {
+        const fs::path elsewhere = dirs.root / "elsewhere";
+        fs::create_directory(elsewhere);
+        bool linked = false;
+        CHECK_FALSE(copy_while([&] { linked = LinkFolder(elsewhere, target); }));
+        REQUIRE(linked);
+        CHECK(fs::equivalent(target, elsewhere)); // The link is still there
+        CHECK(fs::is_empty(elsewhere));
+        check_the_rest();
+    }
+}
+
+TEST_CASE("Only an empty folder is removed", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const fs::path folder = dirs.root / "folder";
+    fs::create_directory(folder);
+    std::ofstream{folder / "file"} << "text";
+    CHECK_FALSE(FrontendCommon::RemoveEmptyFolder(folder));
+    CHECK_FALSE(FrontendCommon::RemoveEmptyFolder(folder / "file"));
+    CHECK(fs::file_size(folder / "file") == 4);
+    CHECK_FALSE(FrontendCommon::RemoveEmptyFolder(dirs.root / "missing"));
+    fs::remove(folder / "file");
+
+    REQUIRE(LinkFolder(folder, dirs.root / "link"));
+    CHECK_FALSE(FrontendCommon::RemoveEmptyFolder(dirs.root / "link"));
+    CHECK(fs::equivalent(dirs.root / "link", folder));
+    CHECK(FrontendCommon::RemoveEmptyFolder(folder));
+    CHECK_FALSE(fs::exists(folder));
+}
+
+TEST_CASE("Another Headchii that runs is noticed", "[frontend_common][save_move]") {
+#ifdef _WIN32
+    // Windows counts the marks, not the processes: two in one are the same to it.
+    const std::string name = fmt::format("headchii-test-{:08x}", std::random_device{}());
+    FrontendCommon::RunningMark mine{name};
+    CHECK_FALSE(mine.OtherRuns());
+    {
+        FrontendCommon::RunningMark other{name};
+        CHECK(mine.OtherRuns());
+        CHECK(other.OtherRuns());
+        CHECK(mine.OtherRuns());
+    }
+    CHECK_FALSE(mine.OtherRuns());
+#else
+    SKIP("Only on Windows");
+#endif
+}
+
+TEST_CASE("Combining saves leaves a whole folder or none", "[frontend_common][save_move]") {
+    // Three files copied, three compared, put in place
+    for (int number = 1; number <= 7; ++number) {
+        for (const bool ends : {false, true}) {
+            CAPTURE(number, ends);
+            const SaveDirs dirs;
+            dirs.FillTarget();
+            std::string error;
+            if (ends) {
+                CHECK_THROWS_AS(
+                    FrontendCommon::CombineSaves(dirs.from, dirs.to, EndAt(number), error),
+                    ProgramEnd);
+            } else {
+                CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, FailAt(number), error)
+                          .empty());
+                CHECK_FALSE(error.empty());
+            }
+            CHECK(SaveDirs::Read(dirs.to) == dirs.There);
+            CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+            CHECK(SaveDirs::Names(dirs.to) == (ends ? Names{"copy", "user"} : Names{"user"}));
+
+            const fs::path both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+            CHECK((both == dirs.to / "Headchii saves"));
+            CHECK(SaveDirs::Read(both) == dirs.Both);
+            CHECK(SaveDirs::Read(dirs.to) == dirs.There);
+            CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+        }
+    }
+}
+
+TEST_CASE("Saves that can't be looked at are not taken for none", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    std::string error;
+    CHECK(FrontendCommon::LookForSaves(dirs.to, error) == SavesFound::None);
+    CHECK(error.empty());
+
+    SECTION("The save data directory is gone, as with a drive that is unplugged") {
+        CHECK(FrontendCommon::LookForSaves(dirs.root / "gone", error) == SavesFound::CannotCheck);
+        CHECK_FALSE(error.empty());
+    }
+
+    SECTION("The save folder is not a folder") {
+        fs::create_directories(dirs.to / "user");
+        std::ofstream{dirs.to / "user" / "save"} << "a file";
+        CHECK(FrontendCommon::LookForSaves(dirs.to, error) == SavesFound::CannotCheck);
+        CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) ==
+              SaveTarget::CannotCheck);
+        CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        CHECK(fs::file_size(dirs.to / "user" / "save") == 6);
+    }
+
+    SECTION("The save folder is closed to us") {
+        const fs::path folder = FrontendCommon::SaveFolder(dirs.from);
+#ifdef _WIN32
+        // Held by a program that lets no other one read it
+        const HANDLE held = CreateFileW(folder.c_str(), FILE_LIST_DIRECTORY, 0, nullptr,
+                                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        REQUIRE(held != INVALID_HANDLE_VALUE);
+#else
+        fs::permissions(folder, fs::perms::none);
+#endif
+        std::error_code ec;
+        const fs::directory_iterator open{folder, ec};
+        const bool closed = static_cast<bool>(ec);
+        const SavesFound found = FrontendCommon::LookForSaves(dirs.from, error);
+        const bool copied = FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error);
+#ifdef _WIN32
+        CloseHandle(held);
+        CHECK(closed);
+#else
+        fs::permissions(folder, fs::perms::owner_all);
+        if (!closed) { // Nothing may follow the sections: it would run once more after this
+            SKIP("No folder is closed to an administrator");
+        }
+#endif
+        CHECK(found == SavesFound::CannotCheck);
+        CHECK_FALSE(copied);
+        CHECK(FrontendCommon::LookForSaves(dirs.to, error) == SavesFound::None);
+    }
+}
+
+TEST_CASE("The new place can be the old one or lie inside it", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    std::string error;
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to / ".." / dirs.from.filename(),
+                                           error) == SaveTarget::Same);
+    const fs::path inside = FrontendCommon::SaveFolder(dirs.from) / "in";
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, inside, error) == SaveTarget::InsideOld);
+    CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, inside, {}, error));
+
+    // By way of a link to a folder below the old saves
+    fs::create_directory(inside);
+    REQUIRE(LinkFolder(inside, dirs.root / "link"));
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.root / "link", error) ==
+          SaveTarget::InsideOld);
+    CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.root / "link", {}, error));
+    CHECK(fs::is_empty(inside));
+}

@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include "audio_core/sink/null_sink.h"
 #include "common/atomic_ops.h"
 #include "common/scope_exit.h"
 #include "core/core_timing.h"
@@ -556,4 +557,146 @@ TEST_CASE("sysmix does not report successful disengage after backend stop failur
     REQUIRE(stream.GetCounters().faults == 1);
     stream.Pump();
     REQUIRE(stream.GetCounters().admitted_blocks == 0);
+}
+
+TEST_CASE("sysmix keeps one block per tick for a device that asks for 10 ms", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 2048);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    std::array<s16, 1056 * 2> output{};
+    auto& host = *context.sink.last;
+    // The whole buffer at the start, then 10 ms each, once 20 ms after a late callback.
+    for (const u32 frames : {1056U, 480U, 480U, 960U, 480U, 480U, 480U}) {
+        host.ProcessAudioOutAndRender(output, frames);
+    }
+    for (const u32 cursor : {240U, 480U, 720U, 720U}) {
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == cursor);
+    }
+    REQUIRE(host.GetQueueSize() == 3);
+    REQUIRE(stream.GetCounters().backpressure == 1);
+    for (u32 cursor = 960; cursor <= 1440; cursor += 480) {
+        host.ProcessAudioOutAndRender(output, 480);
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == cursor);
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == cursor + 240);
+    }
+}
+
+TEST_CASE("sysmix leaves no gap for a device that asks for large blocks", "[sysmix]") {
+    for (const u32 delay : {0U, 32U, 272U}) {
+        CAPTURE(delay);
+        Context context;
+        for (u32 slot = 0; slot < 2049; ++slot) {
+            const f32 value = static_cast<f32>(slot + 1) / 32768.0f;
+            Sample(context, slot, value, -value);
+        }
+        Cursor(context, 0, 2048);
+        SysmixOutput stream{context.system, *context.process, context.sink, 1,
+                            Context::Base,  Context::Size,    0x24};
+        REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+        REQUIRE(stream.SetEngaged(true).IsSuccess());
+        auto& host = *context.sink.last;
+        host.SetSystemVolume(1.0f / Settings::Volume());
+        std::array<s16, 2048> output{};
+        for (u32 i = 0; i < 3; ++i) {
+            host.ProcessAudioOutAndRender(output, 1024);
+        }
+        struct Event {
+            u32 frame;
+            bool pump;
+        };
+        std::vector<Event> events;
+        // The pump runs every 240 frames. The one at 4080 comes late, and the one after it is
+        // skipped when it comes more than a whole period late.
+        for (u32 frame = 0; frame <= 6000; frame += 240) {
+            if (delay >= 240 && frame == 4320) {
+                continue;
+            }
+            events.push_back({frame + (frame == 4080 ? delay : 0U), true});
+        }
+        for (u32 frame = 1024; frame <= 5120; frame += 1024) {
+            events.push_back({frame, false});
+        }
+        std::ranges::stable_sort(events, {}, &Event::frame);
+        u32 played{};
+        for (const auto& event : events) {
+            if (event.pump) {
+                stream.Pump();
+                // The game fills its ring up again.
+                const u32 write = (ReadCursor(context) + 2048) % 2049;
+                REQUIRE(context.Memory().WriteBlock(Context::Base + 0x1004, &write, 4));
+                continue;
+            }
+            host.ProcessAudioOutAndRender(output, 1024);
+            for (u32 i = 0; i < 1024; ++i) {
+                const s32 expected = static_cast<s32>(played++ % 2049 + 1);
+                REQUIRE(output[i * 2] == expected);
+                REQUIRE(output[i * 2 + 1] == -expected);
+            }
+        }
+        const auto counters = stream.GetCounters();
+        REQUIRE(counters.accepted_frames == counters.admitted_blocks * 240);
+    }
+}
+
+TEST_CASE("sysmix refill ends while the device keeps taking blocks", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 2048);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    std::array<s16, 2048> output{};
+    for (u32 i = 0; i < 3; ++i) {
+        context.sink.last->ProcessAudioOutAndRender(output, 1024);
+    }
+    context.sink.last->on_admit = [&] { context.sink.last->ProcessAudioOutAndRender(output, 240); };
+    stream.Pump();
+    REQUIRE(stream.GetCounters().admitted_blocks == 6);
+    REQUIRE(ReadCursor(context) == 1440);
+    REQUIRE(context.sink.last->GetQueueSize() == 0);
+}
+
+TEST_CASE("sysmix refill does not pad a short rest of the ring", "[sysmix]") {
+    Context context;
+    Cursor(context, 0, 600);
+    SysmixOutput stream{context.system, *context.process, context.sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    std::array<s16, 2048> output{};
+    for (u32 i = 0; i < 3; ++i) {
+        context.sink.last->ProcessAudioOutAndRender(output, 1024);
+    }
+    stream.Pump();
+    REQUIRE(stream.GetCounters().admitted_blocks == 2);
+    REQUIRE(ReadCursor(context) == 480);
+    stream.Pump();
+    REQUIRE(stream.GetCounters().deferred == 1);
+    REQUIRE(ReadCursor(context) == 480);
+}
+
+TEST_CASE("sysmix without sound output takes one block per tick", "[sysmix]") {
+    Context context;
+    AudioCore::Sink::NullSink sink{"auto"};
+    Cursor(context, 0, 1440);
+    SysmixOutput stream{context.system, *context.process, sink, 1,
+                        Context::Base,  Context::Size,    0x24};
+    REQUIRE(stream.Open(5, 2, 48000, 2048, 0, 0).IsSuccess());
+    REQUIRE(stream.SetDataNotification(2, 1100).IsSuccess());
+    REQUIRE(stream.SetEngaged(true).IsSuccess());
+    for (u32 tick = 1; tick <= 6; ++tick) {
+        CAPTURE(tick);
+        stream.Pump();
+        REQUIRE(ReadCursor(context) == tick * 240);
+        REQUIRE(stream.GetCounters().admitted_blocks == tick);
+        // 608 frames are free at first, so 1100 are free after three ticks.
+        REQUIRE(stream.GetDataEvent()->IsSignaled(context.system.Kernel()) == (tick >= 3));
+        REQUIRE(stream.GetDataEvent()->Clear(context.system.Kernel()).IsSuccess());
+    }
 }

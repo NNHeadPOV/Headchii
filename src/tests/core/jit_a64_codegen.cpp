@@ -167,6 +167,79 @@ TEST_CASE("Signed and unsigned divides by zero give zero", "[jit_codegen_options
     }
 }
 
+TEST_CASE("Divides of two known values match divides of registers", "[jit_codegen_options][div]") {
+    // SDIV and UDIV X0, X1, X2 of both widths.
+    constexpr u32 sdiv_w = 0x1ac20c20, sdiv_x = 0x9ac20c20;
+    constexpr u32 udiv_w = 0x1ac20820, udiv_x = 0x9ac20820;
+    constexpr u64 min64 = u64{1} << 63, ones = ~u64{0};
+    struct Case {
+        u32 instruction;
+        u64 dividend, divisor, expected;
+    };
+    constexpr Case cases[] = {
+        // The bits of MIN / -1 overflow only in a signed divide.
+        {udiv_w, 0x8000'0000, 0xffff'ffff, 0},
+        {udiv_x, min64, ones, 0},
+        {sdiv_w, 0x8000'0000, 0xffff'ffff, 0x8000'0000},
+        {sdiv_x, min64, ones, min64},
+        // The same with other high halves, and one width's values in the other.
+        {udiv_w, 0x1234'5678'8000'0000, ones, 0},
+        {sdiv_w, 0x1234'5678'8000'0000, ones, 0x8000'0000},
+        {udiv_x, 0x8000'0000, 0xffff'ffff, 0},
+        {sdiv_x, 0x8000'0000, 0xffff'ffff, 0},
+        // Neighbours.
+        {udiv_w, 0xffff'ffff, 0xffff'ffff, 1},
+        {udiv_w, 0xffff'ffff, 0x8000'0000, 1},
+        {udiv_w, 0x8000'0000, 0x7fff'ffff, 1},
+        {udiv_w, 0x8000'0000, 1, 0x8000'0000},
+        {udiv_w, 0xffff'fff9, 2, 0x7fff'fffc},
+        {udiv_x, ones, ones, 1},
+        {udiv_x, ones, min64, 1},
+        {udiv_x, min64, 1, min64},
+        {sdiv_w, 0x8000'0000, 1, 0x8000'0000},
+        {sdiv_w, 0x8000'0001, 0xffff'ffff, 0x7fff'ffff},
+        {sdiv_w, 0xffff'fff9, 2, 0xffff'fffd},
+        {sdiv_x, min64 + 1, ones, min64 - 1},
+        {sdiv_x, ~u64{6}, 2, ~u64{2}},
+        // By zero.
+        {udiv_w, 0x8000'0000, 0, 0},
+        {udiv_x, min64, 0, 0},
+        {sdiv_w, 0x8000'0000, 0, 0},
+        {sdiv_x, min64, 0, 0},
+    };
+    BlockEnv env;
+    auto& jit = env.jit;
+    const auto load = [&env](u32 reg, u64 value) { // MOVZ, then three MOVK
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 part = u32(value >> (16 * i)) & 0xffff;
+            env.code.push_back((i == 0 ? 0xd2800000U : 0xf2800000U) | (i << 21) | (part << 5) | reg);
+        }
+    };
+    for (const auto& test : cases) {
+        // Known: the block sets both operands itself, so the divide is folded when it is
+        // translated. Otherwise they come from registers and the divide runs.
+        for (const bool known : {true, false}) {
+            env.code_start += 0x1000;
+            env.code.clear();
+            if (known) {
+                load(1, test.dividend);
+                load(2, test.divisor);
+            }
+            env.code.push_back(test.instruction);
+            env.code.push_back(Svc0);
+            jit.SetRegister(0, ones);
+            jit.SetRegister(1, known ? 3 : test.dividend);
+            jit.SetRegister(2, known ? 5 : test.divisor);
+            jit.SetPC(env.code_start);
+            jit.Run();
+            CAPTURE(test.instruction, test.dividend, test.divisor, known);
+            CHECK(jit.GetRegister(0) == test.expected);
+            CHECK(jit.GetRegister(1) == test.dividend);
+            CHECK(jit.GetRegister(2) == test.divisor);
+        }
+    }
+}
+
 TEST_CASE("A64 AND immediate clears the high half for unsigned word masks",
           "[jit_codegen_options][and_mask]") {
     BlockEnv env;

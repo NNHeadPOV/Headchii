@@ -104,7 +104,7 @@ public:
     Result GetVibrationDeviceInfo(Core::HID::VibrationDeviceInfo& device_info,
                                   const Core::HID::VibrationDeviceHandle& handle);
     Result SendVibrationValue(u64 aruid, const Core::HID::VibrationDeviceHandle& handle,
-                              const Core::HID::VibrationValue& value);
+                              const Core::HID::VibrationValue& value, bool nx2_mode2 = false);
 
     Result GetTouchScreenFirmwareVersion(Core::HID::FirmwareVersion& firmware) const;
 

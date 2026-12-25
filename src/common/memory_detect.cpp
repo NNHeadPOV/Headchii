@@ -47,6 +47,7 @@
 
 #include <fmt/format.h>
 
+#include "common/headchi_protect_log.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nx2_hitch.h"
@@ -229,6 +230,28 @@ std::optional<u64> GetSystemCommitRoom() {
     return std::nullopt;
 }
 
+bool IsHostLowOnMemory() {
+    using Clock = std::chrono::steady_clock;
+    static std::atomic<Clock::rep> checked_at{};
+    static std::atomic<bool> low{};
+    const Clock::rep now = Clock::now().time_since_epoch().count();
+    const Clock::rep last = checked_at.load(std::memory_order_relaxed);
+    if (last == 0 || now - last >= Clock::duration{std::chrono::seconds{1}}.count()) {
+        checked_at.store(now, std::memory_order_relaxed);
+        std::optional<u64> available;
+#ifdef _WIN32
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        if (GlobalMemoryStatusEx(&status)) {
+            available = status.ullAvailPhys;
+        }
+#endif
+        low.store(IsLowOnMemory(available, GetMemInfo().TotalPhysicalMemory),
+                  std::memory_order_relaxed);
+    }
+    return low.load(std::memory_order_relaxed);
+}
+
 #ifdef _WIN32
 namespace {
 using CommitClock = std::chrono::steady_clock;
@@ -279,6 +302,7 @@ bool TryCommit(void* address, u64 bytes) {
         SetLastError(ERROR_COMMITMENT_LIMIT);
         return false;
     }
+    const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::Commit, address, bytes};
     return VirtualAlloc(address, static_cast<SIZE_T>(bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr;
 }
 
@@ -538,6 +562,7 @@ std::optional<AdapterVideoMemory> GetAdapterVideoMemory(u32 luid_low, s32 luid_h
 
 void* AllocateZeroPages(u64 bytes) {
 #ifdef _WIN32
+    const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::ZeroPages, u64{0}, bytes};
     return VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE | MEM_COMMIT,
                         PAGE_READWRITE);
 #else
@@ -553,6 +578,7 @@ void FreeZeroPages(void* memory, u64 bytes) {
     }
 #ifdef _WIN32
     static_cast<void>(bytes);
+    const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::FreePages, memory, bytes};
     VirtualFree(memory, 0, MEM_RELEASE);
 #else
     munmap(memory, static_cast<size_t>(bytes));
@@ -1589,6 +1615,33 @@ std::vector<u8> ResidentPages(const void* base, u64 bytes) {
     }
 #endif
     return resident;
+}
+
+s64 CountResidentPages(const void* base, u64 bytes) {
+#ifdef _WIN32
+    const size_t count = static_cast<size_t>((bytes + 4095) / 4096);
+    if (count == 0) {
+        return 0;
+    }
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> info(count);
+    const auto first = reinterpret_cast<uintptr_t>(base) & ~uintptr_t{0xfff};
+    for (size_t i = 0; i < count; ++i) {
+        info[i].VirtualAddress = reinterpret_cast<void*>(first + i * 4096);
+    }
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), info.data(),
+                              static_cast<DWORD>(count * sizeof(info[0])))) {
+        return -1;
+    }
+    s64 resident = 0;
+    for (const auto& page : info) {
+        resident += page.VirtualAttributes.Valid ? 1 : 0;
+    }
+    return resident;
+#else
+    static_cast<void>(base);
+    static_cast<void>(bytes);
+    return -1;
+#endif
 }
 
 void Start() {

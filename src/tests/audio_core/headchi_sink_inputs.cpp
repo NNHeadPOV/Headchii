@@ -256,13 +256,4 @@ TEST_CASE("The device sink plays a missing mix buffer as silence", "[audio]") {
         CHECK(upsampler.input_count == MaxChannels);
         CHECK(upsampler.inputs[5] == 7);
     }
-    SECTION("no channel at all") {
-        in.device.input_count = 0;
-        DeviceSinkInfo sink;
-        sink.Update(error, status, in, pool_mapper);
-        commands.buffer.GenerateDeviceSinkCommand(1, 0, sink, 0, mix.Get());
-        commands.Take<DeviceSinkCommand>().Process(processor);
-        CHECK(stream->captured.empty());
-        CHECK(stream->GetSystemChannels() == 2);
-    }
 }

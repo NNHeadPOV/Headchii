@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -103,6 +104,13 @@ enum class NfcState {
 enum class VibrationAmplificationType {
     Linear,
     Exponential,
+};
+
+// Side of the emulated controller a vibration is for. Both is a single motor vibration.
+enum class VibrationSide {
+    Both,
+    Left,
+    Right,
 };
 
 // Analog properties for calibration
@@ -207,6 +215,10 @@ struct VibrationStatus {
     f32 high_amplitude{};
     f32 high_frequency{};
     VibrationAmplificationType type;
+    VibrationSide side{VibrationSide::Both};
+    bool nx2_mode2{};
+    /// Strength of the motors in the triggers, in percent. Without one: the setting.
+    std::optional<u8> trigger_percent{};
 };
 
 // Physical controller LED pattern
@@ -375,6 +387,17 @@ public:
 
     virtual bool IsVibrationEnabled() {
         return false;
+    }
+
+    // True when the device smooths vibrations itself and takes every update without a rate limit
+    virtual bool IsVibrationStreamed() {
+        return false;
+    }
+
+    // False when the device no longer plays the vibration it was last given on this side (its time
+    // is up), so an identical request must be sent again
+    virtual bool HoldsVibration([[maybe_unused]] VibrationSide side) {
+        return true;
     }
 
     virtual DriverResult SetPollingMode([[maybe_unused]] PollingMode polling_mode) {

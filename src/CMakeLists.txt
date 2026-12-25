@@ -6,6 +6,14 @@
 # Enable modules to include each other's files
 include_directories(.)
 
+option(HEADCHI_EARLY_TEXTURES "Measure Vulkan texture preparation opportunities on Windows" OFF)
+if (HEADCHI_EARLY_TEXTURES)
+    if (NOT WIN32)
+        message(FATAL_ERROR "HEADCHI_EARLY_TEXTURES needs Windows guest memory snapshots")
+    endif()
+    add_compile_definitions(HEADCHI_EARLY_TEXTURES=1)
+endif()
+
 # Dynarmic
 if ((ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64))
     add_subdirectory(dynarmic)

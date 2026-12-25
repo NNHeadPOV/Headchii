@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -90,11 +91,67 @@ void SinkStream::AppendBuffer(SinkBuffer& buffer, std::span<s16> samples) {
     }
 }
 
+/// A queue shorter than one request of the device leaves a gap in every one of them.
+u32 SinkStream::PlaybackQueueLimit() const {
+    const bool render = type == StreamType::Render;
+    const u32 normal_blocks = render ? max_queue_size : 3;
+    const u64 request = large_request_frames.load(std::memory_order_relaxed);
+    if (request == 0) {
+        return normal_blocks;
+    }
+    // The sample ring also holds the block that is playing and the renderer's extra ones.
+    const u64 ring_blocks = SampleRingCapacity / (u64{TargetSampleCount} * device_channels) - 1 -
+                            (render ? RenderExtraBlocks : 0);
+    const u64 blocks = (request + TargetSampleCount - 1) / TargetSampleCount + 1;
+    return static_cast<u32>(
+        (std::min)({(std::max<u64>)(blocks, normal_blocks), ring_blocks, u64{64}}));
+}
+
+u32 SinkStream::RefillBlocks() const {
+    if (large_request_frames.load(std::memory_order_relaxed) == 0) {
+        return 1;
+    }
+    const u32 limit = PlaybackQueueLimit();
+    const u32 queued = queued_buffers.load();
+    return queued < limit ? limit - queued : 1;
+}
+
+/// Find out whether the device asks for more than 10 ms at once. Runs in its callback.
+void SinkStream::RecordRequest(std::size_t num_frames) {
+    // A normal device does so now and then: for its whole buffer at the start, and for two blocks
+    // after a late callback. So a size counts once 3 of the last 16 requests were that large.
+    recent_requests[recent_request_index++ % recent_requests.size()] = static_cast<u32>(num_frames);
+    auto sorted = recent_requests;
+    std::ranges::nth_element(sorted, sorted.begin() + 2, std::ranges::greater{});
+    // It then holds for one to two windows, so that the queue does not go up and down.
+    constexpr u32 WindowCallbacks = 512;
+    request_window_max = (std::max)(request_window_max, sorted[2]);
+    if (++request_window_callbacks == WindowCallbacks) {
+        request_previous_max = request_window_max;
+        request_window_max = 0;
+        request_window_callbacks = 0;
+    }
+    // 10 ms, and a few frames more for a device with another sample rate.
+    constexpr u32 NormalRequestFrames = TargetSampleCount * 2 + 16;
+    const u32 repeated = (std::max)(request_window_max, request_previous_max);
+    const u32 request = repeated > NormalRequestFrames ? repeated : 0;
+    if (request == large_request_frames.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const u32 before = PlaybackQueueLimit();
+    large_request_frames.store(request, std::memory_order_relaxed);
+    if (const u32 limit = PlaybackQueueLimit(); limit != before) {
+        LOG_INFO(Audio, "{}: the device asks for {} frames at once, queue limit {} blocks (was {})",
+                 name, repeated, limit, before);
+    }
+}
+
 bool SinkStream::TryAppendOutputBlock(SinkBuffer& buffer, std::span<s16> samples) {
     if (type != StreamType::Sysmix || !IsReady() || buffer.frames != TargetSampleCount ||
         buffer.frames_played != 0 || buffer.consumed || system_channels != 2 ||
         (device_channels != 2 && device_channels != 6) ||
-        samples.size() != TargetSampleCount * system_channels || queued_buffers.load() >= 3) {
+        samples.size() != TargetSampleCount * system_channels ||
+        queued_buffers.load() >= PlaybackQueueLimit()) {
         return false;
     }
     AppendBuffer(buffer, samples);
@@ -227,6 +284,10 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
         return;
     }
 
+    if (type == StreamType::Render || type == StreamType::Sysmix) {
+        RecordRequest(num_frames);
+    }
+
     while (frames_written < num_frames) {
         if (playing_buffer.consumed || playing_buffer.frames == 0) {
             std::unique_lock lk{release_mutex};
@@ -270,10 +331,21 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
             level_peak = std::max<s32>(level_peak, std::abs(static_cast<s32>(output_buffer[i])));
         }
         level_frames += num_frames;
+        const u64 missing = num_frames - actual_frames_written;
+        level_missing_frames += missing;
+        level_short_callbacks += missing != 0;
+        ++level_callbacks;
         if (level_frames >= TargetSampleRate * 2) {
             LOG_INFO(Audio, "Audio output peak over {} frames: {} of 32767", level_frames, level_peak);
+            if (meter) {
+                LOG_INFO(Audio, "Audio output {}: {} callbacks, {} short, {} frames missing", name,
+                         level_callbacks, level_short_callbacks, level_missing_frames);
+            }
             level_frames = 0;
             level_peak = 0;
+            level_missing_frames = 0;
+            level_short_callbacks = 0;
+            level_callbacks = 0;
         }
     }
 
@@ -303,15 +375,19 @@ u64 SinkStream::GetExpectedPlayedSampleCount() {
 }
 
 void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
+    const u32 limit = PlaybackQueueLimit();
     std::unique_lock lk{release_mutex};
 
-    auto can_continue = [this]() {
-        return paused || queued_buffers < max_queue_size;
+    auto can_continue = [this, limit]() {
+        return paused || queued_buffers < limit;
     };
 
     release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);
 
-    if (queued_buffers > max_queue_size + 3) {
+    if (queued_buffers >= limit + RenderExtraBlocks) {
+        if (!can_continue()) {
+            WaitingForSpace();
+        }
         release_cv.wait(lk, stop_token, can_continue);
     }
 }

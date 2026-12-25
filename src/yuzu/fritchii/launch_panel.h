@@ -158,6 +158,8 @@ protected:
             const int x = (track.width() - length) * std::abs(phase - 36) / 36;
             p.drawRoundedRect(QRect(track.topLeft() + QPoint(x, 0), QSize(length, track.height())),
                               3, 3);
+            if (step == Step::Loading) // empty but for a long wait that has a name
+                line({left, top + 201, available, 24}, estimate, Font(13), soft);
         }
         if (play)
             line({left, top + 293, available, 24},

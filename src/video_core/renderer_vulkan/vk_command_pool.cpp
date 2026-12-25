@@ -11,7 +11,7 @@ namespace Vulkan {
 
 struct CommandPool::Pool {
     vk::CommandPool handle;
-    vk::CommandBuffers cmdbufs;
+    std::vector<VkCommandBuffer> cmdbufs;
 };
 
 CommandPool::CommandPool(MasterSemaphore& master_semaphore_, const Device& device_)
@@ -31,7 +31,8 @@ void CommandPool::Allocate(size_t begin, size_t end) {
             VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
         .queueFamilyIndex = device.GetGraphicsFamily(),
     });
-    pool.cmdbufs = pool.handle.Allocate(pool_size);
+    const vk::CommandBuffers cmdbufs = pool.handle.Allocate(pool_size);
+    pool.cmdbufs.assign(cmdbufs.data(), cmdbufs.data() + cmdbufs.size());
 }
 
 VkCommandBuffer CommandPool::Commit() {
@@ -39,7 +40,14 @@ VkCommandBuffer CommandPool::Commit() {
     const size_t index = CommitResource();
     const auto pool_index = index / pool_size;
     const auto sub_index = index % pool_size;
-    return pools[pool_index].cmdbufs[sub_index];
+    Pool& pool = pools[pool_index];
+    VkCommandBuffer& cmdbuf = pool.cmdbufs[sub_index];
+    // Lichii #3830: the driver keeps state of the last recording in a reused command buffer.
+    if (device.HasStaleTaskDrawsInReusedCommandBuffers()) [[unlikely]] {
+        pool.handle.Free(cmdbuf);
+        cmdbuf = pool.handle.Allocate(1)[0];
+    }
+    return cmdbuf;
 }
 
 } // namespace Vulkan

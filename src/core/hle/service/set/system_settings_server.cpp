@@ -469,8 +469,23 @@ bool ISystemSettingsServer::StoreSettingsFile(std::filesystem::path& path, auto&
         UNREACHABLE();
     }
     file.close();
+    if (!file) {
+        // (a full disk) What was written is not whole: it must not take the good file's place.
+        LOG_ERROR(Service_SET, "Failed to write {}",
+                  Common::FS::PathToUTF8String(settings_tmp_file));
+        return false;
+    }
 
-    std::filesystem::rename(settings_tmp_file, settings_base.replace_extension("dat"));
+    // Lichii #3846: Windows can refuse this while another program has either file open. The throwing
+    // call ended the emulator then; the old file stays, and the next save tries again.
+    const auto settings_file = settings_base.replace_extension("dat");
+    std::error_code error;
+    std::filesystem::rename(settings_tmp_file, settings_file, error);
+    if (error) {
+        LOG_ERROR(Service_SET, "Failed to replace {}: {}",
+                  Common::FS::PathToUTF8String(settings_file), error.message());
+        return false;
+    }
 
     return true;
 }

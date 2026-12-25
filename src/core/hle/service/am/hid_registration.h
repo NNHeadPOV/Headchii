@@ -30,8 +30,9 @@ public:
     void EnableAppletToGetInput(bool enable_pad, bool enable_touch);
 
 private:
+    Core::System& m_system;
     Process& m_process;
-    std::shared_ptr<Service::HID::IHidServer> m_hid_server;
+    std::shared_ptr<Service::HID::IHidServer> m_hid_server; ///< Null until a process registers
 };
 
 } // namespace Service::AM

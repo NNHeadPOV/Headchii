@@ -20,6 +20,8 @@ class MasterSemaphore;
 /// copied on a second queue of the graphics family (Device::GetSideQueue) that waits only for the
 /// main-queue tick of the newest write over the copied bytes, instead of at the end of the main
 /// queue behind every submission since. Same family: the buffers need no ownership transfer.
+/// With HEADCHI_READ_COPY_QUEUE=1 it is a queue of a copy-only family instead: its buffers are made
+/// for both families (Device::ShareWithSideQueue), so they need none either.
 ///
 /// Ordering:
 ///   - the side submission waits on the master timeline at `main_tick` (stage TRANSFER): every

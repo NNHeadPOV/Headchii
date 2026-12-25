@@ -59,6 +59,9 @@ public:
     /// Save all button configurations to settings file.
     void ApplyConfiguration();
 
+    /// Puts the controllers back to their saved configuration, dropping changes not applied.
+    void RestoreConfiguration();
+
     /// Set the connection state checkbox (used to sync state).
     void ConnectPlayer(bool connected);
 
@@ -121,6 +124,10 @@ private:
 
     /// Handle key press events.
     void keyPressEvent(QKeyEvent* event) override;
+
+    /// Keeps Tab from moving the focus while an input is being mapped (from Lichii #2610,
+    /// commit 2545d20af).
+    bool focusNextPrevChild(bool next) override;
 
     /// Handle combobox list refresh
     bool eventFilter(QObject* object, QEvent* event) override;

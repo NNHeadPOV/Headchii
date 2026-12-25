@@ -20,6 +20,7 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "video_core/renderer_vulkan/spirv_direct_routes.h"
+#include "video_core/renderer_vulkan/spirv_float_atomics.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/vulkan_common/shader_fallback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -138,9 +139,102 @@ void ReportRouteDirect() {
              static_cast<double>(refused.most_bytes) / (1024.0 * 1024.0));
 }
 
+namespace {
+struct FloatAtomicsTotals {
+    std::atomic<u32> modules{}; ///< Looked at
+    std::atomic<u32> looping{}; ///< Of those, with a float add loop
+    std::atomic<u32> changed{};
+    std::atomic<u32> refused{}; ///< Changed but dropped by the id check
+    std::atomic<u32> calls{};
+    std::atomic<u32> replaced{};
+    std::atomic<u32> other{}; ///< Compare-exchanges that are no such loop
+    std::atomic<u64> nanoseconds{};
+    std::atomic<u64> reported{}; ///< What the last report had
+};
+FloatAtomicsTotals float_atomics;
+
+/// HEADCHI_FLOAT_ATOMICS: the changed program, or nothing when `code` is to be used.
+std::vector<u32> FloatAtomicsRewrite(std::span<const u32> code) {
+    const auto begin = std::chrono::steady_clock::now();
+    FloatAtomics::Stats stats;
+    std::vector<u32> changed = FloatAtomics::Rewrite(code, stats);
+    if (!changed.empty()) {
+        if (const std::string problem = FindSpirvIdProblem(changed); !problem.empty()) {
+            float_atomics.refused.fetch_add(1, std::memory_order_relaxed);
+            LOG_ERROR(Render_Vulkan,
+                      "HEADCHI_FLOAT_ATOMICS: a changed shader is wrong, its loops are kept: {}",
+                      problem);
+            changed.clear();
+            stats.replaced = 0;
+        }
+    }
+    const auto add = [](auto& total, auto value) {
+        return total.fetch_add(value, std::memory_order_relaxed);
+    };
+    add(float_atomics.modules, 1U);
+    add(float_atomics.looping, stats.loops != 0 ? 1U : 0U);
+    add(float_atomics.calls, stats.calls);
+    add(float_atomics.replaced, stats.replaced);
+    add(float_atomics.other, stats.other);
+    // The word count tells the programs apart; the first ones are enough.
+    if (!changed.empty() && add(float_atomics.changed, 1U) < 64) {
+        LOG_INFO(Render_Vulkan,
+                 "HEADCHI_FLOAT_ATOMICS: {} of {} float adds of a program of {} words run in "
+                 "hardware now",
+                 stats.replaced, stats.calls, code.size());
+    }
+    add(float_atomics.nanoseconds,
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - begin)
+                             .count()));
+    return changed;
+}
+} // Anonymous namespace
+
+u32 FloatAtomicsStamp(const Device& device) {
+    return FloatAtomics::Stamp(device.RewritesFloatAtomics());
+}
+
+std::string FloatAtomicsStampText(const Device& device) {
+    return FloatAtomics::StampText(FloatAtomicsStamp(device));
+}
+
+void ReportFloatAtomics() {
+    const auto get = [](const auto& total) { return total.load(std::memory_order_relaxed); };
+    if (get(float_atomics.modules) == 0) {
+        return;
+    }
+    const vk::ShaderFallback::Counts refused = vk::ShaderFallback::GetCounts();
+    // One more than the count, so that a first report without any loop is written too.
+    const u64 news = u64{get(float_atomics.looping)} + refused.modules + refused.pipelines + 1;
+    if (float_atomics.reported.exchange(news, std::memory_order_relaxed) == news) {
+        return;
+    }
+    LOG_INFO(Render_Vulkan,
+             "HEADCHI_FLOAT_ATOMICS so far: {} shader modules looked at, {} with a float add "
+             "loop, {} changed ({} dropped by the id check); {} of their {} adds run in hardware; "
+             "{} other compare-exchanges left alone; {:.1f} ms spent; the driver refused {} "
+             "changed modules and {} pipelines (HEADCHI_ROUTE_DIRECT's included)",
+             get(float_atomics.modules), get(float_atomics.looping), get(float_atomics.changed),
+             get(float_atomics.refused), get(float_atomics.replaced), get(float_atomics.calls),
+             get(float_atomics.other), static_cast<double>(get(float_atomics.nanoseconds)) / 1e6,
+             refused.modules, refused.pipelines);
+}
+
 vk::ShaderModule BuildShader(const Device& device, std::span<const u32> code) {
-    if (RouteDirectSwitch() != 0) [[unlikely]] {
-        if (const std::vector<u32> changed = RouteDirect(code); !changed.empty()) {
+    if (RouteDirectSwitch() != 0 || device.RewritesFloatAtomics()) [[unlikely]] {
+        std::vector<u32> changed;
+        if (RouteDirectSwitch() != 0) {
+            changed = RouteDirect(code);
+        }
+        if (device.RewritesFloatAtomics()) {
+            std::vector<u32> atomics =
+                FloatAtomicsRewrite(changed.empty() ? code : std::span<const u32>{changed});
+            if (!atomics.empty()) {
+                changed = std::move(atomics);
+            }
+        }
+        if (!changed.empty()) {
             return vk::ShaderFallback::CreateModule(device.GetLogical(), changed, code);
         }
     }

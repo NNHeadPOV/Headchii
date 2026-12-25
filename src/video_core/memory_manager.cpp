@@ -15,6 +15,7 @@
 #include "common/assert.h"
 #include "common/fritchii_s4_count.h"
 #include "common/fritchii_write_ring.h"
+#include "common/headchi_second_back.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nx2_uniform_keep_pages.h"
@@ -166,6 +167,12 @@ void MemoryManager::SetNativeSyncpointShim(GPUVAddr address) {
 }
 
 MemoryManager::~MemoryManager() {
+#ifdef HEADCHI_EARLY_TEXTURES
+    if (early_reader) {
+        std::scoped_lock stop{early_reader->gate};
+        early_reader->owner = nullptr;
+    }
+#endif
     Common::MemCensus::RemoveReporter(this);
     Common::MemCensus::Untag(entries.Data());
     Common::MemCensus::Untag(big_entries.data());
@@ -665,10 +672,12 @@ void MemoryManager::Write(GPUVAddr addr, T data) {
         const bool kept = Common::UniformKeepPages::AnyKept();
         const bool ring = Common::WriteRing::g_on.load(std::memory_order_relaxed);
         const bool s4 = Common::S4Count::On();
-        if (!marks && !kept && !ring && !s4) [[likely]] {
+        const bool late = Headchii::LateBind::On(); // HEADCHI_LATE_BIND
+        if (!marks && !kept && !ring && !s4 && !late) [[likely]] {
             return;
         }
-        const auto address = GpuToCpuAddress(addr);
+        const auto address = Headchii::SecondBack::FindForStore(
+            [this, addr] { return GpuToCpuAddress(addr); });
         if (!address) {
             return;
         }
@@ -684,6 +693,9 @@ void MemoryManager::Write(GPUVAddr addr, T data) {
         }
         if (ring) {
             Common::WriteRing::Record(*address, sizeof(T), "GPU Write");
+        }
+        if (late) {
+            Headchii::LateBind::Write(*address, sizeof(T));
         }
     };
     // A write: its pointer getter is hidden from the back read audit.
@@ -1065,7 +1077,8 @@ void MemoryManager::WriteBlockUnsafe(GPUVAddr gpu_dest_addr, const void* src_buf
 void MemoryManager::NoteHostStore(GPUVAddr gpu_addr, std::size_t size) {
     // Also with the bank marks on: WriteRing::Note marks the native bank check's write flag.
     if ((!Common::UniformKeepPages::AnyKept() &&
-         !Common::WriteRing::g_on.load(std::memory_order_relaxed) && !Common::BankMarks()) ||
+         !Common::WriteRing::g_on.load(std::memory_order_relaxed) && !Common::BankMarks() &&
+         !Headchii::LateBind::On()) ||
         size == 0) [[likely]] {
         return;
     }

@@ -415,6 +415,21 @@ void SysmixOutput::Pump() {
         }
         return;
     }
+    // One block per tick, as the game sends them. A device that takes several blocks at once gets
+    // its queue filled up instead: with one block per tick, a tick that comes a little late leaves
+    // it short although the game has sent the sound. The number is fixed before the loop, so the
+    // device cannot keep it going, and a short rest of the ring waits for the next tick.
+    for (u32 blocks = p.host->RefillBlocks(); blocks != 0; --blocks) {
+        if (!PumpOutputBlock(read, write, filled) || filled < BlockFrames) {
+            return;
+        }
+    }
+}
+
+/// Hand one block of the guest ring to the host. The caller holds the lock and has read the
+/// cursors, which are up to date again afterwards. Returns whether the host took the block.
+bool SysmixOutput::PumpOutputBlock(u32& read, u32& write, u32& filled) {
+    auto& p = *impl;
     const u32 taken = std::min(filled, BlockFrames);
     // A short block is padded with silence. That is right for a real underrun, but while the host
     // still has audio to play the guest is only a little behind this tick, and padding would cut a
@@ -424,7 +439,7 @@ void SysmixOutput::Pump() {
     if (taken < BlockFrames && p.host->HasPendingAudio()) {
         ++p.counters.deferred;
         p.Notify(filled);
-        return;
+        return false;
     }
     const u32 first = std::min(taken, p.slots - read);
     const u32 second = taken - first;
@@ -435,7 +450,7 @@ void SysmixOutput::Pump() {
          !memory.ReadBlock(p.buffer + PayloadOffset, p.input.data() + first * p.frame_bytes,
                            second * p.frame_bytes))) {
         p.Fault();
-        return;
+        return false;
     }
     p.counters.copied_frames += taken;
     p.output.fill(0);
@@ -465,14 +480,14 @@ void SysmixOutput::Pump() {
     if (!p.host->TryAppendOutputBlock(block, p.output)) {
         if (!p.host->IsReady()) {
             p.Fault(ResultOperationFailed);
-            return;
+            return false;
         }
         ++p.counters.backpressure;
         if (p.counters.backpressure <= 3) {
             LOG_INFO(Service_Audio, "sysmix stream {} host full: accepted={} blocks={}", p.id,
                      p.counters.accepted_frames, p.counters.admitted_blocks);
         }
-        return;
+        return false;
     }
     ++p.counters.admitted_blocks;
     const u32 next = (read + taken) % p.slots;
@@ -481,14 +496,14 @@ void SysmixOutput::Pump() {
         !memory.WriteExclusive32(p.buffer + ReadOffset, next, read) ||
         !memory.Read32Acquire(p.buffer + ReadOffset, checked) || checked != next) {
         p.Fault();
-        return;
+        return false;
     }
     p.consumer = next;
     p.counters.accepted_frames += taken;
     p.counters.nonzero_frames += nonzero;
     if (!p.ReadOccupancy(read, write, filled)) {
         p.Fault();
-        return;
+        return false;
     }
     p.Notify(filled);
     if (p.counters.admitted_blocks <= 3 || p.counters.ticks % 400 == 0 ||
@@ -499,6 +514,7 @@ void SysmixOutput::Pump() {
                  p.counters.nonzero_frames, p.counters.admitted_blocks, p.counters.backpressure,
                  p.host->GetQueueSize());
     }
+    return true;
 }
 
 Kernel::KReadableEvent* SysmixOutput::GetStateEvent() {

@@ -19,7 +19,7 @@ SideQueue::SideQueue(const Device& device_, MasterSemaphore& master_)
         .pNext = nullptr,
         .flags =
             VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = device.GetGraphicsFamily(),
+        .queueFamilyIndex = device.GetSideQueueFamily(),
     });
     cmdbufs = pool.Allocate(NumSlots);
     slots.resize(NumSlots);

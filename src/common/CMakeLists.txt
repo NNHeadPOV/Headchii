@@ -52,6 +52,7 @@ add_library(
     jit_symbols.h
     frame_budget.cpp
     frame_budget.h
+    frame_counts.h
     frame_limit.h
     lowend_sim.cpp
     lowend_sim.h
@@ -67,6 +68,20 @@ add_library(
     fritchii_jit_list.cpp
     fritchii_jit_list.h
     fritchii_write_ring.h
+    headchi_back_delay.h
+    headchi_bind_record.h
+    headchi_bind_sim.h
+    headchi_card_class.h
+    headchi_fast_close.h
+    headchi_fill_core.h
+    headchi_late_bind.h
+    headchi_second_back.h
+    headchi_own_waits.h
+    headchi_long_work.h
+    headchi_protect_log.cpp
+    headchi_protect_log.h
+    headchi_stop_log.h
+    headchi_quiet_half.h
     fritchii_page_flags.h
     fritchii_bind_skip.h
     fritchii_s4_count.h
@@ -129,10 +144,14 @@ add_library(
     ring_buffer.h
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h
+    sdl_audio_mutex.cpp
+    sdl_audio_mutex.h
     scope_exit.h
     shutdown_progress.h
     shutdown_watch.cpp
     shutdown_watch.h
+    sibling_guard.cpp
+    sibling_guard.h
     spin_recursive_mutex.h
     scratch_buffer.h
     settings.cpp
@@ -205,7 +224,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(WIN32)
-    target_sources(common PRIVATE windows/crash_handler.cpp
+    target_sources(common PRIVATE host_memory_windows.h
+        windows/crash_handler.cpp
         windows/crash_handler.h
         windows/fritchii_focus.cpp
         windows/fritchii_focus.h

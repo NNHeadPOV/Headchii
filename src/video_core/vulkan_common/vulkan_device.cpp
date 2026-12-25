@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include "video_core/fritchii_occl_flag.h"
@@ -27,6 +28,7 @@
 #include "common/assert.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/headchi_protect_log.h"
 #include "common/literals.h"
 #include "common/memory_detect.h"
 #include "common/nx2_hitch.h"
@@ -43,7 +45,9 @@
 #include "video_core/memory_stage_link.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/headchi_read_copy_queue.h"
 #include "video_core/small_card.h"
+#include "video_core/renderer_vulkan/spirv_float_atomics.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
@@ -515,6 +519,34 @@ void GetHeapBudgets(const Device& device, std::array<VmaBudget, VK_MAX_MEMORY_HE
 PFN_vkAllocateMemory g_real_allocate_memory{};
 PFN_vkFreeMemory g_real_free_memory{};
 
+// HEADCHI_LONG_FRAME_LOG (boot): VMA's vkAllocateMemory goes through this one, which times the
+// driver's call for the Hitch line (blocks and dedicated memory alike). Only installed without
+// FRITCHII_KEEP_BLOCKS, whose own hook stays the only one; then the allocator's callback counts
+// the allocation without a time.
+PFN_vkAllocateMemory g_long_frame_allocate_memory{};
+PFN_vkFreeMemory g_long_frame_free_memory{}; ///< the same way, only for HEADCHI_PROTECT_LOG
+
+VKAPI_ATTR void VKAPI_CALL LongFrameFreeMemory(VkDevice device, VkDeviceMemory memory,
+                                               const VkAllocationCallbacks* allocator) {
+    const Common::HeadchiProtectLog::Scope noted{Common::HeadchiProtectLog::Call::DriverFree,
+                                                 u64{0}, u64{0}};
+    g_long_frame_free_memory(device, memory, allocator);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL LongFrameAllocateMemory(VkDevice device,
+                                                       const VkMemoryAllocateInfo* allocate_info,
+                                                       const VkAllocationCallbacks* allocator,
+                                                       VkDeviceMemory* memory) {
+    const Common::HeadchiProtectLog::Scope noted{
+        Common::HeadchiProtectLog::Call::DriverAllocate, u64{0},
+        allocate_info != nullptr ? allocate_info->allocationSize : u64{0}};
+    const u64 start = Common::Nx2Hitch::NowNs();
+    const VkResult result = g_long_frame_allocate_memory(device, allocate_info, allocator, memory);
+    Common::Nx2Hitch::Add(Common::Nx2Hitch::Cause::MemoryBlock, Common::Nx2Hitch::NowNs() - start,
+                          allocate_info != nullptr ? allocate_info->allocationSize : 0);
+    return result;
+}
+
 // FRITCHII_MEM_CENSUS (boot): VMA's maps of host-visible memory are tagged "VMA host maps" in the
 // memory census, so their resident pages are told apart from the driver's other memory. Off: VMA
 // calls the driver directly.
@@ -607,6 +639,8 @@ VKAPI_ATTR VkResult VKAPI_CALL KeptBlocksAllocateMemory(VkDevice device,
     if (kept->Take(*allocate_info, *memory)) {
         return VK_SUCCESS;
     }
+    const Common::HeadchiProtectLog::Scope noted{Common::HeadchiProtectLog::Call::DriverAllocate,
+                                                 u64{0}, allocate_info->allocationSize};
     const auto start = std::chrono::steady_clock::now();
     VkResult result = g_real_allocate_memory(device, allocate_info, allocator, memory);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
@@ -628,7 +662,13 @@ VKAPI_ATTR VkResult VKAPI_CALL KeptBlocksAllocateMemory(VkDevice device,
         }
     }
     if (result == VK_SUCCESS) {
-        kept->CountDriverAllocation(allocate_info->allocationSize, NanosecondsSince(start));
+        const u64 took = NanosecondsSince(start);
+        kept->CountDriverAllocation(allocate_info->allocationSize, took);
+        kept->NoteDriverCall(*allocate_info, took);
+        if (Common::Nx2Hitch::LongFrame()) {
+            // The time only: the allocator's callback counts the block.
+            Common::Nx2Hitch::AddCount(Common::Nx2Hitch::Cause::MemoryBlock, took, 0);
+        }
         kept->Track(*allocate_info, *memory);
     }
     return result;
@@ -644,6 +684,8 @@ VKAPI_ATTR void VKAPI_CALL KeptBlocksFreeMemory(VkDevice device, VkDeviceMemory 
     if (kept->Keep(memory)) {
         return;
     }
+    const Common::HeadchiProtectLog::Scope noted{Common::HeadchiProtectLog::Call::DriverFree,
+                                                 u64{0}, u64{0}};
     const auto start = std::chrono::steady_clock::now();
     g_real_free_memory(device, memory, allocator);
     kept->CountDriverFree(NanosecondsSince(start));
@@ -1168,11 +1210,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         has_link_hog_queue = true;
     }
     if (WantsSideQueue()) {
-        side_queue = logical.GetQueue(graphics_family, 1);
+        const std::optional<u32> copy_family = SideCopyFamily();
+        side_queue_family = copy_family.value_or(graphics_family);
+        side_queue_sharers = {graphics_family, side_queue_family};
+        side_queue = logical.GetQueue(side_queue_family, copy_family ? 0 : 1);
         has_side_queue = true;
-        LOG_INFO(Render_Vulkan, "FRITCHII_READ_SIDE_COPY: side queue made (graphics family {}, "
-                                "queue 1)",
-                 graphics_family);
+        LOG_INFO(Render_Vulkan, "FRITCHII_READ_SIDE_COPY: side queue made ({} family {}, "
+                                "queue {}; HEADCHI_READ_COPY_QUEUE={})",
+                 copy_family ? "copy-only" : "graphics", side_queue_family, copy_family ? 0 : 1,
+                 Headchii::ReadCopyQueue::Mode());
     }
 
 #ifdef EGLANTINE_STREAMLINE
@@ -1189,13 +1235,22 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     functions.vkGetDeviceProcAddr = dld.vkGetDeviceProcAddr;
     // FRITCHII_KEEP_BLOCKS set at boot (any value, 0 included, so a session can toggle it live):
     // VMA's memory calls go through the kept blocks (CreateKeptBlocks). Unset: VMA calls the
-    // driver directly, as before.
-    if (std::getenv("FRITCHII_KEEP_BLOCKS") != nullptr && dld.vkAllocateMemory != nullptr &&
-        dld.vkFreeMemory != nullptr) {
+    // driver directly, as before. HEADCHI_BLOCKS_READY needs the same path.
+    if ((std::getenv("FRITCHII_KEEP_BLOCKS") != nullptr || KeptBlocks::ReadyCount() != 0) &&
+        dld.vkAllocateMemory != nullptr && dld.vkFreeMemory != nullptr) {
         g_real_allocate_memory = dld.vkAllocateMemory;
         g_real_free_memory = dld.vkFreeMemory;
         functions.vkAllocateMemory = KeptBlocksAllocateMemory;
         functions.vkFreeMemory = KeptBlocksFreeMemory;
+    } else if (const char* const long_frame = std::getenv("HEADCHI_LONG_FRAME_LOG");
+               long_frame != nullptr && std::atoi(long_frame) > 0 &&
+               dld.vkAllocateMemory != nullptr) {
+        g_long_frame_allocate_memory = dld.vkAllocateMemory;
+        functions.vkAllocateMemory = LongFrameAllocateMemory;
+        if (dld.vkFreeMemory != nullptr) {
+            g_long_frame_free_memory = dld.vkFreeMemory;
+            functions.vkFreeMemory = LongFrameFreeMemory;
+        }
     }
     const bool census_maps = Common::MemCensus::Mode() != 0 && dld.vkMapMemory != nullptr &&
                              dld.vkUnmapMemory != nullptr;
@@ -1280,6 +1335,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         .pfnAllocate = [](VmaAllocator allocator, uint32_t type, VkDeviceMemory memory,
                           VkDeviceSize size, void*) {
             VideoCommon::Churn::Add(VideoCommon::Churn::DeviceAllocations);
+            // HEADCHI_LONG_FRAME_LOG with FRITCHII_KEEP_BLOCKS or HEADCHI_BLOCKS_READY: counted
+            // here, kept blocks included; KeptBlocksAllocateMemory adds the driver's time.
+            if (g_long_frame_allocate_memory == nullptr && Common::Nx2Hitch::LongFrame()) {
+                Common::Nx2Hitch::Add(Common::Nx2Hitch::Cause::MemoryBlock, 0, size);
+            }
             if (g_real_map_memory != nullptr) {
                 CensusNoteAllocation(allocator, type, memory, size);
             }
@@ -1442,6 +1502,22 @@ void Device::CreateKeptBlocks() {
                  image_type, is_integrated ? " (integrated GPU)" : "");
         return;
     }
+    const VkDeviceSize block_size = [] {
+        const char* value = std::getenv("EDEN_NX2_VMA_BLOCK_MIB");
+        const u64 mib = value != nullptr ? std::strtoull(value, nullptr, 10) : 32;
+        return VkDeviceSize{(mib != 0 ? mib : 16) * 1024u * 1024u};
+    }();
+    // The flags VMA gives its blocks (VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT).
+    const VkMemoryAllocateFlags flags =
+        extensions.buffer_device_address
+            ? static_cast<VkMemoryAllocateFlags>(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
+            : VkMemoryAllocateFlags{0};
+    if (const u32 ready = KeptBlocks::ReadyCount(); ready != 0) {
+        const bool started = kept->StartReady(image_type, block_size, ready, flags);
+        LOG_INFO(Render_Vulkan, "Ready blocks (HEADCHI_BLOCKS_READY): {} of {} MiB, memory type {}{}",
+                 ready, block_size >> 20, image_type,
+                 started ? "" : "; off, blocks of this size are not kept");
+    }
     kept->Activate();
     kept_blocks = std::move(kept);
     // FRITCHII_KEEP_BLOCKS_PREMAKE=1 (boot): the cap's worth of VMA default-size blocks now.
@@ -1449,17 +1525,7 @@ void Device::CreateKeptBlocks() {
     const char* premake = std::getenv("FRITCHII_KEEP_BLOCKS_PREMAKE");
     u32 made = 0;
     double ms = 0.0;
-    const VkDeviceSize block_size = [] {
-        const char* value = std::getenv("EDEN_NX2_VMA_BLOCK_MIB");
-        const u64 mib = value != nullptr ? std::strtoull(value, nullptr, 10) : 32;
-        return VkDeviceSize{(mib != 0 ? mib : 16) * 1024u * 1024u};
-    }();
     if (premake != nullptr && std::atoi(premake) != 0 && cap != 0) {
-        // The flags VMA gives its blocks (VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT).
-        const VkMemoryAllocateFlags flags =
-            extensions.buffer_device_address
-                ? static_cast<VkMemoryAllocateFlags>(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)
-                : VkMemoryAllocateFlags{0};
         const auto start = std::chrono::steady_clock::now();
         made = kept_blocks->Make(image_type, block_size, static_cast<u32>(cap / block_size),
                                  flags);
@@ -2569,14 +2635,42 @@ void Device::RemoveUnsuitableExtensions() {
     {
         constexpr u32 intel_vendor_id = 0x8086;
         const char* const no_float_atomics = std::getenv("EDEN_NX2_NO_FLOAT_ATOMICS");
+        const bool offered = extensions.shader_atomic_float &&
+                             features.shader_atomic_float.shaderBufferFloat32AtomicAdd &&
+                             !(no_float_atomics != nullptr && no_float_atomics[0] == '1');
         extensions.shader_atomic_float =
-            extensions.shader_atomic_float &&
-            properties.properties.vendorID == intel_vendor_id &&
-            features.shader_atomic_float.shaderBufferFloat32AtomicAdd &&
-            !(no_float_atomics != nullptr && no_float_atomics[0] == '1');
-        RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_float,
-                                           features.shader_atomic_float,
-                                           VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+            offered && properties.properties.vendorID == intel_vendor_id;
+        // HEADCHI_FLOAT_ATOMICS (off by default; 1: NVIDIA's driver, 2: any): the other GPUs too, but
+        // there the emitter and the kept SPIR-V stay as they are (IsFloat32AtomicAddSupported stays
+        // false) and the finished programs are changed instead (spirv_float_atomics.h).
+        const char* const float_atomics = std::getenv("HEADCHI_FLOAT_ATOMICS");
+        const std::string_view wanted_atomics{float_atomics != nullptr ? float_atomics : ""};
+        if (wanted_atomics == "1" || wanted_atomics == "2") {
+            const bool wanted = FloatAtomics::Wanted(wanted_atomics, IsNvidia());
+            rewrites_float_atomics = offered && !extensions.shader_atomic_float && wanted;
+            LOG_INFO(Render_Vulkan, "HEADCHI_FLOAT_ATOMICS={}: {}", wanted_atomics,
+                     !wanted ? "nothing changed, only NVIDIA's driver gets it with 1"
+                     : rewrites_float_atomics
+                         ? "float adds on storage buffers run in hardware instead of a loop"
+                     : extensions.shader_atomic_float
+                         ? "nothing to do, the emitter writes hardware float adds on this GPU"
+                         : "nothing changed, the driver offers no hardware float add (or "
+                           "EDEN_NX2_NO_FLOAT_ATOMICS=1)");
+        }
+        if (rewrites_float_atomics) {
+            // Only the one feature that is used; the extension stays loaded for it.
+            auto& wanted = features.shader_atomic_float;
+            const VkStructureType type = wanted.sType;
+            void* const next_feature = wanted.pNext;
+            wanted = {};
+            wanted.sType = type;
+            wanted.pNext = next_feature;
+            wanted.shaderBufferFloat32AtomicAdd = VK_TRUE;
+        } else {
+            RemoveExtensionFeatureIfUnsuitable(extensions.shader_atomic_float,
+                                               features.shader_atomic_float,
+                                               VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
+        }
     }
 
     // VK_EXT_shader_demote_to_helper_invocation
@@ -2769,6 +2863,20 @@ void Device::RemoveUnsuitableExtensions() {
             properties.subgroup_size_control.maxSubgroupSize == GuestWarpSize;
         cooperative_hmma_16x16x16 =
             usable && has_shape(16, 16) && IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT);
+        // Lichii #3830. RDNA4 is the only AMD generation with bfloat16 shapes. Native mesh draws
+        // are off on AMD unless the Mesh Shaders setting is Native (extensions.mesh_shader above).
+        const bool rdna4_matrices =
+            std::ranges::any_of(shapes, [](const VkCooperativeMatrixPropertiesKHR& shape) {
+                return shape.AType == VK_COMPONENT_TYPE_BFLOAT16_KHR;
+            });
+        stale_task_draws = extensions.mesh_shader && rdna4_matrices &&
+                           (driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
+                            driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE) &&
+                           properties.properties.driverVersion < VK_MAKE_VERSION(2, 0, 373);
+        if (stale_task_draws) {
+            LOG_INFO(Render_Vulkan, "AMD RDNA4 driver before 2.0.373: command buffers are not "
+                                    "reused, because mesh draws in reused ones can crash it");
+        }
         // Intel Xe2 (ANV) only has 8x16x16: each HMMA is two products of 8 rows. Intel only, so
         // NVIDIA and AMD keep exactly the paths above (ported, measured on Mesa
         // ANV). Intel's Windows driver too: its "broken float16 math" workaround only turns off
@@ -3220,6 +3328,8 @@ void Device::CollectPhysicalMemoryInfo() {
     // budget, the texture cache's thresholds and VMA's heap limit then sit where a real card's
     // budget would. VMA fails past it, where a real card would spill into system memory; images
     // then go to host memory, which is as slow as the spill.
+    // HEADCHI_VRAM_OTHERS_MIB=<n> (boot, with the switch above): the others hold at least n MiB.
+    const u64 card_size_limit = heap_size_limit;
     if (const char* sim = std::getenv("FRITCHII_VRAM_SIM_OTHERS");
         sim != nullptr && sim[0] != '\0' && sim[0] != '0' && heap_size_limit != 0 &&
         extensions.memory_budget && !is_integrated) {
@@ -3234,7 +3344,10 @@ void Device::CollectPhysicalMemoryInfo() {
             }
         }
         const u64 heap_size = mem_properties.memoryHeaps[largest].size;
-        const u64 others = heap_size - (std::min)(heap_size, u64{budget.heapBudget[largest]});
+        const char* const least = std::getenv("HEADCHI_VRAM_OTHERS_MIB");
+        const u64 others =
+            (std::max)(heap_size - (std::min)(heap_size, u64{budget.heapBudget[largest]}),
+                       least != nullptr ? u64{std::strtoull(least, nullptr, 10)} << 20 : u64{0});
         const u64 limited = heap_size_limit - (std::min)(others, heap_size_limit / 2);
         LOG_INFO(Render_Vulkan,
                  "FRITCHII_VRAM_SIM_OTHERS: others hold {} MiB of this card's {} MiB heap; the "
@@ -3271,9 +3384,12 @@ void Device::CollectPhysicalMemoryInfo() {
     }
     // FRITCHII_SMALL_CARD: auto mode's verdict from the main heap's size and budget (the
     // simulated card's when EDEN_NX2_VRAM_LIMIT_MIB is set). Without VK_EXT_memory_budget the
-    // heap's size stands in for the budget.
+    // heap's size stands in for the budget. The size is the whole card's, with what the others of
+    // FRITCHII_VRAM_SIM_OTHERS hold, as a real card reports it.
     if (num_properties != 0) {
-        const u64 main_size = limit(mem_properties.memoryHeaps[main_heap].size);
+        const u64 heap_size = mem_properties.memoryHeaps[main_heap].size;
+        const u64 main_size =
+            card_size_limit != 0 ? (std::min)(heap_size, card_size_limit) : heap_size;
         const u64 main_budget =
             extensions.memory_budget ? limit(budget.heapBudget[main_heap]) : main_size;
         VideoCore::SmallCard::Decide(main_size, main_budget, is_integrated);
@@ -3321,6 +3437,9 @@ bool Device::WantsSideQueue() const {
         if (value == nullptr || value[0] < '2' || value[0] > '9') {
             return false;
         }
+        if (SideCopyFamily()) {
+            return true; // a queue of its own family: the graphics family needs no second one
+        }
         const auto families = physical.GetQueueFamilyProperties();
         if (graphics_family >= families.size() || families[graphics_family].queueCount < 2) {
             LOG_WARNING(Render_Vulkan, "FRITCHII_READ_SIDE_COPY: the graphics family has one "
@@ -3330,6 +3449,33 @@ bool Device::WantsSideQueue() const {
         return true;
     }();
     return wanted;
+}
+
+std::optional<u32> Device::SideCopyFamily() const {
+    // Read where the device is made: after main() applied nx2_switches.txt.
+    static const std::optional<u32> family = [this]() -> std::optional<u32> {
+        namespace ReadCopyQueue = Headchii::ReadCopyQueue;
+        static_assert(ReadCopyQueue::TransferBit == VK_QUEUE_TRANSFER_BIT &&
+                      ReadCopyQueue::SparseBit == VK_QUEUE_SPARSE_BINDING_BIT &&
+                      ReadCopyQueue::ProtectedBit == VK_QUEUE_PROTECTED_BIT);
+        const char* const side_copy = std::getenv("FRITCHII_READ_SIDE_COPY");
+        if (ReadCopyQueue::Mode() != 1 || side_copy == nullptr || side_copy[0] < '2' ||
+            side_copy[0] > '9') {
+            return std::nullopt;
+        }
+        std::vector<ReadCopyQueue::Family> families;
+        for (const VkQueueFamilyProperties& each : physical.GetQueueFamilyProperties()) {
+            families.push_back({.flags = each.queueFlags, .queues = each.queueCount});
+        }
+        const std::optional<u32> picked =
+            ReadCopyQueue::Pick(families, graphics_family, present_family, LinkHogFamily());
+        if (!picked) {
+            LOG_WARNING(Render_Vulkan, "HEADCHI_READ_COPY_QUEUE=1: the card has no free copy-only "
+                                       "queue family, reads are copied as with 0");
+        }
+        return picked;
+    }();
+    return family;
 }
 
 std::optional<u32> Device::LinkHogFamily() const {
@@ -3424,10 +3570,20 @@ std::vector<VkDeviceQueueCreateInfo> Device::GetDeviceQueueCreateInfos() const {
         });
         ci.pQueuePriorities = &QUEUE_PRIORITY;
         // FRITCHII_READ_SIDE_COPY >= 2: the side queue is the graphics family's second.
-        if (queue_family == graphics_family && WantsSideQueue()) {
+        if (queue_family == graphics_family && WantsSideQueue() && !SideCopyFamily()) {
             ci.queueCount = 2;
             ci.pQueuePriorities = QUEUE_PRIORITIES.data();
         }
+    }
+    if (const std::optional<u32> family = SideCopyFamily()) {
+        queue_cis.push_back(VkDeviceQueueCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .queueFamilyIndex = *family,
+            .queueCount = 1,
+            .pQueuePriorities = &QUEUE_PRIORITY,
+        });
     }
     if (const std::optional<u32> family = LinkHogFamily()) {
         queue_cis.push_back(VkDeviceQueueCreateInfo{

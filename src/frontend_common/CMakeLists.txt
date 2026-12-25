@@ -14,6 +14,7 @@ add_library(frontend_common STATIC
     data_manager.h data_manager.cpp
     play_time_manager.cpp
     play_time_manager.h
+    save_move.h save_move.cpp
     settings_generator.h settings_generator.cpp
     update_checker.h update_checker.cpp
     mod_manager.h mod_manager.cpp

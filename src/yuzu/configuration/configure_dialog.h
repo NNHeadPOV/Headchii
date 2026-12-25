@@ -57,6 +57,10 @@ public:
 
     void ApplyConfiguration();
 
+    /// Drops the controller changes that were not applied: the Controls page makes them at once.
+    /// (zortos293/Lichii#1904, commit 938bc4fab)
+    void RestoreInputConfiguration();
+
 private slots:
     void OnLanguageChanged(const QString& locale);
 

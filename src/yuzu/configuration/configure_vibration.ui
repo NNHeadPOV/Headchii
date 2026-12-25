@@ -510,6 +510,128 @@
         </property>
        </widget>
       </item>
+      <item>
+       <layout class="QHBoxLayout" name="rumbleModeLayout">
+        <item>
+         <widget class="QLabel" name="labelRumbleMode">
+          <property name="text">
+           <string>Rumble mode</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QComboBox" name="comboRumbleMode">
+          <property name="toolTip">
+           <string>RenHDrum drives DualSense haptics over USB or Bluetooth. Use only one wired DualSense. Switch 2 Pro HD rumble, Xbox One S motor translation and Steam Controller (2026) grips are experimental. Other controllers use standard rumble.</string>
+          </property>
+          <item>
+           <property name="text">
+            <string>Standard</string>
+           </property>
+          </item>
+          <item>
+           <property name="text">
+            <string>HD rumble (RenHDrum)</string>
+           </property>
+          </item>
+         </widget>
+        </item>
+        <item>
+         <spacer name="spacerRumbleMode">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+          <property name="sizeHint" stdset="0">
+           <size>
+            <width>40</width>
+            <height>20</height>
+           </size>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="checkBoxDualSenseHaptics">
+        <property name="toolTip">
+         <string>Play HD Rumble through the DualSense haptic actuators, left and right apart. Works over USB (single wired DualSense) and Bluetooth (HID report 0x32); otherwise standard rumble is used.</string>
+        </property>
+        <property name="text">
+         <string>Enable DualSense HD Haptics</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QCheckBox" name="checkBoxFrequencyRumble">
+        <property name="toolTip">
+         <string>On controllers with two rumble motors, send each part of the HD Rumble to the motor that matches its frequency: low tones to the heavy motor, high tones to the light one. When off, each band drives its own motor as before.</string>
+        </property>
+        <property name="text">
+         <string>Frequency-aware rumble</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <layout class="QHBoxLayout" name="triggerRumbleLayout">
+        <item>
+         <widget class="QCheckBox" name="checkBoxTriggerRumble">
+          <property name="toolTip">
+           <string>On controllers with motors in their triggers, also play the light part of the HD Rumble on them: the left side on the left trigger, the right side on the right one. 20% is a good start.</string>
+          </property>
+          <property name="text">
+           <string>Trigger rumble</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QSpinBox" name="spinTriggerRumble">
+          <property name="minimumSize">
+           <size>
+            <width>68</width>
+            <height>21</height>
+           </size>
+          </property>
+          <property name="maximumSize">
+           <size>
+            <width>68</width>
+            <height>16777215</height>
+           </size>
+          </property>
+          <property name="toolTip">
+           <string>On controllers with motors in their triggers, also play the light part of the HD Rumble on them: the left side on the left trigger, the right side on the right one. 20% is a good start.</string>
+          </property>
+          <property name="suffix">
+           <string>%</string>
+          </property>
+          <property name="minimum">
+           <number>1</number>
+          </property>
+          <property name="maximum">
+           <number>100</number>
+          </property>
+          <property name="value">
+           <number>20</number>
+          </property>
+          <property name="singleStep">
+           <number>5</number>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <spacer name="spacerTriggerRumble">
+          <property name="orientation">
+           <enum>Qt::Horizontal</enum>
+          </property>
+          <property name="sizeHint" stdset="0">
+           <size>
+            <width>40</width>
+            <height>20</height>
+           </size>
+          </property>
+         </spacer>
+        </item>
+       </layout>
+      </item>
      </layout>
     </widget>
    </item>

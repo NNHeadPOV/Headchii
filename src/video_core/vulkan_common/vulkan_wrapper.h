@@ -1028,6 +1028,11 @@ public:
     CommandBuffers Allocate(std::size_t num_buffers,
                             VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY) const;
 
+    /// Frees a command buffer allocated from this pool.
+    void Free(VkCommandBuffer cmdbuf) const {
+        Check(vk::Free(owner, handle, cmdbuf, *dld));
+    }
+
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;
 };

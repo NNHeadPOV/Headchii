@@ -27,6 +27,15 @@ add_library(video_core STATIC
     back_read_audit.h
     buffer_cache/buffer_base.h
     buffer_cache/buffer_cache_base.h
+    buffer_cache/headchi_buffer_hint.h
+    buffer_cache/headchi_buffer_gc_retain.h
+    headchi_copy_awake.h
+    headchi_read_copy_queue.h
+    headchi_read_side_make.h
+    headchi_copy_share.h
+    headchi_zero_share.h
+    headchi_frame_zones.h
+    headchi_gap_count.h
     buffer_cache/buffer_cache.cpp
     buffer_cache/buffer_cache.h
     buffer_cache/cache_inputs.h
@@ -193,12 +202,23 @@ add_library(video_core STATIC
     headchi_par_draw.cpp
     headchi_par_draw.h
     headchi_back_lines.h
+    headchi_bind_plan.h
     headchi_bind_walk.h
+    headchi_ring_ready.h
+    headchi_code_read.h
+    headchi_read_name.h
+    headchi_program_learn.cpp
+    headchi_program_learn.h
+    headchi_program_store.h
+    headchi_uniform_once.h
+    headchi_dlss_actors.h
+    headchi_dlss_count.h
     one_follower_stats.cpp
     one_follower_stats.h
     pending_maps.h
     present.h
     pte_kind.h
+    small_amd_card.h
     query_cache/bank_base.h
     query_cache/query_base.h
     query_cache/query_cache_base.h
@@ -247,6 +267,7 @@ add_library(video_core STATIC
     renderer_vulkan/fixed_pipeline_state.h
     renderer_vulkan/framebuffer_clear_layers.h
     renderer_vulkan/framebuffer_limits.h
+    renderer_vulkan/headchi_reinterpret_size.h
     renderer_vulkan/maxwell_to_vk.cpp
     renderer_vulkan/maxwell_to_vk.h
     renderer_vulkan/pipeline_build.h
@@ -278,6 +299,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_dlss_network_probe.h
     renderer_vulkan/vk_ocarina_camera_motion.cpp
     renderer_vulkan/vk_ocarina_camera_motion.h
+    renderer_vulkan/vk_pass_end_hook.h
     renderer_vulkan/vk_async_compute_skip.h
     renderer_vulkan/vk_compute_pipeline.cpp
     renderer_vulkan/vk_compute_pipeline.h
@@ -327,6 +349,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_rasterizer.cpp
     renderer_vulkan/vk_rasterizer.h
     renderer_vulkan/submission_policy.h
+    renderer_vulkan/list_ahead.cpp
+    renderer_vulkan/list_ahead.h
     renderer_vulkan/upload_batch.h
     renderer_vulkan/copy_replace.cpp
     renderer_vulkan/copy_replace.h
@@ -339,6 +363,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_seam_clock.h
     renderer_vulkan/fragment_barrier_state.h
     renderer_vulkan/spirv_direct_routes.h
+    renderer_vulkan/spirv_float_atomics.h
     renderer_vulkan/vk_shader_util.cpp
     renderer_vulkan/vk_shader_util.h
     renderer_vulkan/vk_staging_buffer_pool.cpp
@@ -358,7 +383,13 @@ add_library(video_core STATIC
     renderer_vulkan/vk_swapchain.cpp
     renderer_vulkan/vk_swapchain.h
     renderer_vulkan/headchi_acquire_timeout.h
+    renderer_vulkan/headchi_astc_batches.h
+    renderer_vulkan/headchi_bc1_storage.h
     renderer_vulkan/astc_view_overlap.h
+    renderer_vulkan/headchi_mesh_memory.h
+    renderer_vulkan/headchi_spent_views.h
+    renderer_vulkan/headchi_target_learn.h
+    renderer_vulkan/headchi_target_stock.h
     renderer_vulkan/vk_texture_cache.cpp
     renderer_vulkan/vk_texture_cache.h
     renderer_vulkan/vk_prime_slot.h
@@ -381,10 +412,13 @@ add_library(video_core STATIC
     vulkan_common/vulkan_library.h
     vulkan_common/vulkan_overlay_filter.h
     vulkan_common/unbacked_fallback.h
+    vulkan_common/view_once.h
     vulkan_common/vulkan_memory_allocator.cpp
     vulkan_common/vulkan_memory_allocator.h
     vulkan_common/vulkan_kept_blocks.cpp
     vulkan_common/vulkan_kept_blocks.h
+    vulkan_common/driver_allocator.cpp
+    vulkan_common/driver_allocator.h
     vulkan_common/vulkan_surface.cpp
     vulkan_common/vulkan_surface.h
     vulkan_common/vulkan_wrapper.cpp
@@ -417,6 +451,10 @@ add_library(video_core STATIC
     surface.h
     texture_cache/accelerated_swizzle.cpp
     texture_cache/accelerated_swizzle.h
+    texture_cache/astc_on_card.h
+    texture_cache/bc7_cpu.h
+    texture_cache/headchi_bc7.h
+    texture_cache/headchi_bc7_default.h
     texture_cache/decode_bc.cpp
     texture_cache/decode_bc.h
     texture_cache/descriptor_table.h
@@ -437,7 +475,10 @@ add_library(video_core STATIC
     texture_cache/relocation_memory.h
     texture_cache/render_targets.h
     texture_cache/dirty_layers.h
+    texture_cache/collector_memory.h
     texture_cache/samples_helper.h
+    texture_cache/texture_ahead.h
+    texture_cache/texture_learned.h
     texture_cache/texture_cache.cpp
     texture_cache/texture_cache.h
     test_watermark.cpp
@@ -447,11 +488,14 @@ add_library(video_core STATIC
     texture_cache/util.cpp
     texture_cache/util.h
     texture_cache/prefault_pages.h
+    texture_cache/land_touch.h
     texture_cache/opacity_inplace.h
     textures/astc.h
     textures/astc_v2.cpp
     textures/astc_v2.h
     vertex_input_stride.h
+    headchi_front_call.h
+    headchi_list_copy.h
     headchi_query_order.h
     textures/astc.cpp
     textures/bcn.cpp
@@ -512,6 +556,10 @@ if (ENABLE_RESHADE)
     target_include_directories(video_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
     target_link_libraries(video_core PRIVATE reshadefx::reshadefx)
     target_compile_definitions(video_core PUBLIC HAS_RESHADE)
+endif()
+
+if (HEADCHI_EARLY_TEXTURES)
+    target_sources(video_core PRIVATE texture_cache/early_textures.cpp)
 endif()
 
 # "Preparing shaders" is stamped with a hash of what decides the driver's compiled pipelines (the
@@ -703,6 +751,7 @@ if (ENABLE_NVIDIA_DLSS)
         set(STREAMLINE_INCLUDE_DIR "${streamline_SOURCE_DIR}/include")
     endif()
     target_sources(video_core PRIVATE
+        headchi_dlss_warm.h
         renderer_vulkan/vk_streamline_dlss.cpp
         renderer_vulkan/vk_streamline_dlss.h
         vulkan_common/streamline.cpp

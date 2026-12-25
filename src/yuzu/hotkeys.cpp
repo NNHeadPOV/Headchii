@@ -205,13 +205,11 @@ void ControllerShortcut::ControllerUpdateEvent(Core::HID::ControllerTriggerType 
     const u64 player_home_buttons =
         emulated_controller->GetHomeButtons().raw & button_sequence.home.raw;
 
-    if (player_npad_buttons == button_sequence.npad.raw &&
-        player_capture_buttons == button_sequence.capture.raw &&
-        player_home_buttons == button_sequence.home.raw && !active) {
-        // Force user to press the home or capture button again
-        active = true;
+    const bool matches = player_npad_buttons == button_sequence.npad.raw &&
+                         player_capture_buttons == button_sequence.capture.raw &&
+                         player_home_buttons == button_sequence.home.raw;
+    // Fire once per press: a held button or combination must not fire again when others change.
+    if (press.Update(matches)) {
         emit Activated();
-        return;
     }
-    active = false;
 }

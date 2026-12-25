@@ -314,10 +314,17 @@ not in frames, so the same sequence moves the camera the same way on every run.
 Release: the injector returns nothing from the end of the last step on, so the input ends on its
 exact frame even before the handler removes it. The handler removes it on every exit path
 (`SCOPE_EXIT`): when the steps are done; on timeout, when frames stop for `timeout_s` (default
-`frames / 20 + 10`, at most 900); when the game shuts down; and when the client disconnects. The
+`frames / 20 + 10`, at most 900); when the game shuts down or another one starts; and when the
+client disconnects. The
 transport gives every handler a `ClientGone` probe, a non-blocking peek at the request's socket
 (`nx2_debug_server.cpp`), which the wait polls every 2 ms. The adapter waits as long as the
-emulator's default timeout, so it does not drop a long sequence early.
+emulator's default timeout, so it does not drop a long sequence early. It repeats other requests
+once when the connection breaks, but never an input call that it has sent: the game may have had
+that input already, and the error says so.
+
+Every game counts its presents from 1 again. The input calls and `frame_history` return `session`, a
+number that differs for every game started. Given the `session` of an earlier answer,
+`frame_history` fails if another game has started since, instead of returning that game's presents.
 
 Use it when the owner has put the controller down: injected buttons add to whatever the owner
 presses. For an A/B test, run the same `input_sequence` from the same spot under each variant
@@ -365,8 +372,11 @@ instead: one run of the whole file (at most 864000 frames) through the same inje
 the active step by binary search. It starts at the next present, or at absolute present count
 `at_present` (refused once that has been presented; the count restarts at 0 on every boot), and
 uses the file's controller unless `controller` is given. It returns like `input_sequence`, plus
-`path`. Like every handler it runs on the server thread, so the server answers nothing else
-until it ends.
+`path`. A replay by elapsed time also returns `start_ns` and `end_ns`, its start and end on the
+steady clock. `first_timed_present` and `last_present` are then the presents from `start_ns` up to
+but not including `end_ns`, and `last_present` is one below `first_timed_present` if there was none.
+`first_present` is counted just before the clock starts, so it can be a present before `start_ns`.
+Like every handler it runs on the server thread, so the server answers nothing else until it ends.
 
 Not recorded: analog triggers (GC), motion, touch, mouse and keyboard, Home and Capture, the
 debug pad, and controllers other than the one named. Timing is per present: a press shorter

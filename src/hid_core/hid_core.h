@@ -72,6 +72,10 @@ public:
     /// Removes all callbacks from input common
     void UnloadInputDevices();
 
+    /// Stops the game's vibration on every emulated controller and refuses more of it until called
+    /// again with false (the game is paused or closed, and runs again)
+    void SuspendVibrations(bool suspended);
+
     /// Number of emulated controllers
     static constexpr std::size_t available_controllers{10};
 

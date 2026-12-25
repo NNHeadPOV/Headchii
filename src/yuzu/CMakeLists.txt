@@ -19,6 +19,7 @@ add_executable(yuzu
     about_dialog.cpp
     about_dialog.h
     aboutdialog.ui
+    close_confirmation.h
     applets/qt_amiibo_settings.cpp
     applets/qt_amiibo_settings.h
     applets/qt_amiibo_settings.ui
@@ -46,6 +47,7 @@ add_executable(yuzu
     configuration/configure_audio.cpp
     configuration/configure_audio.h
     configuration/configure_audio.ui
+    configuration/own_value.h
     configuration/configure_camera.cpp
     configuration/configure_camera.h
     configuration/configure_camera.ui
@@ -154,6 +156,7 @@ add_executable(yuzu
     configuration/input_profiles.h
     configuration/shared_widget.cpp
     configuration/shared_widget.h
+    configuration/vibration_strengths.h
     debugger/console.cpp
     debugger/console.h
     debugger/controller.cpp
@@ -166,6 +169,7 @@ add_executable(yuzu
     game/game_card.h game/game_card.cpp
     game/search_field.h game/search_field.cpp
 
+    hotkey_press.h
     hotkeys.cpp
     hotkeys.h
     install_dialog.cpp
@@ -236,6 +240,8 @@ add_executable(yuzu
     fritchii/whats_new.h
     util/export_log.cpp
     util/export_log.h
+    util/memory_options.h
+    util/performance_profile.h
     util/profiling_mode.cpp
     util/profiling_mode.h
     util/limitable_input_dialog.cpp
@@ -288,6 +294,16 @@ set_target_properties(yuzu PROPERTIES OUTPUT_NAME "headchii")
 add_custom_command(TARGET yuzu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${PROJECT_SOURCE_DIR}/dist/nx2_switches.txt" "$<TARGET_FILE_DIR:yuzu>/nx2_switches.txt"
+    VERBATIM)
+
+# The performance profiles (util/performance_profile.h): the switches for a card's memory, read from
+# profiles/ next to the executable, so their values change without a new build.
+add_custom_command(TARGET yuzu POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:yuzu>/profiles"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${PROJECT_SOURCE_DIR}/dist/profiles/16gb-or-more.txt"
+        "${PROJECT_SOURCE_DIR}/dist/profiles/under-16gb.txt"
+        "$<TARGET_FILE_DIR:yuzu>/profiles"
     VERBATIM)
 
 # Clean-room shader precompile recipes shipped next to the executable (RecipesDir in
@@ -397,6 +413,9 @@ endif()
 
 target_link_libraries(yuzu PRIVATE nlohmann_json::nlohmann_json)
 target_link_libraries(yuzu PRIVATE common core input_common frontend_common network video_core qt_common)
+if (ENABLE_RENHDRUM)
+    target_compile_definitions(yuzu PRIVATE HAVE_RENHDRUM)
+endif()
 target_link_libraries(yuzu PRIVATE Boost::headers Qt6::Widgets Qt6::Charts Qt6::Concurrent Qt6::Network)
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(yuzu PRIVATE ZLIB::ZLIB)
@@ -470,3 +489,9 @@ if (TARGET nxformat::static_nozstd)
     target_compile_definitions(yuzu PRIVATE LICHII_NX_TOOLS)
 endif()
 create_target_directory_groups(yuzu)
+
+# Needs Qt, so it is not in the tests program. Built only when asked for: close_confirmation_tests
+if (YUZU_TESTS)
+    add_subdirectory(../tests/qt_close_confirmation
+                     ${CMAKE_BINARY_DIR}/qt_close_confirmation_tests EXCLUDE_FROM_ALL)
+endif()

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <string>
 
 #include "common/common_types.h"
 #include "common/frame_limit.h"
@@ -141,6 +142,11 @@ struct Sample {
 
 /// Shares since the previous call. One caller (the overlay, on the UI thread).
 [[nodiscard]] Sample Take();
+
+/// HEADCHI_FRAME_SPLIT, from the game's present, one thread: what each thread above did since the
+/// previous call, in ms. `text` false (a frame of ordinary length) only moves the start and returns
+/// nothing. Reads the same marks as Take and changes none of its numbers; never waits for it.
+[[nodiscard]] std::string SplitFrame(bool text);
 
 /// Forgets the previous Take, so the next one starts a new window (after a pause or a hide).
 void Reset();

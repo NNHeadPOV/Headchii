@@ -5,14 +5,29 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <numbers>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
 #include "common/logging.h"
 #include "common/math_util.h"
 #include "common/param_package.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/shutdown_watch.h"
 #include "common/thread.h"
 #include "common/vector_math.h"
 #include "input_common/drivers/sdl_driver.h"
+#include "input_common/helpers/dualsense_haptics.h"
+#include "input_common/helpers/rumble_mapping.h"
+#ifdef HAVE_RENHDRUM
+#include "input_common/drivers/renhdrum_api.h"
+#include "input_common/drivers/renhdrum_pad.h"
+#endif
 
 namespace InputCommon {
 
@@ -75,6 +90,42 @@ SDL_GamepadBinding GetBindingForAxis(const GamepadBindings& bindings, SDL_Gamepa
                current.output.axis.axis == static_cast<SDL_GamepadAxis>(axis);
     });
 }
+
+bool IsWiredDualSense(SDL_Gamepad* gamepad) {
+    return SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5 &&
+           SDL_GetGamepadConnectionState(gamepad) == SDL_JOYSTICK_CONNECTION_WIRED;
+}
+
+int CountWiredDualSenses() {
+    int gamepad_count = 0;
+    SDL_JoystickID* gamepads = SDL_GetGamepads(&gamepad_count);
+    int count = 0;
+    for (int i = 0; gamepads != nullptr && i < gamepad_count; ++i) {
+        SDL_Gamepad* gamepad = SDL_GetGamepadFromID(gamepads[i]);
+        if (gamepad != nullptr && IsWiredDualSense(gamepad)) {
+            ++count;
+        }
+    }
+    SDL_free(gamepads);
+    return count;
+}
+
+/// The newest value of each side of the emulated controller, left first, where there is one.
+using RumbleSides = std::array<std::optional<Common::Input::VibrationStatus>, 2>;
+
+RumbleSides SplitSides(const Common::Input::VibrationStatus& vibration) {
+    using Common::Input::VibrationSide;
+    RumbleSides sides;
+    if (vibration.side != VibrationSide::Right) {
+        sides[0] = vibration;
+        sides[0]->side = VibrationSide::Left;
+    }
+    if (vibration.side != VibrationSide::Left) {
+        sides[1] = vibration;
+        sides[1]->side = VibrationSide::Right;
+    }
+    return sides;
+}
 } // Anonymous namespace
 
 static bool SDLEventWatcher(void* user_data, SDL_Event* event) {
@@ -85,12 +136,25 @@ static bool SDLEventWatcher(void* user_data, SDL_Event* event) {
     return true;
 }
 
+/// One connection of a controller, or the place kept for one that is not connected (no handles).
+/// The handles stay the same for the life of the object: a controller that comes back gets a new
+/// object. A thread that still uses the old one keeps its handles open and never reaches the new.
 class SDLJoystick {
 public:
     SDLJoystick(Common::UUID guid_, int port_, SDL_Joystick* joystick,
                                 SDL_Gamepad* game_controller)
                 : guid{guid_}, port{port_}, sdl_joystick{joystick, &SDL_CloseJoystick},
                     sdl_controller{game_controller, &SDL_CloseGamepad} {
+#ifdef HAVE_RENHDRUM
+        renhdrum.Connect(game_controller);
+#endif
+        // Asked once, on the thread that connects the pad: the game's thread then reads the answers
+        // without SDL's joystick lock.
+        is_dualsense = game_controller != nullptr &&
+                       SDL_GetGamepadType(game_controller) == SDL_GAMEPAD_TYPE_PS5;
+        can_rumble = joystick != nullptr &&
+                     SDL_GetBooleanProperty(SDL_GetJoystickProperties(joystick),
+                                            SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false);
         EnableMotion();
     }
 
@@ -198,41 +262,210 @@ public:
         return motion;
     }
 
-    bool RumblePlay(const Common::Input::VibrationStatus vibration) {
-        constexpr u32 rumble_max_duration_ms = 2000;
-        constexpr f32 low_start_sensitivity_limit = 140.0f;
-        constexpr f32 low_width_sensitivity_limit = 400.0f;
-        constexpr f32 high_start_sensitivity_limit = 200.0f;
-        constexpr f32 high_width_sensitivity_limit = 700.0f;
-        // Try to provide some feeling of the frequency by reducing the amplitude depending on it.
-        f32 low_frequency_scale = 1.0f;
-        if (vibration.low_frequency > low_start_sensitivity_limit) {
-            low_frequency_scale =
-                (std::max)(1.0f - (vibration.low_frequency - low_start_sensitivity_limit) /
-                                    low_width_sensitivity_limit,
-                         0.3f);
-        }
-        f32 low_amplitude = vibration.low_amplitude * low_frequency_scale;
+    // What the vibration thread has not sent yet: the newest value of each side, and the earliest
+    // time of the next send (SDL_GetTicksNS). All under SDLDriver::rumble_queue_mutex.
+    RumbleSides rumble_pending{};
+    u64 rumble_next_send{};
+    bool rumble_listed{};
 
-        f32 high_frequency_scale = 1.0f;
-        if (vibration.high_frequency > high_start_sensitivity_limit) {
-            high_frequency_scale =
-                (std::max)(1.0f - (vibration.high_frequency - high_start_sensitivity_limit) /
-                                    high_width_sensitivity_limit,
-                         0.3f);
+    /// Shortest time between two sends to this pad, in nanoseconds. A wireless pad shares its radio
+    /// link with the input reports, so it gets fewer output reports than a wired one.
+    u64 RumbleInterval() const {
+        constexpr u64 wired = 8'000'000;
+        constexpr u64 wireless = 20'000'000;
+        return SDL_GetJoystickConnectionState(sdl_joystick.get()) ==
+                       SDL_JOYSTICK_CONNECTION_WIRELESS
+                   ? wireless
+                   : wired;
+    }
+
+    bool CanRumble() const {
+        return can_rumble;
+    }
+
+    /// Marks an unplugged pad: from here on nothing more is sent to it.
+    void Retire() {
+        retired = true;
+#ifdef HAVE_RENHDRUM
+        renhdrum.Connect(nullptr);
+#endif
+    }
+
+    bool IsConnected() const {
+        return sdl_joystick != nullptr && !retired;
+    }
+
+    /// Plays the new values of one side or of both with one update of the motors.
+    void PlayStandard(const RumbleSides& sides, bool map_by_frequency) {
+        const auto& newest = sides[0] ? sides[0] : sides[1];
+        if (!newest) {
+            return;
         }
-        f32 high_amplitude = vibration.high_amplitude * high_frequency_scale;
+        const bool linear = newest->type == Common::Input::VibrationAmplificationType::Linear;
+        RumblePlay(sides, HasHDRumble() ? 1.0f : linear ? 0.5f : 0.35f, map_by_frequency);
+    }
+
+    /// Stops the motors, those in the triggers too, and forgets both sides.
+    void StopStandard() {
+        std::scoped_lock lock{rumble_mutex};
+        side_vibrations = {};
+        if (sdl_controller) {
+            SDL_RumbleGamepad(sdl_controller.get(), 0, 0, 0);
+            if (triggers_rumbling) {
+                SDL_RumbleGamepadTriggers(sdl_controller.get(), 0, 0, 0);
+                triggers_rumbling = false;
+            }
+        } else if (sdl_joystick) {
+            SDL_RumbleJoystick(sdl_joystick.get(), 0, 0, 0);
+        }
+    }
+
+    /// Stops whatever this pad plays and closes the haptics. Only the vibration thread calls this.
+    void Silence() {
+#ifdef HAVE_RENHDRUM
+        renhdrum.Pump(false, false, false);
+#endif
+        CloseHaptics();
+        StopStandard();
+    }
+
+    /// Plays the triggers with the strength that came with the values.
+    bool RumblePlay(const RumbleSides& sides, f32 curve_factor, bool map_by_frequency) {
+        constexpr u32 rumble_max_duration_ms = 2000;
+        const auto& newest = sides[0] ? sides[0] : sides[1];
+        if (!newest) {
+            return true;
+        }
+        std::scoped_lock lock{rumble_mutex};
+#ifdef HAVE_RENHDRUM
+        // RenHDrum took the pad over since this value was asked for (see PumpRumble).
+        if (renhdrum.IsActive()) {
+            return true;
+        }
+#endif
+        // Both sides of the emulated controller can land on this pad. Keep each side's latest
+        // vibration and play the stronger of the two on each motor, so one side doesn't
+        // overwrite the other.
+        for (std::size_t i = 0; i < sides.size(); ++i) {
+            if (sides[i]) {
+                side_vibrations[i] = *sides[i];
+            }
+        }
+        const auto map = map_by_frequency ? MapRumbleByFrequency : MapRumbleByBand;
+        const MotorStrengths left = map(side_vibrations[0], curve_factor);
+        const MotorStrengths right = map(side_vibrations[1], curve_factor);
+        const auto low_amplitude = static_cast<u16>((std::max)(left.low, right.low) * 0xFFFF);
+        const auto high_amplitude = static_cast<u16>((std::max)(left.high, right.high) * 0xFFFF);
 
         if (sdl_controller) {
-            return SDL_RumbleGamepad(sdl_controller.get(), static_cast<u16>(low_amplitude),
-                                     static_cast<u16>(high_amplitude), rumble_max_duration_ms);
+            const bool rumbled = SDL_RumbleGamepad(sdl_controller.get(), low_amplitude,
+                                                   high_amplitude, rumble_max_duration_ms);
+            // After the body motors: on Windows with raw input, SDL plays trigger rumble through
+            // Windows.Gaming.Input, which sets all four motors at once from the values SDL kept
+            // from the last SDL_RumbleGamepad. Sent first, it played the previous update's body
+            // rumble over the one XInput had just set.
+            TriggerRumblePlay(left.high, right.high, newest->trigger_percent.value_or(0),
+                              rumble_max_duration_ms);
+            return rumbled;
         } else if (sdl_joystick) {
-            return SDL_RumbleJoystick(sdl_joystick.get(), static_cast<u16>(low_amplitude),
-                                      static_cast<u16>(high_amplitude),
+            return SDL_RumbleJoystick(sdl_joystick.get(), low_amplitude, high_amplitude,
                                       rumble_max_duration_ms);
         }
 
         return false;
+    }
+
+    /// On controllers with motors in their triggers, plays each side's light (high band) rumble
+    /// on its trigger too, the left side on the left trigger and the right side on the right one,
+    /// at `percent` strength: Settings::values.trigger_rumble_strength when the vibration was asked
+    /// for. Under rumble_mutex.
+    void TriggerRumblePlay(f32 left_high, f32 right_high, int percent, u32 duration_ms) {
+        if (percent == 0 && !triggers_rumbling) {
+            return;
+        }
+        SDL_Gamepad* const gamepad = sdl_controller.get();
+        const bool has_trigger_rumble = SDL_GetBooleanProperty(
+            SDL_GetGamepadProperties(gamepad), SDL_PROP_GAMEPAD_CAP_TRIGGER_RUMBLE_BOOLEAN, false);
+        if (!trigger_rumble_logged) {
+            trigger_rumble_logged = true;
+            LOG_INFO(Input, "{}: trigger rumble {}", GetControllerName(),
+                     has_trigger_rumble ? "available" : "not available");
+        }
+        if (!has_trigger_rumble) {
+            triggers_rumbling = false;
+            return;
+        }
+        const f32 scale = static_cast<f32>(percent) / 100.0f;
+        const auto to_motor = [scale](f32 high) {
+            return static_cast<u16>(std::clamp(high * scale, 0.0f, 1.0f) * 0xFFFF);
+        };
+        const u16 left_trigger = to_motor(left_high);
+        const u16 right_trigger = to_motor(right_high);
+        SDL_RumbleGamepadTriggers(gamepad, left_trigger, right_trigger, duration_ms);
+        // (switched off in the menu while rumbling: one more call stops the triggers)
+        triggers_rumbling = left_trigger != 0 || right_trigger != 0;
+    }
+
+    // The DualSense haptics. Only the vibration thread calls these four functions, which open,
+    // drive and close the audio or HID device.
+
+    /// Plays the vibration on the DualSense haptics. Returns false when the controller uses
+    /// standard rumble instead. `allowed`: the setting is on and RenHDrum doesn't drive the pads.
+    bool DualSensePlay(const Common::Input::VibrationStatus& vibration, bool allowed) {
+        if (!allowed) {
+            CloseHaptics();
+            last_haptics_open_attempt.reset();
+            return false;
+        }
+        if (!haptics.IsOpen()) {
+            // A stop opens nothing.
+            if ((vibration.low_amplitude == 0.0f && vibration.high_amplitude == 0.0f) ||
+                !OpenHaptics()) {
+                return false;
+            }
+        }
+        haptics.SetVibration(vibration);
+        return true;
+    }
+
+    /// Sends the Bluetooth haptics report whose time has come, if any. Returns when the next one is
+    /// due, in SDL_GetTicksNS time, or nothing while none is.
+    std::optional<u64> SendDueHaptics() {
+        const auto next = haptics.SendDueReport();
+        haptics_open = haptics.IsOpen();
+        return next;
+    }
+
+    void CloseHaptics() {
+        haptics.Close();
+        haptics_open = false;
+    }
+
+    /// Closes the haptics when their audio device is removed: SDL keeps feeding the stream to a
+    /// silent zombie device, so standard rumble takes over until the device can be opened again.
+    void CloseHapticsOnDevice(SDL_AudioDeviceID device_id) {
+#ifdef HAVE_RENHDRUM
+        renhdrum.AudioRemoved(device_id);
+#endif
+        if (haptics.UsesDevice(device_id)) {
+            LOG_INFO(Input, "DualSense haptics audio device removed, using standard rumble");
+            CloseHaptics();
+        }
+    }
+
+    /// Whether the haptics that DualSensePlay opened are open. Any thread can ask.
+    bool IsDualSenseOpen() const {
+        return haptics_open;
+    }
+
+    /// Whether the pad plays every vibration as a signal, not with motors. Any thread can ask.
+    bool IsHapticsOpen() const {
+#ifdef HAVE_RENHDRUM
+        if (renhdrum.IsActive()) {
+            return true;
+        }
+#endif
+        return haptics_open;
     }
 
     bool HasHDRumble() const {
@@ -260,19 +493,6 @@ public:
         }
 
         return false;
-    }
-
-    void EnableVibration(bool is_enabled) {
-        has_vibration = is_enabled;
-        is_vibration_tested = true;
-    }
-
-    bool HasVibration() const {
-        return has_vibration;
-    }
-
-    bool IsVibrationTested() const {
-        return is_vibration_tested;
     }
 
     /**
@@ -308,16 +528,24 @@ public:
         return sdl_controller.get();
     }
 
-    void SetSDLJoystick(SDL_Joystick* joystick, SDL_Gamepad* controller) {
-        {
-            std::scoped_lock lock{mutex};
-            last_motion_update = 0;
-            motion_error_count = 0;
-            motion_restart_threshold = InitialMotionRestartThreshold;
+#ifdef HAVE_RENHDRUM
+    RenHDrumPad renhdrum;
+
+    void PumpRumble(bool enabled, bool single_dualsense, bool steam_input, bool map_by_frequency) {
+        const bool was_active = renhdrum.IsActive();
+        if (enabled && !was_active && haptics.IsOpen()) {
+            CloseHaptics();
+            last_haptics_open_attempt.reset();
         }
-        sdl_joystick.reset(joystick);
-        sdl_controller.reset(controller);
+        const auto fallback = renhdrum.Pump(enabled, single_dualsense, steam_input);
+        if (!was_active && renhdrum.IsActive()) {
+            // A standard value that is on its way either plays before this stop or sees RenHDrum
+            // active and doesn't play.
+            StopStandard();
+        }
+        PlayStandard(fallback, map_by_frequency);
     }
+#endif
 
     bool IsJoyconLeft() const {
         const std::string controller_name = GetControllerName();
@@ -409,6 +637,44 @@ public:
     }
 
 private:
+    /// Opens the haptics of a DualSense. Returns false when it uses standard rumble.
+    bool OpenHaptics() {
+        if (!is_dualsense) {
+            return false;
+        }
+        // The audio device can show up after the gamepad, so retry occasionally instead of
+        // enumerating audio devices on every rumble call
+        constexpr u64 retry_interval_ms = 5000;
+        const u64 now = SDL_GetTicks();
+        if (last_haptics_open_attempt && now - *last_haptics_open_attempt < retry_interval_ms) {
+            return false;
+        }
+        last_haptics_open_attempt = now;
+
+        // USB haptics use the controller's 4-channel audio device (limited to one wired
+        // DualSense because SDL does not associate audio endpoints with gamepads). Bluetooth
+        // DualSense controllers use HID output report 0x32 on their own HID path.
+        const SDL_JoystickConnectionState connection =
+            SDL_GetGamepadConnectionState(sdl_controller.get());
+        if (connection == SDL_JOYSTICK_CONNECTION_WIRED) {
+            if (CountWiredDualSenses() != 1 || !haptics.Open()) {
+                return false;
+            }
+        } else if (connection == SDL_JOYSTICK_CONNECTION_WIRELESS) {
+            const char* const path = SDL_GetGamepadPath(sdl_controller.get());
+            if (path == nullptr || *path == '\0' || !haptics.OpenBluetooth(path)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        haptics_open = true;
+
+        // Stop any rumble emulation so it doesn't play on top of the haptics stream
+        StopStandard();
+        return true;
+    }
+
     Common::UUID guid;
     int port;
     std::unique_ptr<SDL_Joystick, decltype(&SDL_CloseJoystick)> sdl_joystick;
@@ -425,28 +691,31 @@ private:
     bool logged_gyro{false};
     bool has_gyro{false};
     bool has_accel{false};
-    bool has_vibration{false};
-    bool is_vibration_tested{false};
+    std::atomic<bool> retired{false};
+    bool can_rumble{false};
+    bool is_dualsense{false};
     BasicMotion motion;
+
+    // (the first two are only used by the vibration thread)
+    DualSenseHaptics haptics;
+    std::optional<u64> last_haptics_open_attempt;
+    std::atomic<bool> haptics_open{false};
+
+    std::mutex rumble_mutex;
+    std::array<Common::Input::VibrationStatus, 2> side_vibrations{};
+    bool triggers_rumbling{};      // (under rumble_mutex)
+    bool trigger_rumble_logged{};  // (under rumble_mutex)
 };
 
 std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const Common::UUID& guid, int port) {
     std::scoped_lock lock{joystick_map_mutex};
-    const auto it = joystick_map.find(guid);
-
-    if (it != joystick_map.end()) {
-        while (it->second.size() <= static_cast<std::size_t>(port)) {
-            auto joystick = std::make_shared<SDLJoystick>(guid, static_cast<int>(it->second.size()),
-                                                          nullptr, nullptr);
-            it->second.emplace_back(std::move(joystick));
-        }
-
-        return it->second[static_cast<std::size_t>(port)];
+    auto& joysticks = joystick_map[guid];
+    const auto index = static_cast<std::size_t>((std::max)(port, 0));
+    while (joysticks.size() <= index) {
+        joysticks.emplace_back(std::make_shared<SDLJoystick>(
+            guid, static_cast<int>(joysticks.size()), nullptr, nullptr));
     }
-
-    auto joystick = std::make_shared<SDLJoystick>(guid, 0, nullptr, nullptr);
-
-    return joystick_map[guid].emplace_back(std::move(joystick));
+    return joysticks[index];
 }
 
 std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGUID(const std::string& guid, int port) {
@@ -512,6 +781,22 @@ std::shared_ptr<SDLJoystick> SDLDriver::GetSDLJoystickByGamepadID(SDL_JoystickID
 }
 
 void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
+#ifdef HAVE_RENHDRUM
+    // (after the joystick is in the map, on every way out)
+    SCOPE_EXIT {
+        rumble_devices_changed = true;
+    };
+#endif
+    // SDL's events come with this lock held. The driver's constructor opens the pads that are there
+    // already, while the event of one of them can arrive on another thread: one after the other,
+    // and each pad once.
+    SDL_LockJoysticks();
+    SCOPE_EXIT {
+        SDL_UnlockJoysticks();
+    };
+    if (GetSDLJoystickBySDLID(joystick_id)) {
+        return;
+    }
     SDL_Joystick* sdl_joystick = SDL_OpenJoystick(joystick_id);
     SDL_Gamepad* sdl_gamecontroller = nullptr;
     int battery_percent = -1;
@@ -520,6 +805,12 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
     if (SDL_IsGamepad(joystick_id)) {
         sdl_gamecontroller = SDL_OpenGamepad(joystick_id);
     }
+    // (for the ways out below on which no SDLJoystick takes it)
+    auto gamepad_guard = SCOPE_GUARD {
+        if (sdl_gamecontroller) {
+            SDL_CloseGamepad(sdl_gamecontroller);
+        }
+    };
 
     if (!sdl_joystick) {
         LOG_ERROR(Input, "Failed to open joystick {}", joystick_id);
@@ -535,6 +826,7 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
             (guid.uuid[8] == 0x06 || guid.uuid[8] == 0x07)) {
             LOG_WARNING(Input, "Preferring joycon driver for device index {}", joystick_id);
             SDL_CloseJoystick(sdl_joystick);
+            missed_joysticks.LeaveAlone(joystick_id);
             return;
         }
     }
@@ -543,64 +835,183 @@ void SDLDriver::InitJoystick(SDL_JoystickID joystick_id) {
         if (guid.uuid[5] == 0x05 && guid.uuid[4] == 0x7e && guid.uuid[8] == 0x09) {
             LOG_WARNING(Input, "Preferring joycon driver for device index {}", joystick_id);
             SDL_CloseJoystick(sdl_joystick);
+            missed_joysticks.LeaveAlone(joystick_id);
             return;
         }
     }
 
-    std::scoped_lock lock{joystick_map_mutex};
-    if (joystick_map.find(guid) == joystick_map.end()) {
-        auto joystick = std::make_shared<SDLJoystick>(guid, 0, sdl_joystick, sdl_gamecontroller);
-        PreSetController(joystick->GetPadIdentifier());
-        joystick->EnableMotion();
-        SetBattery(joystick->GetPadIdentifier(),
-                   joystick->GetBatteryLevel(battery_state, battery_percent));
-        joystick_map[guid].emplace_back(std::move(joystick));
-        return;
+    // The first place without a controller is this one's. Only this function and CloseJoystick
+    // change a place that exists, both under SDL's joystick lock, so it is still free when the
+    // controller goes in below. SDL and the callbacks are called without the map's lock, which the
+    // game's thread takes for every vibration.
+    std::size_t port = 0;
+    {
+        std::scoped_lock lock{joystick_map_mutex};
+        auto& joysticks = joystick_map[guid];
+        while (port < joysticks.size() && joysticks[port]->GetSDLJoystick() != nullptr) {
+            ++port;
+        }
+        if (port == joysticks.size()) {
+            joysticks.emplace_back(
+                std::make_shared<SDLJoystick>(guid, static_cast<int>(port), nullptr, nullptr));
+        }
     }
-
-    auto& joystick_guid_list = joystick_map[guid];
-    const auto joystick_it =
-        std::find_if(joystick_guid_list.begin(), joystick_guid_list.end(),
-                     [](const auto& joystick) { return !joystick->GetSDLJoystick(); });
-
-    if (joystick_it != joystick_guid_list.end()) {
-        (*joystick_it)->SetSDLJoystick(sdl_joystick, sdl_gamecontroller);
-        (*joystick_it)->EnableMotion();
-        SetBattery((*joystick_it)->GetPadIdentifier(),
-                   (*joystick_it)->GetBatteryLevel(battery_state, battery_percent));
-        return;
-    }
-
-    const int port = static_cast<int>(joystick_guid_list.size());
-    auto joystick = std::make_shared<SDLJoystick>(guid, port, sdl_joystick, sdl_gamecontroller);
+    const auto joystick = std::make_shared<SDLJoystick>(guid, static_cast<int>(port), sdl_joystick,
+                                                        sdl_gamecontroller);
+    gamepad_guard.Cancel();
     PreSetController(joystick->GetPadIdentifier());
     joystick->EnableMotion();
+    {
+        std::scoped_lock lock{joystick_map_mutex};
+        joystick_map[guid][port] = joystick;
+    }
     SetBattery(joystick->GetPadIdentifier(),
                joystick->GetBatteryLevel(battery_state, battery_percent));
-    joystick_guid_list.emplace_back(std::move(joystick));
 }
 
 void SDLDriver::CloseJoystick(SDL_Joystick* sdl_joystick) {
+    if (sdl_joystick == nullptr) {
+        return;
+    }
     const auto guid = GetGUID(sdl_joystick);
 
-    std::scoped_lock lock{joystick_map_mutex};
-    // This call to guid is safe since the joystick is guaranteed to be in the map
-    const auto& joystick_guid_list = joystick_map[guid];
-    const auto joystick_it = std::find_if(joystick_guid_list.begin(), joystick_guid_list.end(),
-                                          [&sdl_joystick](const auto& joystick) {
-                                              return joystick->GetSDLJoystick() == sdl_joystick;
-                                          });
+    {
+        std::scoped_lock lock{joystick_map_mutex};
+        const auto map_it = joystick_map.find(guid);
+        if (map_it == joystick_map.end()) {
+            return;
+        }
+        const auto place = std::ranges::find_if(map_it->second, [&](const auto& joystick) {
+            return joystick->GetSDLJoystick() == sdl_joystick;
+        });
+        if (place == map_it->second.end()) {
+            return;
+        }
+        // Another thread may be using it. Leave an empty place here. The vibration thread closes
+        // the pad in ReleaseRetired, once nobody uses it.
+        auto empty = std::make_shared<SDLJoystick>(guid, (*place)->GetPort(), nullptr, nullptr);
+        (*place)->Retire();
+        retired_joysticks.push_back(std::exchange(*place, std::move(empty)));
+    }
+#ifdef HAVE_RENHDRUM
+    rumble_devices_changed = true;
+#endif
+    WakeRumbleThread();
+}
 
-    if (joystick_it != joystick_guid_list.end()) {
-        (*joystick_it)->SetSDLJoystick(nullptr, nullptr);
+bool SDLDriver::ReleaseRetired() {
+    std::vector<std::shared_ptr<SDLJoystick>> unused;
+    bool all_released;
+    {
+        std::scoped_lock lock{joystick_map_mutex};
+        std::erase_if(retired_joysticks, [&unused](const auto& joystick) {
+            // It is in no place of the map any more, so nobody can start using it.
+            if (joystick.use_count() != 1) {
+                return false;
+            }
+            unused.push_back(joystick);
+            return true;
+        });
+        all_released = retired_joysticks.empty();
+    }
+    // Outside every lock. They close when this function returns.
+    for (const auto& joystick : unused) {
+        joystick->Silence();
+    }
+    return all_released;
+}
+
+void SDLDriver::WakeRumbleThread() {
+    {
+        std::scoped_lock lock{rumble_queue_mutex};
+        rumble_kick = true;
+    }
+    rumble_cv.notify_one();
+}
+
+void SDLDriver::ReadSettings() {
+    dualsense_haptics_enabled = Settings::values.enable_dualsense_haptics.GetValue();
+    rumble_by_frequency = Settings::values.rumble_frequency_mapping.GetValue();
+    trigger_rumble_percent = Settings::values.trigger_rumble_strength.GetValue();
+}
+
+void SDLDriver::OpenMissedJoysticks() {
+    const u64 now = SDL_GetTicks();
+    if (now < next_missed_check) {
+        return;
+    }
+    next_missed_check = now + 1000;
+
+    SDL_LockJoysticks();
+    SCOPE_EXIT {
+        SDL_UnlockJoysticks();
+    };
+    int count = 0;
+    SDL_JoystickID* const ids = SDL_GetJoysticks(&count);
+    if (ids == nullptr) {
+        return;
+    }
+    const auto missed = missed_joysticks.Next(
+        std::span<const u32>{ids, static_cast<std::size_t>(count)},
+        [this](SDL_JoystickID id) { return GetSDLJoystickBySDLID(id) != nullptr; });
+    SDL_free(ids);
+    for (const SDL_JoystickID id : missed) {
+        LOG_INFO(Input, "Controller {} is connected but was not opened yet, opening it", id);
+        InitJoystick(id);
     }
 }
 
-void SDLDriver::PumpEvents() const {
-    if (initialized) {
-        SDL_PumpEvents();
+void SDLDriver::PumpEvents() {
+    if (!initialized) {
+        return;
     }
+    ReadSettings();
+    SDL_PumpEvents();
+    OpenMissedJoysticks();
+#ifdef HAVE_RENHDRUM
+    const bool enabled = Settings::values.enable_renhdrum.GetValue() &&
+                         Settings::values.vibration_enabled.GetValue() && RenHDrum().Available();
+    if (renhdrum_enabled.exchange(enabled) != enabled) {
+        WakeRumbleThread();
+    }
+#endif
 }
+
+#ifdef HAVE_RENHDRUM
+u64 SDLDriver::PumpRenHDrum(bool enabled) {
+    if (enabled && rumble_devices_changed.exchange(false)) {
+        rumble_devices.clear();
+        {
+            std::scoped_lock lock{joystick_map_mutex};
+            for (const auto& [guid, joysticks] : joystick_map) {
+                rumble_devices.insert(rumble_devices.end(), joysticks.begin(), joysticks.end());
+            }
+        }
+        single_dualsense = CountWiredDualSenses() == 1;
+        steam_input = false;
+        int count = 0;
+        auto* ids = SDL_GetGamepads(&count);
+        for (int i = 0; ids && i < count; ++i) {
+            if (auto* pad = SDL_GetGamepadFromID(ids[i]); pad && SDL_GetGamepadSteamHandle(pad)) {
+                steam_input = true;
+            }
+        }
+        SDL_free(ids);
+    }
+    u64 wake = NoWake;
+    for (const auto& joystick : rumble_devices) {
+        joystick->PumpRumble(enabled, single_dualsense, steam_input, rumble_by_frequency);
+        if (const auto next = joystick->renhdrum.NextReport()) {
+            wake = (std::min)(wake, *next);
+        }
+    }
+    if (!enabled && !rumble_devices.empty()) {
+        rumble_devices.clear();
+        rumble_devices_changed = true;
+    }
+    return wake;
+}
+#endif
 
 void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
     switch (event.type) {
@@ -661,15 +1072,48 @@ void SDLDriver::HandleGameControllerEvent(const SDL_Event& event) {
         LOG_DEBUG(Input, "Controller connected with device index {}", event.jdevice.which);
         InitJoystick(event.jdevice.which);
         break;
+#ifdef HAVE_RENHDRUM
+    case SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED:
+        rumble_devices_changed = true;
+        break;
+#endif
+    case SDL_EVENT_AUDIO_DEVICE_REMOVED: {
+        if (event.adevice.recording) {
+            break;
+        }
+        // The vibration thread closes what plays on it: that can wait for SDL's audio thread.
+        {
+            std::scoped_lock lock{rumble_queue_mutex};
+            removed_audio_devices.push_back(event.adevice.which);
+            rumble_kick = true;
+        }
+        rumble_cv.notify_one();
+        break;
+    }
     }
 }
 
-void SDLDriver::CloseJoysticks() {
+std::vector<std::shared_ptr<SDLJoystick>> SDLDriver::AllJoysticks() const {
+    std::vector<std::shared_ptr<SDLJoystick>> all;
     std::scoped_lock lock{joystick_map_mutex};
-    joystick_map.clear();
+    for (const auto& [guid, joysticks] : joystick_map) {
+        all.insert(all.end(), joysticks.begin(), joysticks.end());
+    }
+    return all;
 }
 
-SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
+void SDLDriver::CloseJoysticks() {
+    decltype(joystick_map) closing;
+    decltype(retired_joysticks) closing_retired;
+    std::scoped_lock lock{joystick_map_mutex};
+    closing.swap(joystick_map);
+    closing_retired.swap(retired_joysticks);
+}
+
+SDLDriver::SDLDriver(std::string input_engine_)
+    : InputEngine(std::move(input_engine_)) {
+    ReadSettings();
+
     // Set our application name. Currently passed to DBus by SDL and visible to the user through
     // their desktop environment.
     SDL_SetHint(SDL_HINT_APP_NAME, "Headchii");
@@ -736,14 +1180,29 @@ SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_en
         }
         SDL_free(joysticks);
     }
+
+    rumble_thread = std::thread([this] { RumbleLoop(); });
 }
 
 SDLDriver::~SDLDriver() {
-    CloseJoysticks();
-    SDL_RemoveEventWatch(&SDLEventWatcher, this);
+    {
+        const Common::ShutdownWatch::WaitScope wait{"SDL: closing the controllers, event watch"};
+        SDL_RemoveEventWatch(&SDLEventWatcher, this);
+        {
+            std::scoped_lock lock{rumble_queue_mutex};
+            rumble_stop = true;
+        }
+        rumble_cv.notify_all();
+        // The vibration thread stops and closes every pad before it ends.
+        if (rumble_thread.joinable()) {
+            rumble_thread.join();
+        }
+    }
 
     initialized = false;
     if (start_thread) {
+        const Common::ShutdownWatch::WaitScope wait{
+            "SDL: SDL_QuitSubSystem (SDL_joystick and DeviceHotplugThread threads to end)"};
         SDL_QuitSubSystem(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
     }
 }
@@ -751,44 +1210,41 @@ SDLDriver::~SDLDriver() {
 std::vector<Common::ParamPackage> SDLDriver::GetInputDevices() const {
     std::vector<Common::ParamPackage> devices;
     ::Common::unordered_map<int, std::shared_ptr<SDLJoystick>> joycon_pairs;
-    for (const auto& [key, value] : joystick_map) {
-        for (const auto& joystick : value) {
-            if (!joystick->GetSDLJoystick()) {
-                continue;
-            }
-            const std::string name =
-                fmt::format("{} {}", joystick->GetControllerName(), joystick->GetPort());
-            devices.emplace_back(Common::ParamPackage{
-                {"engine", GetEngineName()},
-                {"display", std::move(name)},
-                {"guid", joystick->GetGUID().RawString()},
-                {"port", std::to_string(joystick->GetPort())},
-            });
-            if (joystick->IsJoyconLeft()) {
-                joycon_pairs.insert_or_assign(joystick->GetPort(), joystick);
-            }
+    const auto joysticks = AllJoysticks();
+    for (const auto& joystick : joysticks) {
+        if (!joystick->GetSDLJoystick()) {
+            continue;
+        }
+        const std::string name =
+            fmt::format("{} {}", joystick->GetControllerName(), joystick->GetPort());
+        devices.emplace_back(Common::ParamPackage{
+            {"engine", GetEngineName()},
+            {"display", std::move(name)},
+            {"guid", joystick->GetGUID().RawString()},
+            {"port", std::to_string(joystick->GetPort())},
+        });
+        if (joystick->IsJoyconLeft()) {
+            joycon_pairs.insert_or_assign(joystick->GetPort(), joystick);
         }
     }
 
     // Add dual controllers
-    for (const auto& [key, value] : joystick_map) {
-        for (const auto& joystick : value) {
-            if (joystick->IsJoyconRight()) {
-                if (!joycon_pairs.contains(joystick->GetPort())) {
-                    continue;
-                }
-                const auto joystick2 = joycon_pairs.at(joystick->GetPort());
-
-                const std::string name =
-                    fmt::format("{} {}", "Nintendo Dual Joy-Con", joystick->GetPort());
-                devices.emplace_back(Common::ParamPackage{
-                    {"engine", GetEngineName()},
-                    {"display", std::move(name)},
-                    {"guid", joystick->GetGUID().RawString()},
-                    {"guid2", joystick2->GetGUID().RawString()},
-                    {"port", std::to_string(joystick->GetPort())},
-                });
+    for (const auto& joystick : joysticks) {
+        if (joystick->IsJoyconRight()) {
+            if (!joycon_pairs.contains(joystick->GetPort())) {
+                continue;
             }
+            const auto joystick2 = joycon_pairs.at(joystick->GetPort());
+
+            const std::string name =
+                fmt::format("{} {}", "Nintendo Dual Joy-Con", joystick->GetPort());
+            devices.emplace_back(Common::ParamPackage{
+                {"engine", GetEngineName()},
+                {"display", std::move(name)},
+                {"guid", joystick->GetGUID().RawString()},
+                {"guid2", joystick2->GetGUID().RawString()},
+                {"port", std::to_string(joystick->GetPort())},
+            });
         }
     }
     return devices;
@@ -798,73 +1254,203 @@ Common::Input::DriverResult SDLDriver::SetVibration(
     const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) {
     const auto joystick =
         GetSDLJoystickByGUID(identifier.guid.RawString(), static_cast<int>(identifier.port));
-    const auto process_amplitude_exp = [](f32 amplitude, f32 factor) {
-        return (amplitude + std::pow(amplitude, factor)) * 0.5f * 0xFFFF;
-    };
-
-    // Default exponential curve for rumble
-    f32 factor = 0.35f;
-
-    // If vibration is set as a linear output use a flatter value
-    if (vibration.type == Common::Input::VibrationAmplificationType::Linear) {
-        factor = 0.5f;
+    if (!joystick->IsConnected()) {
+        return Common::Input::DriverResult::InvalidHandle;
     }
-
-    // Amplitude for HD rumble needs no modification
-    if (joystick->HasHDRumble()) {
-        factor = 1.0f;
+    auto status = vibration;
+    if (!status.trigger_percent) {
+        status.trigger_percent = trigger_rumble_percent.load();
     }
+    const RumbleSides sides = SplitSides(status);
 
-    const Common::Input::VibrationStatus new_vibration{
-        .low_amplitude = process_amplitude_exp(vibration.low_amplitude, factor),
-        .low_frequency = vibration.low_frequency,
-        .high_amplitude = process_amplitude_exp(vibration.high_amplitude, factor),
-        .high_frequency = vibration.high_frequency,
-        .type = Common::Input::VibrationAmplificationType::Exponential,
-    };
-
-    joystick->RumblePlay(new_vibration);
-
+    // Leave the newest value of each side for the vibration thread: no call into SDL or the device
+    // on this thread, which is the game's.
+    {
+        std::scoped_lock lock{rumble_queue_mutex};
+        if (rumble_stop) {
+            return Common::Input::DriverResult::InvalidHandle;
+        }
+        bool submitted = false;
+#ifdef HAVE_RENHDRUM
+        // RenHDrum keeps every sample and sends them from PumpRenHDrum. It gets them under the
+        // queue's lock, here and in RumbleLoop, so that an older value can't follow a newer one.
+        submitted = joystick->renhdrum.Submit(status);
+#endif
+        for (std::size_t i = 0; i < sides.size(); ++i) {
+            if (sides[i]) {
+                joystick->rumble_pending[i] = submitted ? std::nullopt : sides[i];
+            }
+        }
+        if (submitted) {
+            return Common::Input::DriverResult::Success;
+        }
+        if (!joystick->rumble_listed) {
+            joystick->rumble_listed = true;
+            rumble_waiting.push_back(joystick);
+        }
+        rumble_kick = true;
+    }
+    rumble_cv.notify_one();
     return Common::Input::DriverResult::Success;
+}
+
+u64 SDLDriver::DriveHaptics(const std::vector<SDL_AudioDeviceID>& removed_devices) {
+    if (!removed_devices.empty()) {
+        for (const auto& joystick : AllJoysticks()) {
+            for (const SDL_AudioDeviceID device : removed_devices) {
+                joystick->CloseHapticsOnDevice(device);
+            }
+        }
+    }
+    u64 wake = NoWake;
+#ifdef HAVE_RENHDRUM
+    const bool pumping = renhdrum_enabled;
+    wake = PumpRenHDrum(pumping);
+    if (pumping) {
+        constexpr u64 pump_interval_ns = 1'000'000;
+        wake = (std::min)(wake, SDL_GetTicksNS() + pump_interval_ns);
+    }
+#endif
+    std::erase_if(haptics_devices, [&wake](const std::shared_ptr<SDLJoystick>& joystick) {
+        if (!joystick->IsConnected()) {
+            joystick->CloseHaptics();
+        }
+        if (const auto next = joystick->SendDueHaptics()) {
+            wake = (std::min)(wake, *next);
+        }
+        return !joystick->IsDualSenseOpen();
+    });
+    if (!ReleaseRetired()) {
+        // Another thread is still using one, for the length of a call.
+        constexpr u64 retry_interval_ns = 8'000'000;
+        wake = (std::min)(wake, SDL_GetTicksNS() + retry_interval_ns);
+    }
+    return wake;
+}
+
+void SDLDriver::WaitForWork(std::unique_lock<std::mutex>& lock, u64 wake) {
+    // The condition variable's timeout can come late by a tick of the system timer. The haptics'
+    // reports have to leave on time, so the last part of a wait is SDL's precise one.
+    constexpr u64 precise_part_ns = 2'000'000;
+    const auto ready = [this] { return rumble_kick || rumble_stop; };
+    if (wake == NoWake) {
+        rumble_cv.wait(lock, ready);
+        return;
+    }
+    const u64 now = SDL_GetTicksNS();
+    if (ready() || wake <= now) {
+        return;
+    }
+    const u64 left = wake - now;
+    if (left > precise_part_ns) {
+        rumble_cv.wait_for(lock, std::chrono::nanoseconds{left - precise_part_ns}, ready);
+        return;
+    }
+    lock.unlock();
+    SDL_DelayNS(left);
+    lock.lock();
+}
+
+void SDLDriver::RumbleLoop() {
+    Common::SetCurrentThreadName("SDLRumble");
+    struct Job {
+        std::shared_ptr<SDLJoystick> joystick;
+        RumbleSides sides;
+    };
+    std::vector<Job> jobs;
+    std::unique_lock lock{rumble_queue_mutex};
+    while (!rumble_stop) {
+        rumble_kick = false;
+        const auto removed_devices = std::exchange(removed_audio_devices, {});
+        lock.unlock();
+        // Devices are only used outside the queue's lock: a slow or just unplugged pad delays
+        // nothing but this thread.
+        u64 wake = DriveHaptics(removed_devices);
+        lock.lock();
+
+        const u64 now = SDL_GetTicksNS();
+        std::erase_if(rumble_waiting, [&](const std::shared_ptr<SDLJoystick>& joystick) {
+            if (joystick->IsConnected() && now < joystick->rumble_next_send) {
+                wake = (std::min)(wake, joystick->rumble_next_send);
+                return false;
+            }
+            Job job{joystick, std::exchange(joystick->rumble_pending, {})};
+            joystick->rumble_listed = false;
+#ifdef HAVE_RENHDRUM
+            // (RenHDrum may have taken the pad over since the value was queued)
+            for (auto& side : job.sides) {
+                if (side && joystick->renhdrum.Submit(*side)) {
+                    side.reset();
+                }
+            }
+#endif
+            jobs.push_back(std::move(job));
+            return true;
+        });
+        if (jobs.empty()) {
+            WaitForWork(lock, wake);
+            continue;
+        }
+        lock.unlock();
+        bool haptics_allowed = dualsense_haptics_enabled;
+#ifdef HAVE_RENHDRUM
+        haptics_allowed = haptics_allowed && !renhdrum_enabled;
+#endif
+        for (auto& job : jobs) {
+            if (!job.joystick->IsConnected()) {
+                continue;
+            }
+            for (auto& side : job.sides) {
+                if (side && job.joystick->DualSensePlay(*side, haptics_allowed)) {
+                    side.reset();
+                }
+            }
+            if (!job.joystick->IsDualSenseOpen()) {
+                job.joystick->PlayStandard(job.sides, rumble_by_frequency);
+            } else if (std::ranges::find(haptics_devices, job.joystick) == haptics_devices.end()) {
+                haptics_devices.push_back(job.joystick);
+            }
+            const u64 next_send = SDL_GetTicksNS() + job.joystick->RumbleInterval();
+            const std::scoped_lock queue_lock{rumble_queue_mutex};
+            job.joystick->rumble_next_send = next_send;
+        }
+        jobs.clear();
+        lock.lock();
+    }
+
+    // The driver is closing and SetVibration refuses new values. Whatever still plays stops here,
+    // before the pads close.
+    rumble_waiting.clear();
+    lock.unlock();
+    haptics_devices.clear();
+#ifdef HAVE_RENHDRUM
+    rumble_devices.clear();
+#endif
+    for (const auto& joystick : AllJoysticks()) {
+        joystick->Silence();
+    }
+    ReleaseRetired();
+    CloseJoysticks();
 }
 
 bool SDLDriver::IsVibrationEnabled(const PadIdentifier& identifier) {
     const auto joystick =
         GetSDLJoystickByGUID(identifier.guid.RawString(), static_cast<int>(identifier.port));
-
-    static constexpr Common::Input::VibrationStatus test_vibration{
-        .low_amplitude = 1,
-        .low_frequency = 160.0f,
-        .high_amplitude = 1,
-        .high_frequency = 320.0f,
-        .type = Common::Input::VibrationAmplificationType::Exponential,
-    };
-
-    static constexpr Common::Input::VibrationStatus zero_vibration{
-        .low_amplitude = 0,
-        .low_frequency = 160.0f,
-        .high_amplitude = 0,
-        .high_frequency = 320.0f,
-        .type = Common::Input::VibrationAmplificationType::Exponential,
-    };
-
-    if (joystick->IsVibrationTested()) {
-        return joystick->HasVibration();
-    }
-
-    // First vibration might fail
-    joystick->RumblePlay(test_vibration);
-
-    // Wait for about 15ms to ensure the controller is ready for the stop command
-    std::this_thread::sleep_for(std::chrono::milliseconds(15));
-
-    if (!joystick->RumblePlay(zero_vibration)) {
-        joystick->EnableVibration(false);
+    if (!joystick->IsConnected()) {
         return false;
     }
+#ifdef HAVE_RENHDRUM
+    if (joystick->renhdrum.IsActive()) {
+        return true;
+    }
+#endif
+    // Not a test vibration, which would hold up the thread that asks, the game's.
+    return joystick->CanRumble();
+}
 
-    joystick->EnableVibration(true);
-    return true;
+bool SDLDriver::IsVibrationStreamed(const PadIdentifier& identifier) {
+    const auto joystick = GetSDLJoystickByGUID(identifier.guid, static_cast<int>(identifier.port));
+    return joystick->IsHapticsOpen();
 }
 
 Common::ParamPackage SDLDriver::BuildAnalogParamPackageForButton(int port, const Common::UUID& guid,

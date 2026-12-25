@@ -931,6 +931,7 @@ static void FoldCountLeadingZeros(IR::Inst& inst, bool is_32_bit) {
 /// 1. x / 0 -> 0 (NOTE: This is an ARM-specific behavior defined in the architecture reference manual)
 /// 2a. 0x8000_0000 / 0xFFFF_FFFF -> 0x8000_0000 (NOTE: More ARM errata)
 /// 2b. 0x8000_0000_0000_0000 / 0xFFFF_FFFF_FFFF_FFFF -> 0x8000_0000_0000_0000
+///     (2a and 2b are the signed overflow, MIN / -1; unsigned, the same bits divide to 0)
 /// 3. imm_x / imm_y -> result
 /// 4. x / 1 -> x
 ///
@@ -939,9 +940,9 @@ static void FoldDivide(IR::Inst& inst, bool is_32_bit, bool is_signed) {
     const auto lhs = inst.GetArg(0);
     if (lhs.IsZero() || rhs.IsZero()) {
         ReplaceUsesWith(inst, is_32_bit, u64(0));
-   } else if (!is_32_bit && lhs.IsUnsignedImmediate(u64(1ULL << 63)) && rhs.IsUnsignedImmediate(u64(-1))) {
-       ReplaceUsesWith(inst, is_32_bit, u64(1ULL << 63));
-    } else if (is_32_bit && lhs.IsUnsignedImmediate(u32(1ULL << 31)) && rhs.IsUnsignedImmediate(u32(-1))) {
+    } else if (is_signed && !is_32_bit && lhs.IsUnsignedImmediate(u64(1ULL << 63)) && rhs.IsUnsignedImmediate(u64(-1))) {
+        ReplaceUsesWith(inst, is_32_bit, u64(1ULL << 63));
+    } else if (is_signed && is_32_bit && lhs.IsUnsignedImmediate(u32(1ULL << 31)) && rhs.IsUnsignedImmediate(u32(-1))) {
         ReplaceUsesWith(inst, is_32_bit, u64(1ULL << 31));
     } else if (lhs.IsImmediate() && rhs.IsImmediate()) {
         if (is_signed) {

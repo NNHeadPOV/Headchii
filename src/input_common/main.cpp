@@ -7,6 +7,7 @@
 #include <memory>
 #include "common/input.h"
 #include "common/param_package.h"
+#include "common/shutdown_watch.h"
 #include "input_common/drivers/camera.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
@@ -109,14 +110,21 @@ struct InputSubsystem::Impl {
     }
 
     void Shutdown() {
+        // Named for the shutdown watch: each of these ends a thread and waits for it without a
+        // limit. Nothing unless a stop or a close is being watched.
+        using Common::ShutdownWatch::Step;
+        Step("input shutdown: keyboard, mouse, touch");
         UnregisterEngine(update_engine);
         UnregisterEngine(keyboard);
         UnregisterEngine(mouse);
         UnregisterEngine(touch_screen);
 #ifdef ENABLE_LIBUSB
+        Step("input shutdown: GameCube adapter scan thread, libusb");
         UnregisterEngine(gcadapter);
 #endif
+        Step("input shutdown: UDP client");
         UnregisterEngine(udp_client);
+        Step("input shutdown: TAS, camera, virtual devices");
         UnregisterEngine(tas_input);
         UnregisterEngine(camera);
 #ifdef __ANDROID__
@@ -125,12 +133,15 @@ struct InputSubsystem::Impl {
         UnregisterEngine(virtual_amiibo);
         UnregisterEngine(virtual_gamepad);
 #ifdef HAVE_SDL3
+        Step("input shutdown: SDL joystick threads");
         UnregisterEngine(sdl);
+        Step("input shutdown: Joy-Con scan thread, SDL hidapi");
         UnregisterEngine(joycon);
 #endif
 
         Common::Input::UnregisterInputFactory("touch_from_button");
         Common::Input::UnregisterInputFactory("analog_from_button");
+        Step("input shutdown done: the remaining widgets");
     }
 
     [[nodiscard]] std::vector<Common::ParamPackage> GetInputDevices() const {

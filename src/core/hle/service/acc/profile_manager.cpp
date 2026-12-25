@@ -4,16 +4,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cctype>
+#include <charconv>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 
-#include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/find.hpp>
 #include <fmt/ranges.h>
 
 #include "common/fs/file.h"
+#include "common/fs/file_lock.h"
 #include "common/fs/fs.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/path_util.h"
@@ -51,14 +62,220 @@ constexpr Result ERROR_ARGUMENT_IS_NULL(ErrorModule::Account, 20);
 
 constexpr char ACC_SAVE_AVATORS_BASE_PATH[] = "system/save/8000000000000010/su/avators";
 
+namespace {
+
+std::filesystem::path ProfilesFilePath() {
+    return FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH / "profiles.dat";
+}
+
+/// When a save folder's newest file was written; nothing if it holds no saves: empty folders and
+/// the size file of a save that was never filled (GetSaveDataSizeFileName). What cannot be read
+/// counts as a save.
+std::optional<std::filesystem::file_time_type> NewestSave(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::optional<fs::file_time_type> newest;
+    try {
+        for (const auto& file : fs::recursive_directory_iterator(folder)) {
+            const bool symlink = FS::IsSymlink(file.path());
+            if (!symlink && (file.is_directory() ||
+                             file.path().filename() == FileSys::GetSaveDataSizeFileName())) {
+                continue;
+            }
+            std::error_code error;
+            const auto time = fs::last_write_time(file.path(), error);
+            newest = std::max(newest.value_or(fs::file_time_type::min()),
+                              error ? fs::file_time_type::min() : time);
+        }
+    } catch (const fs::filesystem_error&) {
+        return newest.value_or(fs::file_time_type::min());
+    }
+    return newest;
+}
+
+/// The two places of the users' saves (SaveDataFactory::GetFullPath), in the save folder the player
+/// chose: the usual one, and the newer one that is used when a save is there.
+std::filesystem::path UserSavesPath(bool newer) {
+    // TODO: fetch save_id programmatically
+    return FS::GetEdenPath(FS::EdenPath::SaveDir) / "user/save" /
+           (newer ? "account" : "0000000000000000");
+}
+
+struct SaveFolder {
+    std::filesystem::path path;
+    UUID user;
+};
+
+/// The user a save folder is named after: the ID's two halves, the high one first, or in the
+/// newer place its bytes in order.
+UUID UserOfFolder(const std::string& name, bool newer) {
+    if (newer) {
+        return UUID{std::string_view{name}};
+    }
+    u128 id{};
+    std::from_chars(name.data(), name.data() + 16, id[1], 16);
+    std::from_chars(name.data() + 16, name.data() + 32, id[0], 16);
+    return UUID{std::bit_cast<std::array<u8, 16>>(id)};
+}
+
+void AddSaveFolders(std::vector<SaveFolder>& folders, bool newer) {
+    const auto path = UserSavesPath(newer);
+    if (!FS::Exists(path)) {
+        return;
+    }
+    FS::IterateDirEntries(
+        path,
+        [&folders, newer](const std::filesystem::directory_entry& entry) -> bool {
+            const std::string name = FS::PathToUTF8String(entry.path().filename());
+
+            // Only a user ID names a profile folder here. Anything else, such as a title folder
+            // copied in by hand, is not reported.
+            const auto is_hex = [](char c) {
+                return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+            };
+            if (name.size() != 32 || !std::ranges::all_of(name, is_hex)) {
+                // Most often a title's save folder copied in one level too high: say where it is,
+                // as the game won't find it there.
+                LOG_WARNING(Service_ACC, "Ignoring {} in the user saves: not a user ID folder",
+                            FS::PathToUTF8String(entry.path()));
+                return true;
+            }
+            // The saves that belong to no user, but to the whole system
+            if (name.find_first_not_of('0') != std::string::npos) {
+                folders.push_back({entry.path(), UserOfFolder(name, newer)});
+            }
+            return true;
+        },
+        FS::DirEntryFilter::Directory);
+}
+
+std::vector<SaveFolder> UserSaveFolders() {
+    std::vector<SaveFolder> folders;
+    AddSaveFolders(folders, false);
+    AddSaveFolders(folders, true);
+    return folders;
+}
+
+/// IDs for users that are made up: the same ones for everything that reads the list in this
+/// session, also when it cannot be saved.
+const std::array<UUID, MAX_USERS>& SessionUsers() {
+    static const auto ids = [] {
+        std::array<UUID, MAX_USERS> made;
+        std::ranges::generate(made, [] { return UUID::MakeRandom(); });
+        return made;
+    }();
+    return ids;
+}
+
+/// Whether two files were both read to their end and hold the same bytes
+bool SameBytes(const std::filesystem::path& first, const std::filesystem::path& second) {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(first, error);
+    if (error || std::filesystem::file_size(second, error) != size || error) {
+        return false;
+    }
+    const FS::IOFile files[]{FS::IOFile{first, FS::FileAccessMode::Read},
+                             FS::IOFile{second, FS::FileAccessMode::Read}};
+    if (!files[0].IsOpen() || !files[1].IsOpen()) {
+        return false;
+    }
+    std::array<std::array<u8, 0x1000>, 2> bytes;
+    for (std::uintmax_t left = size; left != 0;) {
+        const auto count = static_cast<std::size_t>(std::min<std::uintmax_t>(left, 0x1000));
+        if (files[0].ReadSpan(std::span{bytes[0]}.first(count)) != count ||
+            files[1].ReadSpan(std::span{bytes[1]}.first(count)) != count ||
+            std::memcmp(bytes[0].data(), bytes[1].data(), count) != 0) {
+            return false;
+        }
+        left -= count;
+    }
+    return true;
+}
+
+/// Copies a profiles.dat without users to a new file beside it, under the next free name. One that
+/// then cannot be replaced is read again and again: a copy with the same bytes is enough. Only with
+/// the list's lock.
+bool KeepAside() {
+    namespace fs = std::filesystem;
+    const auto list = ProfilesFilePath();
+    std::error_code error;
+    if (fs::status(list, error).type() == fs::file_type::not_found) {
+        return true;
+    }
+    for (int i = 1; i < 100; ++i) {
+        auto path = list;
+        path += i == 1 ? std::string{".damaged"} : fmt::format(".damaged{}", i);
+        const auto type = fs::symlink_status(path, error).type();
+        if (type == fs::file_type::regular && SameBytes(list, path)) {
+            return true;
+        }
+        if (type != fs::file_type::not_found) {
+            continue; // taken, by whatever it is
+        }
+        if (!fs::copy_file(list, path, error)) {
+            LOG_ERROR(Service_ACC, "The damaged profiles.dat cannot be copied: {}",
+                      error.message());
+            if (error != std::errc::file_exists) {
+                fs::remove(path, error); // what there is of the copy
+            }
+            return false;
+        }
+        LOG_WARNING(Service_ACC, "The damaged profiles.dat is kept as {}",
+                    FS::PathToUTF8String(path));
+        return true;
+    }
+    return false;
+}
+
+/// Makes the folder of profiles.dat. A file where it has to be, as in a console's own storage, is
+/// moved aside, not removed.
+bool MakeProfilesFolder() {
+    const auto raw_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / "system/save/8000000000000010");
+    if (FS::IsFile(raw_path)) {
+        auto kept_path = raw_path;
+        kept_path += ".old";
+        for (int i = 2; FS::Exists(kept_path) && i < 100; ++i) {
+            kept_path = raw_path;
+            kept_path += fmt::format(".old{}", i);
+        }
+        // (Another instance may have just done it.)
+        if (!FS::RenameFile(raw_path, kept_path) && FS::IsFile(raw_path)) {
+            LOG_ERROR(Service_ACC, "{} is in the way of profiles.dat and cannot be renamed.",
+                      FS::PathToUTF8String(raw_path));
+            return false;
+        }
+    }
+    const auto path = ProfilesFilePath();
+    if (!FS::CreateParentDirs(path) && !FS::IsDir(path.parent_path())) {
+        LOG_WARNING(Service_ACC, "Failed to create full path of profiles.dat. Create the directory "
+                                 "nand/system/save/8000000000000010/su/avators to mitigate this "
+                                 "issue.");
+        return false;
+    }
+    return true;
+}
+
+/// The users that have saves, the one played last first
+std::vector<UUID> UsersWithSaves() {
+    std::vector<std::pair<std::filesystem::file_time_type, UUID>> found;
+    for (const auto& folder : UserSaveFolders()) {
+        if (const auto newest = NewestSave(folder.path)) {
+            found.emplace_back(*newest, folder.user);
+        }
+    }
+    std::ranges::stable_sort(found, std::ranges::greater{},
+                             [](const auto& entry) { return entry.first; });
+    std::vector<UUID> users;
+    for (const auto& [time, user] : found) {
+        users.push_back(user);
+    }
+    return users;
+}
+
+} // Anonymous namespace
+
 ProfileManager::ProfileManager() {
     ParseUserSaveFile();
-
-    // Create an user if none are present
-    if (user_count == 0) {
-        CreateNewUser(UUID::MakeRandom(), "Headchii");
-        WriteUserSaveFile();
-    }
+    RecoverUsers();
 
     auto current =
         std::clamp<int>(static_cast<s32>(Settings::values.current_user), 0, MAX_USERS - 1);
@@ -398,8 +615,20 @@ void ProfileManager::ParseUserSaveFile() {
     const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
                          "profiles.dat");
 
-    const FS::IOFile save(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+    FS::IOFile save(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+    // Another instance may be replacing the file, or a virus scanner reading it: wait a moment.
+    for (int attempt = 1; !save.IsOpen() && attempt < 10 && FS::Exists(save_path); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        save.Open(save_path, FS::FileAccessMode::Read, FS::FileType::BinaryFile);
+    }
 
+    unreadable = !save.IsOpen() && FS::Exists(save_path);
+    if (unreadable) {
+        // A new user written over it would take every save's owner away.
+        LOG_ERROR(Service_ACC, "profiles.dat cannot be opened: it is left as it is, and changes to "
+                               "the users are not saved until it can be read.");
+        return;
+    }
     if (!save.IsOpen()) {
         LOG_WARNING(Service_ACC, "Failed to load profile data from save data... Generating new "
                                  "user 'Headchii' with random UUID.");
@@ -431,8 +660,70 @@ void ProfileManager::ParseUserSaveFile() {
                           [](const ProfileInfo& profile) { return profile.user_uuid.IsValid(); });
 }
 
+void ProfileManager::RecoverUsers() {
+    if (user_count != 0) {
+        return;
+    }
+    // Another instance may be doing the same: only the first makes the users, the next reads them.
+    std::optional<FS::FileLock> lock;
+    if (!unreadable && MakeProfilesFolder()) {
+        auto lock_path = ProfilesFilePath();
+        lock_path += ".lock";
+        lock.emplace(lock_path, std::chrono::milliseconds{2000}); // it takes milliseconds
+        ParseUserSaveFile();
+        if (user_count != 0) {
+            return;
+        }
+    }
+
+    for (const UUID& uuid : UsersWithSaves()) {
+        if (UserExists(uuid)) {
+            continue; // with saves in both places
+        }
+        const std::string name =
+            user_count == 0 ? "Headchii" : fmt::format("Headchii {}", user_count + 1);
+        if (CreateNewUser(uuid, name).IsError()) {
+            LOG_ERROR(Service_ACC, "No room for the user of the saves of {}", uuid.RawString());
+            continue;
+        }
+        LOG_WARNING(Service_ACC, "User '{}' is taken back from the saves of {}", name,
+                    uuid.RawString());
+    }
+    if (user_count == 0) {
+        CreateNewUser(SessionUsers()[0], "Headchii");
+    }
+
+    if (!unreadable && lock && lock->Held() && KeepAside()) {
+        WriteUserSaveFile();
+        if (!is_save_needed) {
+            Settings::values.current_user = 0; // the one played last
+            return;
+        }
+    }
+    if (!unreadable) {
+        LOG_ERROR(Service_ACC, "The new profiles.dat cannot be saved, so its users are temporary.");
+        unreadable = true;
+    }
+
+    // The choice stays for the list on the disk. The one played last goes to that place, so that
+    // everything that reads the list in this session comes to the same player.
+    const auto chosen = static_cast<std::size_t>(
+        std::clamp<int>(static_cast<s32>(Settings::values.current_user), 0, MAX_USERS - 1));
+    for (const UUID& uuid : SessionUsers()) {
+        if (user_count > chosen) {
+            break;
+        }
+        CreateNewUser(uuid, fmt::format("Headchii {}", user_count + 1));
+    }
+    std::swap(profiles[0], profiles[chosen]);
+}
+
 void ProfileManager::WriteUserSaveFile() {
     if (!is_save_needed) {
+        return;
+    }
+    if (unreadable) {
+        LOG_ERROR(Service_ACC, "profiles.dat could not be read before, so it is not written.");
         return;
     }
 
@@ -456,13 +747,7 @@ void ProfileManager::WriteUserSaveFile() {
     const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
                          "profiles.dat");
 
-    if (FS::IsFile(save_path) && !FS::RemoveFile(save_path)) {
-        LOG_WARNING(Service_ACC, "Could not remove existing profiles.dat");
-        return;
-    } else {
-        LOG_INFO(Service_ACC, "Writing profiles.dat to {}",
-                 Common::FS::PathToUTF8String(save_path));
-    }
+    LOG_INFO(Service_ACC, "Writing profiles.dat to {}", Common::FS::PathToUTF8String(save_path));
 
     if (!FS::CreateParentDirs(save_path)) {
         LOG_WARNING(Service_ACC, "Failed to create full path of profiles.dat. Create the directory "
@@ -471,9 +756,11 @@ void ProfileManager::WriteUserSaveFile() {
         return;
     }
 
-    FS::IOFile save(save_path, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
-
-    if (!save.IsOpen() || !save.SetSize(sizeof(ProfileDataRaw)) || !save.WriteObject(raw)) {
+    // Beside the old file first, which it then replaces: removed before the new one was written, a
+    // crash, a power cut or a full disk left no users, and the next start made a new one that
+    // owns none of the saves.
+    if (!FS::ReplaceFileContents(
+            save_path, std::string_view{reinterpret_cast<const char*>(&raw), sizeof(raw)})) {
         LOG_WARNING(Service_ACC, "Failed to write save data to file... No changes to user data "
                                  "made in current session will be saved.");
         return;
@@ -486,6 +773,7 @@ void ProfileManager::ResetUserSaveFile()
 {
     RemoveAllProfiles();
     ParseUserSaveFile();
+    RecoverUsers();
 }
 
 std::vector<UUID> ProfileManager::FindExistingProfileUUIDs()
@@ -540,86 +828,21 @@ std::vector<std::string> ProfileManager::FindGoodProfiles()
 
 std::vector<std::string> ProfileManager::FindOrphanedProfiles()
 {
-    std::vector<std::string> good_uuids = FindGoodProfiles();
-
-    namespace fs = std::filesystem;
-
-    // TODO: fetch save_id programmatically
-    const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir)
-                      / "user/save/0000000000000000";
-
+    // With the list unread, the folders of all its users would look like that.
+    if (unreadable) {
+        return {};
+    }
     std::vector<std::string> orphaned_profiles;
 
-    Common::FS::IterateDirEntries(
-        path,
-        [&good_uuids, &orphaned_profiles](const std::filesystem::directory_entry& entry) -> bool {
-            const std::string uuid = entry.path().filename().string();
-
-            // Only a user ID names a profile folder here. Anything else, such as a title folder
-            // copied in by hand, is neither reported nor removed.
-            const auto is_hex = [](char c) {
-                return std::isxdigit(static_cast<unsigned char>(c)) != 0;
-            };
-            if (uuid.size() != 32 || !std::ranges::all_of(uuid, is_hex)) {
-                // Most often a title's save folder copied in one level too high: say where it is,
-                // as the game won't find it there.
-                LOG_WARNING(Service_ACC, "Ignoring {} in the user saves: not a user ID folder",
-                            Common::FS::PathToUTF8String(entry.path()));
-                return true;
-            }
-
-            bool override = false;
-
-            // first off, we should always clear empty profiles
-            // 99% of the time these are useless. If not, they are recreated anyways...
-            const auto is_empty = [&entry, &override]() -> bool {
-                try {
-                    for (const auto& file : fs::recursive_directory_iterator(entry.path())) {
-                        // TODO: .yuzu_save_size is a weird file that gets created by certain games
-                        // I have no idea what its purpose is, but TEMPORARY SOLUTION: just mark the profile as valid if
-                        // this file exists (???) e.g. for SSBU
-                        // In short: if .yuzu_save_size is the ONLY file in a profile it's probably fine to keep
-                        if (file.path().filename().string() == FileSys::GetSaveDataSizeFileName())
-                            override = true;
-
-                        // if there are any regular files (NOT directories) there, do NOT delete it :p
-                        // Also: check for symlinks
-                        if (file.is_regular_file() || Common::FS::IsSymlink(file.path()))
-                            return false;
-                    }
-                } catch (const fs::filesystem_error&) {
-                    // if we get an error--no worries, just pretend it's not empty
-                    return false;
-                }
-
-                return true;
-            }();
-
-            if (is_empty) {
-                std::error_code error;
-                fs::remove_all(entry, error);
-                if (error) {
-                    LOG_WARNING(Service_ACC, "Could not remove the empty profile folder {}: {}",
-                                Common::FS::PathToUTF8String(entry.path()), error.message());
-                }
-                return true;
-            }
-
-            // edge-case: some filesystems forcefully change filenames to lowercase
-            // so we can just ignore any differences
-            // looking at you microsoft... ;)
-            std::string upper_uuid = uuid;
-            boost::to_upper(upper_uuid);
-
-            // if profiles.dat contains the UUID--all good
-            // if not--it's an orphaned profile and should be resolved by the user
-            if (!override
-                && std::find(good_uuids.begin(), good_uuids.end(), upper_uuid) == good_uuids.end()) {
-                orphaned_profiles.emplace_back(uuid);
-            }
-            return true;
-        },
-        Common::FS::DirEntryFilter::Directory);
+    for (const auto& folder : UserSaveFolders()) {
+        // Saves of a user that profiles.dat doesn't have are for the player to look at. Folders
+        // without saves are left alone: nothing in the save folder is ever removed from here.
+        if (!UserExists(folder.user) && NewestSave(folder.path)) {
+            const bool newer = folder.path.parent_path() == UserSavesPath(true);
+            orphaned_profiles.emplace_back((newer ? "account/" : "") +
+                                           FS::PathToUTF8String(folder.path.filename()));
+        }
+    }
 
     return orphaned_profiles;
 }

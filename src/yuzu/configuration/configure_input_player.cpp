@@ -393,6 +393,15 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                         emulated_controller->SetButtonParam(button_id, {});
                         button_map[button_id]->setText(tr("[not set]"));
                     });
+                    // Escape cancels a mapping, so it can't be chosen by pressing it.
+                    const Common::ParamPackage escape{
+                        InputCommon::GenerateKeyboardParam(Qt::Key_Escape)};
+                    if (IsInputAcceptable(escape)) {
+                        context_menu.addAction(tr("Set to Escape"), [&] {
+                            emulated_controller->SetButtonParam(button_id, escape);
+                            UpdateUI();
+                        });
+                    }
                     if (param.Has("code") || param.Has("button") || param.Has("hat")) {
                         context_menu.addAction(tr("Invert button"), [&] {
                             const bool invert_value = !param.Get("inverted", false);
@@ -858,6 +867,15 @@ void ConfigureInputPlayer::ApplyConfiguration() {
     emulated_controller->DisableConfiguration();
     emulated_controller->SaveCurrentConfig();
     emulated_controller->EnableConfiguration();
+}
+
+void ConfigureInputPlayer::RestoreConfiguration() {
+    if (player_index == 0) {
+        hid_core.GetEmulatedController(Core::HID::NpadIdType::Player1)->RestoreConfig();
+        hid_core.GetEmulatedController(Core::HID::NpadIdType::Handheld)->RestoreConfig();
+        return;
+    }
+    emulated_controller->RestoreConfig();
 }
 
 void ConfigureInputPlayer::showEvent(QShowEvent* event) {
@@ -1565,10 +1583,25 @@ void ConfigureInputPlayer::keyPressEvent(QKeyEvent* event) {
     if (!input_setter || !event) {
         return;
     }
-    event->ignore();
-    if (event->key() != Qt::Key_Escape) {
-        input_subsystem->GetKeyboard()->PressKey(event->key());
+    if (event->key() == Qt::Key_Escape) {
+        // Only the mapping ends: passed on, the key would close the whole settings window.
+        SetPollingResult({}, true);
+        event->accept();
+        return;
     }
+    event->ignore();
+    if (event->key() == Qt::Key_Tab || event->key() == Qt::Key_Backtab) {
+        // Accepted so that the dialog doesn't move the focus instead.
+        event->accept();
+    }
+    input_subsystem->GetKeyboard()->PressKey(event->key());
+}
+
+bool ConfigureInputPlayer::focusNextPrevChild(bool next) {
+    if (input_setter) {
+        return false;
+    }
+    return QWidget::focusNextPrevChild(next);
 }
 
 bool ConfigureInputPlayer::eventFilter(QObject* object, QEvent* event) {

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdlib>
 
 #include "common/settings.h"
 
@@ -14,13 +15,34 @@ inline std::atomic<bool> g_present_picture_bigger{false};
 /// pixel covers: no shimmer), FSR 1 with its sharpening otherwise (owner 2026-11-21, v6.5: FSR 1 is
 /// also the default filter; ScaleForce before). FSR 1 is an upscaler, which skips pixels when
 /// shrinking, so Auto keeps Area for a picture bigger than the window.
-static inline Settings::ScalingFilter ResolveScalingFilter(Settings::ScalingFilter filter) {
-    if (filter != Settings::ScalingFilter::Auto) {
-        return filter;
+///
+/// HEADCHI_FSR_SHRINK (boot): 1 = the FSR 1 and FSR 1 Soft choices take Area for such a picture too,
+/// 0 or unset = as before. The idea is Lichii's (#3985 by Zortos).
+static inline bool TakesAreaWhenBigger(Settings::ScalingFilter filter, bool fsr_too) {
+    return filter == Settings::ScalingFilter::Auto ||
+           (fsr_too && (filter == Settings::ScalingFilter::Fsr ||
+                        filter == Settings::ScalingFilter::Fsr3));
+}
+
+static inline Settings::ScalingFilter ResolveScalingFilter(Settings::ScalingFilter filter,
+                                                           bool bigger, bool fsr_too) {
+    if (bigger && TakesAreaWhenBigger(filter, fsr_too)) {
+        return Settings::ScalingFilter::Area;
     }
-    return g_present_picture_bigger.load(std::memory_order_relaxed)
-               ? Settings::ScalingFilter::Area
-               : Settings::ScalingFilter::Fsr;
+    return filter == Settings::ScalingFilter::Auto ? Settings::ScalingFilter::Fsr : filter;
+}
+
+static inline bool FsrShrinkSwitch() {
+    static const bool on = [] {
+        const char* const value = std::getenv("HEADCHI_FSR_SHRINK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
+static inline Settings::ScalingFilter ResolveScalingFilter(Settings::ScalingFilter filter) {
+    return ResolveScalingFilter(filter, g_present_picture_bigger.load(std::memory_order_relaxed),
+                                FsrShrinkSwitch());
 }
 
 static inline Settings::ScalingFilter GetScalingFilter() {

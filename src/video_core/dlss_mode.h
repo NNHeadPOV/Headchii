@@ -3,6 +3,7 @@
 #pragma once
 
 #include <optional>
+#include <string_view>
 #include "common/settings_enums.h"
 
 namespace VideoCommon::DlssMode {
@@ -28,6 +29,22 @@ constexpr Settings::DlssPreset ResolvePreset(Settings::DlssPreset chosen, bool l
     }
     const bool small_card = video_memory != 0 && video_memory < (u64{7} << 30);
     return low_vram_cnn && small_card ? Settings::DlssPreset::E : Settings::DlssPreset::K;
+}
+
+// The override accepts the original letter prefixes and the exact "default" setting.
+constexpr Settings::DlssPreset ApplyPresetOverride(Settings::DlssPreset chosen, std::string_view value) {
+    using enum Settings::DlssPreset;
+    if (value == "default") {
+        return Default;
+    }
+    switch (value.empty() ? '\0' : value.front()) {
+    case 'E': return E;
+    case 'J': return J;
+    case 'K': return K;
+    case 'L': return L;
+    case 'M': return M;
+    default: return chosen;
+    }
 }
 
 constexpr bool Fits(Extent render, Extent output, Quality mode, Range range) {

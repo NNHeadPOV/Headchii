@@ -209,6 +209,14 @@ void HIDCore::ReloadInputDevices() {
     devices->ReloadFromSettings();
 }
 
+void HIDCore::SuspendVibrations(bool suspended) {
+    for (auto* const controller :
+         {player_1.get(), player_2.get(), player_3.get(), player_4.get(), player_5.get(),
+          player_6.get(), player_7.get(), player_8.get(), other.get(), handheld.get()}) {
+        controller->SuspendVibration(suspended);
+    }
+}
+
 void HIDCore::UnloadInputDevices() {
     player_1->UnloadInput();
     player_2->UnloadInput();

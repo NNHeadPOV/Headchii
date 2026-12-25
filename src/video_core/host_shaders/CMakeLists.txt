@@ -17,6 +17,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_vertex_repack.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/astc_decoder.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/bc_encoder.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/bc7_encoder.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/blit_color_float.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/blit_color_srgb_to_linear.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/block_linear_unswizzle_2d.comp
@@ -105,14 +106,23 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_camera_motion.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_actor_motion.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_actor_motion.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_skinned_motion.vert
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_skinned_motion.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/sim_gpu_burn.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_color.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_color_linear.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_color_hdr.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_output.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_output_hdr.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_output_test.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_4k_composite.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_4k_reference.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_effects.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_effects_base.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_bias.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_glow_mark.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_dlss_glow_motion.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_hdr_values.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/ocarina_motion_view.comp
 )
 
@@ -181,6 +191,10 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
         if (FILENAME STREQUAL "convert_abgr8_to_x8d24.frag" OR
             FILENAME STREQUAL "convert_x8d24_to_abgr8.frag")
             list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/x8d24_conversion.glsl)
+        endif()
+        # HEADCHI_BC7: the block encoder the shader includes (the CPU copy includes it too).
+        if (FILENAME STREQUAL "bc7_encoder.comp")
+            list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/bc7_block_encoder.glsl)
         endif()
         string(TOUPPER ${SHADER_NAME}_SPV SPIRV_VARIABLE_NAME)
         set(SPIRV_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}_spv.h)

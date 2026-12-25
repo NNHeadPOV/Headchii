@@ -15,6 +15,7 @@
 #include <psapi.h>
 #include <vector>
 #include "common/dynamic_library.h"
+#include "common/host_memory_windows.h"
 
 #else // ^^^ Windows ^^^ vvv POSIX vvv
 
@@ -63,6 +64,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <random>
+#include <shared_mutex>
 #include <vector>
 
 #include "common/alignment.h"
@@ -70,6 +72,7 @@
 #include "common/assert.h"
 #include "common/div_ceil.h"
 #include "common/free_region_manager.h"
+#include "common/headchi_protect_log.h"
 #include "common/host_memory.h"
 #include "common/memory_detect.h"
 #include "common/logging.h"
@@ -188,6 +191,14 @@ bool ReserveGuestMemory() {
     return value == nullptr || value[0] != '0';
 }
 
+/// EDEN_NX2_WARM_VIEW=1 (boot, default 0): HostMemory::WarmBacking works, Map and Unmap count
+/// their calls for it, and HintCold and TrimZeroPages keep out of its way (host_memory.h). Read
+/// for each HostMemory made.
+bool WarmViewSwitch() {
+    const char* value = std::getenv("EDEN_NX2_WARM_VIEW");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 /// The views of a reserved section, for ReservedPageHandler.
 struct ReservedViews {
     std::atomic<bool> active{};
@@ -195,11 +206,15 @@ struct ReservedViews {
     size_t backing_size{};
     u8* virtual_base{};
     size_t virtual_size{};
+    unsigned fast_fault_mode{};
+    std::atomic<bool> backing_commit_failed{};
 };
 ReservedViews g_reserved_views;
 std::atomic<u64> g_committed_bytes{};  ///< Committed by HostMemory::Commit
 std::atomic<u64> g_net_commits{};      ///< Committed by ReservedPageHandler
 std::atomic<u64> g_first_net_offset{}; ///< Its first: backing offset, or virtual offset | 1 << 63
+std::atomic<u64> g_virtual_fault_candidates{};
+std::atomic<u64> g_virtual_fault_disagreements{};
 
 /// The safety net of EDEN_NX2_SEC_RESERVE. Guest pages are committed when the kernel hands them
 /// out, not here, but a page some path touched without that would fault: dynarmic takes a fault in
@@ -225,8 +240,23 @@ LONG CALLBACK ReservedPageHandler(PEXCEPTION_POINTERS info) {
     if (!in_backing && !in_virtual) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // HostMemory::Map commits the backing section before mapping a guest alias. Split remaps
+    // keep subsets of those same section offsets. An unmapped alias is a private placeholder.
+    // If any backing commit failed, a mapped alias can still need this safety net.
+    const bool fast_fault = in_virtual && !in_backing && views.fast_fault_mode != 0 &&
+                            !views.backing_commit_failed.load(std::memory_order_acquire);
+    if (fast_fault) {
+        g_virtual_fault_candidates.fetch_add(1, std::memory_order_relaxed);
+        if (views.fast_fault_mode == 1) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
     MEMORY_BASIC_INFORMATION region{};
-    if (VirtualQuery(address, &region, sizeof(region)) == 0 || region.Type != MEM_MAPPED) {
+    const auto queried = VirtualQuery(address, &region, sizeof(region));
+    if (fast_fault && HostMemoryDetail::IsReservedMappedRegion(region)) {
+        g_virtual_fault_disagreements.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (queried == 0 || region.Type != MEM_MAPPED) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (in_backing && region.State == MEM_COMMIT && region.Protect == PAGE_READWRITE &&
@@ -339,6 +369,11 @@ public:
             g_reserved_views.backing_size = backing_size;
             g_reserved_views.virtual_base = virtual_base;
             g_reserved_views.virtual_size = virtual_size;
+            g_reserved_views.fast_fault_mode = HostMemoryDetail::ParseReservedFastFaultMode(
+                std::getenv("HEADCHI_RESERVED_FAST_FAULT"));
+            g_reserved_views.backing_commit_failed.store(false, std::memory_order_relaxed);
+            g_virtual_fault_candidates.store(0, std::memory_order_relaxed);
+            g_virtual_fault_disagreements.store(0, std::memory_order_relaxed);
             g_reserved_views.active.store(true, std::memory_order_release);
             static std::once_flag handler_added;
             std::call_once(handler_added, [] { AddVectoredExceptionHandler(1, ReservedPageHandler); });
@@ -361,6 +396,7 @@ public:
             return true;
         }
         if (!Common::CommitPagesWaiting(backing_base + offset, end - offset)) {
+            g_reserved_views.backing_commit_failed.store(true, std::memory_order_release);
             LOG_CRITICAL(HW_Memory,
                          "EDEN_NX2_SEC_RESERVE: committing {:#x} bytes of guest memory at {:#x} "
                          "failed, error {}",
@@ -381,7 +417,14 @@ public:
     void Map(size_t virtual_offset, size_t host_offset, size_t length, MemoryPermission perms) {
         const GuestMappingInFlight in_flight;
         const Common::Nx2Hitch::Scope timed{Common::Nx2Hitch::Cause::HostMap, length}; // before the lock
+        HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::Map, virtual_base + virtual_offset,
+                                       length, HeadchiProtectLog::Stage::WaitsForOurLock};
         std::unique_lock lock{placeholder_mutex};
+        noted.To(HeadchiProtectLog::Stage::InCall);
+
+        if (warm_view) {
+            BumpGenerations(virtual_offset, length);
+        }
         if (!IsNiechePlaceholder(virtual_offset, length)) {
             Split(virtual_offset, length);
         }
@@ -394,7 +437,14 @@ public:
     void Unmap(size_t virtual_offset, size_t length) {
         const GuestMappingInFlight in_flight;
         const Common::Nx2Hitch::Scope timed{Common::Nx2Hitch::Cause::HostUnmap, length}; // before the lock
+        HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::Unmap, virtual_base + virtual_offset,
+                                       length, HeadchiProtectLog::Stage::WaitsForOurLock};
         std::scoped_lock lock{placeholder_mutex};
+        noted.To(HeadchiProtectLog::Stage::InCall);
+
+        if (warm_view) {
+            BumpGenerations(virtual_offset, length);
+        }
 
         // Unmap until there are no more placeholders
         while (UnmapOnePlaceholder(virtual_offset, length)) {
@@ -416,6 +466,9 @@ public:
 
         const GuestMappingInFlight in_flight;
         const Common::Nx2Hitch::Scope timed{Common::Nx2Hitch::Cause::HostProtect, length}; // before the lock
+        HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::Protect,
+                                       virtual_base + virtual_offset, length};
+        noted.Detail(new_flags | HeadchiProtectLog::PathUnlocked);
         // FRITCHII_PROTECT_UNLOCKED (port of zortos293/Lichii #1780): nearly every call protects
         // a range inside one mapped view, which VirtualProtect changes whole without the lock.
         // It refuses a range that reaches a placeholder or a second view (one Map or Unmap is
@@ -449,7 +502,11 @@ public:
                 }
             }
         }
+        noted.Detail(new_flags | (redo ? HeadchiProtectLog::PathRedo
+                                       : HeadchiProtectLog::PathFallback));
+        noted.To(HeadchiProtectLog::Stage::WaitsForOurLock);
         std::scoped_lock lock{placeholder_mutex};
+        noted.To(HeadchiProtectLog::Stage::InCall);
         if (unlocked) {
             NoteProtect(redo ? ProtectPath::SplitRedo : ProtectPath::Fallback);
         }
@@ -556,6 +613,107 @@ public:
         return host_pointer_it->second + virtual_offset - it->lower();
     }
 
+    struct BackingRun {
+        size_t virtual_offset;
+        size_t length;
+        size_t backing_offset;
+    };
+
+    /// Appends the mapped parts of [virtual_offset, virtual_offset + length) with the backing
+    /// offsets they map, looked up under one lock. Returns the range's RangeGeneration as of that
+    /// look-up.
+    u64 FindBackingRuns(size_t virtual_offset, size_t length, std::vector<BackingRun>& runs) {
+        const size_t virtual_end = virtual_offset + length;
+        std::scoped_lock lock{placeholder_mutex};
+        auto [it, end] = placeholders.equal_range({virtual_offset, virtual_end});
+        for (; it != end; ++it) {
+            const auto host_pointer_it = placeholder_host_pointers.find(it->lower());
+            if (host_pointer_it == placeholder_host_pointers.end()) {
+                continue;
+            }
+            const size_t begin = (std::max)(it->lower(), virtual_offset);
+            const size_t run_end = (std::min)(it->upper(), virtual_end);
+            runs.push_back({begin, run_end - begin, host_pointer_it->second + begin - it->lower()});
+        }
+        return RangeGenerationLocked(virtual_offset, length);
+    }
+
+    /// Changes with every Map or Unmap call for memory in [virtual_offset, virtual_offset +
+    /// length), counted before the call changes any view: while it stays the same, the runs
+    /// FindBackingRuns returned for the range are still what its views map. (An Unmap of other
+    /// memory in the same view takes this range's pages away and maps them again, to the same
+    /// backing.) Calls elsewhere can change it too, never the other way round. Counted only with
+    /// warm_view.
+    [[nodiscard]] u64 RangeGeneration(size_t virtual_offset, size_t length) {
+        std::scoped_lock lock{placeholder_mutex};
+        return RangeGenerationLocked(virtual_offset, length);
+    }
+
+    /// For HintCold with warm_view. A queued hint can outlive its mapping. Finds the next view
+    /// that still maps the backing the caller meant, or returns {end, end} when none does.
+    [[nodiscard]] std::pair<size_t, size_t> FindMatchingView(size_t offset, size_t end,
+                                                             size_t virtual_offset,
+                                                             size_t host_offset) {
+        std::scoped_lock lock{placeholder_mutex};
+        for (auto [it, last] = placeholders.equal_range({offset, end}); it != last; ++it) {
+            const size_t begin = (std::max)(offset, it->lower());
+            const auto host = placeholder_host_pointers.find(it->lower());
+            if (host != placeholder_host_pointers.end() &&
+                host->second + (begin - it->lower()) == host_offset + (begin - virtual_offset)) {
+                return {begin, (std::min)(end, it->upper())};
+            }
+        }
+        return {end, end};
+    }
+
+    /// The lock HintCold and TrimZeroPages hold while they take pages out of the working set.
+    /// None without fastmem (self is null) or without warm_view: nothing warms pages then.
+    [[nodiscard]] static std::shared_lock<std::shared_mutex> ColdLock(Impl* self) {
+        if (self == nullptr || !self->warm_view) {
+            return {};
+        }
+        return std::shared_lock{self->working_set_mutex};
+    }
+
+    /// After HintCold took the backing pages of [backing_offset, backing_offset + length) out of
+    /// the working set (ColdEpoch, DropCold): their pieces' counts first, then the count of all.
+    static void NoteCold(Impl* self, size_t backing_offset, size_t length) {
+        if (self == nullptr || !self->warm_view || length == 0) {
+            return;
+        }
+        const size_t first = backing_offset >> ColdPieceBits;
+        const size_t last = (backing_offset + length - 1) >> ColdPieceBits;
+        const size_t count = (std::min)(last - first + 1, ColdSlots);
+        for (size_t i = 0; i < count; ++i) {
+            self->cold_slots[(first + i) % ColdSlots].fetch_add(1, std::memory_order_relaxed);
+        }
+        self->cold_epoch.fetch_add(1, std::memory_order_release);
+    }
+
+    /// The same after TrimZeroPages took a sorted list of backing pages out. Addresses outside
+    /// the backing are left out.
+    static void NoteColdPages(Impl* self, std::span<const uintptr_t> pages) {
+        if (self == nullptr || !self->warm_view) {
+            return;
+        }
+        const auto backing_begin = reinterpret_cast<uintptr_t>(self->backing_base);
+        size_t noted = ColdSlots; // None yet
+        for (const uintptr_t page : pages) {
+            const uintptr_t offset = page - backing_begin;
+            if (offset >= self->backing_size) {
+                continue;
+            }
+            const size_t slot = (offset >> ColdPieceBits) % ColdSlots;
+            if (slot != noted) {
+                self->cold_slots[slot].fetch_add(1, std::memory_order_relaxed);
+                noted = slot;
+            }
+        }
+        if (noted != ColdSlots) {
+            self->cold_epoch.fetch_add(1, std::memory_order_release);
+        }
+    }
+
     void EnableDirectMappedAddress() {
         // TODO
         UNREACHABLE();
@@ -567,12 +725,38 @@ public:
     u8* backing_base{};
     u8* virtual_base{};
     bool reserved{}; ///< EDEN_NX2_SEC_RESERVE: the section was created with SEC_RESERVE
+    const bool warm_view{WarmViewSwitch()}; ///< EDEN_NX2_WARM_VIEW
+
+    /// Shared: taking pages out of the working set on a hint (ColdLock). Exclusive: WarmBacking,
+    /// from its look at a batch's view pages until their backing pages are in. Taken before
+    /// placeholder_mutex and never while that one is held; Map, Unmap and Protect never take it.
+    std::shared_mutex working_set_mutex;
+
+    /// A process may hold no more pages locked at a time than its minimum working set (50 unless
+    /// raised) less an overhead.
+    static constexpr size_t MaxWarmLockPages = 16;
+    /// The adjacent pages WarmBacking locks in one call. Halved each time the host refuses a run
+    /// and kept for the calls that follow. With working_set_mutex held exclusively.
+    size_t warm_lock_pages{MaxWarmLockPages};
+    /// Counts the calls that took backing pages out of the working set on a hint (NoteCold,
+    /// NoteColdPages), and the same per piece of the backing. A piece's count changes before
+    /// cold_epoch does.
+    std::atomic<u64> cold_epoch{0};
+    std::array<std::atomic<u32>, ColdSlots> cold_slots{};
 
 private:
     /// Release all resources in the object
     void Release() {
         if (reserved) {
             g_reserved_views.active.store(false, std::memory_order_release);
+            if (g_reserved_views.fast_fault_mode != 0) {
+                LOG_INFO(HW_Memory, "HEADCHI_RESERVED_FAST_FAULT: mode {}, virtual candidates {}, "
+                                    "reserved mapped disagreements {}, backing commit failed {}",
+                         g_reserved_views.fast_fault_mode,
+                         g_virtual_fault_candidates.load(std::memory_order_relaxed),
+                         g_virtual_fault_disagreements.load(std::memory_order_relaxed),
+                         g_reserved_views.backing_commit_failed.load(std::memory_order_relaxed));
+            }
         }
         if (!placeholders.empty()) {
             for (const auto& placeholder : placeholders) {
@@ -809,7 +993,40 @@ private:
     PFN_MapViewOfFile3 pfn_MapViewOfFile3{};
     PFN_UnmapViewOfFile2 pfn_UnmapViewOfFile2{};
 
+    /// One count per 2 MiB of the views, 4 GiB apart sharing one: 8 KiB.
+    static constexpr size_t GenerationShift = 21;
+    static constexpr size_t GenerationSlots = 2048;
+
+    /// The slots of [virtual_offset, virtual_offset + length): the first one and how many.
+    static std::pair<size_t, size_t> GenerationSlotsOf(size_t virtual_offset, size_t length) {
+        if (length == 0) {
+            return {0, 0};
+        }
+        const size_t first = virtual_offset >> GenerationShift;
+        const size_t last = (virtual_offset + length - 1) >> GenerationShift;
+        return {first % GenerationSlots, (std::min)(last - first + 1, GenerationSlots)};
+    }
+
+    /// With placeholder_mutex held, before any view of the range changes.
+    void BumpGenerations(size_t virtual_offset, size_t length) {
+        const auto [first, count] = GenerationSlotsOf(virtual_offset, length);
+        for (size_t i = 0; i < count; ++i) {
+            ++view_generations[(first + i) % GenerationSlots];
+        }
+    }
+
+    /// With placeholder_mutex held.
+    u64 RangeGenerationLocked(size_t virtual_offset, size_t length) const {
+        const auto [first, count] = GenerationSlotsOf(virtual_offset, length);
+        u64 sum = 0;
+        for (size_t i = 0; i < count; ++i) {
+            sum += view_generations[(first + i) % GenerationSlots];
+        }
+        return sum;
+    }
+
     std::mutex placeholder_mutex;                                 ///< Mutex for placeholders
+    std::array<u32, GenerationSlots> view_generations{};          ///< Under placeholder_mutex
     /// Odd while UnmapOnePlaceholder splits a view (unmapped whole, kept parts mapped again);
     /// bumped twice per split. Read by Protect's unlocked path (FRITCHII_PROTECT_UNLOCKED).
     std::atomic<u64> split_unmap_seq{0};
@@ -1336,6 +1553,7 @@ HostMemory::HostMemory(size_t backing_size_, size_t virtual_size_)
         virtual_base = impl->virtual_base;
 #ifdef _WIN32
         commit_on_use = impl->reserved;
+        warm_views = impl->warm_view;
 #endif
         if (virtual_base) {
             // Ensure the virtual base is aligned to the L2 block size.
@@ -1413,15 +1631,117 @@ void HostMemory::Protect(size_t virtual_offset, size_t length, MemoryPermission 
 #endif
 }
 
+#ifdef _WIN32
+namespace {
+/// HEADCHI_HINT_CHUNK (boot, default 0): the bytes HintCold takes out of the working set in one
+/// VirtualUnlock. 0 = the whole range in one call, as before. 1 = 256 pages (1 MiB), like
+/// FRITCHII_ZERO_TRIM_CHUNK=1; N >= 2 = N pages. The same pages leave either way.
+/// Why: one call holds the address space until it is done, and a guest map that comes meanwhile
+/// waits, with every protect behind it. The first hint after an area load covers about 540 MiB,
+/// one buffer of 231 MiB in it: 26 of 168 such loads had a frame of 49 to 85 ms with a guest
+/// map or unmap of 14 to 54 ms (logs of 24 December 2026).
+size_t HintChunkBytes() {
+    static const size_t bytes = [] {
+        const char* const value = std::getenv("HEADCHI_HINT_CHUNK");
+        const int pages = value != nullptr ? std::clamp(std::atoi(value), 0, 1 << 20) : 0;
+        return size_t(pages == 1 ? 256 : pages) * PageAlignment;
+    }();
+    return bytes;
+}
+
+/// HintCold's calls, for its log lines. One per thread: the hints run on one worker.
+struct HintCalls {
+    std::chrono::steady_clock::time_point since{}; ///< the first call of these numbers
+    std::chrono::steady_clock::time_point last{};  ///< the end of the last call
+    u64 bytes{};
+    u64 calls{};
+    u64 total_us{};
+    u64 longest_us{};
+    u64 longest_bytes{};
+    u64 gave_way{};
+    u32 long_lines{};
+
+    /// Before a range: a line for the batch before it (a pause of a second ends a batch; hints
+    /// that come all the time get a line every 10 s).
+    void Begin() {
+        using namespace std::chrono_literals;
+        const auto now = std::chrono::steady_clock::now();
+        if (calls != 0 && (now - last > 1s || now - since > 10s)) {
+            LOG_INFO(HW_Memory,
+                     "Cold hint (HEADCHI_HINT_CHUNK, {} KiB a call, 0 = whole ranges): {} MiB in "
+                     "{} unlock calls, {:.1f} ms; longest {:.1f} ms ({} KiB); gave way {} times",
+                     HintChunkBytes() >> 10, bytes >> 20, calls, total_us / 1000.0,
+                     longest_us / 1000.0, longest_bytes >> 10, gave_way);
+            bytes = calls = total_us = longest_us = longest_bytes = gave_way = 0;
+        }
+        if (calls == 0) {
+            since = now;
+        }
+    }
+
+    void Note(size_t size, std::chrono::steady_clock::time_point start) {
+        last = std::chrono::steady_clock::now();
+        const u64 us = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::microseconds>(last - start).count());
+        bytes += size;
+        ++calls;
+        total_us += us;
+        if (us > longest_us) {
+            longest_us = us;
+            longest_bytes = size;
+        }
+        if (us >= 8000 && long_lines < 20) {
+            ++long_lines;
+            LOG_INFO(HW_Memory, "Cold hint: one unlock call of {} KiB took {:.1f} ms", size >> 10,
+                     us / 1000.0);
+        }
+    }
+};
+thread_local HintCalls hint_calls;
+
+/// Unlocking pages that are not locked takes them out of the working set. Returns whether the host
+/// accepted the range; sets no error of its own.
+bool UnlockCold(u8* address, size_t length, size_t chunk) {
+    bool accepted = true;
+    for (size_t offset = 0; offset < length;) {
+        const size_t size = chunk != 0 ? (std::min)(chunk, length - offset) : length;
+        if (chunk != 0 && g_guest_mapping_in_flight.load(std::memory_order_relaxed) > 0) {
+            // As in TrimZeroPages, but 2 ms at most: a call is short here.
+            ++hint_calls.gave_way;
+            const auto give_way_start = std::chrono::steady_clock::now();
+            while (g_guest_mapping_in_flight.load(std::memory_order_relaxed) > 0 &&
+                   std::chrono::steady_clock::now() - give_way_start <
+                       std::chrono::milliseconds{2}) {
+                SwitchToThread();
+            }
+        }
+        const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::ColdUnlock, address + offset,
+                                             size};
+        const auto start = std::chrono::steady_clock::now();
+        accepted &= VirtualUnlock(address + offset, size) || GetLastError() == ERROR_NOT_LOCKED;
+        hint_calls.Note(size, start);
+        offset += size;
+    }
+    return accepted;
+}
+} // Anonymous namespace
+#endif
+
 void HostMemory::HintCold(size_t physical_offset, size_t length,
                           std::optional<size_t> virtual_offset) const {
     if (length == 0 || backing_base == nullptr) {
         return;
     }
+#ifdef _WIN32
+    // EDEN_NX2_WARM_VIEW: not while WarmBacking works on a batch, which would bring back in what
+    // this takes out. No lock without the switch.
+    const auto working_set_lock = Impl::ColdLock(impl.get());
+    const size_t chunk = HintChunkBytes();
+    hint_calls.Begin();
+#endif
     const auto hint = [length](u8* address) {
 #ifdef _WIN32
-        // Unlocking pages that are not locked takes them out of the working set.
-        VirtualUnlock(address, length);
+        UnlockCold(address, length, HintChunkBytes());
 #elif defined(__linux__) && defined(MADV_PAGEOUT)
         madvise(address, length, MADV_PAGEOUT);
 #else
@@ -1430,12 +1750,54 @@ void HostMemory::HintCold(size_t physical_offset, size_t length,
     };
     hint(backing_base + physical_offset);
     if (virtual_offset && virtual_base != nullptr && *virtual_offset + length <= virtual_size) {
+#ifdef _WIN32
+        if (impl && impl->warm_view) {
+            // The host refuses as a whole a range that lies in more than one view or is not mapped
+            // throughout. Its pages would stay in the working set through the view while their
+            // backing pages are out, and WarmBacking would bring those back in: view by view.
+            const size_t begin = *virtual_offset + virtual_base_offset;
+            const size_t end = begin + length;
+            for (size_t offset = begin; offset < end;) {
+                const auto [view_begin, view_end] =
+                    impl->FindMatchingView(offset, end, begin, physical_offset);
+                if (view_begin == view_end) {
+                    break;
+                }
+                // A Map or Unmap after the lookup can let this hint or its retries evict a
+                // replacement view, costing its next reader a soft fault.
+                if (!UnlockCold(impl->virtual_base + view_begin, view_end - view_begin, chunk)) {
+                    // The host can refuse a range across views. Retry page by page.
+                    const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::ColdUnlock,
+                                                         view_begin, view_end - view_begin};
+                    for (size_t page = AlignDown(view_begin, PageAlignment); page < view_end;
+                         page += PageAlignment) {
+                        VirtualUnlock(impl->virtual_base + page, PageAlignment);
+                    }
+                }
+                offset = view_end;
+            }
+        } else {
+            // The host refuses a range across views as a whole, and in pieces it would not: only a
+            // range inside one view goes in pieces, so the switch takes out the same pages.
+            const size_t begin = *virtual_offset + virtual_base_offset;
+            const bool one_view =
+                chunk != 0 && impl &&
+                impl->FindMatchingView(begin, begin + length, begin, physical_offset) ==
+                    std::pair{begin, begin + length};
+            UnlockCold(virtual_base + *virtual_offset, length, one_view ? chunk : 0);
+        }
+#else
         hint(virtual_base + *virtual_offset);
+#endif
     }
+#ifdef _WIN32
+    Impl::NoteCold(impl.get(), physical_offset, length);
+#endif
 }
 
 namespace {
 std::atomic<u64> g_zero_filled_bytes{};
+std::atomic<u64> g_warmed_pages{};
 
 [[maybe_unused]] bool IsZeroPage(const u8* page) {
     // Stops at the first non-zero line. Read whole, the ~6 GB of resident guest pages took
@@ -1457,6 +1819,211 @@ std::atomic<u64> g_zero_filled_bytes{};
 
 u64 HostMemory::ZeroFilledBytes() noexcept {
     return g_zero_filled_bytes.load(std::memory_order_relaxed);
+}
+
+u64 HostMemory::WarmedPages() noexcept {
+    return g_warmed_pages.load(std::memory_order_relaxed);
+}
+
+u64 HostMemory::ColdEpoch() const noexcept {
+#ifdef _WIN32
+    if (impl && impl->warm_view) {
+        return impl->cold_epoch.load(std::memory_order_acquire);
+    }
+#endif
+    return 0;
+}
+
+size_t HostMemory::DropCold([[maybe_unused]] std::span<u64> known,
+                            [[maybe_unused]] ColdSeen& seen) const {
+    size_t dropped = 0;
+#ifdef _WIN32
+    if (!impl || !impl->warm_view) {
+        return 0;
+    }
+    // The count of all first. A call counts its pieces before it, so a change of this count
+    // comes with its pieces' changes; one that lands after this read is found by the next call.
+    const u64 epoch = impl->cold_epoch.load(std::memory_order_acquire);
+    if (epoch == seen.epoch) {
+        return 0;
+    }
+    seen.epoch = epoch;
+    std::array<bool, ColdSlots> changed;
+    for (size_t slot = 0; slot < ColdSlots; ++slot) {
+        const u32 count = impl->cold_slots[slot].load(std::memory_order_relaxed);
+        changed[slot] = count != seen.slot_counts[slot];
+        seen.slot_counts[slot] = count;
+    }
+    // One bit of known per page of the backing.
+    constexpr size_t PieceWords = (size_t{1} << ColdPieceBits) / PageAlignment / 64;
+    for (size_t piece = 0, word = 0; word < known.size(); ++piece, word += PieceWords) {
+        if (!changed[piece % ColdSlots]) {
+            continue;
+        }
+        const size_t words = (std::min)(PieceWords, known.size() - word);
+        std::fill_n(known.begin() + static_cast<std::ptrdiff_t>(word), words, u64{0});
+        ++dropped;
+    }
+#endif
+    return dropped;
+}
+
+HostMemory::WarmStats HostMemory::WarmBacking([[maybe_unused]] size_t virtual_offset,
+                                              [[maybe_unused]] size_t length,
+                                              [[maybe_unused]] std::span<u64> known,
+                                              [[maybe_unused]] std::span<const size_t> expected)
+    const {
+    WarmStats stats{};
+#ifdef _WIN32
+    if (length == 0 || backing_base == nullptr || virtual_base == nullptr || !impl ||
+        !impl->warm_view || virtual_offset > virtual_size ||
+        length > virtual_size - virtual_offset) {
+        return stats;
+    }
+    // Asking whether a page is resident never faults, and no guest memory is read: the guest and
+    // the device memory manager write it with no lock this thread could take, so a backing page
+    // is brought in by locking and unlocking it (MakeResident). The backing stays mapped for as
+    // long as this object lives: a guest thread can unmap, remap or protect the views meanwhile.
+    // The pages a batch found to bring in are left for later when one mapped or unmapped memory
+    // of the batch between the look-up of its views and the answer for them: only then can a
+    // view page have been resident for other memory than the look-up named, memory that may
+    // never have been touched.
+    constexpr size_t BatchPages = 256;
+    const auto view_begin = reinterpret_cast<uintptr_t>(impl->virtual_base);
+    const auto backing_begin = reinterpret_cast<uintptr_t>(backing_base);
+    const HANDLE process = GetCurrentProcess();
+    const auto set_known = [known](size_t page) {
+        if (page / 64 < known.size()) {
+            known[page / 64] |= u64{1} << (page % 64);
+        }
+    };
+    std::vector<Impl::BackingRun> runs;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, BatchPages> backing_info;
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, BatchPages> view_info;
+    std::array<size_t, BatchPages> pages; // Backing page numbers
+    const size_t begin = AlignDown(virtual_offset + virtual_base_offset, PageAlignment);
+    const size_t end = AlignUp(virtual_offset + virtual_base_offset + length, PageAlignment);
+    for (size_t offset = begin; offset < end; offset += BatchPages * PageAlignment) {
+        runs.clear();
+        const size_t batch_length = (std::min)(BatchPages * PageAlignment, end - offset);
+        const u64 generation = impl->FindBackingRuns(offset, batch_length, runs);
+        size_t count = 0;
+        for (const auto& run : runs) {
+            for (size_t run_offset = 0; run_offset < run.length && count < BatchPages;
+                 run_offset += PageAlignment) {
+                const size_t backing_offset = run.backing_offset + run_offset;
+                if (backing_offset >= backing_size) {
+                    break;
+                }
+                if (!expected.empty()) {
+                    // The caller chose this page for the backing page it had then.
+                    const size_t index = (run.virtual_offset + run_offset - begin) / PageAlignment;
+                    if (index >= expected.size() ||
+                        expected[index] != backing_offset / PageAlignment) {
+                        ++stats.other;
+                        continue;
+                    }
+                }
+                backing_info[count].VirtualAddress =
+                    reinterpret_cast<PVOID>(backing_begin + backing_offset);
+                view_info[count].VirtualAddress =
+                    reinterpret_cast<PVOID>(view_begin + run.virtual_offset + run_offset);
+                pages[count] = backing_offset / PageAlignment;
+                ++count;
+            }
+        }
+        if (count == 0) {
+            continue;
+        }
+        stats.asked += count;
+        const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::WarmBatch,
+                                             impl->virtual_base + offset, batch_length};
+        if (!K32QueryWorkingSetEx(process, backing_info.data(),
+                                  static_cast<DWORD>(count * sizeof(backing_info[0])))) {
+            continue;
+        }
+        size_t absent = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (backing_info[i].VirtualAttributes.Valid) {
+                set_known(pages[i]);
+                ++stats.resident;
+                continue;
+            }
+            view_info[absent].VirtualAddress = view_info[i].VirtualAddress;
+            pages[absent] = pages[i];
+            ++absent;
+        }
+        if (absent == 0) {
+            continue;
+        }
+        // From the look at the view pages to the end of the batch, no cold hint takes pages out
+        // of the working set (HintCold, TrimZeroPages): a view page found resident here is still
+        // meant to be when its backing page is brought in, and no page is unlocked by a hint
+        // between its lock and its unlock.
+        const std::unique_lock working_set_lock{impl->working_set_mutex};
+        if (!K32QueryWorkingSetEx(process, view_info.data(),
+                                  static_cast<DWORD>(absent * sizeof(view_info[0])))) {
+            continue;
+        }
+        size_t wanted = 0;
+        for (size_t i = 0; i < absent; ++i) {
+            if (view_info[i].VirtualAttributes.Valid) {
+                pages[wanted] = pages[i];
+                ++wanted;
+            }
+        }
+        if (wanted == 0) {
+            continue;
+        }
+        if (impl->RangeGeneration(offset, batch_length) != generation) {
+            stats.raced += wanted;
+            continue;
+        }
+        for (size_t i = 0; i < wanted;) {
+            // Adjacent pages in one call.
+            size_t run = 1;
+            while (run < impl->warm_lock_pages && i + run < wanted &&
+                   pages[i + run] == pages[i + run - 1] + 1) {
+                ++run;
+            }
+            if (HostMemoryDetail::MakeResident(backing_base + pages[i] * PageAlignment,
+                                               run * PageAlignment, PageAlignment, VirtualLock,
+                                               K32QueryWorkingSetEx)) {
+                for (size_t j = 0; j < run; ++j) {
+                    set_known(pages[i + j]);
+                }
+                stats.touched += run;
+                i += run;
+                continue;
+            }
+            const DWORD error = GetLastError();
+            if (run > 1) {
+                static std::atomic_flag run_logged;
+                if (!run_logged.test_and_set(std::memory_order_relaxed)) {
+                    LOG_WARNING(HW_Memory,
+                                "Warm view: the host refused to lock {} pages at once, error "
+                                "{}. Fewer at a time from now on",
+                                run, error);
+                }
+                // The same pages again, half as many at a time.
+                impl->warm_lock_pages = run / 2;
+                continue;
+            }
+            static std::atomic_flag page_logged;
+            if (!page_logged.test_and_set(std::memory_order_relaxed)) {
+                LOG_WARNING(HW_Memory,
+                            "Warm view: the host refused to lock a single page, error {}. Pages "
+                            "it refuses are left to their first reader",
+                            error);
+            }
+            // The rest of the batch would be refused as well; a later call tries again.
+            stats.refused += wanted - i;
+            break;
+        }
+    }
+    g_warmed_pages.fetch_add(stats.touched, std::memory_order_relaxed);
+#endif
+    return stats;
 }
 
 namespace {
@@ -1499,6 +2066,8 @@ HostMemory::ResidentSample HostMemory::SampleResident(size_t stride_pages) const
     constexpr size_t Slice = 8192;
     for (size_t first = 0; first < entries.size(); first += Slice) {
         const size_t count = (std::min)(Slice, entries.size() - first);
+        const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::WorkingSetQuery, u64{0},
+                                             count * PageAlignment};
         if (!K32QueryWorkingSetEx(GetCurrentProcess(), entries.data() + first,
                                   static_cast<DWORD>(count * sizeof(entries[0])))) {
             return sample;
@@ -1554,6 +2123,8 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     auto phase_start = std::chrono::steady_clock::now();
     std::vector<ULONG_PTR> entries(size_t{1} << 22);
     for (int attempt = 0;; ++attempt) {
+        const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::WorkingSetQuery, u64{0},
+                                             u64{0}};
         if (K32QueryWorkingSet(GetCurrentProcess(), entries.data(),
                                static_cast<DWORD>(entries.size() * sizeof(ULONG_PTR)))) {
             break;
@@ -1616,7 +2187,9 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     g_guest_calls_in_unlock.store(0, std::memory_order_relaxed);
     g_longest_guest_in_unlock_ns.store(0, std::memory_order_relaxed);
     // Takes the pages in `pages` (sorted and deduplicated here) out of the working set, run by run.
-    const auto unlock_all = [&](std::vector<uintptr_t>& pages) {
+    // note_cold: the list holds backing pages, which the warm view's caller is told about once,
+    // after the last of them (NoteColdPages; nothing without EDEN_NX2_WARM_VIEW).
+    const auto unlock_all = [&](std::vector<uintptr_t>& pages, bool note_cold) {
         const auto unlock_start = std::chrono::steady_clock::now();
         std::sort(pages.begin(), pages.end());
         pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
@@ -1642,6 +2215,11 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
                         SwitchToThread();
                     }
                 }
+                // EDEN_NX2_WARM_VIEW: not while WarmBacking works on a batch, as in HintCold.
+                // Taken before the call is timed; no lock without the switch.
+                const auto working_set_lock = Impl::ColdLock(impl.get());
+                const HeadchiProtectLog::Scope noted{HeadchiProtectLog::Call::TrimUnlock,
+                                                     u64{begin}, end - begin};
                 const auto call_start = std::chrono::steady_clock::now();
                 unlock(begin, end);
                 const u64 call_us = MicrosSince(call_start);
@@ -1653,6 +2231,9 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
             phases.longest_unlock_us = (std::max)(phases.longest_unlock_us, run_us);
             ++phases.unlock_runs;
             i = j;
+        }
+        if (note_cold) {
+            Impl::NoteColdPages(impl.get(), pages);
         }
         g_zero_trim_unlocking.store(false, std::memory_order_relaxed);
         unlock_us += MicrosSince(unlock_start);
@@ -1672,6 +2253,12 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
     // can be unmapped or protected by a guest thread meanwhile. Trimming keeps the contents, so a
     // write that lands after the check costs a soft fault and nothing else.
     std::vector<uintptr_t> trim;
+    // EDEN_NX2_WARM_VIEW: the view pages holding zeros go here and leave the working set before
+    // anything in trim. WarmBacking can run between two unlock calls, and it brings a backing
+    // page in whose view page is resident: taken out before its view page, a page holding only
+    // zeros could come back in through the backing. Without the switch they go in trim, as before.
+    std::vector<uintptr_t> trim_view;
+    const bool views_first = impl && impl->warm_view;
     size_t zero_bytes = 0;
     for (const uintptr_t page : backing_pages) {
         if (IsZeroPage(reinterpret_cast<const u8*>(page))) {
@@ -1685,24 +2272,30 @@ std::pair<size_t, size_t> HostMemory::TrimZeroPages() const {
             continue;
         }
         const uintptr_t backing_page = backing_begin + *offset;
-        if (IsZeroPage(reinterpret_cast<const u8*>(backing_page))) {
-            trim.push_back(page);
+        const bool zero = IsZeroPage(reinterpret_cast<const u8*>(backing_page));
+        if (zero) {
+            (views_first ? trim_view : trim).push_back(page);
             zero_bytes += PageAlignment;
         }
-        // Reading it put the backing page in the working set: take it out again.
+        // Reading it put the backing page in the working set: take it out again. With
+        // views_first, a zero page's goes out at the end, after its view page.
         if (!std::binary_search(backing_pages.begin(), backing_pages.end(), backing_page)) {
-            (batch_touched ? touched : trim).push_back(backing_page);
+            (batch_touched && !(views_first && zero) ? touched : trim).push_back(backing_page);
             if (touched.size() >= TouchedBatch) {
-                unlock_all(touched);
+                unlock_all(touched, true);
                 touched.clear();
             }
         }
     }
     if (!touched.empty()) {
-        unlock_all(touched);
+        unlock_all(touched, true);
     }
     phases.scan_us = MicrosSince(phase_start) - unlock_us;
-    unlock_all(trim);
+    if (views_first) {
+        unlock_all(trim_view, false);
+    }
+    // With views_first only backing pages are left in trim.
+    unlock_all(trim, true);
     phases.unlock_us = unlock_us;
     phases.guest_calls = g_guest_calls_in_unlock.load(std::memory_order_relaxed);
     phases.longest_guest_us = g_longest_guest_in_unlock_ns.load(std::memory_order_relaxed) / 1000;

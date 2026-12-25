@@ -48,6 +48,14 @@ struct OverlapResult {
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;
 
+/// HEADCHI_BC7: whether `size` bytes of ASTC data at `gpu_addr` hold luminance and alpha only
+/// (two numbers a texel, as a normal map stored in ASTC does). Up to
+/// HeadchiBc7::TwoChannelSamples blocks spread over the data are read, and the first block with
+/// colour ends it. A picture that is grey nearly everywhere can be taken for two-channel data;
+/// one with colour in a block that is read never is.
+[[nodiscard]] bool AstcLooksTwoChannel(const Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr,
+                                       size_t size) noexcept;
+
 /// HEADCHI_TEXTURE_PREFAULT=1 (experiment, boot, default 0, Windows).
 [[nodiscard]] bool TexturePrefaultEnabled() noexcept;
 
@@ -209,6 +217,10 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
                                                           bool native_bgr);
 
 [[nodiscard]] bool IsLayerStrideCompatible(const ImageInfo& lhs, const ImageInfo& rhs);
+
+/// A single-layer render target can leave its array pitch at zero. `joined` took its layers from
+/// `overlap` (ResolveOverlap): take the pitch with them, or its guest size is zero.
+void TakeLayerPitch(ImageInfo& joined, const ImageInfo& overlap) noexcept;
 
 [[nodiscard]] std::optional<SubresourceBase> FindSubresource(const ImageInfo& candidate,
                                                              const ImageBase& image,

@@ -13,7 +13,9 @@ namespace Core::HID {
 
 MotionInput::MotionInput() {
     // Initialize PID constants with default values
-    SetPID(0.3f, 0.005f, 0.0f);
+    // No integral term (zortos293/Lichii #1396): it summed the error once per sample, whatever the
+    // sample rate, so after a fast swing the orientation kept turning for seconds.
+    SetPID(0.3f, 0.0f, 0.0f);
     SetGyroThreshold(ThresholdStandard);
     ResetQuaternion();
     ResetRotations();

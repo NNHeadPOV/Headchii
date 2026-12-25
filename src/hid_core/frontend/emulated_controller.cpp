@@ -24,6 +24,31 @@ constexpr Common::UUID TAS_UUID =
 constexpr Common::UUID VIRTUAL_UUID =
     Common::UUID{{0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x7, 0xFF, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x0}};
 
+namespace {
+/// The bits of EmulatedController::vibration_on that a vibration for the given side covers
+constexpr u8 VibrationSideBits(Common::Input::VibrationSide side) {
+    switch (side) {
+    case Common::Input::VibrationSide::Left:
+        return 1;
+    case Common::Input::VibrationSide::Right:
+        return 2;
+    default:
+        return 3;
+    }
+}
+
+constexpr Common::Input::VibrationStatus StopStatus(Common::Input::VibrationSide side) {
+    return {
+        .low_amplitude = 0.0f,
+        .low_frequency = DEFAULT_VIBRATION_VALUE.low_frequency,
+        .high_amplitude = 0.0f,
+        .high_frequency = DEFAULT_VIBRATION_VALUE.high_frequency,
+        .type = Common::Input::VibrationAmplificationType::Linear,
+        .side = side,
+    };
+}
+} // Anonymous namespace
+
 EmulatedController::EmulatedController(NpadIdType npad_id_type_) : npad_id_type(npad_id_type_) {}
 
 EmulatedController::~EmulatedController() = default;
@@ -271,6 +296,9 @@ bool EmulatedController::AllLoaded(const OutputDevices& outputs) {
 void EmulatedController::ReplaceSharedDevices(ControllerMotionDevices&& motion,
                                               OutputDevices&& output) {
     {
+        std::scoped_lock vibration_lock{vibration_mutex};
+        StopVibrationLocked();
+        vibration_on = {};
         std::scoped_lock lock{device_mutex};
         motion_devices.swap(motion);
         output_devices.swap(output);
@@ -1288,7 +1316,7 @@ bool EmulatedController::SetVibration(bool should_vibrate) {
         vibration_value.high_amplitude = 1.0f;
         vibration_value.low_amplitude = 1.0f;
     }
-    return SetVibration(DeviceIndex::Left, vibration_value);
+    return SetVibration(DeviceIndex::Left, vibration_value, Common::Input::VibrationSide::Both);
 }
 
 bool EmulatedController::SetVibration(u32 slot, Core::HID::VibrationGcErmCommand erm_command) {
@@ -1297,42 +1325,80 @@ bool EmulatedController::SetVibration(u32 slot, Core::HID::VibrationGcErmCommand
         vibration_value.high_amplitude = 1.0f;
         vibration_value.low_amplitude = 1.0f;
     }
-    return SetVibration(DeviceIndex::Left, vibration_value);
+    return SetVibration(DeviceIndex::Left, vibration_value, Common::Input::VibrationSide::Both);
 }
 
-bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration) {
+bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                                      bool nx2_mode2) {
+    return SetVibration(device_index, vibration,
+                        device_index == DeviceIndex::Left ? Common::Input::VibrationSide::Left
+                                                          : Common::Input::VibrationSide::Right,
+                        nx2_mode2);
+}
+
+bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                                      Common::Input::VibrationSide side, bool nx2_mode2,
+                                      const std::optional<TestStrength>& test) {
+    const bool is_stop = vibration.low_amplitude == 0.0f && vibration.high_amplitude == 0.0f;
+
+    std::scoped_lock vibration_lock{vibration_mutex};
+    if (vibration_suspended && !test) {
+        return false;
+    }
+    if (!is_connected && !test && !is_stop) {
+        // Disconnect has stopped the vibration, and this request comes after it.
+        return false;
+    }
     const auto outputs = LoadOutputDevices();
     if (!is_initialized || !AllLoaded(outputs)) {
         return false;
     }
-    if (device_index >= DeviceIndex::MaxDeviceIndex) {
-        return false;
-    }
     const std::size_t index = static_cast<std::size_t>(device_index);
-    if (!outputs[index]) {
-        return false;
-    }
-
-    // Skip duplicated vibrations
-    if (last_vibration_value[index] == vibration) {
-        return Settings::values.vibration_enabled.GetValue();
-    }
-
-    last_vibration_value[index] = vibration;
-
-    if (!Settings::values.vibration_enabled) {
+    if (index >= last_vibration_value.size()) {
         return false;
     }
 
     const auto player_index = Service::HID::NpadIdTypeToIndex(npad_id_type);
     const auto& player = Settings::values.players.GetValue()[player_index];
-    const f32 strength = static_cast<f32>(player.vibration_strength) / 100.0f;
-
-    if (!player.vibration_enabled) {
+    if (!Settings::values.vibration_enabled.GetValue() || (!test && !player.vibration_enabled)) {
+        // Switched off while it was playing: the game's own stop would not get through.
+        StopVibrationLocked();
         return false;
     }
 
-    if (!Settings::values.enable_accurate_vibrations.GetValue()) {
+    if (is_stop && side == Common::Input::VibrationSide::Both) {
+        // The right side can be playing on a device of its own.
+        StopVibrationLocked();
+        return true;
+    }
+
+    // Each side plays on one output device at a time. An on/off vibration plays both sides on the
+    // left device: when a side then gets its value through the other device, end it on this one
+    // first. (The same pad can be both. Its new value follows below.)
+    const u8 sides = VibrationSideBits(side);
+    const std::size_t other_index = 1 - index;
+    const bool moved = (vibration_on[other_index] & sides) != 0;
+    if (moved) {
+        StopVibrationSides(outputs, other_index, sides);
+    }
+
+    const bool streamed = outputs[index]->IsVibrationStreamed();
+    const bool changed_route = moved || last_vibration_streamed[index] != streamed ||
+                               last_vibration_side[index] != side ||
+                               last_vibration_nx2_mode2[index] != nx2_mode2;
+    // Skip duplicated vibrations, but never a stop that the device has not taken yet, nor a
+    // vibration that the device is about to end by itself
+    if (!changed_route && last_vibration_value[index] == vibration &&
+        !(is_stop && (vibration_on[index] & sides) != 0) &&
+        !(Settings::values.enable_renhdrum.GetValue() && streamed) &&
+        (is_stop || outputs[index]->HoldsVibration(side))) {
+        return true;
+    }
+
+    const int strength_percent = test ? test->strength : player.vibration_strength;
+    const f32 strength = static_cast<f32>(strength_percent) / 100.0f;
+
+    if (!Settings::values.enable_accurate_vibrations.GetValue() && !streamed) {
         using std::chrono::duration_cast;
         using std::chrono::milliseconds;
         using std::chrono::steady_clock;
@@ -1340,7 +1406,7 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         const auto now = steady_clock::now();
 
         // Filter out non-zero vibrations that are within 15ms of each other.
-        if ((vibration.low_amplitude != 0.0f || vibration.high_amplitude != 0.0f) &&
+        if (!changed_route && !is_stop &&
             duration_cast<milliseconds>(now - last_vibration_timepoint[index]) < milliseconds(15)) {
             return false;
         }
@@ -1360,19 +1426,97 @@ bool EmulatedController::SetVibration(DeviceIndex device_index, const VibrationV
         .high_amplitude = (std::min)(vibration.high_amplitude * strength, 1.0f),
         .high_frequency = vibration.high_frequency,
         .type = type,
+        .side = side,
+        .nx2_mode2 = nx2_mode2,
+        .trigger_percent = test ? std::optional<u8>{test->trigger_percent} : std::nullopt,
     };
+
+    if (!is_stop) {
+        vibration_on[index] |= sides;
+    }
 
     // Send vibrations to Android's input overlay
     outputs[4]->SetVibration(status);
 
-    return outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+    const bool sent =
+        outputs[index]->SetVibration(status) == Common::Input::DriverResult::Success;
+    // Only a value the device took is a duplicate when it comes again: one that was filtered out
+    // above or that found no controller is tried again.
+    if (sent) {
+        last_vibration_value[index] = vibration;
+        last_vibration_streamed[index] = streamed;
+        last_vibration_side[index] = side;
+        last_vibration_nx2_mode2[index] = nx2_mode2;
+        if (is_stop) {
+            vibration_on[index] &= static_cast<u8>(~sides);
+        }
+    }
+    return sent;
+}
+
+bool EmulatedController::TestVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                                       int strength, u8 trigger_percent) {
+    return SetVibration(device_index, vibration,
+                        device_index == DeviceIndex::Left ? Common::Input::VibrationSide::Left
+                                                          : Common::Input::VibrationSide::Right,
+                        false, TestStrength{strength, trigger_percent});
+}
+
+void EmulatedController::StopVibration() {
+    std::scoped_lock vibration_lock{vibration_mutex};
+    StopVibrationLocked();
+}
+
+void EmulatedController::SuspendVibration(bool suspended) {
+    std::scoped_lock vibration_lock{vibration_mutex};
+    vibration_suspended = suspended;
+    if (suspended) {
+        StopVibrationLocked();
+    }
+}
+
+void EmulatedController::StopVibrationLocked() {
+    using Common::Input::VibrationSide;
+    last_vibration_value = {DEFAULT_VIBRATION_VALUE, DEFAULT_VIBRATION_VALUE};
+    last_vibration_timepoint = {};
+    if (vibration_on[0] == 0 && vibration_on[1] == 0) {
+        return;
+    }
+    const auto outputs = LoadOutputDevices();
+    if (!AllLoaded(outputs)) {
+        return;
+    }
+    // Both sides on each device, also where only one of them is on.
+    for (std::size_t index = 0; index < vibration_on.size(); ++index) {
+        if (vibration_on[index] != 0) {
+            StopVibrationSides(outputs, index, VibrationSideBits(VibrationSide::Both));
+        }
+    }
+    outputs[4]->SetVibration(StopStatus(VibrationSide::Both));
+}
+
+void EmulatedController::StopVibrationSides(const OutputDevices& outputs, std::size_t index,
+                                            u8 sides) {
+    using Common::Input::VibrationSide;
+    const VibrationSide side = sides == VibrationSideBits(VibrationSide::Left) ? VibrationSide::Left
+                               : sides == VibrationSideBits(VibrationSide::Right)
+                                   ? VibrationSide::Right
+                                   : VibrationSide::Both;
+    // The value this device was sent last is no duplicate any more.
+    last_vibration_value[index] = DEFAULT_VIBRATION_VALUE;
+    // (a stop that did not get through is sent again with the game's next one)
+    if (outputs[index]->SetVibration(StopStatus(side)) == Common::Input::DriverResult::Success) {
+        vibration_on[index] &= static_cast<u8>(~sides);
+    }
 }
 
 VibrationValue EmulatedController::GetActualVibrationValue(DeviceIndex device_index) const {
-    if (device_index >= DeviceIndex::MaxDeviceIndex) {
+    const std::size_t index = static_cast<std::size_t>(device_index);
+    if (index >= last_vibration_value.size()) {
         return Core::HID::DEFAULT_VIBRATION_VALUE;
     }
-    return last_vibration_value[static_cast<std::size_t>(device_index)];
+    std::scoped_lock vibration_lock{vibration_mutex};
+    return last_vibration_value[index];
 }
 
 bool EmulatedController::IsVibrationEnabled(std::size_t device_index) {
@@ -1781,7 +1925,10 @@ void EmulatedController::Disconnect() {
         trigger_guard.Cancel();
         return;
     }
+    // Its output devices stay loaded. Nothing plays on them from here on.
+    std::scoped_lock vibration_lock{vibration_mutex};
     is_connected = false;
+    StopVibrationLocked();
 }
 
 bool EmulatedController::IsConnected(bool get_temporary_value) const {
@@ -1818,6 +1965,11 @@ void EmulatedController::SetNpadStyleIndex(NpadStyleIndex npad_type_) {
     }
     if (is_connected) {
         LOG_WARNING(Service_HID, "Controller {} type changed while it's connected", Service::HID::NpadIdTypeToIndex(npad_id_type));
+    }
+    {
+        // The game drives the new type anew.
+        std::scoped_lock vibration_lock{vibration_mutex};
+        StopVibrationLocked();
     }
     npad_type = npad_type_;
 }

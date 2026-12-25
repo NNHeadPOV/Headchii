@@ -19,9 +19,12 @@
 #include "common/common_types.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nx2_hitch.h"
 #include "common/memory_detect.h"
 #include "video_core/memory_stage_link.h"
+#include "video_core/vulkan_common/driver_allocator.h"
 #include "video_core/vulkan_common/shader_fallback.h"
+#include "video_core/vulkan_common/view_once.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
@@ -690,7 +693,8 @@ void DumpRecentDestroys(u64 window_ms) {
 }
 
 void Destroy(VkInstance instance, const InstanceDispatch& dld) noexcept {
-    dld.vkDestroyInstance(instance, HostAllocator());
+    const VkAllocationCallbacks* const driver = TakeDriverAllocatorOf(instance);
+    dld.vkDestroyInstance(instance, driver != nullptr ? driver : HostAllocator());
 }
 
 void Destroy(VkDevice device, const InstanceDispatch& dld) noexcept {
@@ -747,11 +751,13 @@ void Destroy(VkDevice device, VkFramebuffer handle, const DeviceDispatch& dld) n
 
 void Destroy(VkDevice device, VkImage handle, const DeviceDispatch& dld) noexcept {
     DestroyRing::Note("Image", u64(handle));
+    ViewOnce::NoteImageDestroyed(handle);
     dld.vkDestroyImage(device, handle, nullptr);
 }
 
 void Destroy(VkDevice device, VkImageView handle, const DeviceDispatch& dld) noexcept {
     DestroyRing::Note("ImageView", u64(handle));
+    ViewOnce::NoteViewDestroyed(handle);
     dld.vkDestroyImageView(device, handle, nullptr);
 }
 
@@ -851,7 +857,14 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
         .ppEnabledExtensionNames = extensions.data(),
     };
     VkInstance instance;
-    Check(dispatch.vkCreateInstance(&ci, HostAllocator(), &instance));
+    // The counted callbacks of FRITCHII_RAM_VK_HOST_ALLOC when asked for, or those AMD's compiler
+    // needs on a small card (driver_allocator.h). Null otherwise.
+    const VkAllocationCallbacks* const counted = HostAllocator();
+    const VkAllocationCallbacks* const driver = counted != nullptr ? nullptr : DriverAllocator();
+    Check(dispatch.vkCreateInstance(&ci, driver != nullptr ? driver : counted, &instance));
+    if (driver != nullptr) {
+        NoteDriverAllocatorInstance(instance);
+    }
     if (!Proc(dispatch.vkDestroyInstance, dispatch, "vkDestroyInstance", instance)) {
         // We successfully created an instance but the destroy function couldn't be loaded.
         // This is a good moment to panic.
@@ -861,10 +874,37 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
 }
 
 std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
-    u32 num;
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, nullptr));
-    std::vector<VkPhysicalDevice> physical_devices(num);
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data()));
+    // Port of zortos293/Lichii#3921. VK_INCOMPLETE is a success code: some devices weren't
+    // returned. The list can change between the two calls, so ask again, with room to spare in case
+    // the count is short. An implicit layer can leave the list incomplete every time; the devices
+    // it did return are valid.
+    constexpr u32 MaxAttempts = 4;
+    constexpr u32 SpareRoom = 8;
+    std::vector<VkPhysicalDevice> physical_devices;
+    VkResult result = VK_INCOMPLETE;
+    for (u32 attempt = 0; attempt < MaxAttempts && result == VK_INCOMPLETE; ++attempt) {
+        u32 num = 0;
+        if (const VkResult count_result = dld->vkEnumeratePhysicalDevices(handle, &num, nullptr);
+            count_result != VK_INCOMPLETE) {
+            Check(count_result);
+        }
+        num += attempt == 0 ? 0 : SpareRoom;
+        physical_devices.assign(num, VkPhysicalDevice{});
+        result = dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data());
+        if (result != VK_INCOMPLETE) {
+            Check(result);
+        }
+        physical_devices.resize((std::min)(static_cast<size_t>(num), physical_devices.size()));
+        std::erase(physical_devices, VkPhysicalDevice{});
+    }
+    if (result == VK_INCOMPLETE) {
+        if (physical_devices.empty()) {
+            throw Exception(result);
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "The Vulkan device list stayed incomplete, using the {} device(s) it returned",
+                    physical_devices.size());
+    }
     SortPhysicalDevices(physical_devices, *dld);
     return physical_devices;
 }
@@ -902,6 +942,7 @@ void Image::Release() const noexcept {
                 }
             }
         }
+        ViewOnce::NoteImageDestroyed(handle);
         vmaDestroyImage(allocator, handle, allocation);
     }
 }
@@ -946,6 +987,7 @@ Image::DestroyTiming Image::DestroyTimed() noexcept {
     };
     // Counted outside the timed steps (vmaGetHeapBudgets can ask the driver every 30 operations).
     const u64 blocks_before = allocation != nullptr ? VmaMemoryObjectCount(allocator) : 0;
+    ViewOnce::NoteImageDestroyed(handle);
     const u64 t0 = now();
     dld->vkDestroyImage(owner, handle, nullptr);
     const u64 t1 = now();
@@ -1213,7 +1255,11 @@ PipelineLayout Device::CreatePipelineLayout(const VkPipelineLayoutCreateInfo& ci
 
 Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, VkPipelineCache cache) const {
     VkPipeline object = VK_NULL_HANDLE;
-    auto result = dld->vkCreateGraphicsPipelines(handle, cache, 1, &ci, nullptr, &object);
+    const Common::Nx2Hitch::LongScope long_frame{Common::Nx2Hitch::Cause::PipelineBuild};
+    auto result = [&] {
+        const PipelineBuildMemory build_memory;
+        return dld->vkCreateGraphicsPipelines(handle, cache, 1, &ci, nullptr, &object);
+    }();
     if (ShaderFallback::Holding()) [[unlikely]] {
         result = ShaderFallback::Checked(handle, *dld, cache, ci, result, object);
     }
@@ -1229,7 +1275,11 @@ Pipeline Device::CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci, 
 Pipeline Device::CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                        VkPipelineCache cache) const {
     VkPipeline object = VK_NULL_HANDLE;
-    auto result = dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object);
+    const Common::Nx2Hitch::LongScope long_frame{Common::Nx2Hitch::Cause::PipelineBuild};
+    auto result = [&] {
+        const PipelineBuildMemory build_memory;
+        return dld->vkCreateComputePipelines(handle, cache, 1, &ci, nullptr, &object);
+    }();
     if (ShaderFallback::Holding()) [[unlikely]] {
         result = ShaderFallback::Checked(handle, *dld, cache, ci, result, object);
     }

@@ -1113,10 +1113,10 @@ Result IHidServer::IsVibrationDeviceMounted(
 }
 
 Result IHidServer::SendNx2VibrationValues(
-    u64 unknown, AppletResourceUserId aruid,
+    u64 mode, AppletResourceUserId aruid,
     InArray<Core::HID::VibrationDeviceHandle, BufferAttr_HipcPointer> vibration_handles,
     InArray<Core::HID::VibrationValue, BufferAttr_HipcPointer> vibration_values) {
-    LOG_DEBUG(Service_HID, "called, unknown={}, applet_resource_user_id={}", unknown, aruid.pid);
+    LOG_DEBUG(Service_HID, "called, mode={}, applet_resource_user_id={}", mode, aruid.pid);
 
     // Unlike 206 this never fails: rumble is best effort and the command is only known from
     // captures, so an unexpected handle or layout shouldn't return an error a game may treat as
@@ -1124,7 +1124,7 @@ Result IHidServer::SendNx2VibrationValues(
     const auto count = (std::min)(vibration_handles.size(), vibration_values.size());
     for (std::size_t i = 0; i < count; i++) {
         const auto result = GetResourceManager()->SendVibrationValue(
-            aruid.pid, vibration_handles[i], vibration_values[i]);
+            aruid.pid, vibration_handles[i], vibration_values[i], mode == 2);
         if (result.IsError()) {
             LOG_DEBUG(Service_HID, "failed to send vibration {}, result={:#x}", i, result.raw);
         }

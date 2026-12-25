@@ -238,6 +238,9 @@ void Init(QWidget* root) {
 
     system = std::make_unique<Core::System>();
     vfs = std::make_unique<FileSys::RealVfsFilesystem>();
+    // System's factories keep files of vfs until it is destroyed, after the globals below it.
+    // (zortos293/Lichii#3867, commit 479eb2415)
+    system->SetFilesystem(vfs);
     provider = std::make_unique<FileSys::ManualContentProvider>();
 
     // initialization stuff
@@ -332,10 +335,11 @@ std::filesystem::path GetEdenCommand() {
     // TODO: flatpak?
     QString appimage = QString::fromLocal8Bit(getenv("APPIMAGE"));
     if (!appimage.isEmpty()) {
-        command = std::filesystem::path{appimage.toStdString()};
+        command = std::filesystem::path{appimage.toStdU16String()};
     } else {
+        // As UTF-16: Windows reads a narrow path in the PC's own code page.
         const QStringList args = QGuiApplication::arguments();
-        command = args[0].toStdString();
+        command = std::filesystem::path{args[0].toStdU16String()};
     }
 
     // If relative path, make it an absolute path

@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <string_view>
+#include <thread>
+#include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include <stdexcept>
 #include "common/fs/path_util.h"
@@ -61,7 +64,9 @@ void Config::Initialize(const std::string& config_name) {
         Reload();
         break;
     case ConfigType::InputProfile:
-        config_loc = FS::PathToUTF8String(fs_config_loc / "input" / config_file);
+        // As UTF-8: on Windows a plain string is read in the system's code page, and a name with
+        // an accent was saved garbled (from Lichii #2662, commit be90b497d).
+        config_loc = FS::PathToUTF8String(fs_config_loc / "input" / FS::ToU8String(config_file));
         CheckConfigLocation(config_loc);
         void(FS::CreateParentDir(config_loc));
         SetUpIni();
@@ -98,24 +103,20 @@ void Config::WriteToIni() const {
         break;
     }
     LOG_INFO(Config, "Writing {} configuration to: {}", config_type, config_loc);
-    FILE* fp = nullptr;
-#ifdef _WIN32
-    fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb");
-#else
-    fp = fopen(config_loc.c_str(), "wb");
-#endif
-
-    if (fp == nullptr) {
-        LOG_ERROR(Frontend, "Config file could not be saved!");
+    if (unreadable) {
+        LOG_ERROR(Frontend, "Config file could not be saved: it could not be read before, and "
+                            "defaults would replace what is in it");
         return;
     }
 
-    CSimpleIniA::FileWriter writer(fp);
-    const SI_Error rc = config->Save(writer, false);
-    fclose(fp);
-    if (rc < 0) {
+    // Never into the file itself: a process that ended during the save left it empty or cut off.
+    std::string contents;
+    if (config->Save(contents, false) < 0 ||
+        !FS::ReplaceFileContents(std::filesystem::path{FS::ToU8String(config_loc)}, contents)) {
         LOG_ERROR(Frontend, "Config file could not be saved!");
-    } else if (on_written) {
+        return;
+    }
+    if (on_written) {
         on_written(*this);
     }
 }
@@ -125,18 +126,37 @@ void Config::SetUpIni() {
     config->SetUnicode(true);
     config->SetSpaces(false);
 
-    FILE* fp = nullptr;
+    const auto open = [this] {
+        FILE* file = nullptr;
 #ifdef _WIN32
-    _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
-    if (fp == nullptr) {
-        fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
-    }
+        _wfopen_s(&file, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
 #else
-    fp = fopen(config_loc.c_str(), "rb");
-    if (fp == nullptr) {
-        fp = fopen(config_loc.c_str(), "wb");
-    }
+        file = fopen(config_loc.c_str(), "rb");
 #endif
+        return file;
+    };
+    // Whether a file is there. Yes if that cannot be told.
+    const auto there = [this] {
+        std::error_code error;
+        return std::filesystem::exists(std::filesystem::path{FS::ToU8String(config_loc)}, error) ||
+               error;
+    };
+
+    FILE* fp = open();
+    // Another program can have it open for a moment.
+    for (int attempt = 0; fp == nullptr && attempt < 10 && there(); ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        fp = open();
+    }
+    unreadable = fp == nullptr && there();
+    if (fp == nullptr && !unreadable) {
+        // Only a new one: this mode empties a file that exists.
+#ifdef _WIN32
+        fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
+#else
+        fp = fopen(config_loc.c_str(), "wb");
+#endif
+    }
 
     if (fp == nullptr) {
         LOG_ERROR(Frontend, "Config file could not be loaded!");

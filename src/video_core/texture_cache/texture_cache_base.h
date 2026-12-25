@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -39,6 +40,7 @@
 #include "video_core/texture_cache/pending_download.h"
 #include "common/thread_worker.h"
 #include "core/gpu_dirty_memory_manager.h"
+#include "video_core/buffer_cache/headchi_buffer_gc_retain.h"
 #include "video_core/compatible_formats.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/control/channel_state_cache.h"
@@ -46,16 +48,22 @@
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/fence_release_stats.h"
 #include "video_core/game_dlss_status.h"
+#include "video_core/headchi_zero_share.h"
 #include "video_core/nx2.h"
 #include "video_core/surface.h"
+#include "video_core/texture_cache/collector_memory.h"
 #include "video_core/texture_cache/descriptor_table.h"
 #include "video_core/texture_cache/draw_template.h"
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/land_parallel.h"
+#include "video_core/texture_cache/land_touch.h"
 #include "video_core/texture_cache/lost_contents.h"
+#include "video_core/texture_cache/lost_exact.h"
 #include "video_core/texture_cache/render_targets.h"
+#include "video_core/texture_cache/texture_ahead.h"
+#include "video_core/texture_cache/texture_learned.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/textures/texture.h"
 #include "video_core/textures/unswizzle_worker.h"
@@ -179,6 +187,9 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     u64 budget_check_frames{};
     u32 seen_pressure_events{};   ///< Allocator pressure events already answered
     u32 seen_failed_images{};     ///< Images the allocator could not make, already collected for
+    /// HEADCHI_BUFFER_GC_RETAIN: both answers wait while its kept buffers make room.
+    HeadchiBufferGcRetain::Answer pressure_answer;
+    HeadchiBufferGcRetain::Answer failed_answer;
     u64 pressure_margin{};        ///< Extra room under the budget after images did not fit
     u64 pressure_quiet_frames{};  ///< Frames since the last such image
     u64 slack_margin{};           ///< Extra room for allocator block space the driver counts as used
@@ -270,6 +281,16 @@ class TextureCache : public VideoCommon::ChannelSetupCaches<TextureCacheChannelI
     /// image was cleared (mode 1); mode 2 only counts.
     bool TryZeroUpload(Image& image);
 
+    /// HEADCHI_ZERO_SHARE: whether the bytes of the image that count (`runs`) are all zero, looked
+    /// at on several threads. Adds the bytes looked at to `looked`.
+    [[nodiscard]] bool LookForData(const Image& image, bool slice, Headchii::ZeroShare::Runs runs,
+                                   size_t& looked);
+
+    /// HEADCHI_ZERO_SHARE=2: compares that answer with the slow way. For a slice, which has no
+    /// earlier look, that is untiling it. True if the image is all zero by both.
+    [[nodiscard]] bool CompareLooks(const Image& image, bool slice, Headchii::ZeroShare::Runs runs,
+                                    bool shared, bool alone);
+
     /// The 10 s line of FRITCHII_ZERO_UPLOAD (TickFrame).
     void LogZeroUploads();
 
@@ -337,6 +358,12 @@ public:
 
     /// Notify the cache that a new frame has been queued
     void TickFrame();
+
+    /// HEADCHI_TEXTURE_LEARN: the file with the list of the game that starts now. Locks the cache.
+    void OpenLearnedTextures(const std::filesystem::path& file) {
+        std::scoped_lock lock{mutex};
+        ahead_learned.Open(file);
+    }
 
     /// Return a constant reference to the given image view id
     [[nodiscard]] const ImageView& GetImageView(ImageViewId id) const noexcept;
@@ -823,6 +850,8 @@ private:
     /// EXP121: forgets queued downloads (the images stay) overlapping guest bytes written now.
     void DropCollectDownloadsIn(DAddr cpu_addr, size_t size);
     void DropCollectDownload(size_t index);
+    /// HEADCHI_LAND_TOUCH: the host memory of a GPU address, or null.
+    [[nodiscard]] u8* LandTouchPointer(GPUVAddr address);
 
     /// Find or create an image view in the guest descriptor table
     ImageViewId VisitImageView(u32 index, bool compute);
@@ -835,12 +864,70 @@ private:
 
     void RefreshContents(Image& image, ImageId image_id);
 
+    /// The buffer the garbage collector copies an image back with, or nothing: then the image
+    /// stays (collector_memory.h).
+    auto CollectorStaging(size_t size, bool deferred) {
+        if constexpr (requires { runtime.CollectorStagingBuffer(size, deferred); }) {
+            return runtime.CollectorStagingBuffer(size, deferred);
+        } else {
+            return std::optional{runtime.DownloadStagingBuffer(size, deferred)};
+        }
+    }
+    CollectorMemory::Hold collector_hold;
+    /// It got no buffer of this size. Nothing is prepared ahead for a while either.
+    void HoldCollector(u64 bytes);
+
     /// Upload data from guest to an image
     template <typename StagingBuffer>
     void UploadImageContents(Image& image, StagingBuffer& staging_buffer);
 
     /// Create a new image view from a guest descriptor
     [[nodiscard]] ImageViewId CreateImageView(const TICEntry& config);
+
+    /// HEADCHI_TEXTURE_AHEAD (texture_ahead.h). The frame's step, at its first graphics texture
+    /// lookup: reads part of the texture table and makes textures no draw has used yet.
+    void PrepareTexturesAhead();
+    /// `only_look` (HEADCHI_TEXTURE_LEARN): one the list knows becomes a wish and is not made yet.
+    [[nodiscard]] TextureAhead::Refusal PrepareTextureAhead(u32 slot, u64 hash,
+                                                            const TICEntry& header,
+                                                            bool only_look = false);
+    /// HEADCHI_TEXTURE_LEARN: makes the wishes, those of the next turn first.
+    void MakeWishedTextures(GPUVAddr table, std::chrono::steady_clock::time_point start,
+                            u64 budget);
+    /// TextureAhead::LookNear for one entry. True when the frame's time is spent.
+    [[nodiscard]] bool LookNear(u32 slot, u64 hash, const TICEntry& header, bool ready, bool making,
+                                std::chrono::steady_clock::time_point start);
+    /// Whether there is a view of this entry's texture; notes when a draw last used it.
+    [[nodiscard]] bool NoteIfDrawn(u32 slot, const TICEntry& header);
+    /// Marks prepared images whose memory or table entry changed; TickTexturesAhead deletes them.
+    void CheckPreparedImages();
+    /// Frame end, where the collector deletes images too: deletions, room, reports.
+    void TickTexturesAhead(bool out_of_memory);
+    void LogTexturesAhead();
+    /// HEADCHI_TEXTURE_AHEAD_KEEP, at the end of a frame: marks what the turns did not use.
+    void LetGoAfterTurns();
+    void LogTextureOrder(const TextureAhead::Work& work, const char* what, u64 number);
+    /// Its first use: from here on it is an image like any other.
+    void UsePreparedImage(ImageBase& image);
+    /// Takes it out of the list, back into total_used_memory and under a place of its own in the
+    /// LRU.
+    TextureAhead::Prepared ReleasePreparedImage(ImageBase& image);
+    /// Deletes a prepared image nobody has used.
+    void DropPreparedImage(ImageId image_id, bool retry);
+    /// FRITCHII_SMALL_CARD, part Fit: deletes prepared images at once until the rest, the textures
+    /// in use and `incoming` more bytes stay within critical_memory, or none is left.
+    void PreparedGiveWay(u64 incoming);
+    void NotePreparedGone(const TextureAhead::Prepared& prepared);
+    /// Before an image is made in this range: the prepared ones there go, so it finds what it
+    /// would have found without them.
+    void DropPreparedImagesIn(DAddr cpu_addr, size_t size);
+    /// Counts an image a draw's or dispatch's texture lookup made.
+    void NoteDrawMadeImage(ImageViewId view_id, u32 slot, bool compute, const TICEntry& header,
+                           u64 ns);
+    /// HEADCHI_TEXTURE_LEARN: the texture's name in the list, from its memory as it is now.
+    [[nodiscard]] u64 TextureMark(const ImageInfo& info, GPUVAddr gpu_addr, u32 size);
+    void NoteLearnedTexture(const TICEntry& header, u64 ns);
+    void LogTexturesLearned();
 
     /// Find or create an image from the given parameters
     [[nodiscard]] ImageId FindOrInsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
@@ -1529,6 +1616,8 @@ private:
     /// none for an unbacked image (too large to back, or over unwritten sparse blocks), what is
     /// bound to its layers for a SparseLayers one.
     u64 ImageMemoryBytes(const Image& image) const;
+    /// HEADCHI_BC7: whether the runtime keeps this ASTC picture as RGBA8 although BC7 is on.
+    [[nodiscard]] bool Bc7KeepsRgba8(const ImageInfo& info) const;
 
     void QueueAsyncDecode(Image& image, ImageId image_id);
     void TickAsyncDecode();
@@ -1716,6 +1805,8 @@ private:
         LostUploaded = 2, ///< Uploaded guest bytes some of which a dropped image left stale
         LostZeroed = 4,   ///< FRITCHII_STALE_ZERO cleared it instead of leaving it undefined
         LostDrawn = 8,    ///< Drawn into since without a clear of the whole image
+        LostLeftOut = 16, ///< HEADCHI_LOST_EXACT=2: would hold other bytes with 1
+        LostLeftOutFits = 32, ///< Of them: it could show the picture 1 would not have saved
     };
     /// FRITCHII_LOST_WRITEBACK's drop paths (CollectDownload::lost_path).
     static constexpr u8 LostPathCollector = 1; ///< The collector's bad overlaps
@@ -1811,7 +1902,24 @@ private:
     u64 lost_keep_tokens{};
     u64 lost_keep_refill_ns{};
     [[nodiscard]] bool OverlapsLostRead(DAddr addr, u64 size) const;
-    void LearnLostRead(DAddr addr, u64 size);
+    struct LearnedRange {
+        size_t index; ///< In lost_read_ranges (LostReadRing: nothing learned)
+        bool added;   ///< Else it was known
+    };
+    LearnedRange LearnLostRead(DAddr addr, u64 size);
+    /// HEADCHI_LOST_EXACT (see lost_exact.h); nullptr until it is needed, always without it.
+    std::unique_ptr<LostExact::State> lost_exact;
+    [[nodiscard]] LostExact::State& LostExactState();
+    [[nodiscard]] static LostExact::Picture LostExactPicture(const ImageBase& image);
+    /// HEADCHI_LOST_EXACT: the reader of a learned range.
+    void LearnLostReader(const ImageBase& image, LearnedRange learned);
+    /// HEADCHI_LOST_EXACT: why a large image over a learned range is written back, or not (Out).
+    [[nodiscard]] LostExact::Why LostExactWhy(const ImageBase& image);
+    void CountLostExact(const ImageBase& image, LostExact::Why why);
+    /// HEADCHI_LOST_EXACT=2: an upload, perhaps from bytes that 1 would not have saved.
+    void NoteLeftOutUpload(ImageBase& image);
+    /// HEADCHI_LOST_EXACT=2: a use of an image with LostLeftOut that is not just a draw into it.
+    void NoteLeftOutUse(ImageBase& image, bool invalidate);
     /// Takes `bytes` of the budget; guarded (not learned) images leave half of it to learned ones.
     bool TakeLostKeepBudget(u64 bytes, bool learned, int keep);
     /// The drop that left [addr, addr + size) stale, newest first (nullptr: none recorded).
@@ -1936,6 +2044,7 @@ private:
         u64 tick;
         u64 bytes;
         Image image;
+        bool ahead; ///< prepared ahead and never used (ahead_sentenced_bytes)
     };
     std::deque<GpuSentencedImage> gpu_sentenced_images;
     u64 gpu_sentenced_bytes{};
@@ -1976,6 +2085,8 @@ private:
         u64 memory_bytes;      ///< device memory counted as freed while queued
         bool cpu_modified;     ///< the image was CpuModified then (a CPU write since drops it)
         u8 lost_path;          ///< FRITCHII_LOST_WRITEBACK's drop path (0 = the collector's own)
+        bool left_out;         ///< HEADCHI_LOST_EXACT=2: 1 would not have queued it
+        LandTouch::Entry touch{}; ///< HEADCHI_LAND_TOUCH: its pages on the helper thread
     };
     std::deque<CollectDownload> collect_downloads;
     u64 collect_download_staging{};
@@ -1988,6 +2099,43 @@ private:
         u64 landed_under;   ///< landed although such an overlap is still GPU-only (LAND_UNDER)
     } collect_stats{};
     LandParallel::Counts land_counts{}; ///< LandCollectDownloads, since the last report
+    /// HEADCHI_LAND_TOUCH: the helper thread that touches queued write-backs' pages, and its
+    /// counts since the last report. Its jobs point into the game's memory and into download
+    /// buffers; both outlive this cache, and DropCollectDownload stops a job before its buffer
+    /// is given back.
+    LandTouch::Lander land_touch;
+    // HEADCHI_TEXTURE_AHEAD, all under the cache's mutex.
+    TextureAhead::Slots ahead_slots;
+    TextureAhead::Neighbours ahead_near;
+    TextureAhead::Turns ahead_turns; ///< HEADCHI_TEXTURE_AHEAD_KEEP
+    /// The best tier that found no room since TickTexturesAhead last made some (Count = none).
+    TextureAhead::Tier ahead_want = TextureAhead::Tier::Count;
+    std::vector<TextureAhead::Prepared> ahead_images;
+    TextureAhead::Counts ahead_counts{};
+    TextureAhead::Work ahead_frame{};  ///< the frame so far
+    TextureLearned::List ahead_learned; ///< HEADCHI_TEXTURE_LEARN
+    TextureLearned::Counts learn_counts{};
+    std::vector<TextureAhead::Wish> ahead_wishes; ///< of the table followed; the next one last
+    bool ahead_wishes_sorted = false;
+    u32 ahead_wishes_reached = 0; ///< TextureLearned::List::Reached when they were sorted
+    u32 learn_generation = 0; ///< the table learn_passes and ahead_wishes are of
+    u32 learn_passes = 0;     ///< over the whole of it
+    u64 ahead_held = 0;                ///< device memory of ahead_images, not in total_used_memory
+    u64 ahead_limit = 0;               ///< what ahead_held may reach (TextureAhead::HeldLimit)
+    u64 ahead_budget = 0;              ///< the budget and the card's memory ahead_limit is from
+    u64 ahead_local = 0;
+    u64 ahead_paused_until = 0;        ///< frame_tick
+    /// Of gpu_sentenced_bytes: prepared images nothing used. They are gone as soon as the GPU is
+    /// past them, and no reason to give the textures in use less memory for longer.
+    u64 ahead_sentenced_bytes = 0;
+    size_t ahead_checked = 0;          ///< CheckPreparedImages' place in ahead_images
+    size_t ahead_lru_index = SIZE_MAX; ///< one LRU node for all of them, touched every frame
+    bool ahead_due = false;            ///< the frame's step has not run
+    bool ahead_busy = false;           ///< draws made textures in the last frame
+    bool ahead_short = false;          ///< one did not fit in this frame (small cards)
+    bool ahead_no_memory = false;      ///< the collector got no buffer since TickTexturesAhead
+    bool ahead_drops = false;          ///< some of ahead_images are marked
+    bool ahead_dropping = false;
     /// HEADCHI_COLLECT_QUEUE_CHECK: queue-limit hits, since the last report.
     struct CollectQueueCheckStats {
         u64 requests{};

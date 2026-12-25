@@ -26,6 +26,7 @@
 
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/early_compute.h"
+#include "video_core/renderer_vulkan/list_ahead.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_submit_merge.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
@@ -89,7 +90,7 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
     if (device.IsBufferDeviceAddressSupported()) {
         flags |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
-    const VkBufferCreateInfo buffer_ci = {
+    VkBufferCreateInfo buffer_ci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
@@ -99,6 +100,7 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
     };
+    device.ShareWithSideQueue(buffer_ci); // a read's copy comes from here
     if (!within_budget) {
         return memory_allocator.CreateBufferOverBudget(
             buffer_ci,
@@ -135,6 +137,9 @@ vk::Buffer CreateGuestBuffer(const Device& device, const MemoryAllocator& memory
             throw;
         }
     }
+    // HEADCHI_BUFFER_GC_RETAIN: the kept buffers go at the end of this frame. Their memory is back
+    // some frames later, too late for the tries below.
+    VideoCommon::HeadchiBufferGcRetain::BuffersFirst();
     using Clock = std::chrono::steady_clock;
     static std::atomic<s64> last_release_ms{-1000};
     const s64 now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -554,6 +559,11 @@ u64 BufferCacheRuntime::GetDeviceMemoryUsage() const {
         return device.LastDeviceMemoryUsage();
     }
     return device.GetDeviceMemoryUsage();
+}
+
+bool BufferCacheRuntime::MainHeapUsage(u64& usage, u64& budget) const {
+    // Asks the driver only, not the allocator, so the memory stage's thread may call it.
+    return !device.IsIntegrated() && device.MainHeapUsage(usage, budget) && budget != 0;
 }
 
 bool BufferCacheRuntime::CanReportMemoryUsage() const {
@@ -987,6 +997,10 @@ bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {
     }
     if (is_written && !ref.sparse) {
         return false;
+    }
+    if (ref.sparse && ListAheadRecorder::Mode() != 0) [[unlikely]] {
+        // HEADCHI_LIST_AHEAD: the segments' buffers are bound to the same memory.
+        MultiRangeBuffers().Add(ref.handle);
     }
     // A sparse buffer is bound to its segments' own memory: there is nothing to gather, and it
     // may never be in a copy, because UploadBatch tells buffers apart by their handles.

@@ -229,4 +229,7 @@ size_t PixelComponentSizeBitsInteger(PixelFormat format);
 std::pair<u32, u32> GetASTCBlockSize(PixelFormat format);
 u64 TranscodedAstcSize(u64 base_size, PixelFormat format);
 
+/// The size of `base_size` bytes of ASTC data once decoded to RGBA8.
+u64 DecodedAstcSize(u64 base_size, PixelFormat format);
+
 } // namespace VideoCore::Surface

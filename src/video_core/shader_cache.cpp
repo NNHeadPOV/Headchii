@@ -27,6 +27,7 @@
 #include "video_core/fire_emblem_upscale.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/headchi_program_learn.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/memstage_shadow.h"
@@ -200,6 +201,8 @@ bool ShaderCache::RefreshStages(std::array<u64, 6>& unique_hashes) try {
         }
         if (!shader_info) {
             const u32 start_address{native ? 0 : shader_config.offset};
+            // HEADCHI_PROGRAM_LEARN: what this program costs here, step by step.
+            const Headchii::ProgramLearn::StepScope first{Headchii::ProgramLearn::Step::First};
             try {
                 // Native programs are lowered while the environment is built (once: the
                 // ShaderInfo keeps the result for the pipeline's environments).
@@ -316,6 +319,8 @@ const ShaderInfo* ShaderCache::ComputeShader() {
         // caller already turns a missing shader into a failed dispatch.
         return nullptr;
     } else {
+        // HEADCHI_PROGRAM_LEARN: what this program costs here, step by step.
+        const Headchii::ProgramLearn::StepScope first{Headchii::ProgramLearn::Step::First};
         try {
             RethrowIfRejected(*cpu_shader_addr);
             ComputeEnvironment env{*kepler_compute, *gpu_memory, program_base, qmd.program_start};
@@ -570,6 +575,7 @@ ShaderCache::Entry* ShaderCache::NewEntry(VAddr addr, VAddr addr_end, ShaderInfo
 
 const ShaderInfo* ShaderCache::MakeShaderInfo(GenericEnvironment& env, VAddr cpu_addr) {
     auto info = std::make_unique<ShaderInfo>();
+    Headchii::ProgramLearn::StepScope hashing{Headchii::ProgramLearn::Step::Hash};
     if (const std::optional<u64> cached_hash{env.Analyze()}) {
         info->unique_hash = *cached_hash;
         info->size_bytes = env.CachedSizeBytes();
@@ -581,6 +587,7 @@ const ShaderInfo* ShaderCache::MakeShaderInfo(GenericEnvironment& env, VAddr cpu
         info->unique_hash = env.CalculateHash();
         info->size_bytes = env.ReadSizeBytes();
     }
+    hashing.End();
     info->lowered_native = env.LoweredNative();
     info->vertex_attribute_mask = VertexAttributeMaskOf(env);
     if (env.IsNativeProgram() && env.ShaderStage() == Shader::Stage::VertexB) {
@@ -588,6 +595,7 @@ const ShaderInfo* ShaderCache::MakeShaderInfo(GenericEnvironment& env, VAddr cpu
     }
     const size_t size_bytes{env.SourceSizeBytes() ? env.SourceSizeBytes() : info->size_bytes};
     const ShaderInfo* const result{info.get()};
+    const Headchii::ProgramLearn::StepScope registering{Headchii::ProgramLearn::Step::Register};
     Register(std::move(info), cpu_addr, size_bytes);
     return result;
 }

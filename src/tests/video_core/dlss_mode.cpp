@@ -94,3 +94,18 @@ TEST_CASE("Automatic DLSS checks other modes when its ratio heuristic is invalid
     REQUIRE(result.mode == Quality::Balanced);
     REQUIRE_FALSE(result.fallback);
 }
+
+TEST_CASE("DLSS override identifies the preset sent to Streamline", "[video_core][dlss]") {
+    using enum Settings::DlssPreset;
+    using VideoCommon::DlssMode::ApplyPresetOverride;
+    CHECK(ApplyPresetOverride(M, "L") == L);
+    CHECK(ApplyPresetOverride(K, "E") == E);
+    CHECK(ApplyPresetOverride(K, "J") == J);
+    CHECK(ApplyPresetOverride(M, "K") == K);
+    CHECK(ApplyPresetOverride(K, "M") == M);
+    CHECK(ApplyPresetOverride(M, "default") == Default);
+    CHECK(ApplyPresetOverride(L, "") == L);
+    CHECK(ApplyPresetOverride(K, "l") == K);
+    CHECK(ApplyPresetOverride(M, "default ") == M);
+    CHECK(ApplyPresetOverride(M, "L-test") == L);
+}

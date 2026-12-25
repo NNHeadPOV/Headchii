@@ -13,6 +13,7 @@
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/adsp/mailbox.h"
 #include "common/common_types.h"
+#include "common/headchi_fast_close.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 
@@ -67,11 +68,20 @@ public:
      */
     void Stop();
 
+    /// Ends the renderer's long pauses while the emulation shuts down (HEADCHI_FAST_CLOSE=1). Only
+    /// System::ShutdownMainProcess calls it. Never call it from Stop or from closing a session: the
+    /// game reaches both, also in the second before the teardown.
+    void TeardownStarted();
+
     void Signal();
     void Wait();
 
     void Send(Direction dir, u32 message);
     u32 Receive(Direction dir);
+
+    /// Wait for the render Signal asked for. Returns early, leaving its command buffers alone,
+    /// once `stop_token` is stopped: a render can wait for its stream indefinitely.
+    void Wait(std::stop_token stop_token);
 
     void SetCommandBuffer(s32 session_id, CpuAddr buffer, u64 size, u64 time_limit,
                           u64 applet_resource_user_id, Kernel::KProcess* process,
@@ -111,6 +121,8 @@ private:
     std::array<Sink::SinkStream*, MaxRendererSessions> streams{};
     /// CPU Tick when the DSP was signalled to process, uses time rather than tick
     u64 signalled_tick{0};
+    /// Between two answers while the emulation shuts down
+    Common::FastClose::ShutdownPause shutdown_pause;
 };
 
 } // namespace ADSP::AudioRenderer

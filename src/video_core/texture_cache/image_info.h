@@ -55,6 +55,11 @@ struct ImageInfo {
     bool is_sparse = false;
     // ASTC data whose blocks carry no alpha: re-compressed to BC1 instead of BC3 (half the size).
     bool astc_opaque = false;
+    // HEADCHI_BC7: ASTC data of luminance and alpha only (two numbers a texel): stays RGBA8.
+    bool astc_rgba8 = false;
+    // astc_rgba8 is set for the frame's card time (HEADCHI_BC7_FRAME_MS) or for a picture this one
+    // is joined with, not for the data.
+    bool astc_rgba8_cap = false;
 };
 
 } // namespace VideoCommon

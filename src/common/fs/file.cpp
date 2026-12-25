@@ -3,7 +3,13 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
+#include <random>
+#include <thread>
 #include <vector>
+
+#include <fmt/format.h>
 
 #include "common/assert.h"
 #include "common/fs/file.h"
@@ -15,6 +21,7 @@
 
 #ifdef _WIN32
 #include <io.h>
+#include <process.h>
 #include <share.h>
 #else
 #include <unistd.h>
@@ -198,14 +205,117 @@ size_t AppendStringToFile(const std::filesystem::path& path, FileType type,
     return io_file.WriteString(string);
 }
 
+bool ReplaceFileContents(const fs::path& path, std::string_view contents) {
+    std::error_code error;
+    fs::path target{path};
+    for (int links = 0; links < 40 && fs::is_symlink(target, error); ++links) {
+        const fs::path link = fs::read_symlink(target, error);
+        if (error) {
+            break;
+        }
+        target = target.parent_path() / link; // (an absolute link replaces all of it)
+    }
+
+    const fs::file_status old = fs::status(target, error);
+    const bool replaces = fs::exists(old);
+    if (replaces && (fs::is_directory(old) ||
+                     (old.permissions() & fs::perms::owner_write) == fs::perms::none)) {
+        LOG_ERROR(Common_Filesystem, "Not replacing {}: it is a folder or write-protected",
+                  PathToUTF8String(target));
+        return false;
+    }
+
+    // A name of its own for every save, so that two at once do not write into each other's file.
+    static std::atomic<u32> serial{};
+#ifdef _WIN32
+    const auto process = _getpid();
+#else
+    const auto process = getpid();
+#endif
+    fs::path temporary{target};
+    temporary += fmt::format(".tmp.{}.{}", process, serial++);
+
+    bool written = false;
+    {
+        const IOFile file{temporary, FileAccessMode::Write, FileType::BinaryFile};
+        written = file.IsOpen() && file.WriteString(contents) == contents.size() && file.Commit();
+    }
+    if (!written) {
+        LOG_ERROR(Common_Filesystem, "Failed to write the new contents of {}",
+                  PathToUTF8String(target));
+        fs::remove(temporary, error);
+        return false;
+    }
+    if (replaces) {
+        fs::permissions(temporary, old.permissions(), error);
+    }
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        if (attempt != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        }
+        fs::rename(temporary, target, error);
+        if (!error) {
+            return true;
+        }
+    }
+    LOG_ERROR(Common_Filesystem, "Failed to replace {}: {}", PathToUTF8String(target),
+              error.message());
+    fs::remove(temporary, error);
+    return false;
+}
+
+bool ReplaceFileWith(const fs::path& path,
+                     const std::function<bool(const fs::path& unfinished)>& write) {
+    std::random_device random;
+    fs::path unfinished;
+    std::FILE* made = nullptr;
+    for (int attempt = 0; made == nullptr && attempt < 10; ++attempt) {
+        // Never longer than path's own name: where that one fits, this one does.
+        unfinished = path.parent_path() /
+                     fmt::format("{:08x}", random()).substr(0, path.filename().native().size());
+        // "x": only a file that is not there yet
+#ifdef _WIN32
+        made = _wfsopen(unfinished.c_str(), L"wbx", _SH_DENYNO);
+#else
+        made = std::fopen(unfinished.c_str(), "wbx");
+#endif
+    }
+    if (made == nullptr) {
+        LOG_ERROR(Common_Filesystem, "Failed to create a file beside {}", PathToUTF8String(path));
+        return false;
+    }
+    std::fclose(made);
+
+    std::error_code error;
+    // On the disk before it takes the old one's place
+    if (write(unfinished) &&
+        IOFile{unfinished, FileAccessMode::Append, FileType::BinaryFile}.Commit()) {
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            if (attempt != 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+            }
+            fs::rename(unfinished, path, error);
+            if (!error) {
+                return true;
+            }
+        }
+    }
+    LOG_ERROR(Common_Filesystem, "Failed to replace {}: {}", PathToUTF8String(path),
+              error ? error.message() : "the new file is not whole");
+    fs::remove(unfinished, error);
+    return false;
+}
+
 IOFile::IOFile() = default;
 
+// Strings are UTF-8 here as everywhere in this folder. Left to std::filesystem, Windows reads them in
+// the PC's own code page and doesn't find a file with other letters in its path.
 IOFile::IOFile(const std::string& path, FileAccessMode mode, FileType type, FileShareFlag flag) {
-    Open(path, mode, type, flag);
+    Open(ToU8String(path), mode, type, flag);
 }
 
 IOFile::IOFile(std::string_view path, FileAccessMode mode, FileType type, FileShareFlag flag) {
-    Open(path, mode, type, flag);
+    Open(ToU8String(path), mode, type, flag);
 }
 
 IOFile::IOFile(const fs::path& path, FileAccessMode mode, FileType type, FileShareFlag flag) {

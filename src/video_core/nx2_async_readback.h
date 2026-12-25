@@ -8,6 +8,7 @@
 #include <chrono>
 
 #include "common/common_types.h"
+#include "common/headchi_long_work.h"
 #include "common/logging.h"
 #include "common/nx2_hitch.h"
 
@@ -82,6 +83,9 @@ inline void CountRead(Read kind, u64 ns) {
     Add(g_counters.reads[static_cast<size_t>(kind)], 1);
     Add(g_counters.read_ns[static_cast<size_t>(kind)], ns);
     Common::Nx2Hitch::Add(Common::Nx2Hitch::Cause::ReadBack, ns);
+    if (Common::Nx2Hitch::LongFrame()) [[unlikely]] {
+        Common::HeadchiLongWork::g_counters.NoteRead(Common::Nx2Hitch::t_thread_name.data(), ns);
+    }
 }
 
 /// BufferCache::FinishReadDownloads waited ns for the host GPU.

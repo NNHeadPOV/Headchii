@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <string_view>
 
+#include "common/settings.h"
 #include "common/settings_enums.h"
 
 namespace VideoCommon {
@@ -54,6 +55,47 @@ inline void ClearOcarinaPicture() {
 
 enum class OcarinaUpscaleBackend { Native, Fsr, Dlss };
 
+enum class OcarinaDlssPass {
+    Unrecognized,
+    DepthReader,
+    ThreeQuarter,
+    Native1440p,
+    Scaled1440p,
+    FullSize,
+    HandheldScaled,
+};
+
+constexpr OcarinaDlssPass OcarinaDlssPassByGuestKey(u64 key) {
+    using enum OcarinaDlssPass;
+    switch (key) {
+    case 0x20ab4117f4db5bdbULL: return DepthReader;
+    case 0x6f9367bd41dc0b58ULL: return ThreeQuarter;
+    case 0xda6df3e54c716df2ULL: return Native1440p;
+    case 0xe4cda162ff6009e2ULL: return Scaled1440p;
+    case 0xd8efd9f0c95abd80ULL: return HandheldScaled;
+    default: return Unrecognized;
+    }
+}
+
+// A known shader keeps its original route and gates. The handheld program has no enabled alias.
+constexpr OcarinaDlssPass OcarinaDlssGuestFallback(OcarinaDlssPass shader, OcarinaDlssPass guest,
+                                                  bool learned, bool render_height_applied) {
+    using enum OcarinaDlssPass;
+    if (shader != Unrecognized || learned) {
+        return Unrecognized;
+    }
+    switch (guest) {
+    case DepthReader:
+    case ThreeQuarter:
+    case Native1440p:
+        return guest;
+    case Scaled1440p:
+        return render_height_applied ? guest : Unrecognized;
+    default:
+        return Unrecognized;
+    }
+}
+
 constexpr const char* OcarinaBackendName(OcarinaUpscaleBackend backend) {
     switch (backend) {
     case OcarinaUpscaleBackend::Native:
@@ -74,6 +116,39 @@ inline int Read(const char* name, int fallback) {
 }
 } // namespace OcarinaSwitch
 
+/// HEADCHI_DLSS_WIDE (boot, 0 = off): DLSS and FSR also take the game's scaled upscale pass when an
+/// ultrawide mod makes the scene wider than 16:9. They draw at the size of the game's own target,
+/// not at 4K. After Lichii #3916. FSR also takes the full-size pass there, as anti-aliasing at the
+/// scene's own size (Max Resolution at 3440x1440). After Lichii #2039.
+inline bool OcarinaWideUpscale() {
+    static const bool on = OcarinaSwitch::Read("HEADCHI_DLSS_WIDE", 0) != 0;
+    return on;
+}
+
+/// A scene wider than 16:9. The game's own sizes are 16:9 to within a pixel or two (854x480).
+constexpr bool OcarinaSceneIsWide(std::uint32_t width, std::uint32_t height) {
+    return std::int64_t{width} * 9 - std::int64_t{height} * 16 > 32;
+}
+
+/// Whether the scaled pass draws a wide scene at a size the upscaler takes: the target's shape, no
+/// larger than the target, and at most 3x smaller a side (what DLSS and FSR enlarge by).
+constexpr bool OcarinaWideSizesMatch(std::uint32_t scene_width, std::uint32_t scene_height,
+                                     std::uint32_t target_width, std::uint32_t target_height) {
+    const std::int64_t skew = std::int64_t{scene_width} * target_height -
+                              std::int64_t{scene_height} * target_width;
+    return OcarinaSceneIsWide(scene_width, scene_height) && scene_width <= target_width &&
+           scene_height <= target_height && target_width <= std::uint64_t{scene_width} * 3 &&
+           target_height <= std::uint64_t{scene_height} * 3 &&
+           (skew < 0 ? -skew : skew) <= std::int64_t{target_width} * 2;
+}
+
+/// Whether the game's 1440p program draws a wide scene 1:1, into a target of the scene's own size.
+constexpr bool OcarinaWideFullSizeMatch(std::uint32_t scene_width, std::uint32_t scene_height,
+                                        std::uint32_t target_width, std::uint32_t target_height) {
+    return OcarinaSceneIsWide(scene_width, scene_height) && target_width == scene_width &&
+           target_height == scene_height;
+}
+
 /// FRITCHII_DLSS_SANITIZE (boot, 1 = on by default): the upscaler's colour input has NaN and
 /// infinite texels set to 0 and is clamped to [0, 1] (the game's colour is already tonemapped).
 /// DLSS spreads such a texel into a black block: the small black squares around far birds and
@@ -81,6 +156,52 @@ inline int Read(const char* name, int fallback) {
 inline bool OcarinaDlssSanitize() {
     static const bool on = OcarinaSwitch::Read("FRITCHII_DLSS_SANITIZE", 1) != 0;
     return on;
+}
+
+/// Tests against DLSS leaving 16x16 squares out of a sudden light (preset M, the shield parry), all
+/// boot switches, 0 = off. LINEAR and REPAIR only act when the scene, DLSS's output and the
+/// game's target have one size (DLSS Native).
+/// HEADCHI_DLSS_LINEAR: DLSS gets the same picture as linear light in HDR mode, not its square root.
+inline bool OcarinaDlssLinear() {
+    static const bool on = OcarinaSwitch::Read("HEADCHI_DLSS_LINEAR", 0) != 0;
+    return on;
+}
+/// HEADCHI_DLSS_REPAIR: 1 = where the 8x8 average of DLSS's picture is far from this frame's, show
+/// this frame. 2 = paint those pixels magenta instead.
+inline std::uint32_t OcarinaDlssRepair() {
+    static const std::uint32_t mode =
+        static_cast<std::uint32_t>(std::clamp(OcarinaSwitch::Read("HEADCHI_DLSS_REPAIR", 0), 0, 2));
+    return mode;
+}
+/// HEADCHI_DLSS_FULL_MASK: DLSS's "bias current colour" mask is 1 everywhere, to see whether the
+/// model reads that mask at all.
+inline bool OcarinaDlssFullMask() {
+    static const bool on = OcarinaSwitch::Read("HEADCHI_DLSS_FULL_MASK", 0) != 0;
+    return on;
+}
+/// HEADCHI_DLSS_NO_HISTORY: DLSS drops its history every frame. Shows whether the squares are old
+/// picture; the picture shimmers, so it is no fix.
+inline bool OcarinaDlssNoHistory() {
+    static const bool on = OcarinaSwitch::Read("HEADCHI_DLSS_NO_HISTORY", 0) != 0;
+    return on;
+}
+
+/// Only preset M leaves square blocks in glows, so only M gets the repair. A switch that is set wins.
+constexpr std::uint32_t OcarinaDlssGlowMode(int set, Settings::DlssPreset preset) {
+    if (set >= 0) {
+        return static_cast<std::uint32_t>(std::min(set, 3));
+    }
+    return preset == Settings::DlssPreset::M ? 3 : 0;
+}
+
+/// HEADCHI_DLSS_GLOW (boot; not set = 3 with DLSS preset M and 0 with every other; 0 = off): the pixels
+/// the game's glows and particles changed (the mask FSR gets) point DLSS outside the last picture, so it has no old picture to keep there. 1 = wherever a
+/// glow is or just was. 2 = only where one came or went since the last frame. 3 = as 1 where the effects
+/// made the picture brighter, as 2 where they only darkened it (the dark picture edge while targeting).
+inline std::uint32_t OcarinaDlssGlow() {
+    static const int set = OcarinaSwitch::Read("HEADCHI_DLSS_GLOW", -1);
+    // Asked again every time: the preset can change while the game runs.
+    return OcarinaDlssGlowMode(set, Settings::GetNvidiaDlssRuntimeSettings().preset);
 }
 
 /// FRITCHII_FSR4_JITTER (boot, 0 = off): AMD FSR 4 gets the camera jitter and texture LOD bias

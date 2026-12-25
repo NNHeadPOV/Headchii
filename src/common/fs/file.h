@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <type_traits>
 
@@ -117,10 +118,37 @@ template <typename Path>
 }
 #endif
 
+/**
+ * Replaces the contents of the file at path, or creates it, so that the file always holds either the
+ * old contents or the new ones, whole: they are written to a file of their own beside it, flushed
+ * to the disk, and that file then takes the old one's place in one step. A symlink keeps pointing at
+ * the file it points at. A write-protected file is kept. Another program that has the file open can
+ * keep Windows from replacing it: that is tried again for a fifth of a second.
+ *
+ * After zortos293/Lichii#1728 (commit 269be4bda).
+ *
+ * @returns Whether the file holds the new contents. If not, it is as it was.
+ */
+[[nodiscard]] bool ReplaceFileContents(const std::filesystem::path& path,
+                                       std::string_view contents);
+
+/**
+ * The same for a file that something else writes, such as a zip: `write` is given the name of a new,
+ * empty file beside path, and returns whether it holds everything. Only then does that file take the
+ * old one's place. Every call makes a file of its own: it never opens one that is there already, and
+ * removes no other than its own.
+ *
+ * @returns Whether path is the new file. If not, it is as it was.
+ */
+[[nodiscard]] bool ReplaceFileWith(
+    const std::filesystem::path& path,
+    const std::function<bool(const std::filesystem::path& unfinished)>& write);
+
 class IOFile final {
 public:
     IOFile();
 
+    /// A path given as a string is UTF-8.
     explicit IOFile(const std::string& path, FileAccessMode mode,
                     FileType type = FileType::BinaryFile,
                     FileShareFlag flag = FileShareFlag::ShareReadOnly);

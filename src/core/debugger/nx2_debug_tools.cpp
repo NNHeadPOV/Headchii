@@ -658,6 +658,11 @@ std::pair<HID::EmulatedController*, std::string> PickController(ToolState& state
     return {controller, std::string{wanted}};
 }
 
+u64 ToNs(std::chrono::steady_clock::time_point time) {
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+}
+
 struct InputRun {
     u64 max_frames = MAX_INPUT_FRAMES;
     int max_timeout_s = 900;
@@ -686,7 +691,8 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
     const auto picked = PickController(state, run.controller);
     HID::EmulatedController* const controller = picked.first;
     const std::string& name = picked.second;
-    const u64 current = g_nx2_present_count.load(std::memory_order_relaxed);
+    const GuestPresents before = ReadGuestPresents();
+    const u64 current = before.count;
     const u64 start = run.at_present.value_or(current + 1);
     if (start <= current) {
         throw std::runtime_error{
@@ -733,10 +739,16 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
     };
     const auto begin = std::chrono::steady_clock::now();
     const auto deadline = begin + std::chrono::seconds{timeout};
+    // Read once the input is held, so that it delays neither the start nor the clocks above.
+    const u64 start_ns = ToNs(timed_from);
+    const u64 before_start = frame_rate > 0.0 ? ReadGuestPresents(start_ns).count : 0;
     for (;;) {
         const u64 now = frame_now();
         if (now >= start + total) {
             break;
+        }
+        if (ReadGuestPresents().session != before.session) {
+            throw std::runtime_error{"another game started during the input; input released"};
         }
         if (state.stopping.load(std::memory_order_relaxed)) {
             throw std::runtime_error{"the game is shutting down; input released"};
@@ -752,16 +764,33 @@ json RunInput(ToolState& state, const std::vector<InputStep>& steps, const json&
         }
         std::this_thread::sleep_for(2ms);
     }
-    finished = true;
-    return {
+    json result = {
         {"controller", name},
         {"steps", steps.size()},
         {"frames", total},
+        {"session", before.session},
         {"first_present", start},
+        {"last_present", start + total - 1},
         {"frame_rate", frame_rate},
         {"elapsed_s",
          std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count()},
     };
+    if (frame_rate > 0.0) {
+        // Timed: first_timed_present to last_present are the presents from start_ns up to but not
+        // including end_ns, like the steps. first_present was counted before the clock started.
+        const u64 end_ns = start_ns + static_cast<u64>(std::ceil(static_cast<double>(total) /
+                                                                 frame_rate * 1'000'000'000.0));
+        const GuestPresents played = ReadGuestPresents(end_ns);
+        if (played.session != before.session) {
+            throw std::runtime_error{"another game started during the replay; input released"};
+        }
+        result["first_timed_present"] = before_start + 1;
+        result["last_present"] = played.count;
+        result["start_ns"] = start_ns;
+        result["end_ns"] = end_ns;
+    }
+    finished = true;
+    return result;
 }
 
 json Input(ToolState& state, const json& params, const ClientGone& client_gone) {
@@ -989,31 +1018,7 @@ u64 PresentParam(const json& params, const char* name, u64 fallback) {
 /// until its last frame is presented, so a client reads that stretch back afterwards
 /// (ReadFrameHistory).
 json FrameHistory(ToolState&, const json& params) {
-    const u64 capacity = g_nx2_present_times_ns.size();
-    const u64 now = g_nx2_present_count.load(std::memory_order_relaxed);
-    const u64 end_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                            std::chrono::steady_clock::now().time_since_epoch())
-                                            .count());
-    const u64 last = PresentParam(params, "last_present", now);
-    const u64 first = PresentParam(
-        params, "first_present",
-        now > capacity - FRAME_HISTORY_GUARD ? now - (capacity - FRAME_HISTORY_GUARD) + 1 : 1);
-    // Defaults never fail: before the first present they give an empty range.
-    if (params.contains("first_present") && params.contains("last_present") && first > last) {
-        throw std::runtime_error{fmt::format("first_present {} is after last_present {}", first, last)};
-    }
-    const double refresh_hz = params.value("refresh_hz", 60.0);
-    if (!std::isfinite(refresh_hz) || refresh_hz <= 0.0) {
-        throw std::runtime_error{"refresh_hz must be > 0"};
-    }
-    json result = ReadFrameHistory(first, last, now, end_ns, refresh_hz);
-    // Presents during the read overwrite the oldest slots, and a new session restarts the count
-    // at 1 (nvdrv). Either way some slots read may hold other presents' times.
-    const u64 after_read = g_nx2_present_count.load(std::memory_order_relaxed);
-    if (after_read < now || after_read >= result["first_present"].get<u64>() + capacity) {
-        result["truncated"] = true;
-    }
-    return result;
+    return ReadFrameHistory(params);
 }
 
 Handlers MakeHandlers(const std::shared_ptr<ToolState>& state) {
@@ -1063,7 +1068,7 @@ json ReadFrameTimes(u64 before, u64 after, u64 begin_ns, u64 end_ns, double refr
     for (u64 frame = after; frame >= first; --frame) {
         const u64 timestamp =
             g_nx2_present_times_ns[frame % capacity].load(std::memory_order_relaxed);
-        // The counter advances before its store; the slot can also be overwritten during a read.
+        // This read takes no lock: the slot can be overwritten meanwhile.
         if (timestamp < begin_ns || timestamp > end_ns) {
             truncated |= timestamp > end_ns;
             previous = 0;
@@ -1145,6 +1150,41 @@ json ReadFrameHistory(u64 first_present, u64 last_present, u64 now, u64 end_ns,
     result["first_present"] = first;
     result["last_present"] = last;
     result["presents"] = now;
+    return result;
+}
+
+json ReadFrameHistory(const json& params) {
+    const u64 capacity = g_nx2_present_times_ns.size();
+    const GuestPresents presents = ReadGuestPresents();
+    const u64 now = presents.count;
+    const u64 end_ns = ToNs(std::chrono::steady_clock::now());
+    if (const u64 session = PresentParam(params, "session", presents.session);
+        session != presents.session) {
+        throw std::runtime_error{fmt::format(
+            "session {} has ended and its present times are gone; the game now runs session {}",
+            session, presents.session)};
+    }
+    const u64 last = PresentParam(params, "last_present", now);
+    const u64 first = PresentParam(
+        params, "first_present",
+        now > capacity - FRAME_HISTORY_GUARD ? now - (capacity - FRAME_HISTORY_GUARD) + 1 : 1);
+    // Defaults never fail: before the first present they give an empty range.
+    if (params.contains("first_present") && params.contains("last_present") && first > last) {
+        throw std::runtime_error{fmt::format("first_present {} is after last_present {}", first, last)};
+    }
+    const double refresh_hz = params.value("refresh_hz", 60.0);
+    if (!std::isfinite(refresh_hz) || refresh_hz <= 0.0) {
+        throw std::runtime_error{"refresh_hz must be > 0"};
+    }
+    json result = ReadFrameHistory(first, last, now, end_ns, refresh_hz);
+    // Presents during the read overwrite the oldest slots, and a new session restarts the count
+    // at 1 (nvdrv). Either way some slots read may hold other presents' times.
+    const GuestPresents after = ReadGuestPresents();
+    if (after.session != presents.session ||
+        after.count >= result["first_present"].get<u64>() + capacity) {
+        result["truncated"] = true;
+    }
+    result["session"] = presents.session;
     return result;
 }
 
@@ -1314,7 +1354,11 @@ InputStep ParseInputStep(const json& step) {
         throw std::runtime_error{fmt::format("frames must be 1 to {}", MAX_INPUT_FRAMES)};
     }
     result.frames = frames.get<u64>();
-    for (const json& button : step.value("buttons", json::array())) {
+    const json buttons = step.value("buttons", json::array());
+    if (!buttons.is_null() && !buttons.is_array()) {
+        throw std::runtime_error{"buttons must be an array"};
+    }
+    for (const json& button : buttons) {
         const std::string text = button.is_string() ? button.get<std::string>() : button.dump();
         const auto it = std::ranges::find(INPUT_BUTTONS, std::string_view{text},
                                           &std::pair<std::string_view, HID::NpadButton>::first);

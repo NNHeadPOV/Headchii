@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "common/thread.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/vulkan_common/vulkan_kept_blocks.h"
 
@@ -29,6 +30,11 @@ constexpr u64 MaxCap = 512 * MiB;
 /// pools' 16 MiB ones.
 constexpr VkDeviceSize MinBlock = 1 * MiB;
 constexpr VkDeviceSize MaxBlock = 64 * MiB;
+
+/// HEADCHI_BLOCKS_READY: no new ready block for this long after memory ran short, and the driver
+/// calls that get a line of their own (the first 64 on either side).
+constexpr s64 ReadyPauseNs = 30'000'000'000;
+constexpr u64 SlowBlockNs = 2'000'000;
 
 std::atomic<KeptBlocks*> g_active{nullptr};
 
@@ -94,6 +100,18 @@ u64 KeptBlocks::SwitchCap() {
     return value == 1 ? DefaultCap : (std::min)(u64{static_cast<u32>(value)} * MiB, MaxCap);
 }
 
+u32 KeptBlocks::ParseReady(const char* value) {
+    const int count = value != nullptr ? std::atoi(value) : 0;
+    if (count <= 0) {
+        return 0;
+    }
+    return count == 1 ? DefaultReady : (std::min)(static_cast<u32>(count), MaxReady);
+}
+
+u32 KeptBlocks::ReadyCount() {
+    return ParseReady(std::getenv("HEADCHI_BLOCKS_READY"));
+}
+
 void KeptBlocks::Activate() noexcept {
     g_active.store(this, std::memory_order_release);
 }
@@ -119,8 +137,141 @@ std::optional<KeptBlocks::Key> KeptBlocks::KeyOf(const VkMemoryAllocateInfo& inf
     };
 }
 
-u64 KeptBlocks::Allowed() const {
-    return (std::min)(SwitchCap(), limit.load(std::memory_order_relaxed));
+u64 KeptBlocks::Allowed(bool ready) const {
+    const u64 cap = SwitchCap();
+    if (cap == 0 && !ready) {
+        return 0;
+    }
+    return (std::min)(cap + ready_bytes, limit.load(std::memory_order_relaxed));
+}
+
+u32 KeptBlocks::ReadyStock() const {
+    return static_cast<u32>(std::count_if(blocks.begin(), blocks.end(), [this](const Block& block) {
+        return block.key == ready_key;
+    }));
+}
+
+bool KeptBlocks::StartReady(u32 memory_type, VkDeviceSize size, u32 count,
+                            VkMemoryAllocateFlags flags) {
+    const VkMemoryAllocateInfo info{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .allocationSize = size,
+        .memoryTypeIndex = memory_type,
+    };
+    if (count == 0 || ready_count != 0 || !KeyOf(info)) {
+        return false;
+    }
+    ready_key = Key{.memory_type = memory_type, .flags = flags, .size = size};
+    ready_count = count;
+    ready_bytes = count * size;
+    ready_thread = std::jthread([this](std::stop_token token) { ReadyThread(token); });
+    return true;
+}
+
+void KeptBlocks::AskForReady() {
+    if (ready_count == 0) {
+        return;
+    }
+    // Not before the first budget check, and one block of the limit stays free: otherwise Tick
+    // would give back what the thread has just made.
+    const u64 most = limit.load(std::memory_order_relaxed);
+    const s64 now = NowNs();
+    {
+        std::scoped_lock lock{mutex};
+        const u32 stock = ReadyStock();
+        ready_totals.lowest = (std::min)(ready_totals.lowest, stock);
+        if (closed || ready_asked || stock >= ready_count || most == ~u64{0} ||
+            kept_total.load(std::memory_order_relaxed) + 2 * ready_key.size > most ||
+            now < ready_pause_until_ns) {
+            return;
+        }
+        ready_asked = true;
+    }
+    ready_wake.notify_one();
+}
+
+void KeptBlocks::ReadyThread(std::stop_token token) {
+    Common::SetCurrentThreadName("BlocksReady");
+    u32 logged = 0;
+    std::unique_lock lock{mutex};
+    while (ready_wake.wait(lock, token, [this] { return ready_asked; })) {
+        lock.unlock();
+        const s64 start = NowNs();
+        const bool made = Make(ready_key.memory_type, ready_key.size, 1, ready_key.flags) != 0;
+        const s64 end = NowNs();
+        const u64 ns = static_cast<u64>(end - start);
+        if (made && ns >= SlowBlockNs && logged < 64) {
+            ++logged;
+            LOG_INFO(Render_Vulkan,
+                     "Slow memory block: the driver took {:.2f} ms for {} MiB on the thread that "
+                     "keeps blocks ready (HEADCHI_BLOCKS_READY)",
+                     static_cast<double>(ns) / 1e6, ready_key.size / MiB);
+        }
+        lock.lock();
+        ready_asked = false;
+        if (made) {
+            ++ready_totals.made;
+            ready_totals.made_ns += ns;
+            ready_totals.made_longest_ns = (std::max)(ready_totals.made_longest_ns, ns);
+        } else {
+            ++ready_totals.failed;
+            ready_pause_until_ns = end + ReadyPauseNs;
+        }
+    }
+}
+
+void KeptBlocks::NoteDriverCall(const VkMemoryAllocateInfo& info, u64 ns) {
+    if (ready_count == 0) {
+        return;
+    }
+    const std::optional<Key> key = KeyOf(info);
+    const bool ready_size = key && *key == ready_key;
+    u32 stock = 0;
+    {
+        std::scoped_lock lock{mutex};
+        stock = ReadyStock();
+        if (ready_size) {
+            ++ready_totals.missed;
+            ready_totals.missed_ns += ns;
+            ready_totals.missed_longest_ns = (std::max)(ready_totals.missed_longest_ns, ns);
+        }
+    }
+    static std::atomic<u32> logged{0};
+    if (ns >= SlowBlockNs && logged.fetch_add(1, std::memory_order_relaxed) < 64) {
+        LOG_INFO(Render_Vulkan,
+                 "Slow memory block: the driver took {:.2f} ms for {} KiB of memory type {} on an "
+                 "emulator thread ({}; {} blocks ready)",
+                 static_cast<double>(ns) / 1e6, info.allocationSize >> 10, info.memoryTypeIndex,
+                 ready_size ? "the ready size, none left" : "not the ready size", stock);
+    }
+}
+
+void KeptBlocks::LogReady(double seconds) {
+    if (ready_count == 0) {
+        return;
+    }
+    ReadyTotals taken;
+    u32 stock = 0;
+    {
+        std::scoped_lock lock{mutex};
+        taken = std::exchange(ready_totals, ReadyTotals{});
+        stock = ReadyStock();
+    }
+    if (taken.handed + taken.missed + taken.made + taken.failed == 0) {
+        return;
+    }
+    LOG_INFO(Render_Vulkan,
+             "Ready blocks in {:.1f} s (HEADCHI_BLOCKS_READY, {} of {} MiB): {} handed out; {} "
+             "driver calls for this size on the emulator's threads in {:.2f} ms, longest {:.2f} "
+             "ms; {} made ahead in {:.2f} ms, longest {:.2f} ms, {} failed; {} ready now, "
+             "fewest {}",
+             seconds, ready_count, ready_key.size / MiB, taken.handed, taken.missed,
+             static_cast<double>(taken.missed_ns) / 1e6,
+             static_cast<double>(taken.missed_longest_ns) / 1e6, taken.made,
+             static_cast<double>(taken.made_ns) / 1e6,
+             static_cast<double>(taken.made_longest_ns) / 1e6, taken.failed, stock,
+             (std::min)(taken.lowest, stock));
 }
 
 void KeptBlocks::AddKept(const Key& key) {
@@ -191,6 +342,10 @@ bool KeptBlocks::Take(const VkMemoryAllocateInfo& info, VkDeviceMemory& memory) 
     tracked.insert_or_assign(memory, *key);
     ++totals.reused;
     totals.reused_bytes += key->size;
+    if (ready_count != 0 && *key == ready_key) {
+        ++ready_totals.handed;
+        ready_totals.lowest = (std::min)(ready_totals.lowest, ReadyStock());
+    }
     return true;
 }
 
@@ -204,7 +359,7 @@ void KeptBlocks::Track(const VkMemoryAllocateInfo& info, VkDeviceMemory memory) 
 }
 
 bool KeptBlocks::Keep(VkDeviceMemory memory) {
-    const u64 allowed = Allowed();
+    const s64 now = ready_count != 0 ? NowNs() : 0;
     std::scoped_lock lock{mutex};
     const auto it = tracked.find(memory);
     if (it == tracked.end()) {
@@ -212,6 +367,9 @@ bool KeptBlocks::Keep(VkDeviceMemory memory) {
     }
     const Key key = it->second;
     tracked.erase(it);
+    const bool ready = ready_count != 0 && key == ready_key && now >= ready_pause_until_ns &&
+                       ReadyStock() < ready_count;
+    const u64 allowed = Allowed(ready);
     if (closed || allowed == 0) {
         return false;
     }
@@ -237,7 +395,7 @@ void KeptBlocks::FreeTimed(VkDeviceMemory memory) {
 }
 
 void KeptBlocks::Tick() {
-    const u64 cap = SwitchCap();
+    const u64 cap = SwitchCap() + ready_bytes;
     if (cap == 0 && kept_total.load(std::memory_order_relaxed) != 0) {
         // Switched off: everything goes at once, so off is off from this frame on.
         Release();
@@ -274,6 +432,7 @@ void KeptBlocks::Tick() {
             FreeTimed(block.memory);
         }
     }
+    AskForReady();
     Log(cap);
 }
 
@@ -282,6 +441,9 @@ u64 KeptBlocks::Release() {
     {
         std::scoped_lock lock{mutex};
         released.swap(blocks);
+        if (ready_count != 0) {
+            ready_pause_until_ns = NowNs() + ReadyPauseNs;
+        }
         for (const Block& block : released) {
             RemoveKept(block.key);
             ++totals.released;
@@ -297,6 +459,10 @@ u64 KeptBlocks::Release() {
 }
 
 void KeptBlocks::Close() {
+    if (ready_thread.joinable()) {
+        ready_thread.request_stop();
+        ready_thread.join();
+    }
     {
         std::scoped_lock lock{mutex};
         closed = true;
@@ -336,6 +502,7 @@ void KeptBlocks::Log(u64 cap) {
     }
     const double seconds = static_cast<double>(now - last_log_ns) / 1e9;
     last_log_ns = now;
+    LogReady(seconds);
     const u64 allocations = driver_allocations.exchange(0, std::memory_order_relaxed);
     const u64 allocation_bytes = driver_allocation_bytes.exchange(0, std::memory_order_relaxed);
     const u64 allocation_ns = driver_allocation_ns.exchange(0, std::memory_order_relaxed);

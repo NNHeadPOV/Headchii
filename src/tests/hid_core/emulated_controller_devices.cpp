@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -62,6 +66,38 @@ struct Gate {
 
 Gate gate;
 
+// The strength each output device was last sent for the left and the right side, by serial number.
+struct Vibrations {
+    std::mutex mutex;
+    std::map<int, std::array<float, 2>> strength;
+    std::atomic<bool> fail{false}; // the devices refuse everything
+
+    void Set(int serial, const Common::Input::VibrationStatus& vibration) {
+        using Common::Input::VibrationSide;
+        const float value = vibration.low_amplitude + vibration.high_amplitude;
+        std::scoped_lock lock{mutex};
+        auto& sides = strength[serial];
+        if (vibration.side != VibrationSide::Right) {
+            sides[0] = value;
+        }
+        if (vibration.side != VibrationSide::Left) {
+            sides[1] = value;
+        }
+    }
+    std::array<float, 2> GetSides(int serial) {
+        std::scoped_lock lock{mutex};
+        return strength[serial];
+    }
+    // The stronger side, -1 when the device was sent nothing
+    float Get(int serial) {
+        std::scoped_lock lock{mutex};
+        const auto it = strength.find(serial);
+        return it != strength.end() ? std::max(it->second[0], it->second[1]) : -1.0f;
+    }
+};
+
+Vibrations vibrations;
+
 class TestOutput final : public Common::Input::OutputDevice {
 public:
     TestOutput() : serial{gate.next_serial.fetch_add(1)} {}
@@ -71,6 +107,14 @@ public:
     bool IsVibrationEnabled() override {
         gate.Enter(serial);
         return true;
+    }
+    Common::Input::DriverResult SetVibration(
+        const Common::Input::VibrationStatus& vibration) override {
+        if (vibrations.fail) {
+            return Common::Input::DriverResult::ErrorWritingData;
+        }
+        vibrations.Set(serial, vibration);
+        return Common::Input::DriverResult::Success;
     }
     const int serial;
 };
@@ -118,6 +162,8 @@ struct Fixture {
         player.connected = true;
         player.controller_type = Settings::ControllerType::ProController;
         player.vibration_enabled = true;
+        // Percent. It has no default of its own: with 0 every vibration sent would be a zero.
+        player.vibration_strength = 100;
         for (auto& button : player.buttons) {
             button = fmt::format("engine:{}", Engine);
         }
@@ -373,5 +419,164 @@ TEST_CASE("A controller's devices can be called while it is unloaded and reloade
     REQUIRE(WaitFor([&] { return stopped.load(); }));
     caller.join();
     Common::Log::SetGlobalFilter(Common::Log::Filter{});
+    controller.UnloadInput();
+}
+
+namespace {
+constexpr Core::HID::VibrationValue Strong{
+    .low_amplitude = 0.5f,
+    .low_frequency = 160.0f,
+    .high_amplitude = 0.5f,
+    .high_frequency = 320.0f,
+};
+} // namespace
+
+TEST_CASE("A controller stops vibrating when the game is paused", "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    const int serial = last_output_left.load();
+    const auto left = Core::HID::DeviceIndex::Left;
+    REQUIRE(controller.SetVibration(left, Strong));
+    REQUIRE(vibrations.Get(serial) > 0.0f);
+
+    controller.SuspendVibration(true);
+    CHECK(vibrations.Get(serial) == 0.0f);
+    // A request that a service thread still had on its way
+    CHECK_FALSE(controller.SetVibration(left, Strong));
+    CHECK(vibrations.Get(serial) == 0.0f);
+    // The vibration dialog still works, and its stop does too
+    CHECK(controller.TestVibration(left, Strong, 100, 0));
+    CHECK(vibrations.Get(serial) > 0.0f);
+    controller.StopVibration();
+    CHECK(vibrations.Get(serial) == 0.0f);
+
+    // The same value as before the pause plays again
+    controller.SuspendVibration(false);
+    CHECK(controller.SetVibration(left, Strong));
+    CHECK(vibrations.Get(serial) > 0.0f);
+    controller.UnloadInput();
+}
+
+TEST_CASE("A controller's old device stops vibrating when it is reloaded or unloaded",
+          "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    const int first = last_output_left.load();
+    const auto left = Core::HID::DeviceIndex::Left;
+    REQUIRE(controller.SetVibration(left, Strong));
+    REQUIRE(vibrations.Get(first) > 0.0f);
+
+    controller.ReloadInput();
+    const int second = last_output_left.load();
+    REQUIRE(second != first);
+    CHECK(vibrations.Get(first) == 0.0f);
+    CHECK(vibrations.Get(second) == -1.0f);
+
+    // The value the old device had is no duplicate for the new one
+    CHECK(controller.SetVibration(left, Strong));
+    CHECK(vibrations.Get(second) > 0.0f);
+    controller.UnloadInput();
+    CHECK(vibrations.Get(second) == 0.0f);
+}
+
+TEST_CASE("A controller stops vibrating when its vibration is switched off",
+          "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    const int serial = last_output_left.load();
+    const auto left = Core::HID::DeviceIndex::Left;
+    REQUIRE(controller.SetVibration(left, Strong));
+    REQUIRE(vibrations.Get(serial) > 0.0f);
+
+    Settings::values.players.GetValue()[0].vibration_enabled = false;
+    CHECK_FALSE(controller.SetVibration(left, Core::HID::DEFAULT_VIBRATION_VALUE));
+    CHECK(vibrations.Get(serial) == 0.0f);
+    controller.UnloadInput();
+}
+
+TEST_CASE("Stopping one side of an on/off vibration leaves the other side to be stopped",
+          "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    const int serial = last_output_left.load();
+    const auto left = Core::HID::DeviceIndex::Left;
+    const auto right = Core::HID::DeviceIndex::Right;
+    const auto none = Core::HID::DEFAULT_VIBRATION_VALUE;
+
+    // On/off plays both sides on the left device.
+    REQUIRE(controller.SetVibration(true));
+    REQUIRE(vibrations.GetSides(serial)[1] > 0.0f);
+    CHECK(controller.SetVibration(left, none));
+    CHECK(vibrations.GetSides(serial)[0] == 0.0f);
+    CHECK(vibrations.GetSides(serial)[1] > 0.0f);
+
+    SECTION("by the pause") {
+        controller.SuspendVibration(true);
+    }
+    SECTION("by the reload") {
+        controller.ReloadInput();
+    }
+    SECTION("by a stop for both sides") {
+        CHECK(controller.SetVibration(false));
+    }
+    SECTION("by a stop for the other side, which goes through the right device") {
+        CHECK(controller.SetVibration(right, none));
+    }
+    SECTION("by a vibration on the right device") {
+        CHECK(controller.SetVibration(right, Strong));
+    }
+    CHECK(vibrations.Get(serial) == 0.0f);
+    controller.UnloadInput();
+}
+
+TEST_CASE("A controller stops vibrating when it is disconnected or changes its type",
+          "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    const int serial = last_output_left.load();
+    const auto left = Core::HID::DeviceIndex::Left;
+    REQUIRE(controller.IsConnected());
+    REQUIRE(controller.SetVibration(left, Strong));
+    REQUIRE(vibrations.Get(serial) > 0.0f);
+
+    SECTION("type") {
+        controller.SetNpadStyleIndex(Core::HID::NpadStyleIndex::JoyconDual);
+        CHECK(vibrations.Get(serial) == 0.0f);
+    }
+    SECTION("disconnected") {
+        controller.Disconnect();
+        CHECK(vibrations.Get(serial) == 0.0f);
+        // A request that a service thread still had on its way
+        CHECK_FALSE(controller.SetVibration(left, Strong));
+        CHECK(vibrations.Get(serial) == 0.0f);
+        controller.Connect();
+        CHECK(controller.SetVibration(left, Strong));
+        CHECK(vibrations.Get(serial) > 0.0f);
+    }
+    controller.UnloadInput();
+}
+
+TEST_CASE("A stop that a controller did not take is sent again", "[hid][emulated_controller]") {
+    const Fixture fixture;
+    EmulatedController controller(NpadIdType::Player1);
+    controller.ReloadFromSettings();
+    const int serial = last_output_left.load();
+    const auto left = Core::HID::DeviceIndex::Left;
+    REQUIRE(controller.SetVibration(left, Strong));
+
+    vibrations.fail = true;
+    const bool refused = !controller.SetVibration(left, Core::HID::DEFAULT_VIBRATION_VALUE);
+    controller.StopVibration();
+    vibrations.fail = false;
+    CHECK(refused);
+    REQUIRE(vibrations.Get(serial) > 0.0f);
+
+    CHECK(controller.SetVibration(left, Core::HID::DEFAULT_VIBRATION_VALUE));
+    CHECK(vibrations.Get(serial) == 0.0f);
     controller.UnloadInput();
 }

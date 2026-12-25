@@ -6,6 +6,8 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -249,6 +251,7 @@ struct KernelCore::Impl {
         // Servers may run again, for the next process.
         std::scoped_lock lk{server_lock};
         services_closed = false;
+        guest_services = 0;
     }
 
     void CloseServices() {
@@ -901,6 +904,8 @@ struct KernelCore::Impl {
     /// reachable through sm (glue's time manager calls psc's time:m, which registers services on
     /// its server). Guarded by server_lock.
     std::vector<std::unique_ptr<Service::ServerManager>> refused_servers;
+    u32 guest_services{}; ///< On the guest cores and not returned yet, guarded by server_lock
+    std::condition_variable guest_services_changed;
 
     std::array<std::optional<Kernel::PhysicalCore>, Core::Hardware::NUM_CPU_CORES> cores;
 
@@ -974,6 +979,14 @@ void KernelCore::Shutdown() {
 
 void KernelCore::CloseServices() {
     impl->CloseServices();
+}
+
+void KernelCore::WaitForGuestServices() {
+    using namespace std::chrono_literals;
+    std::unique_lock lk{impl->server_lock};
+    if (!impl->guest_services_changed.wait_for(lk, 2s, [&] { return impl->guest_services == 0; })) {
+        LOG_WARNING(Kernel, "{} services did not return at shutdown", impl->guest_services);
+    }
 }
 
 const KResourceLimit* KernelCore::GetSystemResourceLimit() const {
@@ -1234,10 +1247,21 @@ void KernelCore::RunOnGuestCoreProcess(std::string&& process_name, std::function
     KScopedResourceReservation thread_reservation(*this, process, LimitableResource::ThreadCountMax);
     ASSERT(thread_reservation.Succeeded());
 
+    {
+        std::scoped_lock lk{impl->server_lock};
+        ++impl->guest_services;
+    }
+    auto run = [this, func_ = std::move(func)] {
+        func_();
+        std::scoped_lock lk{impl->server_lock};
+        --impl->guest_services;
+        impl->guest_services_changed.notify_all();
+    };
+
     // Initialize the thread.
     KThread* thread = KThread::Create(*this);
     ASSERT(R_SUCCEEDED(KThread::InitializeServiceThread(
-        System(), thread, std::move(func), ServiceThreadPriority, ServiceThreadCore, process)));
+        System(), thread, std::move(run), ServiceThreadPriority, ServiceThreadCore, process)));
 
     // Commit the thread reservation.
     thread_reservation.Commit();

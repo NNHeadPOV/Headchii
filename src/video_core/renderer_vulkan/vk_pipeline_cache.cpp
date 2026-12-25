@@ -60,6 +60,7 @@
 #include "video_core/async_translate.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/headchi_program_learn.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fastdraw_count.h"
@@ -2909,6 +2910,7 @@ PipelineCache::~PipelineCache() {
     // leaves them on disk.
     PipelineBinary::Close("at exit");
     ReportRouteDirect();
+    ReportFloatAtomics();
     SaveUsedPipelines();
     if (use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty()) {
         SerializeVulkanPipelineCache(vulkan_pipeline_cache_filename, vulkan_pipeline_cache,
@@ -2930,6 +2932,9 @@ PipelineCache::~PipelineCache() {
     DestroyPipelinesWithProgress(graphics_cache);
     DestroyPipelinesWithProgress(evicted_pipelines);
     DestroyPipelinesWithProgress(retired_translations);
+    // No draw is left: the scheduler was drained before. The next game counts from 0.
+    g_held_builds_claimed.store(0, std::memory_order_relaxed);
+    g_held_builds_raised.store(0, std::memory_order_relaxed);
 }
 
 void PipelineCache::NoteDiskRecordFailure(std::string_view kind, u64 hash, const char* reason) {
@@ -2963,6 +2968,7 @@ void PipelineCache::SaveUsedPipelines() {
         used_this_session.size() + used_and_evicted.size() < MinimumUsed) {
         return;
     }
+    const Headchii::ProgramLearn::StepScope saving{Headchii::ProgramLearn::Step::SaveList};
     std::unordered_map<u64, u8> next;
     next.reserve(used_pipelines.size() + used_this_session.size());
     for (const auto& [key, pipeline] : graphics_cache) {
@@ -5661,11 +5667,14 @@ void PipelineCache::NoteUnboundPointerSlots(const ComputePipelineCacheKey& key,
              compute_unbound_logged == MaxLines ? " (last such line this session)" : "");
 }
 
-ComputePipeline* PipelineCache::CurrentComputePipeline() {
+ComputePipeline* PipelineCache::CurrentComputePipeline(u64* guest_key) {
 
     const ShaderInfo* const shader{ComputeShader()};
     if (!shader) {
         return nullptr;
+    }
+    if (guest_key) {
+        *guest_key = shader->lowered_native ? shader->lowered_native->native_program_key : 0;
     }
     const auto& qmd{kepler_compute->launch_description};
     const ComputePipelineCacheKey key{
@@ -5792,13 +5801,16 @@ ComputePipeline* PipelineCache::CurrentComputePipeline() {
                      kepler_compute->regs.code_loc.Address() + qmd.program_start, key);
 }
 
-ComputePipeline* PipelineCache::OneFollowerComputePipeline() {
+ComputePipeline* PipelineCache::OneFollowerComputePipeline(u64* guest_key) {
     // CurrentComputePipeline's hit path only. Everything that translates, creates, rebuilds or
     // retires (a retire stamps the scheduler's tick, which posted packets R has not recorded yet
     // would outlive) is left to the lent call: this returns before any of it is touched.
     const ShaderInfo* const shader{KnownComputeShader()};
     if (!shader) {
         return nullptr;
+    }
+    if (guest_key) {
+        *guest_key = shader->lowered_native ? shader->lowered_native->native_program_key : 0;
     }
     const auto& qmd{kepler_compute->launch_description};
     const ComputePipelineCacheKey key{
@@ -6661,9 +6673,10 @@ std::optional<WarmStamp> CurrentStamp(const std::filesystem::path& file, const D
                      device.GetDriverVersion(),
                      device.GetDeviceID(),
                      CACHE_VERSION,
-                     // HEADCHI_ROUTE_DIRECT from bit 22. Only here: the kept SPIR-V
-                     // (KeptStamp) is the one before that change.
-                     SpirvSettingsStamp(device) | u64{RouteDirectStamp()} << 22};
+                     // HEADCHI_ROUTE_DIRECT from bit 22, HEADCHI_FLOAT_ATOMICS from bit 40. Only
+                     // here: the kept SPIR-V (KeptStamp) is the one before those changes.
+                     SpirvSettingsStamp(device) | u64{RouteDirectStamp()} << 22 |
+                         u64{FloatAtomicsStamp(device)} << 40};
 }
 
 std::array<std::filesystem::path, 2> MarkerPaths(const std::filesystem::path& file,
@@ -7320,11 +7333,13 @@ void PipelineCache::PreparePrecompiled(const std::filesystem::path& base_dir,
     const auto recipe_suffix = RecipeState::StampSuffix(dynamic_features, drop_mesh_input);
     // HEADCHI_ROUTE_DIRECT gives the driver other code for some of the programs, which it has not
     // compiled yet: turning it on or off prepares once more. With it off the stamp is what it was.
-    const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}{}{}\n", file_size, modified,
+    // HEADCHI_FLOAT_ATOMICS likewise.
+    const std::string stamp = fmt::format("{} {} {:#x} shaders-{} {}{}{}{}{}{}\n", file_size,
+                                          modified,
                                           device.GetDriverVersion(), NX2_SHADER_STAMP,
                                           device.GetModelName(), PipelineBinary::StampSuffix(),
                                           scale_part, recipe_suffix,
-                                          RouteDirectStampText());
+                                          RouteDirectStampText(), FloatAtomicsStampText(device));
     // EDEN_NX2_PRECOMPILED_FAST: the preparation keeps each pipeline's infos and SPIR-V too
     // (vk_precompiled_kept.h), for this release, its settings and GPU. Whether this build
     // translates them the same is checked on a sample at boot (CheckKeptSample), not stamped.
@@ -9337,7 +9352,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreatePrecompiledGraphicsPipeli
                 modules[stage] = BuildStageModule(device, words, hashes[stage + 1], stage,
                                                   libraries ? &stage_hashes[stage] : nullptr);
             }
-            precompiled_worker_builds.fetch_add(1, std::memory_order_relaxed);
+            if (!PipelineBuild::IsTakenOver()) {
+                precompiled_worker_builds.fetch_add(1, std::memory_order_relaxed);
+            }
             return modules;
         };
     GraphicsPipeline::LibraryParams library_params{
@@ -9687,6 +9704,7 @@ void PipelineCache::ReportPrecompiled() {
     ReportKeptDriverCompiles();
     PipelineBinary::ReportPeriodic();
     ReportRouteDirect();
+    ReportFloatAtomics();
     if (stats.graphics + stats.compute + stats.failed + stats.not_precompiled + built != 0 ||
         !stats.misses.empty()) {
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
@@ -10297,7 +10315,7 @@ void PipelineCache::RetireTranslatedPipeline(std::unique_ptr<GraphicsPipeline> p
 void PipelineCache::RetireUnbuiltOcclVariants(GraphicsPipeline& parent) {
     // A parent owns its occlusion flag variants. One whose driver compile still waits on the
     // occlusion lane (one lowest-priority thread on AMD) would be compiled right here by its
-    // destructor (PipelineBuild's Wait(true)), on the GPU thread. Unbuilt ones go to the retired
+    // destructor (~PipelineBuild claims them), on the GPU thread. Unbuilt ones go to the retired
     // translations instead, destroyed once built (TickFrame). A variant is drawn only once built
     // (OcclFlagPipeline), so an unbuilt one was never drawn; it is never drawn now either, and
     // forgets its parent, which goes now. Built ones go with the parent, as before.
@@ -10884,6 +10902,15 @@ void PipelineCache::ReportAsyncDiscard() {
                      "(FRITCHII_ASYNC_REDRAWN_DEPTH)",
                      stats.skipped_redrawn_depth);
         }
+    }
+    const u64 held_claimed = g_held_builds_claimed.exchange(0, std::memory_order_relaxed);
+    const u64 held_raised = g_held_builds_raised.exchange(0, std::memory_order_relaxed);
+    if (held_claimed + held_raised != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Held builds since the last line or the game's start (HEADCHI_HELD_BUILD={}): {} "
+                 "taken over by a waiting draw (failed ones included; the async_pipelines lines "
+                 "call these worker emission too), {} raised to normal priority for one",
+                 HeldBuildMode(), held_claimed, held_raised);
     }
     auto& budget = wait_budget;
     const u32 budget_skips = budget.skipped[0] + budget.skipped[1] + budget.skipped[2];
@@ -11609,7 +11636,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                     spare_pools.push_back(std::move(job_pools));
                 }
             }
-            AddRuntimeSpirvTime(1, begin);
+            if (!PipelineBuild::IsTakenOver()) {
+                AddRuntimeSpirvTime(1, begin);
+            }
             return stage_modules;
         };
     }

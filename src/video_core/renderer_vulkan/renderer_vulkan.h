@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/renderer_vulkan/vk_turbo_mode.h"
+#include "video_core/vulkan_common/view_once.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -63,6 +64,7 @@ public:
     void InitializePlatformSpecific();
 
 private:
+    ViewOnce::FinalRecord view_check_final; ///< First member: destroyed after all the others
     Common::DkbFrameTrace::RateLimit trace_cpu_rate;
     std::chrono::steady_clock::time_point trace_last_frame{};
     u64 trace_frame{};

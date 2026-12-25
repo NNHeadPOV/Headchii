@@ -7,6 +7,8 @@
 
 #include <array>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -115,10 +117,19 @@ public:
     std::vector<Common::UUID> FindExistingProfileUUIDs();
     std::vector<std::string> FindExistingProfileStrings();
     std::vector<std::string> FindGoodProfiles();
+    /// User IDs that have saves in the save folder but are not in the list. Changes nothing.
     std::vector<std::string> FindOrphanedProfiles();
+
+    /// profiles.dat could not be read, or a new one not be saved: nothing is written to it.
+    bool AreUsersTemporary() const {
+        return unreadable;
+    }
 
 private:
     void ParseUserSaveFile();
+    /// Only if no user was read: takes back the ones that have saves in the save folder, or makes a
+    /// new one if there are none, and saves the list. One that cannot be read is left as it is.
+    void RecoverUsers();
     std::optional<std::size_t> AddToProfiles(const ProfileInfo& profile);
     void RemoveAllProfiles();
 
@@ -127,6 +138,9 @@ private:
     std::array<ProfileInfo, MAX_USERS> stored_opened_profiles{};
     std::size_t user_count{};
     Common::UUID last_opened_user{};
+    /// profiles.dat is there but could not be read: its users are unknown, so it is not written.
+    /// The same for one without users that could not be replaced.
+    bool unreadable{};
 };
 
 }; // namespace Service::Account

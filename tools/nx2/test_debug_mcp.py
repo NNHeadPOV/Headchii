@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -29,6 +30,7 @@ class FakeEmulator:
         self.port = self.listener.getsockname()[1]
         self.capture_dir = capture_dir
         self.requests = []
+        self.hang_up = None  # "unanswered" or "answered": close the connection at the next request
         threading.Thread(target=self.serve, daemon=True).start()
 
     def answer(self, request):
@@ -43,7 +45,7 @@ class FakeEmulator:
             return {"result": {"address": request["params"]["address"], "hex": "0000803f"}}
         if method == "read_gpu_memory":
             return {"error": "GPU address 0x5000 is not mapped"}
-        if method in ("input", "input_sequence"):
+        if method in ("input", "input_sequence", "input_replay"):
             return {"result": {"controller": "player1", "frames": 3}}
         return {"error": f"unknown method \"{method}\""}
 
@@ -57,9 +59,14 @@ class FakeEmulator:
                 for line in stream:
                     request = json.loads(line)
                     self.requests.append(request)
+                    hang_up, self.hang_up = self.hang_up, None
+                    if hang_up == "unanswered":
+                        break
                     response = {"id": request["id"], **self.answer(request)}
                     stream.write(json.dumps(response).encode() + b"\n")
                     stream.flush()
+                    if hang_up == "answered":
+                        break
 
     def close(self):
         self.listener.close()
@@ -156,6 +163,29 @@ class AdapterTest(unittest.TestCase):
         self.adapter.emulator.sock.close()
         self.adapter.emulator.sock = None
         self.assertFalse(self.call("status")["isError"])
+
+    def test_input_is_never_sent_twice(self):
+        for method, params in (("input", {"frames": 1}), ("input_sequence", {"steps": []}),
+                               ("input_replay", {"path": "a.json"})):
+            self.fake.requests.clear()
+            self.fake.hang_up = "unanswered"
+            result = self.call(method, params)
+            self.assertTrue(result["isError"])
+            self.assertIn("unknown whether", result["content"][0]["text"])
+            self.assertEqual([request["method"] for request in self.fake.requests], [method])
+        # A read is sent again.
+        self.fake.requests.clear()
+        self.fake.hang_up = "unanswered"
+        self.assertFalse(self.call("status")["isError"])
+        self.assertEqual(len(self.fake.requests), 2)
+
+    def test_input_reconnects_when_the_connection_closed_before_it(self):
+        self.fake.hang_up = "answered"
+        self.assertFalse(self.call("status")["isError"])
+        self.assertTrue(select.select([self.adapter.emulator.sock], [], [], 5)[0])
+        self.fake.requests.clear()
+        self.assertFalse(self.call("input_replay", {"path": "a.json"})["isError"])
+        self.assertEqual(len(self.fake.requests), 1)
 
     def test_missing_emulator_explains_how_to_start_it(self):
         self.fake.close()

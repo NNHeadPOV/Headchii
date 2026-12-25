@@ -1,0 +1,53 @@
+// SPDX-FileCopyrightText: Copyright 2026 Headchii
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// HEADCHI_BC7: compresses one level of an RGBA8 image (the ASTC decoder's output) to BC7, one
+// 4x4 block per invocation, into a buffer that is then copied into the BC7 image (a compute
+// shader can not write a compressed image). The encoder itself is bc7_block_encoder.glsl, shared
+// with the CPU copy the unit tests run. Values are encoded as stored (sRGB data stays sRGB).
+
+#version 460 core
+#extension GL_GOOGLE_include_directive : require
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (set = 0, binding = 0, rgba8) uniform readonly image2DArray source;
+
+layout (std430, set = 0, binding = 1) writeonly buffer Output {
+    uvec4 blocks[];
+};
+
+layout (push_constant) uniform PushConstants {
+    uint blocks_x;
+    uint blocks_y;
+    uint width;
+    uint height;
+    uint quality;    // 0: a draw is waiting, 1: prepared ahead, 2: with time to spare
+    uint out_offset; // in 16-byte units
+};
+
+#define BC7_TABLE(type, name, count) const type name[count] = type[count](
+#define BC7_TABLE_END );
+#include "bc7_block_encoder.glsl"
+
+void main() {
+    const uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= blocks_x || id.y >= blocks_y) {
+        return;
+    }
+    const ivec2 base = ivec2(id.xy) * 4;
+    const ivec2 last = ivec2(width, height) - 1;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            // Edge blocks repeat the last row/column so padding doesn't widen the endpoints.
+            const ivec2 coord = min(base + ivec2(x, y), last);
+            const ivec4 texel = ivec4(imageLoad(source, ivec3(coord, int(id.z))) * 255.0 + 0.5);
+            for (int c = 0; c < 4; ++c) {
+                bc7_px[(y * 4 + x) * 4 + c] = texel[c];
+            }
+        }
+    }
+    Bc7Encode(int(quality));
+    const uint block = (id.z * blocks_y + id.y) * blocks_x + id.x;
+    blocks[out_offset + block] = uvec4(bc7_out[0], bc7_out[1], bc7_out[2], bc7_out[3]);
+}

@@ -404,6 +404,78 @@ TEST_CASE("NX2 sparse blocks backed before a region is set up are recorded for i
     REQUIRE(registry.SparseBacksIn(0x100000, 0x2000000).empty());
 }
 
+// Lichii #3851: a system screen exits and leaves its GPU address space open.
+TEST_CASE("NX2 a closed process hears of no more changes", "[video_core][nx2_mapping]") {
+    Service::Nvidia::Devices::Nx2GpuMemoryRegistry registry;
+    int applet{};
+    int game{};
+    int other{};
+    int applet_calls{};
+    int game_calls{};
+    int other_calls{};
+    registry.AddListener(&applet, [&](u64, u64, u64) { ++applet_calls; }, [](u64, u64) {}, {}, {},
+                         [&](u64, u64, u64) { ++applet_calls; }, {}, 1);
+    registry.AddListener(&game, [&](u64, u64, u64) { ++game_calls; }, [](u64, u64) {}, {}, {},
+                         [&](u64, u64, u64) { ++game_calls; }, {}, 0);
+    registry.AddListener(&other, [&](u64, u64, u64) { ++other_calls; }, [](u64, u64) {});
+    registry.MapAt(0x1000, 0x1000, 0x1000);
+    registry.BackSparse(0x100000, 0x5000000, 0x1000);
+    REQUIRE(applet_calls == 2);
+
+    int allocations{};
+    const auto allocate = [&]() -> u64 {
+        ++allocations;
+        return 0x10000;
+    };
+    REQUIRE(registry.AcquireDeviceRange(0, 0x1000, 0x1000, allocate) == 0x10000U);
+    REQUIRE(registry.AcquireDeviceRange(1, 0x1000, 0x1000, allocate) == 0x10000U);
+
+    registry.CloseProcess(1);
+    registry.MapAt(0x2000, 0x2000, 0x1000);
+    registry.BackSparse(0x200000, 0x6000000, 0x1000);
+    REQUIRE(applet_calls == 2);
+    REQUIRE(game_calls == 4);
+    REQUIRE(other_calls == 2);
+    // Only the closed process's range is forgotten.
+    REQUIRE(registry.AcquireDeviceRange(0, 0x1000, 0x1000, allocate) == 0x10000U);
+    REQUIRE(allocations == 2);
+    REQUIRE(registry.AcquireDeviceRange(1, 0x1000, 0x1000, allocate) == 0x10000U);
+    REQUIRE(allocations == 3);
+    // Its address space is destroyed later.
+    registry.RemoveListener(&applet);
+}
+
+TEST_CASE("NX2 closing a process waits for the calls on their way to it",
+          "[video_core][nx2_mapping]") {
+    Service::Nvidia::Devices::Nx2GpuMemoryRegistry registry;
+    int applet{};
+    Gate gate;
+    std::atomic<bool> mapped{};
+    std::atomic<bool> closed{};
+    std::atomic<bool> mapped_before_close{};
+    registry.AddListener(
+        &applet,
+        [&](u64, u64, u64) {
+            gate.Hold();
+            mapped = true;
+        },
+        [](u64, u64) {}, {}, {}, {}, {}, 1);
+    std::thread mapper{[&] { registry.MapAt(0x8000, 0x4000, 0x1000); }};
+    gate.WaitEntered();
+    std::thread closer{[&] {
+        registry.CloseProcess(1);
+        mapped_before_close = mapped.load();
+        closed = true;
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    const bool closed_early = closed;
+    gate.open = true;
+    mapper.join();
+    closer.join();
+    REQUIRE_FALSE(closed_early);
+    REQUIRE(mapped_before_close);
+}
+
 TEST_CASE("NX2 removing a listener does not wait for other owners' later calls",
           "[video_core][nx2_mapping]") {
     Service::Nvidia::Devices::Nx2GpuMemoryRegistry registry;

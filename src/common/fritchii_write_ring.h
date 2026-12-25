@@ -11,6 +11,7 @@
 #include "common/common_types.h"
 #include "common/fritchii_page_flags.h"
 #include "common/fritchii_s4_count.h"
+#include "common/headchi_late_bind.h"
 
 /// Who wrote game memory (FRITCHII_MEMSTAGE_READ_LOG, the memory seam's read log): every write
 /// emulator code makes to game memory, on any thread, after its bytes landed, by device address.
@@ -94,6 +95,8 @@ inline std::atomic<u64> g_quiet{0};
 /// takes the mark reads them). The census found writers that set no other flag (query
 /// completions writing reports into the game's banks).
 inline void Note(u64 address, u64 size, const char* via) noexcept {
+    // HEADCHI_LATE_BIND: every noted write is tested against the reads of the units in flight.
+    Headchii::LateBind::Write(address, size);
     if (BankMarks()) [[unlikely]] {
         g_buffer_write_pages.Mark(address, size);
     }

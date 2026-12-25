@@ -226,23 +226,21 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
     auto remaining_sample_count{args.sample_count};
     auto fraction{voice_state.fraction};
 
-    const auto sample_rate_ratio{Common::FixedPoint<49, 15>(
-        (f32)args.source_sample_rate / (f32)args.target_sample_rate * (f32)args.pitch)};
-    // Below 0 there is nothing to play. Silence, because the mix buffer still holds the voice
-    // that was decoded before this one.
-    if (sample_rate_ratio < 0) {
+    const f32 speed{(f32)args.source_sample_rate / (f32)args.target_sample_rate * (f32)args.pitch};
+    // Below 0 there is nothing to play, and a voice that is far too fast does not fit into the
+    // temporary buffer. Silence for both, because the mix buffer still holds the voice that was
+    // decoded before this one. The limit here also keeps the sums below from overflowing.
+    if (!(speed >= 0.0f && speed <= static_cast<f32>(TempBufferSize))) {
         std::ranges::fill(args.output, 0);
         return;
     }
+    const Common::FixedPoint<49, 15> sample_rate_ratio{speed};
     const auto size_required{fraction + remaining_sample_count * sample_rate_ratio};
-
-    if (size_required < 0) {
-        return;
-    }
 
     // 0 -> 4, 1 -> 8, 2 -> 4
     auto pitch = u32((0x040804ul >> (u32(args.src_quality) * 8)) & 0xfful);
-    if (u32(pitch + size_required.to_int_floor()) > TempBufferSize) {
+    if (pitch + size_required.to_uint_floor() > TempBufferSize) {
+        std::ranges::fill(args.output, 0);
         return;
     }
 

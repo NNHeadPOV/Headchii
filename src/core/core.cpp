@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "common/headchi_early_capture.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <utility>
 
 #include "game_settings.h"
@@ -22,6 +27,7 @@
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/shutdown_progress.h"
+#include "common/sibling_guard.h"
 #include "common/shutdown_watch.h"
 #include "common/string_util.h"
 #include "core/arm/exclusive_monitor.h"
@@ -96,14 +102,62 @@ std::atomic<u64> g_nx2_present_count{};
 // Headchii: per-present times for the debug server's frame_history (exact frame times).
 static_assert(std::atomic<u64>::is_always_lock_free);
 std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns{};
+#ifdef HEADCHI_EARLY_TEXTURES
+std::atomic<u64> g_early_present_ready{};
+#endif
+
+namespace {
+
+/// Headchii (from Lichii #3882): under this mutex a present gets its number and its time together,
+/// so a counted present always has its own time. One thread (am) serves the vi2 sessions here; the
+/// numbers and times would keep the same order with more.
+std::mutex g_present_mutex;
+u64 g_present_session = 1;
+
+u64 SteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+} // Anonymous namespace
+
+void ResetGuestPresents() {
+    std::scoped_lock lock{g_present_mutex};
+    // The clock keeps the number different after a restart of the emulator too.
+    g_present_session = (std::max)(g_present_session + 1, SteadyNs());
+    g_nx2_present_count.store(0, std::memory_order_relaxed);
+}
+
+GuestPresents ReadGuestPresents(u64 before_ns) {
+    std::scoped_lock lock{g_present_mutex};
+    const u64 newest = g_nx2_present_count.load(std::memory_order_relaxed);
+    const u64 capacity = g_nx2_present_times_ns.size();
+    u64 count = newest;
+    while (count > 0 && g_nx2_present_times_ns[count % capacity].load(std::memory_order_relaxed) >=
+                            before_ns) {
+        // At 0 every present of the session was looked at, so none is missing.
+        if (--count > 0 && count + capacity == newest) {
+            throw std::runtime_error{"the presents of that time are no longer kept"};
+        }
+    }
+    return {.session = g_present_session, .count = count};
+}
 
 void RecordGuestPresent() {
-    const u64 present = g_nx2_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    const u64 present_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
-    g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
-        present_ns, std::memory_order_relaxed);
+    u64 present{};
+    {
+        std::scoped_lock lock{g_present_mutex};
+        present = g_nx2_present_count.load(std::memory_order_relaxed) + 1;
+        g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
+            SteadyNs(), std::memory_order_relaxed);
+        g_nx2_present_count.store(present, std::memory_order_relaxed);
+    }
+#ifdef HEADCHI_EARLY_TEXTURES
+    if (Common::EarlyTextureCapture()) {
+        g_early_present_ready.store(present, std::memory_order_release);
+    }
+#endif
 }
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
@@ -326,6 +380,7 @@ struct System::Impl {
     void Run() {
         std::unique_lock<std::mutex> lk(suspend_guard);
 
+        hid_core.SuspendVibrations(false);
         kernel.SuspendEmulation(false);
         core_timing.SyncPause(false);
         // A pause shows in the log with its length: a long one looks exactly like a freeze to
@@ -337,13 +392,19 @@ struct System::Impl {
                          .count());
             pause_begin = {};
         }
+        // HEADCHI_SIBLING_GUARD (common/sibling_guard.h): the guard waits while the game does not
+        // run. Off: one static load.
+        Common::SiblingGuard::SetRunning(true);
     }
 
     void Pause() {
         std::unique_lock<std::mutex> lk(suspend_guard);
 
+        Common::SiblingGuard::SetRunning(false);
         core_timing.SyncPause(true);
         kernel.SuspendEmulation(true);
+        // The game can't send the stop of a vibration it started.
+        hid_core.SuspendVibrations(true);
         if (!is_paused.exchange(true, std::memory_order_relaxed) && is_powered_on) {
             pause_begin = std::chrono::steady_clock::now();
             LOG_INFO(Core, "Emulation paused");
@@ -631,6 +692,8 @@ struct System::Impl {
     void ShutdownMainProcess() {
         // First: no hang report reads anything the teardown below frees.
         Common::Nx2Hitch::ClearHangHooks(this);
+        // HEADCHI_SIBLING_GUARD: the guard ends with the emulation (the next one starts it again).
+        Common::SiblingGuard::StopAll();
         // Common::ShutdownWatch steps (a no-op unless the frontend armed the watch).
         Common::ShutdownWatch::Step("teardown: debug server");
         debug_service.reset();
@@ -668,12 +731,29 @@ struct System::Impl {
         core_timing.SyncPause(false);
         Network::CancelPendingSocketOperations();
         kernel.SuspendEmulation(true);
-        if (service_manager) {
+        // HEADCHI_FAST_CLOSE: the game's threads stand still from here on; closing the services
+        // waits for the audio renderer.
+        if (audio_core) {
+            audio_core->ADSP().AudioRenderer().TeardownStarted();
+        }
+        // While the output devices still exist, and before anything below that can take long.
+        hid_core.SuspendVibrations(true);
+        const bool guest_cores_started = cpu_manager.GuestCoresStarted();
+        if (service_manager && !guest_cores_started) {
             // Services on host threads that still wait for one on the guest cores give up (after
             // a close during the boot shader load, the guest cores never started).
             service_manager->Close();
         }
         kernel.CloseServices();
+        if (guest_cores_started) {
+            // Services that are still starting wait for others on the host threads, so those give
+            // up only afterwards. (from Lichii #3877, commit 787eddee7)
+            Common::ShutdownWatch::Step("teardown: services on the guest cores");
+            kernel.WaitForGuestServices();
+            if (service_manager) {
+                service_manager->Close();
+            }
+        }
         // Each step done tells the frontend the teardown still moves (see
         // Common::ShutdownProgress); the GPU's (pipeline caches) reports its own steps.
         Common::NoteShutdownProgress();
@@ -696,6 +776,7 @@ struct System::Impl {
         Common::ShutdownWatch::Step("teardown: host1x, CPU manager, kernel");
         host1x_core.reset();
         perf_stats.reset();
+        Common::NoteShutdownProgress();
         cpu_manager.Shutdown();
         // The guest cores are gone: AM cannot come for the process any more.
         applet_manager.DropPendingProcess();
@@ -708,7 +789,9 @@ struct System::Impl {
             general_channel_event.reset();
             general_channel_context.reset();
         }
+        Common::NoteShutdownProgress();
         kernel.Shutdown();
+        Common::NoteShutdownProgress();
         Kernel::ClearGuestWaitsForHangReport();
         stop_event = {};
         Network::RestartSocketOperations();
@@ -771,8 +854,10 @@ struct System::Impl {
     std::optional<Service::KernelHelpers::ServiceContext> general_channel_context;
     std::optional<Service::Event> general_channel_event;
     std::optional<Core::PerfStats> perf_stats;
-    std::optional<Tegra::Host1x::Host1x> host1x_core;
+    // Before host1x_core, so destroyed after it: its memory manager's warm thread
+    // (EDEN_NX2_WARM_VIEW) uses the device memory until it joins.
     std::optional<Core::DeviceMemory> device_memory;
+    std::optional<Tegra::Host1x::Host1x> host1x_core;
     std::optional<AudioCore::AudioCore> audio_core;
     std::optional<Memory::CheatEngine> cheat_engine;
     std::optional<Tools::Freezer> memory_freezer;

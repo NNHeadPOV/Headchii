@@ -356,6 +356,23 @@ public:
         return has_side_queue;
     }
 
+    /// The queue family of the side queue.
+    u32 GetSideQueueFamily() const {
+        return side_queue_family;
+    }
+    /// HEADCHI_READ_COPY_QUEUE=1: the copy-only family the side queue is made in instead of the
+    /// graphics family. Decided once, before the device is made.
+    [[nodiscard]] std::optional<u32> SideCopyFamily() const;
+
+    /// A buffer the side queue copies from or to: made for both families when they differ.
+    void ShareWithSideQueue(VkBufferCreateInfo& buffer_ci) const {
+        if (has_side_queue && side_queue_family != graphics_family) {
+            buffer_ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+            buffer_ci.queueFamilyIndexCount = static_cast<u32>(side_queue_sharers.size());
+            buffer_ci.pQueueFamilyIndices = side_queue_sharers.data();
+        }
+    }
+
     /// Whether the device is made with the side queue (the switch, and a graphics family of two
     /// queues or more). Decided once, before the device is made.
     bool WantsSideQueue() const;
@@ -477,6 +494,13 @@ public:
             return forced == '1';
         }
         return GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY;
+    }
+
+    /// Whether a reused command buffer keeps drawing through the task shader path when its last
+    /// recording ended on a pipeline with a task shader. AMD's RDNA4 driver did before 2.0.373
+    /// (Adrenalin 25.11.1), and crashed on the next draw of a pipeline with only a mesh shader.
+    bool HasStaleTaskDrawsInReusedCommandBuffers() const {
+        return stale_task_draws;
     }
 
     /// Returns true for tile-based deferred renderers.
@@ -1194,6 +1218,12 @@ FN_MAX_LIMIT_LIST
                features.shader_atomic_float.shaderBufferFloat32AtomicAdd;
     }
 
+    /// HEADCHI_FLOAT_ATOMICS=1 on a GPU where the emitter writes loops: finished programs may use
+    /// the storage buffer float32 atomic add (BuildShader changes them).
+    bool RewritesFloatAtomics() const {
+        return rewrites_float_atomics;
+    }
+
     bool IsExtConditionalRendering() const {
         return extensions.conditional_rendering;
     }
@@ -1540,6 +1570,8 @@ private:
     vk::Queue present_queue;     ///< Main present queue.
     vk::Queue side_queue;        ///< FRITCHII_READ_SIDE_COPY >= 2: graphics family, index 1.
     bool has_side_queue{};
+    u32 side_queue_family{};
+    std::array<u32, 2> side_queue_sharers{}; ///< the graphics family and side_queue_family
     vk::Queue link_hog_queue;    ///< FRITCHII_SIM_LINK_HOG: a transfer family's queue.
     bool has_link_hog_queue{};
     u32 link_hog_family{};
@@ -1611,6 +1643,8 @@ private:
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT graphics_pipeline_library_features{};
     bool graphics_pipeline_library_enabled{};
 
+    bool rewrites_float_atomics{}; ///< HEADCHI_FLOAT_ATOMICS
+
     /// FRITCHII_PIPELINE_BINARY: kept out of the extension tables like EDEN_NX2_GPL, so a run
     /// without the switch creates the device exactly as before.
     bool pipeline_binary_offered{};
@@ -1634,6 +1668,7 @@ private:
     bool cooperative_hmma_16x8x16{};           ///< HMMA runs on the guest's matrix shape.
     bool cooperative_hmma_16x16x16{};          ///< HMMA runs on 16x16x16 matrices.
     bool cooperative_hmma_8x16x16{};           ///< HMMA runs on two 8x16x16 products.
+    bool stale_task_draws{};                   ///< Reused command buffers keep task draws.
     bool is_integrated{};                      ///< Is GPU an iGPU.
     bool is_virtual{};                         ///< Is GPU a virtual GPU.
     bool is_non_gpu{};                         ///< Is SoftwareRasterizer, FPGA, non-GPU device.

@@ -21,6 +21,7 @@
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/oot_network.h"
 #include "video_core/ocarina_upscale.h"
+#include "video_core/texture_cache/collector_memory.h"
 #include "video_core/upscaler_fallback_log.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
@@ -62,6 +63,12 @@ class KeplerCompute;
 }
 
 } // namespace Tegra
+
+namespace VideoCommon {
+class OcarinaEarlyLook;
+struct OcarinaLookPicture;
+enum class OcarinaLookOutcome : u8;
+} // namespace VideoCommon
 
 namespace Vulkan {
 
@@ -373,6 +380,7 @@ private:
     /// E -> R through a lend (E parked): the pipeline E looked up for the lent dispatch (its
     /// hooks ran on E): DispatchCompute on R uses it instead of a second lookup.
     ComputePipeline* onef_dispatch_lent_pipeline{};
+    u64 onef_dispatch_lent_guest_key{};
     /// R: the posted dispatch DispatchCompute plays now (its pipeline), else null.
     ComputePipeline* onef_dispatch_play{};
     /// R: E's word that the played dispatch writes images (FRITCHII_ONEF_OP_DISPATCH bit 2).
@@ -698,6 +706,16 @@ private:
     void ApplyOcarinaResolution(u64 title_id);
     /// `record`: the draw packet's record of the uniform slots (null: ask the buffer cache).
     void TrackOcarinaCamera(const MemStage::TrackerRecord* record);
+    // HEADCHI_EARLY_LOOK (video_core/ocarina_early_look.h): these only read, and only run with it
+    // on. LookBefore: before a pass touches the texture cache.
+    VideoCommon::OcarinaLookPicture LookPicture(const ImageView& view, VideoCommon::ImageViewId id);
+    VideoCommon::OcarinaLookPicture LookPicture(VideoCommon::ImageViewId id);
+    void LookBefore();
+    void LookCamera(const MemStage::TrackerRecord* record, bool taken);
+    [[nodiscard]] VideoCommon::OcarinaLookOutcome LookOutcome(u64 tick) const;
+    void LookDraw(const GraphicsPipeline& pipeline, bool is_indexed);
+    void LookTargets(bool clear);
+    void LookDispatch(const ComputePipeline& pipeline);
     /// Offsets the viewport of Ocarina's scene draws (depth-tested, into the scene depth) by a
     /// sub-pixel amount that changes every frame while FSR replaces the game's upscale, so FSR
     /// gets new sample positions each frame (the game renders without jitter). The offset goes to
@@ -707,6 +725,22 @@ private:
                            const MemStage::TrackerRecord* record);
     /// FRITCHII_OOT_ACTOR_TRACE: one log line for a draw that could carry a character.
     void TraceOcarinaActorDraw(const GraphicsPipeline& pipeline, bool is_indexed);
+    /// HEADCHI_DLSS_COUNT, counts for the log alone (headchi_dlss_count.h). `taken`: what the draw
+    /// was filled with. Right after TrackOcarinaActor: a draw of young Link's body.
+    void CountLinkDraw(u64 program, bool is_indexed, bool is_indirect,
+                       const std::optional<VideoCommon::DlssCount::Taken>& taken);
+    /// Once the draw is recorded: a skinned draw into the scene's depth.
+    void CountSkinnedDraw(const GraphicsPipeline& pipeline, bool is_indexed, bool is_indirect,
+                          const std::optional<VideoCommon::DlssCount::Taken>& taken);
+    /// Once the upscaler answered: the frame's counts, and the log's lines.
+    void CountUpscaledFrame(VkImage depth, const struct OcarinaActorMesh& mesh, bool recorded);
+    /// HEADCHI_DLSS_ACTORS: notes a draw that was just recorded when it wrote the scene's depth with
+    /// a skinned program, by the host buffers it was recorded with. `delta`: it kept descriptors of
+    /// the draw before. `taken`: the figure it was filled for.
+    void NoteSkinnedDraw(const GraphicsPipeline& pipeline, bool is_indexed, bool is_indirect,
+                         bool delta, const std::optional<VideoCommon::DlssCount::Taken>& taken);
+    /// HEADCHI_DLSS_ACTORS: the counts, every 600 frames. `recorded`: the upscaler took the frame.
+    void CountSkinnedDraws(bool recorded);
     /// FRITCHII_MEMSTAGE_SHADOW: the trackers' record against today's query.
     void VerifyTrackerRecord(const MemStage::TrackerRecord* record);
     // One follower (one_follower.h), on E: a draw lent to R (from step 3 part (c) routes it).
@@ -746,7 +780,8 @@ private:
     void InnerInvalidationServed(std::span<const std::pair<DAddr, std::size_t>> sequences);
     template <typename F>
     void OnStage(u8 cause, F&& body);
-    bool TryOcarinaUpscale(const ComputePipeline& pipeline, bool replace);
+    bool TryOcarinaUpscale(const ComputePipeline& pipeline, bool replace,
+                          VideoCommon::OcarinaDlssPass guest_pass);
     /// Render heights below 720p: finds the game's upscale pass by what it writes.
     void NoteLowSceneUpscale(ComputePipeline& pipeline, u32 height);
     void ReadOcarinaActor(struct OcarinaActorMesh& mesh);
@@ -822,6 +857,7 @@ private:
     mutable bool oot_picture_up_to{};
     int oot_picture_native{-1}; ///< DLAA last published: -1 not yet, 0 no, 1 yes
     bool oot_resolution_checked{};
+    bool nothing_ran_yet = true; ///< No disk cache load and no bound channel so far
     struct OcarinaMotionTrace {
         const Tegra::MemoryManager* camera_channel{};
         const Tegra::MemoryManager* depth_channel{};
@@ -833,6 +869,7 @@ private:
         std::array<f32, 16> previous{};
     } oot_motion;
     std::unique_ptr<class OcarinaUpscaler> oot_live_dlss;
+    std::unique_ptr<VideoCommon::OcarinaEarlyLook> oot_look; ///< HEADCHI_EARLY_LOOK, else null
     bool oot_live_failed{};
     /// Why and how long the game's own upscale drew instead (logged when it starts and ends).
     VideoCommon::UpscalerFallbackLog oot_fallback_log;
@@ -888,6 +925,9 @@ private:
     u64 oot_actor_parts_frame{};
     u32 oot_actor_trace_lines{}; ///< FRITCHII_OOT_ACTOR_TRACE: lines this frame
     u64 oot_actor_trace_frame{};
+    std::unique_ptr<VideoCommon::DlssCount::State> oot_count; ///< HEADCHI_DLSS_COUNT; null at 0
+    /// HEADCHI_DLSS_ACTORS: the skinned scene draws; null at 0.
+    std::unique_ptr<struct SkinnedMotionScene> oot_skinned;
     u64 render_trace_frame = 0;
     u32 render_trace_draws = 0;
     /// The topology UpdateDynamicStates gives the draw (see there).
@@ -961,8 +1001,10 @@ private:
     std::vector<MeshArena> mesh_arenas;
     size_t mesh_arena_current{~size_t{}};
     u64 mesh_arena_size{64ULL << 20};
-    /// The current submission's arena, after its counter is reset.
-    const MeshArena& AcquireMeshArena();
+    u64 mesh_arena_retry_frame{}; ///< set when an arena was refused (headchi_mesh_memory.h)
+    /// The current submission's arena, after its counter is reset. Null when there is no memory for
+    /// any (headchi_mesh_memory.h): the draw is left out.
+    const MeshArena* AcquireMeshArena();
     /// Fragment output components the dynamic color write mask was last recorded with
     u32 last_color_output_mask{};
     /// Mesh emulation: the draw's staging buffers, held until its commands are recorded.
@@ -970,6 +1012,10 @@ private:
     /// they were requested may be older than the submission that writes them.
     boost::container::static_vector<StagingBufferRef, 4> mesh_draw_buffers;
     bool mesh_arena_used{};
+    VideoCommon::CollectorMemory::Hold mesh_staging_hold;
+    /// A staging buffer for the draw being prepared, added to mesh_draw_buffers. Nothing when there
+    /// is no memory for it (headchi_mesh_memory.h): the draw is left out.
+    std::optional<StagingBufferRef> RequestMeshStaging(u64 size, MemoryUsage usage);
     void ReleaseMeshEmulationBuffers();
 
     struct IndirectTrace {

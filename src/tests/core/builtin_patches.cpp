@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +27,18 @@
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/nso.h"
 
+#if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#include "dynarmic/interface/A64/a64.h"
+#include "dynarmic/interface/exclusive_monitor.h"
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+#endif
+
 namespace {
 
 constexpr u64 OcarinaTitleId = 0x0400486024DEC000;
@@ -40,8 +54,9 @@ constexpr u32 TbzInstruction = 0x360041E8;
 constexpr u32 BranchInstruction = 0x1400020F;
 constexpr u32 NopInstruction = 0xD503201F;
 
-constexpr std::array<std::pair<Common::FS::EdenPath, const char*>, 6> TestDirectories{{
+constexpr std::array<std::pair<Common::FS::EdenPath, const char*>, 7> TestDirectories{{
     {Common::FS::EdenPath::NANDDir, "nand"},
+    {Common::FS::EdenPath::SaveDir, "save"},
     {Common::FS::EdenPath::SDMCDir, "sdmc"},
     {Common::FS::EdenPath::LoadDir, "load"},
     {Common::FS::EdenPath::DumpDir, "dump"},
@@ -438,7 +453,9 @@ TEST_CASE("High refresh rate built-in calls its own routine only while its setti
         REQUIRE(word_at(patched, Routine + 0x6C) == 0x14000002); // b +0x74
         REQUIRE(word_at(patched, Routine + 0x70) == 0xD65F03C0); // ret
         REQUIRE(word_at(patched, Routine + 0x78) == 0x1E230848); // fmul s8, s2, s3
-        REQUIRE(word_at(patched, Routine + 0x84) == 0x40400000); // 3.0f
+        REQUIRE(word_at(patched, Routine + 0x84) == 0x40C00000); // 6.0f
+        REQUIRE(word_at(patched, Dark + 0x24) == 0xD280014E);    // mov x14, #10 (100 ms)
+        REQUIRE(word_at(patched, Routine + 0x24) == 0xD280014E);
         REQUIRE(word_at(patched, Routine + 0x88) == 0x3F800000); // 1.0f
         // The water ripple routine further on the page, its call and nop.
         REQUIRE(ripples_on(patched));
@@ -917,6 +934,280 @@ TEST_CASE("High refresh fixes built-in hooks its sites in both modes", "[patch_m
         REQUIRE(word_at(patched, Code + Stubs.front().offset) == 0);
     }
 }
+
+namespace {
+
+// The menu fix (after zortos293/Lichii#3899): its hook, its two pieces, the frame step's call word.
+constexpr size_t MenuHook = 0x154FF48;
+constexpr size_t MenuType = 0x177F1E4;
+constexpr size_t MenuRound = 0x177EDC4;
+constexpr size_t FrameStepCall = 0x6E6CC4;
+constexpr u32 MenuStp = 0xA9003FF0; // stp x16, x15, [sp]
+constexpr std::array<u32, 7> MenuTypeWords{0xA9003FF0, 0x350000AB, 0xF0FF7B30, 0xB94CC610,
+                                           0x529009EF, 0x17FFFEF3, 0x17F74354};
+constexpr std::array<u32, 6> MenuRoundWords{0x72B29AAF, 0x4B0F0210, 0x35000050,
+                                            0x1E24C108, 0xA9403FF0, 0x17F7445D};
+
+u32 CodeWordAt(const std::vector<u8>& nso, size_t module_offset) {
+    u32 word;
+    std::memcpy(&word, nso.data() + sizeof(Loader::NSOHeader) + module_offset, sizeof(word));
+    return word;
+}
+
+void SetCodeWord(std::vector<u8>& nso, size_t module_offset, u32 word) {
+    std::memcpy(nso.data() + sizeof(Loader::NSOHeader) + module_offset, &word, sizeof(word));
+}
+
+} // Anonymous namespace
+
+TEST_CASE("The item menu fix is applied whole in both modes, or not at all", "[patch_manager]") {
+    struct RestoreSetting {
+        ~RestoreSetting() {
+            Settings::values.oot_high_refresh.SetValue(false);
+            SetTestEnv("HEADCHI_NO_MENU_FLASH_FIX", "");
+        }
+    } restore;
+    PatchManagerTestContext context;
+    auto nso = MakeOcarinaMain();
+    SetCodeWord(nso, MenuHook, MenuStp);
+
+    SECTION("Dark's mode and the high refresh mode both get it, so that Ctrl+U can switch") {
+        for (const bool high_refresh : {false, true}) {
+            Settings::values.oot_high_refresh.SetValue(high_refresh);
+            const auto patched = context.Manager().PatchNSO(nso, "main");
+            REQUIRE(CodeWordAt(patched, FrameStepCall) == (high_refresh ? 0x94D5804F : 0x94D57D4F));
+            REQUIRE(CodeWordAt(patched, MenuHook) == 0x1408BCA7); // b 0x177f1e4
+            for (size_t i = 0; i < MenuTypeWords.size(); ++i) {
+                REQUIRE(CodeWordAt(patched, MenuType + i * 4) == MenuTypeWords[i]);
+            }
+            for (size_t i = 0; i < MenuRoundWords.size(); ++i) {
+                REQUIRE(CodeWordAt(patched, MenuRound + i * 4) == MenuRoundWords[i]);
+            }
+        }
+    }
+
+    SECTION("Another word at the hook, a gap in use, its switch, a mod or Add-Ons: the game's code") {
+        SECTION("hook") {
+            SetCodeWord(nso, MenuHook, NopInstruction);
+        }
+        SECTION("first word of the first gap") {
+            SetCodeWord(nso, MenuType, 1);
+        }
+        SECTION("last word of the first gap") {
+            SetCodeWord(nso, MenuType + 24, 1);
+        }
+        SECTION("last word of the second gap") {
+            SetCodeWord(nso, MenuRound + 20, 1);
+        }
+        SECTION("switch") {
+            SetTestEnv("HEADCHI_NO_MENU_FLASH_FIX", "1");
+        }
+        SECTION("Add-Ons") {
+            Settings::values.disabled_addons[OcarinaTitleId] = {
+                std::string{"No black flash when the item menu closes (built-in)"}};
+        }
+        const auto patched = context.Manager().PatchNSO(nso, "main");
+        REQUIRE(CodeWordAt(patched, FrameStepCall) == 0x94D57D4F); // the other built-ins still apply
+        REQUIRE(CodeWordAt(patched, MenuHook) == CodeWordAt(nso, MenuHook));
+        for (size_t i = 0; i < MenuTypeWords.size(); ++i) {
+            REQUIRE(CodeWordAt(patched, MenuType + i * 4) == CodeWordAt(nso, MenuType + i * 4));
+        }
+        for (size_t i = 0; i < MenuRoundWords.size(); ++i) {
+            REQUIRE(CodeWordAt(patched, MenuRound + i * 4) == CodeWordAt(nso, MenuRound + i * 4));
+        }
+    }
+
+    // Every word the fix writes
+    const std::vector<size_t> places = [] {
+        std::vector<size_t> list{MenuHook};
+        for (size_t i = 0; i < MenuTypeWords.size(); ++i) {
+            list.push_back(MenuType + i * 4);
+        }
+        for (size_t i = 0; i < MenuRoundWords.size(); ++i) {
+            list.push_back(MenuRound + i * 4);
+        }
+        return list;
+    }();
+
+    SECTION("Another version of the game, with the same words in the same places") {
+        REQUIRE(CodeWordAt(context.Manager().PatchNSO(nso, "main"), MenuHook) == 0x1408BCA7);
+        for (const size_t byte : {size_t{0}, size_t{9}, OcarinaBuildIdHex.size() / 2 - 1}) {
+            CAPTURE(byte);
+            auto other = nso;
+            Loader::NSOHeader header;
+            std::memcpy(&header, other.data(), sizeof(header));
+            header.build_id[byte] ^= 1;
+            std::memcpy(other.data(), &header, sizeof(header));
+            const auto patched = context.Manager().PatchNSO(other, "main");
+            for (const size_t place : places) {
+                CAPTURE(place);
+                REQUIRE(CodeWordAt(patched, place) == CodeWordAt(nso, place));
+            }
+        }
+    }
+
+    SECTION("Another module of the game") {
+        const auto patched = context.Manager().PatchNSO(nso, "subsdk0");
+        for (const size_t place : places) {
+            CAPTURE(place);
+            REQUIRE(CodeWordAt(patched, place) == CodeWordAt(nso, place));
+        }
+    }
+
+    SECTION("A mod that holds any one of its places keeps it, and nothing of the fix is written") {
+        constexpr std::array<u8, 4> Nop{0x1F, 0x20, 0x03, 0xD5};
+        for (const size_t held : places) {
+            CAPTURE(held);
+            context.AddModFile("Other mod", fmt::format("{}.ips", OcarinaBuildIdHex),
+                               MakeIps(true, static_cast<u32>(sizeof(Loader::NSOHeader) + held),
+                                       Nop));
+            const auto patched = context.Manager().PatchNSO(nso, "main");
+            REQUIRE(CodeWordAt(patched, FrameStepCall) == 0x94D57D4F); // the other built-ins apply
+            for (const size_t place : places) {
+                CAPTURE(place);
+                REQUIRE(CodeWordAt(patched, place) ==
+                        (place == held ? NopInstruction : CodeWordAt(nso, place)));
+            }
+        }
+    }
+}
+
+#if defined(ARCHITECTURE_x86_64) && !defined(_M_ARM64EC)
+namespace {
+
+// Runs patched code from the menu hook to the instruction after it, on the real JIT.
+class MenuHookEnv final : public Dynarmic::A64::UserCallbacks {
+    static constexpr u64 StackStart = 0x10000000;
+
+    Dynarmic::ExclusiveMonitor monitor{1};
+    std::vector<u8> code;
+    std::array<u8, 0x100> stack{};
+
+    Dynarmic::A64::UserConfig Config() {
+        Dynarmic::A64::UserConfig config{};
+        config.callbacks = this;
+        config.global_monitor = &monitor;
+        config.enable_cycle_counting = false;
+        return config;
+    }
+
+    void Read(u64 address, void* out, size_t size) {
+        if (address >= StackStart && address + size <= StackStart + stack.size()) {
+            std::memcpy(out, stack.data() + (address - StackStart), size);
+        } else {
+            REQUIRE(address + size <= code.size());
+            std::memcpy(out, code.data() + address, size);
+        }
+    }
+    void Write(u64 address, const void* in, size_t size) {
+        REQUIRE(address >= StackStart);
+        REQUIRE(address + size <= StackStart + stack.size());
+        std::memcpy(stack.data() + (address - StackStart), in, size);
+    }
+
+public:
+    static constexpr u64 Sp = StackStart + 0x80;
+    Dynarmic::A64::Jit jit;
+
+    explicit MenuHookEnv(std::span<const u8> code_)
+        : code{code_.begin(), code_.end()}, jit{Config()} {
+        constexpr u32 Svc0 = 0xD4000001;
+        std::memcpy(code.data() + MenuHook + 4, &Svc0, sizeof(Svc0));
+    }
+
+    // What Ctrl+U writes: the call word alone. The JIT is not told, the fix reads it as data.
+    void SetFrameStepCall(u32 word) {
+        std::memcpy(code.data() + FrameStepCall, &word, sizeof(word));
+    }
+    u64 StackAt(u64 address) {
+        u64 value;
+        Read(address, &value, sizeof(value));
+        return value;
+    }
+
+    std::optional<u32> MemoryReadCode(u64 address) override {
+        u32 word;
+        Read(address, &word, sizeof(word));
+        return word;
+    }
+    u64 MemoryRead(u64 address, std::size_t size) override {
+        u64 value{};
+        Read(address, &value, size);
+        return value;
+    }
+    Dynarmic::A64::Vector MemoryRead128(u64 address) override {
+        Dynarmic::A64::Vector value{};
+        Read(address, value.data(), sizeof(value));
+        return value;
+    }
+    void MemoryWrite(u64 address, u64 value, std::size_t size) override {
+        Write(address, &value, size);
+    }
+    void MemoryWrite128(u64 address, Dynarmic::A64::Vector value) override {
+        Write(address, value.data(), sizeof(value));
+    }
+    void CallSVC(u32) override {
+        jit.HaltExecution();
+    }
+    void ExceptionRaised(u64, Dynarmic::A64::Exception) override {
+        FAIL("Unexpected guest exception");
+    }
+    void AddTicks(u64) override {}
+    u64 GetTicksRemaining() override {
+        return 0;
+    }
+    u64 GetCNTPCT() override {
+        return 0;
+    }
+};
+
+} // Anonymous namespace
+
+TEST_CASE("The item menu fix rounds only on/off curves, only in the high refresh mode",
+          "[patch_manager]") {
+    constexpr u32 HighRefreshCall = 0x94D5804F; // bl 0x3c46e00
+    constexpr u32 DarkCall = 0x94D57D4F;        // bl 0x3c46200
+    constexpr u32 OtherWord = 0x1E201828;       // anything else, e.g. neither built-in applied
+    constexpr u64 X15 = 0x1111222233334444;
+    constexpr u64 X16 = 0x5555666677778888;
+
+    PatchManagerTestContext context;
+    auto nso = MakeOcarinaMain();
+    SetCodeWord(nso, MenuHook, MenuStp);
+    const auto patched = context.Manager().PatchNSO(nso, "main");
+    REQUIRE(CodeWordAt(patched, MenuHook) == 0x1408BCA7);
+    MenuHookEnv env{std::span{patched}.subspan(sizeof(Loader::NSOHeader))};
+
+    // On, off and on again in one run, as with Ctrl+U.
+    for (const u32 call : {HighRefreshCall, DarkCall, OtherWord, HighRefreshCall}) {
+        env.SetFrameStepCall(call);
+        for (const u32 type : {0U, 1U, 2U, 0x80000000U}) {
+            for (const float frame : {10.0f, 9.6f, 1.2f, 1.0f, 0.6f, 0.02f, 0.0f}) {
+                CAPTURE(call, type, frame);
+                env.jit.SetRegister(11, 0xFFFFFFFF00000000ULL | type); // only w11 counts
+                env.jit.SetRegister(15, X15);
+                env.jit.SetRegister(16, X16);
+                env.jit.SetVector(8, {std::bit_cast<u32>(frame), 0});
+                env.jit.SetSP(MenuHookEnv::Sp);
+                env.jit.SetPstate(0x90000000);
+                env.jit.SetPC(MenuHook);
+                env.jit.Run();
+                const bool rounds = call == HighRefreshCall && type == 0;
+                const float after = std::bit_cast<float>(static_cast<u32>(env.jit.GetVector(8)[0]));
+                REQUIRE(after == (rounds ? std::ceil(frame) : frame));
+                // The displaced stp ran, and nothing else changed.
+                REQUIRE(env.StackAt(MenuHookEnv::Sp) == X16);
+                REQUIRE(env.StackAt(MenuHookEnv::Sp + 8) == X15);
+                REQUIRE(env.jit.GetRegister(11) == (0xFFFFFFFF00000000ULL | type));
+                REQUIRE(env.jit.GetRegister(15) == X15);
+                REQUIRE(env.jit.GetRegister(16) == X16);
+                REQUIRE(env.jit.GetSP() == MenuHookEnv::Sp);
+                REQUIRE((env.jit.GetPstate() & 0xF0000000) == 0x90000000);
+            }
+        }
+    }
+}
+#endif
 
 TEST_CASE("Texture heap tidy-up built-in gaps the compaction asks", "[patch_manager]") {
     constexpr size_t Code = sizeof(Loader::NSOHeader);

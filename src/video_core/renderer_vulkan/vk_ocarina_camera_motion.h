@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/headchi_dlss_actors.h"
 #include "video_core/ocarina_upscale.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -43,6 +44,28 @@ struct OcarinaActorMesh {
     std::array<f32, 280 * 12> previous_bones;
 };
 
+/// HEADCHI_DLSS_ACTORS: the skinned scene draws of two frames, and at 1 the card's own copies of
+/// what they were drawn with. Filled by RasterizerVulkan::NoteSkinnedDraw.
+struct SkinnedMotionScene {
+    /// `mode`: HEADCHI_DLSS_ACTORS, not Off.
+    SkinnedMotionScene(MemoryAllocator& allocator, const Scheduler& scheduler,
+                       VideoCommon::DlssActors::Switch mode_);
+    ~SkinnedMotionScene();
+    SkinnedMotionScene(const SkinnedMotionScene&) = delete;
+    SkinnedMotionScene& operator=(const SkinnedMotionScene&) = delete;
+
+    /// The pass with the draws noted since the last call has ended: copies what they read.
+    void EndPass(Scheduler& scheduler);
+
+    const VideoCommon::DlssActors::Switch mode;
+    const bool on;   ///< record, else only plan
+    u32 instances{}; ///< of the draw being prepared
+    VideoCommon::DlssActors::Planner planner;
+    VideoCommon::DlssActors::Counters counters;
+    vk::Buffer tables; ///< bone tables of this frame and the last (none unless `on`)
+    vk::Buffer meshes; ///< vertices and indices of this frame and the last
+};
+
 class OcarinaUpscaler {
 public:
     OcarinaUpscaler(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
@@ -69,10 +92,20 @@ public:
 
     /// Queue motion, temporal evaluation and guest writeback for one frame. A false return leaves
     /// the guest dispatch in charge. The scheduler checks EvaluationFailed before skipping it.
+    /// `skinned`: HEADCHI_DLSS_ACTORS=1's draws of this frame, already paired.
     bool Record(VkImageView color, VkImageView depth, VkImageView target, VkExtent2D extent,
                 VkExtent2D output_extent, VkExtent2D target_extent, const std::array<f32, 16>& current,
                 const std::array<f32, 16>& previous, const OcarinaActorMesh& mesh,
-                VkImage depth_image, u64 frame, std::array<f32, 2> jitter = {});
+                VkImage depth_image, u64 frame, std::array<f32, 2> jitter = {},
+                const SkinnedMotionScene* skinned = nullptr);
+
+    /// Whether a frame with this last camera follows the last one recorded: Record's own test for
+    /// keeping the upscaler's history (false: a gap, or the camera was cut).
+    [[nodiscard]] bool Follows(u64 frame, const std::array<f32, 16>& previous) const;
+
+    /// Whether the last recorded frame's temporal output is linear light with values above 1
+    /// (HEADCHI_ZELDA_HDR). The 4K composite knows the SDR picture only.
+    [[nodiscard]] bool RecordedHdr() const;
 
 private:
     struct Impl;

@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <mutex>
 #include <optional>
 
 #include "common/common_types.h"
@@ -32,19 +35,6 @@ struct UDPPadStatus {
     std::size_t pad_index{};
 };
 
-struct DeviceStatus {
-    std::mutex update_mutex;
-
-    // calibration data for scaling the device's touch area to 3ds
-    struct CalibrationData {
-        u16 min_x{};
-        u16 min_y{};
-        u16 max_x{};
-        u16 max_y{};
-    };
-    std::optional<CalibrationData> touch_calibration;
-};
-
 /**
  * A button device factory representing a keyboard. It receives keyboard events and forward them
  * to all button devices it created.
@@ -64,6 +54,11 @@ public:
     Common::Input::ButtonNames GetUIName(const Common::ParamPackage& params) const override;
 
     bool IsStickInverted(const Common::ParamPackage& params) override;
+
+    Common::Input::DriverResult SetVibration(
+        const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) override;
+    bool IsVibrationEnabled(const PadIdentifier& identifier) override;
+    bool HoldsVibration(const PadIdentifier& identifier, Common::Input::VibrationSide side) override;
 
 private:
     enum class PadButton {
@@ -116,12 +111,9 @@ private:
     };
 
     struct PadData {
-        std::size_t pad_index{};
-        bool connected{};
-        DeviceStatus status;
-        u64 packet_sequence{};
-
-        std::chrono::time_point<std::chrono::steady_clock> last_update;
+        std::atomic_bool connected{false};
+        u32 packet_sequence{};
+        std::chrono::steady_clock::time_point last_update{};
     };
 
     struct ClientConnection {
@@ -130,13 +122,13 @@ private:
         Common::UUID uuid{"00000000-0000-0000-0000-00007F000001"};
         std::string host{"127.0.0.1"};
         u16 port{26760};
-        s8 active{-1};
         std::unique_ptr<Socket> socket;
         std::thread thread;
     };
 
-    // For shutting down, clear all data, join all threads, release usb
-    void Reset();
+    void StopSockets();
+    void ReleasePad(std::size_t pad_index);
+    std::optional<std::chrono::steady_clock::time_point> ExpirePads(std::size_t client);
 
     // Translates configuration to client number
     std::size_t GetClientNumber(std::string_view host, u16 port) const;
@@ -151,11 +143,15 @@ private:
     PadIdentifier GetPadIdentifier(std::size_t pad_index) const;
     Common::UUID GetHostUUID(const std::string& host) const;
 
+    // The socket that serves a pad, or nullptr if the pad is not one of ours. Needs clients_mutex.
+    Socket* GetSocket(const PadIdentifier& identifier) const;
+
     Common::Input::ButtonNames GetUIButtonName(const Common::ParamPackage& params) const;
 
     // Allocate clients for 8 udp servers
     static constexpr std::size_t MAX_UDP_CLIENTS = 8;
     static constexpr std::size_t PADS_PER_CLIENT = 4;
+    mutable std::mutex clients_mutex;
     std::array<PadData, MAX_UDP_CLIENTS * PADS_PER_CLIENT> pads{};
     std::array<ClientConnection, MAX_UDP_CLIENTS> clients{};
 };

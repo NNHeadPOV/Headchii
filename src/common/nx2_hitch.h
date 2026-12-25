@@ -53,6 +53,14 @@ enum class Cause : u8 {
     TextureUpload,    ///< TextureCache::UploadImageContents (read, untile, staging write), bytes
     ZeroUpload,       ///< FRITCHII_ZERO_UPLOAD: the zero check of an upload, bytes looked at
     RecompileListed,  ///< Recompile of a FRITCHII_JIT_BLOCK_LIST block the warm-up had not reached
+    // HEADCHI_LONG_FRAME_LOG only; never counted with it off:
+    MemoryBlock,   ///< the allocator's vkAllocateMemory calls (blocks and dedicated memory), bytes
+    BufferCreate,  ///< Vulkan buffers created with their memory (MemoryAllocator), bytes
+    BufferHint,    ///< the buffer cache's cold hint (count = ranges walked), bytes
+    PipelineBuild, ///< vkCreateGraphicsPipelines / vkCreateComputePipelines, any thread
+    ColdSweep,     ///< TextureCache::SweepColdImages, the whole pass (count = regular deletes)
+    CoveredRetire, ///< of that pass: images deleted by covered retire (count only)
+    ImageViewMade, ///< views of images made by the texture cache
     Count,
 };
 
@@ -68,7 +76,10 @@ inline constexpr std::array<const char*, static_cast<size_t>(Cause::Count)> Caus
     "game code dropped by invalidations (blocks)", "game code dropped by fastmem faults (blocks)",
     "warm compiles refused (code cache full)", "staging buffers made",
     "texture uploads (CPU side)", "zero checks of texture uploads",
-    "recompiling listed game code the warm-up had not compiled yet (summed over cores)"};
+    "recompiling listed game code the warm-up had not compiled yet (summed over cores)",
+    "graphics memory allocations", "buffers created", "buffer cold hint (ranges)",
+    "pipelines built (any thread)", "cold sweep pass (regular deletes)",
+    "covered retire deletes", "image views made"};
 
 struct Counters {
     std::array<std::atomic<u64>, static_cast<size_t>(Cause::Count)> ns{};
@@ -119,6 +130,34 @@ inline void AddCount(Cause cause, u64 ns, u64 n) {
 /// (GPU, GPUBack, GPUMem, GPUBackE2) a place in the busiest threads even past the first 48.
 [[nodiscard]] bool SplitEnabled();
 
+/// HEADCHI_LONG_FRAME_LOG=<ms> (boot, default 0 = off; nx2_hitch.cpp ThresholdUs): the Hitch line
+/// is written for every present gap over that many milliseconds, and the causes above marked for
+/// it are counted. Set at the session's first present, when nx2_switches.txt has been applied;
+/// read with one relaxed load wherever one of those causes is counted.
+inline std::atomic<bool> g_long_frame{false};
+[[nodiscard]] inline bool LongFrame() noexcept {
+    return g_long_frame.load(std::memory_order_relaxed);
+}
+
+/// Times its scope as `cause` only with HEADCHI_LONG_FRAME_LOG on (one relaxed load when off).
+class LongScope {
+public:
+    explicit LongScope(Cause cause_, u64 amount_ = 0)
+        : cause{cause_}, amount{amount_}, begin{LongFrame() ? NowNs() : 0} {}
+    ~LongScope() {
+        if (begin != 0) {
+            Add(cause, NowNs() - begin, amount);
+        }
+    }
+    LongScope(const LongScope&) = delete;
+    LongScope& operator=(const LongScope&) = delete;
+
+private:
+    Cause cause;
+    u64 amount;
+    u64 begin;
+};
+
 /// Times its scope as `cause`.
 class Scope {
 public:
@@ -136,11 +175,12 @@ private:
     u64 begin;
 };
 
-/// Times its scope as `cause` only with FRITCHII_HITCH_SPLIT=1 (one cached flag test when off).
+/// Times its scope as `cause` only with FRITCHII_HITCH_SPLIT=1 or HEADCHI_LONG_FRAME_LOG (one
+/// cached flag test and one relaxed load when off).
 class SplitScope {
 public:
     explicit SplitScope(Cause cause_, u64 amount_ = 0)
-        : cause{cause_}, amount{amount_}, begin{SplitEnabled() ? NowNs() : 0} {}
+        : cause{cause_}, amount{amount_}, begin{SplitEnabled() || LongFrame() ? NowNs() : 0} {}
     ~SplitScope() {
         if (begin != 0) {
             Add(cause, NowNs() - begin, amount);

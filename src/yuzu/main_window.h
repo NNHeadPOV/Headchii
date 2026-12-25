@@ -28,6 +28,7 @@
 #include "qt_common/config/qt_config.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
+#include "yuzu/close_confirmation.h"
 #include "yuzu/hotkeys.h"
 #include "yuzu/user_data_migration.h"
 
@@ -314,7 +315,9 @@ private:
                   StartGameType with_config = StartGameType::Normal);
     void BootGameFromList(const QString& filename, StartGameType with_config);
     void ShutdownGame();
-    void TerminateEmulationThread();
+    /// Ends the process when the emulation thread still runs: called once its teardown can no
+    /// longer be waited for. Does not return in that case.
+    void AbandonEmulationThread();
 
     void SetDiscordEnabled(bool state);
     void LoadAmiibo(const QString& filename);
@@ -345,9 +348,13 @@ private:
      * If the emulation is running,
      * asks the user if he really want to close the emulator
      *
-     * @return true if the user confirmed
+     * @return true if the window can close now. Otherwise it closes once the user confirms
      */
     bool ConfirmClose();
+    /// Whether closing now needs the user's answer: a game runs and the setting asks for it
+    bool NeedsCloseQuestion() const;
+    /// Asks whether to close. Not from closeEvent: see CloseConfirmation
+    bool AskToClose();
     bool ConfirmChangeGame();
     bool ConfirmForceLockedExit();
     void RequestGameExit();
@@ -492,8 +499,9 @@ private slots:
     void OnEmulationStopped();
     void OnEmulationStopTimeExpired();
     void OnEmulationStopTimeout();
-    /// True while the emulation thread's teardown still makes progress (Common::ShutdownProgress
-    /// moved since the last call), for at most MaxEmuThreadShutdownMs after it was asked to stop.
+    /// True while the emulation thread's teardown can still be waited for: it made progress
+    /// (Common::ShutdownProgress) in the last EmuThreadStallTimeoutMs, and was asked to stop less
+    /// than MaxEmuThreadShutdownMs ago.
     bool EmulationShutdownProgressing();
 
 #ifdef ENABLE_UPDATE_CHECKER
@@ -526,6 +534,8 @@ private:
     void UpdatePostShaderText();
     void UpdateVolumeUI();
     void UpdateStatusBar();
+    /// Keeps the texts of the status bar whole while a game runs in a narrow window.
+    void FitStatusBar();
     void UpdateGPUAccuracyButton();
     void UpdateStatusButtons();
     void UpdateUISettings();
@@ -578,6 +588,17 @@ private:
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;
+    void RememberSpeedLimitBeforeHotkey();
+    void UndoSessionSpeedChanges();
+    /// The speed limit before the session's first Toggle Framerate Limit / turbo / slow hotkey,
+    /// and whether it was the global or the per-game value. Undone when the game stops, so the
+    /// hotkeys only last for the session; a change made in the configuration dialogs is kept
+    /// (from Lichii #1687, commit 57b75fec5).
+    struct SessionSpeedLimit {
+        bool value;
+        bool using_global;
+    };
+    std::optional<SessionSpeedLimit> speed_limit_before_hotkeys;
     bool use_recommended_mkw_settings = false;
     bool asked_recommended_mkw_settings = false;
 
@@ -586,7 +607,10 @@ private:
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;
     QTimer emu_terminate_timer;
+    /// ShutdownGame runs events while it waits: a second stop from there is ignored.
+    bool shutdown_game_in_progress{};
     QElapsedTimer emu_force_stop_clock;
+    QElapsedTimer emu_progress_clock; ///< Since the teardown last moved
     u64 shutdown_progress_seen{};
     OverlayDialog* shutdown_dialog{};
     QWidget* perf_overlay = nullptr; ///< PerformanceOverlay, or Fritchii's (fritchii/perf_overlay)
@@ -620,6 +644,7 @@ private:
     QPushButton* post_shader_status_button = nullptr;
     u64 dlss_evaluations = 0;
     QString dlss_status_text;
+    bool status_bar_tight = false;
     VolumeButton* volume_button = nullptr;
     QWidget* volume_popup = nullptr;
     QSlider* volume_slider = nullptr;
@@ -636,6 +661,7 @@ private:
     bool emulation_running = false;
     bool boot_in_progress = false;
     bool close_pending = false;
+    CloseConfirmation close_question;
     // The path to the game currently running
     QString current_game_path;
     // Whether a user was set on the command line (skips UserSelector if it's forced to show up)

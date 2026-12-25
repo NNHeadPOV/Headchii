@@ -93,6 +93,8 @@ private:
 
     // Applet map by aruid.
     std::map<u64, std::shared_ptr<Applet>> m_applets{};
+    /// The system was told once that the last applet is gone (from Lichii #2502, commit e7893bead).
+    bool m_exit_sent{};
     std::optional<u64> m_pending_application_notification{};
 };
 

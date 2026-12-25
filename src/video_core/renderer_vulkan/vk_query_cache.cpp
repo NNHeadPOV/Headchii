@@ -98,7 +98,7 @@ public:
                 dev->ResetQueryPool(pool, 0, BANK_SIZE);
             });
         } else {
-            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.RequestOutsideRenderPassQueryWrites();
             scheduler.Record([pool = *query_pool](vk::CommandBuffer cmdbuf) {
                 cmdbuf.ResetQueryPool(pool, 0, BANK_SIZE);
             });
@@ -199,7 +199,8 @@ public:
             .pQueueFamilyIndices = nullptr,
         };
         accumulation_buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
-        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RequestOutsideRenderPassQueryWrites();
+        scheduler.NoteBufferWrite(*accumulation_buffer, 0, 8);
         scheduler.Record([buffer = *accumulation_buffer](vk::CommandBuffer cmdbuf) {
             cmdbuf.FillBuffer(buffer, 0, 8, 0);
         });
@@ -425,7 +426,7 @@ public:
         if (flags != nullptr) {
             // FRITCHII_OCCL_FLAG: the flag stores of the draws before this sync, visible to the
             // result copies below and to the fencing thread once the fence signals.
-            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.RequestOutsideRenderPassQueryWrites();
             scheduler.Record([](vk::CommandBuffer cmdbuf) {
                 static constexpr VkMemoryBarrier FLAG_BARRIER{
                     .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -457,7 +458,10 @@ public:
             size_t bank_id = bank->GetIndex();
             auto& resolve_buffer = buffers[resolve_buffer_index];
             VkQueryPool query_pool = bank->GetInnerPool();
-            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.RequestOutsideRenderPassQueryWrites();
+            // Every copy below writes this bank's part of the resolve buffer.
+            scheduler.NoteBufferWrite(*resolve_buffer, base_offset,
+                                      amount * SamplesQueryBank::QUERY_SIZE);
             if (flags != nullptr) {
                 CopyFlagsToMirror(bank_id, start, amount);
             }
@@ -639,7 +643,8 @@ public:
                                           min_accumulation_limit, max_accumulation_limit);
 
         } else {
-            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.RequestOutsideRenderPassQueryWrites();
+            scheduler.NoteBufferWrite(*accumulation_buffer, 0, 8);
             scheduler.Record([buffer = *accumulation_buffer](vk::CommandBuffer cmdbuf) {
                 cmdbuf.FillBuffer(buffer, 0, 8, 0);
             });
@@ -813,6 +818,7 @@ private:
         if (bank_id >= FLAG_BANKS || amount == 0) {
             return;
         }
+        scheduler.NoteBufferWrite(flag_mirror, 0, VK_WHOLE_SIZE);
         scheduler.Record([src = flag_buffer, dst = flag_mirror,
                           offset = (bank_id * SamplesQueryBank::BANK_SIZE + start) *
                                    SamplesQueryBank::QUERY_SIZE,
@@ -1158,7 +1164,7 @@ private:
         // FRITCHII_OCCL_FLAG: the running window can reach past every pending report (counted
         // draws after the last one): its slots into the mirror as well, before Barriers(false).
         if (flag_map.load(std::memory_order_relaxed) != nullptr) {
-            scheduler.RequestOutsideRenderPassOperationContext();
+            scheduler.RequestOutsideRenderPassQueryWrites();
             ApplyBankOp(new_query, [this](SamplesQueryBank* bank, size_t start, size_t amount) {
                 CopyFlagsToMirror(bank->GetIndex(), start, amount);
             });
@@ -2302,7 +2308,8 @@ void QueryCacheRuntime::Barriers(bool is_prebarrier) {
         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
     };
-    impl->scheduler.RequestOutsideRenderPassOperationContext();
+    // Writes nothing itself; what comes between two of them tells its own bytes.
+    impl->scheduler.RequestOutsideRenderPassQueryWrites();
     if (is_prebarrier) {
         impl->scheduler.Record([](vk::CommandBuffer cmdbuf) {
             cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
@@ -2503,7 +2510,14 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
         src_buffer = base_src_buffer;
     }
 
-    impl->scheduler.RequestOutsideRenderPassOperationContext();
+    impl->scheduler.RequestOutsideRenderPassQueryWrites();
+    if (impl->scheduler.ListAhead() != nullptr) [[unlikely]] {
+        // HEADCHI_LIST_AHEAD: the only writes, recorded below.
+        for (size_t i = 0; i < impl->buffers_to_upload_to.size(); i++) {
+            impl->scheduler.NoteBufferWrites(impl->buffers_to_upload_to[i].first,
+                                             impl->copies_setup[i]);
+        }
+    }
     impl->scheduler.Record([src_buffer, dst_buffers = std::move(impl->buffers_to_upload_to), vk_copies = std::move(impl->copies_setup)](vk::CommandBuffer cmdbuf) {
         size_t size = dst_buffers.size();
         for (size_t i = 0; i < size; i++) {

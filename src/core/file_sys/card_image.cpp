@@ -39,6 +39,13 @@ XCI::XCI(VirtualFile file_, u64 program_id, size_t program_index)
         return;
     }
 
+    // A card image that is cut off or malformed is refused here, for the loader and the installer
+    // alike. (The two checks below are from zortos293/Lichii#947, commit 59e3d227a)
+    if (header.hfs_offset > file->GetSize()) {
+        status = Loader::ResultStatus::ErrorBadXCIHeader;
+        return;
+    }
+
     PartitionFilesystem main_hfs(std::make_shared<OffsetVfsFile>(
         file, file->GetSize() - header.hfs_offset, header.hfs_offset));
 
@@ -57,9 +64,16 @@ XCI::XCI(VirtualFile file_, u64 program_id, size_t program_index)
         partitions_raw[static_cast<std::size_t>(partition)] = std::move(raw);
     }
 
-    secure_partition = std::make_shared<NSP>(
-        main_hfs.GetFile(partition_names[static_cast<std::size_t>(XCIPartition::Secure)]),
-        program_id, program_index);
+    auto secure_raw = GetSecurePartitionRaw();
+    if (secure_raw == nullptr) {
+        status = Loader::ResultStatus::ErrorXCIMissingPartition;
+        return;
+    }
+    secure_partition = std::make_shared<NSP>(std::move(secure_raw), program_id, program_index);
+    if (secure_partition->GetStatus() != Loader::ResultStatus::Success) {
+        status = secure_partition->GetStatus();
+        return;
+    }
 
     ncas = secure_partition->GetNCAsCollapsed();
     program =
@@ -167,11 +181,12 @@ VirtualFile XCI::GetLogoPartitionRaw() const {
 }
 
 u64 XCI::GetProgramTitleID() const {
-    return secure_partition->GetProgramTitleID();
+    return secure_partition != nullptr ? secure_partition->GetProgramTitleID() : 0;
 }
 
 std::vector<u64> XCI::GetProgramTitleIDs() const {
-    return secure_partition->GetProgramTitleIDs();
+    return secure_partition != nullptr ? secure_partition->GetProgramTitleIDs()
+                                       : std::vector<u64>{};
 }
 
 u32 XCI::GetSystemUpdateVersion() {
@@ -229,7 +244,7 @@ const std::vector<std::shared_ptr<NCA>>& XCI::GetNCAs() const {
 }
 
 std::shared_ptr<NCA> XCI::GetNCAByType(NCAContentType type) const {
-    const auto program_id = secure_partition->GetProgramTitleID();
+    const auto program_id = GetProgramTitleID();
     const auto iter =
         std::find_if(ncas.begin(), ncas.end(), [type, program_id](const std::shared_ptr<NCA>& nca) {
             return nca->GetType() == type && nca->GetTitleId() == program_id;
@@ -316,6 +331,10 @@ Loader::ResultStatus XCI::AddNCAFromPartition(XCIPartition part) {
 
 Loader::ResultStatus XCI::TryReadHeader() {
     constexpr size_t CardInitialDataRegionSize = 0x1000;
+
+    if (file == nullptr) {
+        return Loader::ResultStatus::ErrorNullFile;
+    }
 
     // Define the function we'll use to determine if we read a valid header.
     const auto ReadCardHeader = [&]() {

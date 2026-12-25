@@ -31,6 +31,7 @@
 #include "common/settings.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/frame_budget.h"
+#include "common/frame_counts.h"
 #include "common/nx2_hitch.h"
 #include "common/nx2_timeline.h"
 #include "common/thread.h"
@@ -42,10 +43,12 @@
 #include "video_core/nx2_profile.h"
 #include "video_core/one_follower.h"
 #include "video_core/renderer_vulkan/copy_replace.h"
+#include "video_core/renderer_vulkan/list_ahead.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/renderer_vulkan/vk_pass_end_hook.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_r3_audit.h"
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
@@ -269,6 +272,9 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     if (const int mode = CopyReplace::Mode(); mode != 0) {
         copy_replace = std::make_unique<CopyReplace::Recorder>(mode, CardCopies() == 3);
     }
+    if (ListAheadRecorder::Mode() != 0) {
+        list_ahead = std::make_unique<ListAheadRecorder>();
+    }
     AcquireNewChunk();
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
@@ -277,6 +283,14 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
 }
 
 Scheduler::~Scheduler() {
+    if (list_ahead) [[unlikely]] {
+        // The last frames' checks: what the card finished is compared, the rest is said to wait.
+        u64 finished{};
+        if (!master_semaphore->TryReadGpuTick(finished)) {
+            finished = master_semaphore->KnownGpuTick();
+        }
+        list_ahead->Finish(finished);
+    }
     if (SubmitMerge::Enabled()) {
         SubmitMerge::Get().ReportSession();
     }
@@ -1209,6 +1223,55 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, std::source_lo
 }
 
 void Scheduler::RequestOutsideRenderPassOperationContext(std::source_location location) {
+    RequestOutsideRenderPassNoWrites(location);
+    if (list_ahead) [[unlikely]] {
+        NoteUnknownRequest(static_cast<u32>(ListAheadRecorder::Rule::None), location);
+    }
+}
+
+void Scheduler::RequestOutsideRenderPassQueryWrites(std::source_location location) {
+    RequestOutsideRenderPassNoWrites(location);
+    if (list_ahead) [[unlikely]] {
+        NoteUnknownRequest(static_cast<u32>(ListAheadRecorder::Rule::QueryResults), location);
+    }
+}
+
+void Scheduler::NoteUnknownRequest(u32 known_from, const std::source_location& location) {
+    const u64 tick = CurrentTick();
+    list_ahead->WroteUnknown(tick, location, static_cast<ListAheadRecorder::Rule>(known_from));
+    if (unknown_request_tick == tick && unknown_request_serial == record_serial) {
+        // An earlier request still waits for its write: the two count as the less known one.
+        known_from = (std::max)(known_from, unknown_request_from);
+    }
+    unknown_request_tick = tick;
+    unknown_request_serial = record_serial;
+    unknown_request_site = location;
+    unknown_request_from = known_from;
+}
+
+void Scheduler::NoteUnknownWrites(std::source_location location) {
+    if (list_ahead) [[unlikely]] {
+        list_ahead->WroteUnknown(CurrentTick(), location);
+    }
+}
+
+void Scheduler::NoteDrawWrites(bool told) {
+    list_ahead->WroteByDraw(CurrentTick(), told);
+}
+
+void Scheduler::NoteBufferWrites(VkBuffer buffer, std::span<const VkBufferCopy> copies) {
+    if (list_ahead) [[unlikely]] {
+        list_ahead->Wrote(CurrentTick(), buffer, copies);
+    }
+}
+
+void Scheduler::NoteBufferWrite(VkBuffer buffer, u64 offset, u64 size) {
+    if (list_ahead) [[unlikely]] {
+        list_ahead->Wrote(CurrentTick(), buffer, offset, size);
+    }
+}
+
+void Scheduler::RequestOutsideRenderPassNoWrites(std::source_location location) {
     SeamHook::Watch(SeamHook::Use::OutsideRenderPass, location);
     if (state.renderpass) {
         CountRenderPassEnd(location.file_name(), location.line());
@@ -1311,6 +1374,10 @@ bool Scheduler::UpdateGraphicsPipeline(GraphicsPipeline* pipeline) {
     // HEADCHI_CARD_PASS_END (boot, default 0): one static load while off.
     if (CardPassEnd()) [[unlikely]] {
         CardPassEndCheck(pipeline);
+    }
+    // HEADCHI_LIST_AHEAD: transform feedback writes memory without NoteRenderPassStores.
+    if (list_ahead && pipeline != nullptr && pipeline->Key().state.xfb_enabled != 0) [[unlikely]] {
+        NoteDrawWrites(false);
     }
     if (state.graphics_pipeline == pipeline) {
         if (pipeline && pipeline->UsesExtendedDynamicState() &&
@@ -1579,6 +1646,7 @@ void Scheduler::BeginSubmissionTimers(vk::CommandBuffer start_cmdbuf,
     if (SubmitTimes::Enabled()) [[unlikely]] {
         submit_times.Begin(device, start_cmdbuf);
     }
+    Common::FrameCounts::Add(Common::FrameCounts::Kind::Submission); // HEADCHI_BUDGET_SECONDS
     // Performance overlay time rows (common/frame_budget.h); off: one relaxed load.
     if ((budget_pending != 0 || Common::FrameBudget::Wanted()) && !budget_failed) [[unlikely]] {
         BudgetGpuSubmission(start_cmdbuf);
@@ -1981,6 +2049,10 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         // Keep the copies in the tick that protects their staging regions and buffer lifetimes.
         FlushUploads();
     }
+    // HEADCHI_LIST_AHEAD: something asked to leave the pass and has recorded nothing since; what
+    // it writes comes in the next submission.
+    const bool writer_waits = list_ahead && unknown_request_tick == CurrentTick() &&
+                              unknown_request_serial == record_serial;
     if (VideoCommon::Nx2Profile::Enabled()) {
         g_profile_submits.fetch_add(1, std::memory_order_relaxed);
         ReportSubmitCounts();
@@ -2239,6 +2311,12 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         }
     }
     DispatchWork();
+    if (writer_waits) [[unlikely]] {
+        unknown_request_tick = CurrentTick();
+        unknown_request_serial = record_serial;
+        list_ahead->WroteUnknown(unknown_request_tick, unknown_request_site,
+                                 static_cast<ListAheadRecorder::Rule>(unknown_request_from));
+    }
     if (SubmitMerge::Enabled()) [[unlikely]] {
         const u64 now_ns = SubmitMerge::NowNs();
         const u32 merged_fences = std::exchange(deferred_fences_in_tick, 0);
@@ -2387,6 +2465,18 @@ void Scheduler::EndRenderPass()
         state.renderpass = VkRenderPass{};
         state.clear_variant = false;
         num_renderpass_images = 0;
+        // HEADCHI_LIST_AHEAD=3: what the pass's moved list draws read.
+        if (list_ahead && list_ahead->HasMoved()) [[unlikely]] {
+            Record([draws = list_ahead->TakeMoved(CurrentTick()),
+                    to = *list_ahead->moved_buffer](vk::CommandBuffer cmdbuf) {
+                ListAheadRecorder::RecordMoved(cmdbuf, to, draws);
+            });
+        }
+        // HEADCHI_DLSS_ACTORS: the copies of what the pass's skinned draws read.
+        if (g_pass_end_hook.wanted && g_pass_end_hook.scheduler == this) [[unlikely]] {
+            g_pass_end_hook.wanted = false;
+            g_pass_end_hook.run(g_pass_end_hook.argument, *this);
+        }
     }
 
 

@@ -156,16 +156,18 @@ const std::string& Applied() {
     return AppliedText();
 }
 
+void StartAgain() {
+    QProcess process;
+    process.setProgram(QCoreApplication::applicationFilePath());
+    if (!LaunchEnvironment().isEmpty()) {
+        process.setProcessEnvironment(LaunchEnvironment());
+    }
+    process.startDetached();
+}
+
 void RestartFritchii(QWidget& main_window, const std::function<bool()>& closing) {
     const auto connection =
-        QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, [] {
-            QProcess process;
-            process.setProgram(QCoreApplication::applicationFilePath());
-            if (!LaunchEnvironment().isEmpty()) {
-                process.setProcessEnvironment(LaunchEnvironment());
-            }
-            process.startDetached();
-        });
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, [] { StartAgain(); });
     main_window.close();
     if (closing && !closing()) {
         QObject::disconnect(connection);

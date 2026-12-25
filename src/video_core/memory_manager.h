@@ -5,12 +5,18 @@
 
 #pragma once
 
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "common/headchi_early_capture.h"
+#endif
 #include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#ifdef HEADCHI_EARLY_TEXTURES
+#include <span>
+#endif
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -78,6 +84,17 @@ public:
                            u64 address_space_bits_ = 40, GPUVAddr split_address = 1ULL << 34,
                            u64 big_page_bits_ = 16, u64 page_bits_ = 12);
     ~MemoryManager();
+#ifdef HEADCHI_EARLY_TEXTURES
+    // A probe never keeps a channel, table, page pointer or unprotected manager pointer.
+    struct Reader {
+        explicit Reader(MemoryManager* owner_) : owner{owner_} {}
+        std::mutex gate;
+        MemoryManager* owner;
+        bool Copy(GPUVAddr address, std::span<u8> destination, DAddr& first, u64& serial);
+    };
+    const std::shared_ptr<Reader> early_reader =
+        Common::EarlyTextureCapture() ? std::make_shared<Reader>(this) : nullptr;
+#endif
 
     // Switch 2: GPU address of the read-only syncpoint shim (u32 per syncpoint); 0 = none.
     void SetNativeSyncpointShim(GPUVAddr address);

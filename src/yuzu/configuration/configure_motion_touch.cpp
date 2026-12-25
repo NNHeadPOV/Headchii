@@ -6,8 +6,10 @@
 
 #include <sstream>
 
+#include <QApplication>
 #include <QCloseEvent>
 #include <QMessageBox>
+#include <QPointer>
 #include <QStringListModel>
 
 #include "common/logging.h"
@@ -201,15 +203,25 @@ void ConfigureMotionTouch::OnCemuhookUDPTest() {
     ui->udp_test->setEnabled(false);
     ui->udp_test->setText(tr("Testing"));
     udp_test_in_progress = true;
+    // The test runs on a thread of its own for up to 10 seconds, and Escape closes the dialog
+    // meanwhile: the result goes to the GUI thread first, which knows whether it's still there.
+    // (zortos293/Lichii#3853, commit 1cfb890c3)
+    const auto report = [dialog = QPointer{this}](bool result) {
+        QMetaObject::invokeMethod(qApp, [dialog, result] {
+            if (dialog) {
+                dialog->ShowUDPTestResult(result);
+            }
+        });
+    };
     InputCommon::CemuhookUDP::TestCommunication(
         ui->udp_server->text().toStdString(), static_cast<u16>(ui->udp_port->text().toInt()),
-        [this] {
+        [report] {
             LOG_INFO(Frontend, "UDP input test success");
-            QMetaObject::invokeMethod(this, [this] { ShowUDPTestResult(true); });
+            report(true);
         },
-        [this] {
+        [report] {
             LOG_ERROR(Frontend, "UDP input test failed");
-            QMetaObject::invokeMethod(this, [this] { ShowUDPTestResult(false); });
+            report(false);
         });
 }
 

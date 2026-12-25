@@ -56,6 +56,8 @@ public:
     bool IsOwnedBy(const Kernel::KProcess* process) const;
 
 private:
+    bool PumpOutputBlock(u32& read, u32& write, u32& filled);
+
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

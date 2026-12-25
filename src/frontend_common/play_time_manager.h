@@ -6,6 +6,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -44,9 +45,16 @@ public:
 
 private:
     void AutoTimestamp(std::stop_token stop_token);
+    /// Writes a copy of the database. Called with save_mutex held since the change being saved, so
+    /// that saves land in the order of their changes. database_mutex guards the database alone:
+    /// GetPlayTime never waits for the disk.
     void Save();
 
+    std::mutex save_mutex;
+    mutable std::mutex database_mutex;
     PlayTimeDatabase database;
+    bool file_read{}; ///< False: the file is there and could not be read, so it is not replaced.
+    bool unsaved{};   ///< (under save_mutex) The last change did not reach the file.
     u64 running_program_id{};
     std::jthread play_time_thread;
 };

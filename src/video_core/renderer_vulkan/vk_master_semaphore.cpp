@@ -15,6 +15,7 @@
 #include "common/settings.h"
 #include "video_core/link_stats.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/vulkan_common/view_once.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -651,7 +652,7 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
             wait_queue.pop();
         }
 
-        fence.Wait();
+        ViewOnce::NoteFenceWait(fence.Wait());
         fence.Reset();
 
         {

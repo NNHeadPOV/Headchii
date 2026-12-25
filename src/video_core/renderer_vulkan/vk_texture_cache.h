@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,10 +24,17 @@
 #include <utility>
 #include <vector>
 
+#include "video_core/texture_cache/headchi_bc7.h"
 #include "video_core/texture_cache/texture_cache_base.h"
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "video_core/texture_cache/early_textures.h"
+#endif
 
 #include "shader_recompiler/shader_info.h"
 #include "video_core/renderer_vulkan/astc_view_overlap.h"
+#include "video_core/renderer_vulkan/headchi_spent_views.h"
+#include "video_core/renderer_vulkan/headchi_target_learn.h"
+#include "video_core/renderer_vulkan/headchi_target_stock.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_dlss_network_probe.h"
 #include "video_core/renderer_vulkan/vk_fsr3_upscaler.h"
@@ -37,6 +45,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/nx2_ghost_pools.h"
 #include "video_core/texture_cache/image_view_base.h"
+#include "video_core/vulkan_common/view_once.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -184,6 +193,12 @@ public:
     void Finish();
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
+#ifdef HEADCHI_EARLY_TEXTURES
+    VideoCommon::Early::Probe early;
+    VideoCommon::Early::Lease ObserveUpload(const StagingBufferRef& ref) {
+        return staging_buffer_pool.ObserveUpload(ref);
+    }
+#endif
 
     /// Async decode zero-fill and upload. Maps a second CreateStagingBuffer OOM to std::bad_alloc.
     /// Other vk::Exception results, including DEVICE_LOST, stay unchanged.
@@ -200,6 +215,10 @@ public:
     }
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
+
+    /// The same for the garbage collector: on a small AMD card nothing when there is no memory for
+    /// it (collector_memory.h). On every other card DownloadStagingBuffer, errors included.
+    std::optional<StagingBufferRef> CollectorStagingBuffer(size_t size, bool deferred);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
 
@@ -261,15 +280,39 @@ public:
     /// EDEN_NX2_EXP42 (fable_answer_12 2B): VkImages of deleted render targets, kept once the
     /// GPU is done with them for the next image made with the same create info. A null image
     /// when none is pooled (or the switch is off).
-    [[nodiscard]] vk::Image TakePooledImage(const ImagePoolKey& key);
+    /// HEADCHI_VIEW_ONCE=2: the views kept with the image are added to `views`.
+    [[nodiscard]] vk::Image TakePooledImage(const ImagePoolKey& key,
+                                            ViewOnce::KeptViews<vk::ImageView>* views);
 
-    /// Keeps `image` (GPU work on it done, `bytes` of device memory) for TakePooledImage.
-    void PoolImage(const ImagePoolKey& key, vk::Image image, u64 bytes);
+    /// Keeps `image` (GPU work on it done, `bytes` of device memory) for TakePooledImage, with
+    /// the `views` of it that wait for its next life.
+    void PoolImage(const ImagePoolKey& key, vk::Image image, u64 bytes,
+                   ViewOnce::KeptViews<vk::ImageView>&& views);
 
     /// Device memory the pool holds: counted by the driver, not by the texture cache.
     [[nodiscard]] u64 PooledImageBytes() const noexcept {
-        return image_pool_bytes;
+        return image_pool_bytes + (TargetStock::Mode() == 1 ? target_stock.Bytes() : 0) +
+               (TargetLearn::Value() > 0 ? target_learn.Bytes() : 0);
     }
+
+    /// HEADCHI_TARGET_STOCK and HEADCHI_TARGET_LEARN: for an image the pool does not have. One made
+    /// ahead with exactly this create info and not used yet, or a null image. The views made with
+    /// it are added to `views`.
+    [[nodiscard]] vk::Image TakeStockedImage(const ImagePoolKey& key, const VkImageCreateInfo& ci,
+                                             ViewOnce::KeptViews<vk::ImageView>* views);
+    /// `image` was made, in `ns`, because TakeStockedImage had none.
+    void NoteStockMiss(const ImagePoolKey& key, const vk::Image& image, u64 ns);
+    /// HEADCHI_TARGET_LEARN: the file with the list of the game that starts now. Under the texture
+    /// cache's mutex.
+    void OpenLearnedPictures(const std::filesystem::path& file);
+    /// HEADCHI_TARGET_LEARN: the plain view an image gets. `ready`: it came with the image.
+    void NoteLearnedView(const ViewOnce::ViewKey& key, bool ready) {
+        if (const auto shape = TargetLearn::ViewShapeOf(key)) {
+            target_learn.NoteView(key.image, *shape, ready);
+        }
+    }
+    /// Set by the texture cache while it makes an image to render to.
+    bool making_target{};
 
     void LogMemoryStatistics() const;
 
@@ -281,6 +324,36 @@ public:
 
     /// True when the Vulkan image for `info` is stored as BC or native ASTC.
     [[nodiscard]] bool HostImageIsBlockCompressed(const VideoCommon::ImageInfo& info) const;
+
+    /// HEADCHI_BC7: whether this ASTC picture stays RGBA8 although BC7 is on (it then takes the
+    /// route it takes with Uncompressed, and four times the memory of an encoded one).
+    [[nodiscard]] bool Bc7KeepsRgba8(const VideoCommon::ImageInfo& info) const;
+    /// HEADCHI_BC7: whether the texture cache should look at the picture's ASTC data for
+    /// ImageInfo::astc_rgba8 before it is made.
+    [[nodiscard]] bool Bc7WantsScan(const VideoCommon::ImageInfo& info) const;
+    /// HEADCHI_BC7_AHEAD_MS and HEADCHI_BC7_FRAME_MS: whether a texture made ahead has to wait for
+    /// a later frame. Counts the frame as one that held textures back.
+    [[nodiscard]] bool Bc7HoldAhead(const VideoCommon::ImageInfo& info);
+    /// HEADCHI_BC7: whether a picture described so is encoded to BC7.
+    [[nodiscard]] bool Bc7Encodes(const VideoCommon::ImageInfo& info) const;
+    /// HEADCHI_BC7: whether a copy between two such pictures is refused (HeadchiBc7::RefusesCopy).
+    /// `written`: the copy was due and the card wrote the source; a refused one is counted.
+    [[nodiscard]] bool Bc7RefusesCopy(const VideoCommon::ImageInfo& dst,
+                                      const VideoCommon::ImageInfo& src, bool by_flag,
+                                      bool written);
+    /// HEADCHI_BC7: whether a new picture that would be encoded is made RGBA8 instead, for the ones
+    /// it is joined with or HEADCHI_BC7_FRAME_MS (FrameCap::MakeRaw), and counts it.
+    [[nodiscard]] bool Bc7MakeRaw(const VideoCommon::ImageInfo& info,
+                                  VideoCommon::HeadchiBc7::Beside beside, bool room);
+    /// HEADCHI_BC7_GIANTS: a draw was recorded. A frame of few draws is one of a loading screen.
+    void NoteBc7Draw() noexcept {
+        bc7_draws.store(bc7_draws.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    /// HEADCHI_BC7: the counts and times since the last 10-second lines. Once, after the card has
+    /// finished everything.
+    void CloseBc7();
+    /// HEADCHI_BC7: counts a new ASTC picture as BC7 or as kept RGBA8, by reason.
+    void NoteBc7Picture(const VideoCommon::ImageInfo& info);
 
     /// HEADCHI_NO_BC_SCALE=1: do not scale a block-compressed host image. Off by default.
     [[nodiscard]] bool RefuseCompressedHostScale() const;
@@ -473,11 +546,56 @@ public:
 
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
+    /// HEADCHI_BC7: made in place of bc_encoder_pass when BC7 is on.
+    std::optional<Bc7EncoderPass> bc7_encoder_pass;
+    VideoCommon::HeadchiBc7::AheadBudget bc7_budget{VideoCommon::HeadchiBc7::AheadNs()};
+    VideoCommon::HeadchiBc7::CardTime bc7_card_time;
+    VideoCommon::HeadchiBc7::Counts bc7_window; ///< since the last 10-second line
+    VideoCommon::HeadchiBc7::Counts bc7_total;  ///< up to the last 10-second line
+    u64 bc7_frame{};      ///< TickFrame calls: the frame an encode is recorded in
+    u64 bc7_longest_ns{}; ///< the longest frame's card time since the start
+    u64 bc7_longest_play_ns{}; ///< the same, frames of a loading screen aside
+    VideoCommon::HeadchiBc7::FrameCap bc7_cap{VideoCommon::HeadchiBc7::FrameNs()};
+    VideoCommon::HeadchiBc7::CapCounts bc7_cap_total; ///< up to the last 10-second line
+    VideoCommon::HeadchiBc7::WrittenCounts bc7_written;       ///< since the last 10-second line
+    VideoCommon::HeadchiBc7::WrittenCounts bc7_written_total; ///< up to the last 10-second line
+    std::chrono::steady_clock::time_point bc7_logged{};
+    std::chrono::steady_clock::time_point bc7_ticked{}; ///< the last TickBc7: this frame's start
+    /// Whether this frame has lasted HeadchiBc7::LoadingAfterMs.
+    [[nodiscard]] bool Bc7Loading() const;
+    /// The same for the times by frame. With HEADCHI_BC7_GIANTS a loading screen counts whole, or
+    /// a giant encoded in the first 100 ms of its frame would be a long frame of play.
+    [[nodiscard]] bool Bc7TimedAsLoading() const;
+    std::atomic<u32> bc7_draws{}; ///< of this frame
+    VideoCommon::HeadchiBc7::LoadingScreen bc7_screen;
+    VideoCommon::HeadchiBc7::GiantCounts bc7_giants; ///< since the start
+    /// Reads the times of the encodes the card has finished. Does not wait.
+    void PollBc7();
+    /// The lines of the window that ends now: the 10-second ones, or with `end_seconds` (the
+    /// window's length) the ones at the end.
+    void LogBc7(std::optional<double> end_seconds);
+    /// After it: the cost of a block in use, what it was worked out from, and the memory of the
+    /// pictures made RGBA8 for the cap, giants apart.
+    void LogBc7Price(bool end);
+    /// One upload of `image` was encoded, or its first batch: `blocks` blocks, `timed` if the card
+    /// stamps it.
+    void NoteBc7Encode(Image& image, u64 blocks, bool timed);
+    /// A later batch of the same upload (HEADCHI_ASTC_BATCHES): its blocks and time count, the
+    /// upload does not count again.
+    void NoteBc7Batch(u64 blocks, bool timed);
+    /// Once a frame: reads the card's times, starts the next frame's allowance, logs.
+    void TickBc7();
 
     /// ASTC decoded on the GPU and re-compressed to BC1/BC3 there (accelerate_astc=Gpu with
     /// astc_recompression=Bc1/Bc3): decode into a temporary RGBA8 image, encode, copy.
     void TranscodeAstcToBcn(Image& image, const StagingBufferRef& map,
                             std::span<const VideoCommon::SwizzleParameters> swizzles);
+
+    /// The same at most `batch` layers at a time, through one decode image and one block buffer of
+    /// that size (HEADCHI_ASTC_BATCHES, headchi_astc_batches.h).
+    void TranscodeAstcToBcnBatches(Image& image, const StagingBufferRef& map,
+                                   std::span<const VideoCommon::SwizzleParameters> swizzles,
+                                   u32 batch);
 
     /// Transcodes only `layers` of a BCn-hosted ASTC array. `map` holds those layers in order.
     /// Neighboring host layers are left untouched. False asks the caller to retry those layers.
@@ -495,6 +613,10 @@ public:
         u32 levels;
         u32 layers;
         u32 unused_frames;
+        /// The BC blocks' buffer of a batched transcode (TranscodeAstcToBcnBatches). It stays with
+        /// the decode image, so handing both back is a move that cannot fail.
+        vk::Buffer blocks{};
+        u64 blocks_size{};
     };
     std::deque<PendingTranscode> pending_transcodes;
     /// Decode images the GPU is done with, for the next texture of the same shape.
@@ -548,6 +670,8 @@ public:
         u64 frame;
         bool proven; ///< Its key was taken from the pool before (EXP65)
         u64 hash;    ///< ImagePoolKeyHash(key), for EXP110's shape lookups
+        /// HEADCHI_VIEW_ONCE=2: views of `image`; after it here, so destroyed before it.
+        ViewOnce::KeptViews<vk::ImageView> views;
     };
     /// EXP110 (live, 0 = off; fable52_answer_stall3 3): the pool's own record of each shape it
     /// answered a lookup for, by key hash. Bumped on a take only, never aged, kept through
@@ -626,7 +750,36 @@ public:
     std::deque<PooledImage> image_pool;
     u64 image_pool_bytes{};
     u64 image_pool_frame{};
+    /// HEADCHI_TARGET_STOCK: pictures nothing has used yet, apart from the pool and its ageing.
+    TargetStock::Stock<ImagePoolKey, vk::Image> target_stock;
+    u64 target_stock_made{};
+    u64 target_stock_ns{};
+    u64 target_stock_longest_ns{};
+    u64 target_stock_faults{};
+    u32 target_stock_busy_frames{};
+    bool target_stock_room{};
+    /// The end of a frame: at most one picture made ahead. `drop`: card memory ran short.
+    void TickTargetStock(bool drop);
+    /// Whether there is plenty of card memory left: a quarter of the budget besides `more` bytes.
+    [[nodiscard]] bool RoomForStock(u64 more);
+    /// HEADCHI_TARGET_LEARN: takes the place of the stock above, and uses its counters.
+    struct LearnedImage {
+        vk::Image image;
+        ViewOnce::KeptViews<vk::ImageView> views; ///< after it here, so destroyed before it
+    };
+    TargetLearn::Stock<LearnedImage> target_learn{TargetLearn::LimitOf(TargetLearn::Value())};
+    u64 target_learn_views{}; ///< made ahead
+    [[nodiscard]] vk::Image TakeLearnedImage(const std::optional<TargetLearn::Shape>& shape,
+                                             ViewOnce::KeptViews<vk::ImageView>* views);
+    void TickTargetLearn(bool drop);
+    void MakeLearnedAhead();
+    [[nodiscard]] LearnedImage MakeLearnedImage(const TargetLearn::Want& want);
     AstcViews::Counts astc_view_counts{};
+    /// HEADCHI_SPENT_VIEWS: when the pictures' parked decode views may go. The pictures own them.
+    SpentViews::Queue<vk::ImageView> spent_views;
+    SpentViews::Counts spent_view_counts{};
+    u32 spent_view_log_frames{};
+    void TickSpentViews();
     u32 image_pool_seen_pressure{};
     u32 image_pool_seen_failed{};
     /// Since the last report (TickFrame, every 600 frames while the pool is in use).
@@ -635,8 +788,9 @@ public:
     u64 image_pool_given{};
     u64 image_pool_evicted{};
     void TrimImagePool(u64 max_bytes);
-    /// Destroys an evicted pool image here, or with EXP99 on its free thread.
-    void DropPooledImage(vk::Image image, u64 bytes);
+    /// Destroys an evicted entry's views, then its image: here, or with EXP99 on its free thread.
+    /// The caller erases the entry.
+    void DropPooledImage(PooledImage& entry);
     u64 image_pool_dropped_async{}; ///< EXP99: evictions handed to the free thread
     u64 image_pool_dropped_here{};
     u64 image_pool_dropped_idle{}; ///< EXP99=1: destroyed in the back's idle hook
@@ -822,6 +976,11 @@ public:
     Image(Image&&) = default;
     Image& operator=(Image&&) = default;
 
+    /// HEADCHI_BC7: notes an encoded upload; true if one was encoded before.
+    [[nodiscard]] bool NoteBc7Encoded() noexcept {
+        return std::exchange(bc7_encoded, true);
+    }
+
     /// No memory was left to make it: the texture cache drops it instead of using it.
     [[nodiscard]] bool OutOfMemory() const noexcept {
         return !original_image && info.type != VideoCommon::ImageType::Buffer;
@@ -877,6 +1036,34 @@ public:
     /// when eligible. Called once the GPU is done with them (TextureCache::TickFrame).
     void ReleaseToPool();
 
+    /// HEADCHI_VIEW_ONCE=2: takes over the Vulkan views of `view`, a view of this image that is
+    /// being deleted with it, when the image may go to the pool. They share the image's fate from
+    /// here on: into the pool with it, or destroyed just before it, once the GPU is done with it.
+    void KeepView(ImageView& view);
+
+    /// HEADCHI_VIEW_CHECK: this deleted image was queued with `tick`.
+    void NoteQueued(u64 tick) const {
+        if (ViewOnce::CheckOn() && kept_views.Size() != 0) [[unlikely]] {
+            ViewOnce::g_ledger.Queued(*original_image, *scaled_image, tick);
+        }
+    }
+
+    /// HEADCHI_TARGET_LEARN: this image's plain view, for the list.
+    void NoteLearnedView(const ViewOnce::ViewKey& key, bool ready) const {
+        if (TargetLearn::Value() != 0 && runtime != nullptr) [[unlikely]] {
+            runtime->NoteLearnedView(key, ready);
+        }
+    }
+
+    /// The kept view made with exactly these parameters, or an empty one.
+    [[nodiscard]] vk::ImageView TakeKeptView(const ViewOnce::ViewKey& key) {
+        vk::ImageView view = kept_views.Take(key);
+        if (view && ViewOnce::CheckOn()) [[unlikely]] {
+            CheckKeptView(*view, key);
+        }
+        return view;
+    }
+
     /// EDEN_NX2_ASYNC_IMAGE_FREE: runs the destructor's part that touches the runtime (resolve
     /// shadows) now, on the GPU thread, and detaches the image from the runtime, so destroying it
     /// later only touches its own Vulkan objects and VMA (ImageFreeQueue's thread). Returns the
@@ -896,6 +1083,10 @@ public:
     }
 
     VkImageView StorageImageView(s32 level);
+
+    /// HEADCHI_SPENT_VIEWS: the decode through every StorageImageView is recorded. The views go
+    /// once the card is done with it.
+    void LetDecodeViewsGo();
 
     template <class Read>
     void ReadWithDecodeViews(const Read& read) {
@@ -1055,7 +1246,15 @@ private:
     /// Declared before them: their initializers fill these in.
     ImagePoolKey original_pool_key;
     ImagePoolKey scaled_pool_key;
+    void CheckKeptView(VkImageView view, const ViewOnce::ViewKey& key) const;
     bool from_pool = false; ///< original_image came from the pool
+    /// HEADCHI_VIEW_ONCE=2: views of original_image and scaled_image without an owner. Before
+    /// them, as their initializers fill it and a move assignment drops the old views first;
+    /// ~Image clears it before they go.
+    ViewOnce::KeptViews<vk::ImageView> kept_views;
+    /// HEADCHI_SPENT_VIEWS: decode views of original_image until the card is done with them. Here
+    /// for the same reasons as kept_views.
+    SpentViews::Parked<vk::ImageView> parked_decode_views;
 
     vk::Image original_image;
     vk::Image scaled_image;
@@ -1076,6 +1275,9 @@ private:
     VkImageAspectFlags aspect_mask = 0;
     bool initialized = false;
     bool deferred_astc_views = false;
+    bool bc7_encoded = false;         ///< HEADCHI_BC7: an upload of it was encoded
+    bool decode_views_let_go = false; ///< HEADCHI_SPENT_VIEWS: storage_image_views went once
+    u64 decode_views_used = 0;        ///< the work StorageImageView was last asked in (with it on)
 
     std::optional<Framebuffer> scale_framebuffer;
     std::optional<Framebuffer> normal_framebuffer;
@@ -1111,8 +1313,13 @@ public:
 
     [[nodiscard]] bool IsRescaled() const noexcept;
 
-    [[nodiscard]] VkImageView Handle(Shader::TextureType texture_type) const noexcept {
-        return *image_views[static_cast<size_t>(texture_type)];
+    [[nodiscard]] VkImageView Handle(Shader::TextureType texture_type) const {
+        const vk::ImageView& view = image_views[static_cast<size_t>(texture_type)];
+        if (!view && array_pending && texture_type == Shader::TextureType::ColorArray2D)
+            [[unlikely]] {
+            return MakePendingArrayView();
+        }
+        return *view;
     }
 
     [[nodiscard]] VkImage ImageHandle() const noexcept {
@@ -1160,6 +1367,14 @@ public:
     }
 
 private:
+    friend class Image; ///< KeepView
+
+    /// HEADCHI_VIEW_ONCE: the plain view and render target of a single-layer 2D view.
+    void MakePlainView(Image& image, const ViewOnce::ViewKey& key);
+    [[nodiscard]] vk::ImageView MakeKeyedView(const ViewOnce::ViewKey& key) const;
+    /// The array view MakePlainView left out, on its first use.
+    VkImageView MakePendingArrayView() const;
+
     struct StorageViews {
         std::array<std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES>,
                    static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1> formats;
@@ -1171,7 +1386,9 @@ private:
     const Device* device = nullptr;
     const SlotVector<Image>* slot_images = nullptr;
 
-    std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
+    mutable std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
+    ViewOnce::ViewKey plain_key{};      ///< HEADCHI_VIEW_ONCE: no image = all views made at once
+    mutable bool array_pending = false; ///< the array view is not made yet
     std::optional<StorageViews> storage_views;
     vk::ImageView typeless_storage_view;
     vk::ImageView depth_view;

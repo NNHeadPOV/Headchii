@@ -8,6 +8,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "common/shutdown_watch.h"
 #include "common/thread.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "play_time_manager.h"
@@ -73,14 +74,6 @@ std::optional<std::filesystem::path> GetCurrentUserPlayTimePath() {
         return false;
     }
 
-    Common::FS::IOFile file{filename.value(), Common::FS::FileAccessMode::Write,
-                            Common::FS::FileType::BinaryFile};
-    if (!file.IsOpen()) {
-        LOG_ERROR(Frontend, "Failed to open play time file: {}",
-                  Common::FS::PathToUTF8String(filename.value()));
-        return false;
-    }
-
     std::vector<PlayTimeElement> elements;
     elements.reserve(play_time_db.size());
 
@@ -90,19 +83,29 @@ std::optional<std::filesystem::path> GetCurrentUserPlayTimePath() {
         }
     }
 
-    return file.WriteSpan<PlayTimeElement>(elements) == elements.size();
+    // Whole or not at all: a process that ended during this left the play times empty or cut off.
+    // (zortos293/Lichii#1728, commit 269be4bda)
+    return Common::FS::ReplaceFileContents(
+        filename.value(), std::string_view{reinterpret_cast<const char*>(elements.data()),
+                                           elements.size() * sizeof(PlayTimeElement)});
 }
 
 } // namespace
 
 PlayTimeManager::PlayTimeManager() : running_program_id() {
-    if (!ReadPlayTimeFile(database)) {
-        LOG_ERROR(Frontend, "Failed to read play time database! Resetting to default.");
+    file_read = ReadPlayTimeFile(database);
+    if (!file_read) {
+        LOG_ERROR(Frontend, "Failed to read play time database! It is left as it is.");
     }
 }
 
 PlayTimeManager::~PlayTimeManager() {
-    Save();
+    // Every change was saved when it was made. The game's own manager (ns: query service) has none,
+    // and what it read when it was opened is older than what the window's has written since.
+    std::scoped_lock lock{save_mutex};
+    if (unsaved) {
+        Save();
+    }
 }
 
 void PlayTimeManager::SetProgramId(u64 program_id) {
@@ -114,6 +117,7 @@ void PlayTimeManager::Start() {
 }
 
 void PlayTimeManager::Stop() {
+    const Common::ShutdownWatch::WaitScope wait{"play time: PlayTimeReport thread to save and end"};
     play_time_thread = {};
 }
 
@@ -135,18 +139,32 @@ void PlayTimeManager::AutoTimestamp(std::stop_token stop_token) {
     while (!stop_token.stop_requested()) {
         Common::StoppableTimedWait(stop_token, 30s);
 
-        database[running_program_id] += GetDuration();
+        std::scoped_lock lock{save_mutex};
+        {
+            std::scoped_lock database_lock{database_mutex};
+            database[running_program_id] += GetDuration();
+        }
         Save();
     }
 }
 
 void PlayTimeManager::Save() {
-    if (!WritePlayTimeFile(database)) {
+    if (!file_read) {
+        return;
+    }
+    PlayTimeDatabase snapshot;
+    {
+        std::scoped_lock lock{database_mutex};
+        snapshot = database;
+    }
+    unsaved = !WritePlayTimeFile(snapshot);
+    if (unsaved) {
         LOG_ERROR(Frontend, "Failed to update play time database!");
     }
 }
 
 u64 PlayTimeManager::GetPlayTime(u64 program_id) const {
+    std::scoped_lock lock{database_mutex};
     auto it = database.find(program_id);
     if (it != database.end()) {
         return it->second;
@@ -156,12 +174,20 @@ u64 PlayTimeManager::GetPlayTime(u64 program_id) const {
 }
 
 void PlayTimeManager::SetPlayTime(u64 program_id, u64 play_time) {
-    database[program_id] = play_time;
+    std::scoped_lock lock{save_mutex};
+    {
+        std::scoped_lock database_lock{database_mutex};
+        database[program_id] = play_time;
+    }
     Save();
 }
 
 void PlayTimeManager::ResetProgramPlayTime(u64 program_id) {
-    database.erase(program_id);
+    std::scoped_lock lock{save_mutex};
+    {
+        std::scoped_lock database_lock{database_mutex};
+        database.erase(program_id);
+    }
     Save();
 }
 

@@ -32,6 +32,7 @@ class QByteArray;
 class QGraphicsOpacityEffect;
 class QMovie;
 class QPropertyAnimation;
+class QTimer;
 
 class LoadingScreen : public QWidget {
     Q_OBJECT
@@ -77,6 +78,7 @@ private:
 
     QGraphicsOpacityEffect* opacity_effect = nullptr;
     std::unique_ptr<QPropertyAnimation> fadeout_animation;
+    QTimer* dlss_note = nullptr; ///< HEADCHI_DLSS_WARM=1: runs while DLSS is made ahead
 
     // Definitions for the differences in text and styling for each stage
     ::Common::unordered_map<VideoCore::LoadCallbackStage, const char*> progressbar_style;

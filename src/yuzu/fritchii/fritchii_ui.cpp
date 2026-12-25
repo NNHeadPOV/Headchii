@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <map>
 #include <string_view>
+#include <system_error>
 
 #include <QAction>
 #include <QActionGroup>
@@ -15,6 +17,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
@@ -31,15 +34,19 @@
 #include <QPixmap>
 #include <QProxyStyle>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QUrl>
 #include <QScrollArea>
 #include <QStyleFactory>
+#include <QTemporaryDir>
+#include <QThread>
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
 #include "frontend_common/profile_import.h"
 #include "yuzu/fritchii/saves_window.h"
 #include "yuzu/user_data_migration.h"
+#include "yuzu/util/profiling_mode.h"
 #include "common/logging.h"
 #include "common/scm_rev.h"
 #include "common/settings.h"
@@ -494,47 +501,94 @@ QString ConfigDirPath() {
         Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir)));
 }
 
+/// Only what is known not to be there is missing. What cannot be looked at is not: copying it fails.
+bool IsMissing(const QString& path) {
+    std::error_code error;
+    return std::filesystem::status(Common::FS::ToU8String(path.toStdString()), error).type() ==
+           std::filesystem::file_type::not_found;
+}
+
 bool CopyDirFiles(const QString& from, const QString& to) {
-    const QDir source(from);
-    if (!source.exists()) {
+    if (IsMissing(from)) {
         return true;
     }
-    if (!QDir().mkpath(to)) {
+    // Not QDir::entryList: a folder that cannot be listed looks empty there.
+    std::error_code error;
+    std::filesystem::directory_iterator entry(Common::FS::ToU8String(from.toStdString()), error);
+    if (error || !QDir().mkpath(to)) {
         return false;
     }
     bool ok = true;
-    for (const QString& name : source.entryList(QDir::Files)) {
-        QFile::remove(QDir(to).filePath(name));
-        ok &= QFile::copy(source.filePath(name), QDir(to).filePath(name));
+    for (; entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        const QString name =
+            QString::fromStdString(Common::FS::PathToUTF8String(entry->path().filename()));
+        if (QFileInfo(QDir(from).filePath(name)).isHidden()) {
+            continue; // Left out, as with QDir::Files
+        }
+        std::error_code status_error;
+        const auto type = entry->status(status_error).type();
+        if (type == std::filesystem::file_type::regular) {
+            QFile::remove(QDir(to).filePath(name));
+            ok &= QFile::copy(QDir(from).filePath(name), QDir(to).filePath(name));
+        } else if (type == std::filesystem::file_type::none ||
+                   type == std::filesystem::file_type::unknown) {
+            ok = false; // It may be one of the files
+        }
     }
-    return ok;
+    return ok && !error; // An error ends the listing early
 }
 } // namespace
 
-QString BackupSettings() {
+QString BackupSettings(const QString& keep) {
     const QDir config(ConfigDirPath());
-    const QString folder =
-        config.filePath(QStringLiteral("backups/") +
-                        QDateTime::currentDateTime().toString(QString::fromLatin1(BackupFolderFormat)));
-    if (!QDir().mkpath(folder)) {
-        LOG_WARNING(Frontend, "Settings backup: cannot create {}", folder.toStdString());
+    const QDir root(config.filePath(QStringLiteral("backups")));
+    // Made in a folder of its own that SettingsBackups does not list, and removed again unless
+    // every file could be copied.
+    QDir().mkpath(root.path());
+    QTemporaryDir unfinished(root.filePath(QStringLiteral("unfinished-XXXXXX")));
+    if (!unfinished.isValid()) {
+        LOG_WARNING(Frontend, "Settings backup: cannot create a folder in {}",
+                    root.path().toStdString());
         return {};
     }
     bool ok = true;
     for (const QString& name : {QStringLiteral("qt-config.ini"), QStringLiteral("frizti.ini")}) {
-        if (config.exists(name)) {
-            ok &= QFile::copy(config.filePath(name), QDir(folder).filePath(name));
+        if (!IsMissing(config.filePath(name))) {
+            ok &= QFile::copy(config.filePath(name), unfinished.filePath(name));
         }
     }
     ok &= CopyDirFiles(config.filePath(QStringLiteral("custom")),
-                       QDir(folder).filePath(QStringLiteral("custom")));
-    LOG_INFO(Frontend, "Settings backup {}: {}", folder.toStdString(), ok ? "saved" : "incomplete");
+                       unfinished.filePath(QStringLiteral("custom")));
+    // Its name is the time. Renaming never takes the place of a backup that is there: a second one
+    // within a second gets the next free second.
+    QString folder;
+    QDateTime when = QDateTime::currentDateTime();
+    for (int i = 0; ok; ++i) {
+        folder = root.filePath(when.toString(QString::fromLatin1(BackupFolderFormat)));
+        if (QFileInfo::exists(folder)) {
+            when = when.addSecs(1);
+        } else if (QDir().rename(unfinished.path(), folder)) {
+            unfinished.setAutoRemove(false);
+            break;
+        } else {
+            QThread::msleep(20); // A virus scanner may have one of the new files open
+        }
+        ok = i < 50;
+    }
+    if (!ok) {
+        LOG_WARNING(Frontend, "Settings backup: not everything could be copied or it could not get "
+                              "its name, none is made");
+        return {};
+    }
+    LOG_INFO(Frontend, "Settings backup {}: saved", folder.toStdString());
     // Keep the newest few.
     const auto backups = SettingsBackups();
     for (size_t i = KeptSettingsBackups; i < backups.size(); ++i) {
-        QDir(backups[i].first).removeRecursively();
+        if (backups[i].first != keep) {
+            QDir(backups[i].first).removeRecursively();
+        }
     }
-    return ok ? folder : QString{};
+    return folder;
 }
 
 std::vector<std::pair<QString, QString>> SettingsBackups() {
@@ -604,9 +658,8 @@ void CopyDataFromOldFolder(QMainWindow& window) {
         return;
     }
     // The copy runs when Fritchii starts, before anything reads the settings.
-    QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp, [] {
-        QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
-    });
+    QObject::connect(qApp, &QCoreApplication::aboutToQuit, qApp,
+                     [] { ProfilingMode::StartAgain(); });
     window.close();
 }
 
@@ -645,12 +698,16 @@ bool ClearOcarinaGameOverrides() {
         return false;
     }
     QByteArray text = file.readAll();
-    file.close();
-    text.replace("\\use_global=false", "\\use_global=true");
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    if (file.error() != QFileDevice::NoError || text.size() != file.size()) {
+        LOG_WARNING(Frontend, "Ocarina of Time's game-specific settings cannot be read: unchanged");
         return false;
     }
-    const bool ok = file.write(text) == text.size();
+    file.close();
+    text.replace("\\use_global=false", "\\use_global=true");
+    // Takes the old file's place once it is whole.
+    QSaveFile out(OcarinaGameConfigPath());
+    const bool ok =
+        out.open(QIODevice::WriteOnly) && out.write(text) == text.size() && out.commit();
     LOG_INFO(Frontend, "Ocarina of Time's game-specific settings back on the global ones: {}",
              ok ? "done" : "failed");
     return ok;

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+// HEADCHI_ZELDA_HDR=2 and 3, a test: the numbers in the pictures around DLSS. Changes no picture. The
+// words are those of video_core/ocarina_hdr.h (ValueWord).
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D game_picture;
+layout(binding = 1) uniform sampler2D dlss_input;
+layout(binding = 2) uniform sampler2D dlss_output;
+layout(std430, binding = 3) buffer Values {
+    uint values[21];
+};
+layout(push_constant) uniform Controls {
+    uint square_dlss; // DLSS's pictures hold the square root of linear light, as the game's does
+} controls;
+
+// Each invocation takes a square of this many pixels a side.
+const int BLOCK = 8;
+
+void Measure(sampler2D picture, uint first, bool squares) {
+    const ivec2 extent = textureSize(picture, 0);
+    const ivec2 origin = ivec2(gl_GlobalInvocationID.xy) * BLOCK;
+    float largest = 0.0;
+    float light = 0.0;
+    uint above_one = 0u;
+    uint well_above = 0u;
+    uint not_finite = 0u;
+    uint pixels = 0u;
+    for (int y = 0; y < BLOCK; ++y) {
+        for (int x = 0; x < BLOCK; ++x) {
+            const ivec2 pixel = origin + ivec2(x, y);
+            if (any(greaterThanEqual(pixel, extent))) {
+                continue;
+            }
+            ++pixels;
+            vec3 color = texelFetch(picture, pixel, 0).rgb;
+            const uvec3 exponent = floatBitsToUint(color) & 0x7f800000u;
+            if (any(equal(exponent, uvec3(0x7f800000u)))) {
+                ++not_finite;
+                continue;
+            }
+            color = max(color, vec3(0.0));
+            if (squares) {
+                color *= color;
+            }
+            const float top = max(color.r, max(color.g, color.b));
+            largest = max(largest, top);
+            above_one += top > 1.0 ? 1u : 0u;
+            well_above += top > 1.5 ? 1u : 0u;
+            light += dot(color, vec3(0.2126, 0.7152, 0.0722));
+        }
+    }
+    if (pixels == 0u) {
+        return;
+    }
+    atomicMax(values[first], floatBitsToUint(largest));
+    atomicAdd(values[first + 1u], above_one);
+    atomicAdd(values[first + 2u], well_above);
+    atomicAdd(values[first + 3u], not_finite);
+    // The light in sixteenths, a sum of 64 bits in two words. 64 pixels of the largest shared
+    // exponent colour squared are under 2^43, a whole 8K picture under 2^62.
+    const float light_units = floor(light * 16.0 + 0.5);
+    const float high = floor(light_units / 4294967296.0);
+    const uint low = uint(light_units - high * 4294967296.0);
+    const uint before = atomicAdd(values[first + 4u], low);
+    atomicAdd(values[first + 5u], uint(high) + (before + low < before ? 1u : 0u));
+    atomicAdd(values[first + 6u], pixels);
+}
+
+void main() {
+    Measure(game_picture, 0u, true);
+    Measure(dlss_input, 7u, controls.square_dlss != 0u);
+    Measure(dlss_output, 14u, controls.square_dlss != 0u);
+}

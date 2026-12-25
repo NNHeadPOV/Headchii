@@ -1378,6 +1378,7 @@ constexpr VkMemoryPropertyFlags RequiredBufferFlags(MemoryUsage usage,
 
 vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                          HostMapping mapping) const {
+    const Common::Nx2Hitch::LongScope long_frame{Common::Nx2Hitch::Cause::BufferCreate, ci.size};
     const VideoCommon::MemoryStageLink::AllocatorOp allocator_op{allocator};
     // MESA will do memcpy() if not marked as host cached, so just force mark it for most buffers
     auto const anv_flags = (usage == MemoryUsage::Stream
@@ -1474,6 +1475,7 @@ vk::Buffer MemoryAllocator::CreateBufferOverBudget(const VkBufferCreateInfo &ci,
 vk::Buffer MemoryAllocator::CreateAlignedBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                                 VkDeviceSize min_alignment,
                                                 bool within_budget, HostMapping mapping) const {
+    const Common::Nx2Hitch::LongScope long_frame{Common::Nx2Hitch::Cause::BufferCreate, ci.size};
     const VideoCommon::MemoryStageLink::AllocatorOp allocator_op{allocator};
     VkMemoryPropertyFlags anv_flags = 0;
     if (usage == MemoryUsage::Stream &&

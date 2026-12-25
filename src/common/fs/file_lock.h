@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -37,6 +38,11 @@ public:
     [[nodiscard]] bool Busy() const noexcept {
         return busy;
     }
+
+    /// How often a wait found the lock still taken when it tried again, and how often it got it then
+    /// (only the tests read these)
+    static inline std::atomic_uint failed_retries{};
+    static inline std::atomic_uint won_retries{};
 
 private:
     std::intptr_t handle{-1}; ///< File descriptor, or a HANDLE on Windows

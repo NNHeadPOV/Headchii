@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -623,7 +624,8 @@ std::string ThreadName(HANDLE thread) {
 
 } // Anonymous namespace
 
-std::vector<std::string> ThreadStackLines(unsigned long main_thread_id) {
+std::vector<std::string> ThreadStackLines(unsigned long main_thread_id,
+                                          std::span<const std::string_view> only) {
     std::vector<std::string> lines;
     const DWORD process = GetCurrentProcessId();
     const DWORD self = GetCurrentThreadId();
@@ -660,6 +662,10 @@ std::vector<std::string> ThreadStackLines(unsigned long main_thread_id) {
             continue;
         }
         std::string name = ThreadName(thread);
+        if (!only.empty() && std::find(only.begin(), only.end(), name) == only.end()) {
+            CloseHandle(thread);
+            continue;
+        }
         if (id == main_thread_id) {
             name = name.empty() ? std::string{"main"} : "main " + name;
         }
@@ -722,6 +728,96 @@ std::vector<std::string> ThreadStackLines(unsigned long main_thread_id) {
         lines.push_back(std::to_string(unreadable) + " threads could not be opened");
     }
     return lines;
+}
+
+int ReadThreadStack(unsigned long id,
+                    [[maybe_unused]] std::span<unsigned long long, ThreadStackFrames> frames,
+                    unsigned long long& read_ns) {
+    static_assert(ThreadStackFrames == static_cast<std::size_t>(ThreadStackDepth) + 1);
+    read_ns = 0;
+    int depth = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    std::ranges::fill(frames, 0ULL);
+    const HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id);
+    if (thread == nullptr) {
+        return 0;
+    }
+    CONTEXT context{};
+    context.ContextFlags = CONTEXT_FULL;
+    bool have_context = false;
+    const auto start = std::chrono::steady_clock::now();
+    // As in ThreadStackLines: nothing in between allocates.
+    if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+        have_context = GetThreadContext(thread, &context) != FALSE;
+        ResumeThread(thread);
+    }
+    read_ns = static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - start)
+                                                  .count());
+    if (have_context) {
+        depth = UnwindThread(context, frames.data());
+    }
+    CloseHandle(thread);
+#else
+    static_cast<void>(id);
+#endif
+    return depth;
+}
+
+std::string ThreadNameOf(unsigned long id) {
+    const HANDLE thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (thread == nullptr) {
+        return "ended";
+    }
+    std::string name = ThreadName(thread);
+    CloseHandle(thread);
+    return name.empty() ? std::string{"unnamed"} : name;
+}
+
+std::string CodeName(unsigned long long address) {
+    const auto* const code = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address));
+    const CodeAddress at = Locate(code);
+    char text[160];
+    std::snprintf(text, sizeof(text), "%s+0x%llx", at.module, at.offset);
+    static constexpr const char* CallModules[]{"ntdll.dll", "win32u.dll", "KERNELBASE.dll",
+                                               "KERNEL32.DLL"};
+    if (std::ranges::none_of(CallModules, [&at](const char* name) {
+            return _stricmp(name, at.module) == 0;
+        })) {
+        return text;
+    }
+    const auto base = static_cast<std::uintptr_t>(address - at.offset);
+    const auto* const dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* const headers =
+        reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<DWORD>(dos->e_lfanew));
+    const IMAGE_DATA_DIRECTORY& directory =
+        headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (directory.VirtualAddress == 0) {
+        return text;
+    }
+    const auto* const exports =
+        reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + directory.VirtualAddress);
+    const auto* const names = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+    const auto* const ordinals = reinterpret_cast<const WORD*>(base + exports->AddressOfNameOrdinals);
+    const auto* const functions = reinterpret_cast<const DWORD*>(base + exports->AddressOfFunctions);
+    const char* best = nullptr;
+    DWORD best_offset = 0;
+    for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+        const DWORD offset = functions[ordinals[i]];
+        const char* const name = reinterpret_cast<const char*>(base + names[i]);
+        if (offset > at.offset || (best != nullptr && offset < best_offset)) {
+            continue;
+        }
+        // ntdll has every system call twice, as Nt and as Zw.
+        if (best == nullptr || offset > best_offset || std::strncmp(name, "Nt", 2) == 0) {
+            best = name;
+            best_offset = offset;
+        }
+    }
+    if (best != nullptr && at.offset - best_offset < 0x1000) {
+        std::snprintf(text, sizeof(text), "%s!%s+0x%llx", at.module, best, at.offset - best_offset);
+    }
+    return text;
 }
 
 namespace {

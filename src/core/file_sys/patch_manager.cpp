@@ -216,13 +216,14 @@ constexpr std::array TEXTURE_POOL_RECORDS{
 
 // Dynamic FPS by Dark, bundled with his permission: the game's frame step follows
 // the time measured with the system counter instead of assuming 30 fps, so it runs at full speed
-// at any frame rate. A call (bl 0x3c46200) to a routine in unused space after the code.
+// at any frame rate. Headchii: one instruction differs, the longest step it takes is 100 ms, not
+// 50 (zortos293/Lichii #584), so the speed stays real down to 10 fps. A call (bl 0x3c46200) to a routine in unused space after the code.
 constexpr std::array<u8, 4> DYNAMIC_FPS_CALL{0x4F, 0x7D, 0xD5, 0x94};
 constexpr std::array<u8, 120> DYNAMIC_FPS_ROUTINE{
     0x28, 0x18, 0x20, 0x1E, 0xCA, 0x92, 0x00, 0xB0, 0x4A, 0x01, 0x38, 0x91,
     0x2B, 0xE0, 0x3B, 0xD5, 0x4C, 0x01, 0x40, 0xF9, 0x4B, 0x01, 0x00, 0xF9,
     0xCC, 0x02, 0x00, 0xB4, 0x6B, 0x01, 0x0C, 0xCB, 0x0D, 0xE0, 0x3B, 0xD5,
-    0x8E, 0x02, 0x80, 0xD2, 0xAE, 0x09, 0xCE, 0x9A, 0x7F, 0x01, 0x0E, 0xEB,
+    0x4E, 0x01, 0x80, 0xD2, 0xAE, 0x09, 0xCE, 0x9A, 0x7F, 0x01, 0x0E, 0xEB,
     0xCB, 0x81, 0x8B, 0x9A, 0x4C, 0x05, 0x40, 0xF9, 0x4C, 0x00, 0x00, 0xB5,
     0xEC, 0x03, 0x0B, 0xAA, 0x6E, 0x01, 0x0C, 0xCB, 0x8C, 0x0D, 0x8E, 0x8B,
     0x4C, 0x05, 0x00, 0xF9, 0x82, 0x01, 0x23, 0x9E, 0xA3, 0x01, 0x23, 0x9E,
@@ -234,20 +235,20 @@ constexpr std::array<u8, 120> DYNAMIC_FPS_ROUTINE{
 // High refresh rate (experimental, Settings oot_high_refresh): Dark's routine with the tail of
 // The "FPS Unlock" patch (a ported community patch): the smoothed real-time step is always
 // returned, also below 1.0, so the game keeps real speed above 60 fps (0.5 a frame at 120).
-// Through the fmul at +0x58 it is Dark's routine byte for byte (the 50 ms delta cap included;
-// the ported patch raised it to 100 ms). The tail clamps the step to [0.02, 3.0] (3.0 = that cap; the ported patch: 6.0) and multiplies it
+// Through the fmul at +0x58 it is Dark's routine byte for byte (the 100 ms delta
+// cap included). The tail clamps the step to [0.02, 6.0] (6.0 = that cap) and multiplies it
 // by a speed scale word that the present pacing sets from the speed limit (Turbo, Slow; 1.0 at
 // 100%), since pacing alone no longer changes the game's speed. The first call (no earlier
 // tick) still returns the game's own step from +0x70 (the head's cbz target).
 //   +0x5C ldr s3, +0x80 ; fmaxnm s2, s2, s3 ; ldr s3, +0x84 ; fminnm s2, s2, s3 ; b +0x74
 //   +0x70 ret
 //   +0x74 ldr s3, +0x88 ; fmul s8, s2, s3 ; ret
-//   +0x80 0.02f ; 3.0f ; speed scale (1.0f)
+//   +0x80 0.02f ; 6.0f ; speed scale (1.0f)
 constexpr std::array<u8, 140> HIGH_REFRESH_ROUTINE{
     0x28, 0x18, 0x20, 0x1E, 0xCA, 0x92, 0x00, 0xB0, 0x4A, 0x01, 0x38, 0x91,
     0x2B, 0xE0, 0x3B, 0xD5, 0x4C, 0x01, 0x40, 0xF9, 0x4B, 0x01, 0x00, 0xF9,
     0xCC, 0x02, 0x00, 0xB4, 0x6B, 0x01, 0x0C, 0xCB, 0x0D, 0xE0, 0x3B, 0xD5,
-    0x8E, 0x02, 0x80, 0xD2, 0xAE, 0x09, 0xCE, 0x9A, 0x7F, 0x01, 0x0E, 0xEB,
+    0x4E, 0x01, 0x80, 0xD2, 0xAE, 0x09, 0xCE, 0x9A, 0x7F, 0x01, 0x0E, 0xEB,
     0xCB, 0x81, 0x8B, 0x9A, 0x4C, 0x05, 0x40, 0xF9, 0x4C, 0x00, 0x00, 0xB5,
     0xEC, 0x03, 0x0B, 0xAA, 0x6E, 0x01, 0x0C, 0xCB, 0x8C, 0x0D, 0x8E, 0x8B,
     0x4C, 0x05, 0x00, 0xF9, 0x82, 0x01, 0x23, 0x9E, 0xA3, 0x01, 0x23, 0x9E,
@@ -255,7 +256,7 @@ constexpr std::array<u8, 140> HIGH_REFRESH_ROUTINE{
     0x42, 0x68, 0x23, 0x1E, 0x03, 0x01, 0x00, 0x1C, 0x42, 0x78, 0x23, 0x1E,
     0x02, 0x00, 0x00, 0x14, 0xC0, 0x03, 0x5F, 0xD6, 0xA3, 0x00, 0x00, 0x1C,
     0x48, 0x08, 0x23, 0x1E, 0xC0, 0x03, 0x5F, 0xD6, 0x0A, 0xD7, 0xA3, 0x3C,
-    0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x80, 0x3F,
+    0x00, 0x00, 0xC0, 0x40, 0x00, 0x00, 0x80, 0x3F,
 };
 // Its own cave at the free end of the page Dark's routine is on (the page runs to main+0x3C47000),
 // since other mods sit right after Dark's 120 bytes (the Hyrule Cheat Menu at main+0x3C46280..
@@ -1266,6 +1267,80 @@ static_assert([] {
     return true;
 }());
 
+// The item menu's black flash in the high refresh mode (cause and hook: zortos293/Lichii#3899). The
+// menu covers the stopped world with two copies of the scene: a blurred one that fades, and a sharp
+// one under it that is there from frame 1 of the menu's animation on. Closing plays the animation
+// back from frame 10. The game's step is whole, so it goes from frame 1 to 0; a step below 1 also
+// stops between the two, where the sharp copy is gone and the blurred one nearly: the scene behind
+// the menu is black until the world is drawn again. The menus' on/off curves (type 0, in w11) now
+// read the next whole frame (s8, rounded up); fades, positions and texture numbers keep the exact
+// one. Like the other high refresh fixes it changes nothing unless the frame step's call word is
+// HIGH_REFRESH_CALL, read at each call, so Dark's mode has the game's own curves and Ctrl+U is
+// followed. The displaced stp stores x16 and x15, so both can be used and are loaded back from
+// there; the flags and every other register stay as they are.
+//   main+0x177F1E4: stp x16, x15, [sp] ; cbnz w11, out ; w16 = call word ; w15 = 0x804f ;
+//                   b 0x177edc4 ; out: b 0x154ff4c
+//   main+0x177EDC4: w15 |= 0x94d5 << 16 ; w16 -= w15 ; cbnz w16, keep ; frintp s8, s8 ;
+//                   keep: ldp x16, x15, [sp] ; b 0x154ff4c
+// Two gaps between the game's functions, not used by any other patch here. Each word must be zero
+// when the game loads and the hook must hold the stp, or nothing is patched. Assembled with llvm-mc.
+constexpr size_t MENU_HOOK_OFFSET = 0x154FF48;
+constexpr u32 MENU_STP = 0xA9003FF0;                           // stp x16, x15, [sp]
+constexpr std::array<u8, 4> MENU_HOOK{0xA7, 0xBC, 0x08, 0x14}; // b 0x177f1e4
+constexpr size_t MENU_TYPE_OFFSET = 0x177F1E4;
+constexpr std::array<u8, 28> MENU_TYPE_STUB{
+    0xF0, 0x3F, 0x00, 0xA9, 0xAB, 0x00, 0x00, 0x35, 0x30, 0x7B, 0xFF, 0xF0,
+    0x10, 0xC6, 0x4C, 0xB9, 0xEF, 0x09, 0x90, 0x52, 0xF3, 0xFE, 0xFF, 0x17,
+    0x54, 0x43, 0xF7, 0x17,
+};
+constexpr size_t MENU_ROUND_OFFSET = 0x177EDC4;
+constexpr std::array<u8, 24> MENU_ROUND_STUB{
+    0xAF, 0x9A, 0xB2, 0x72, 0x10, 0x02, 0x0F, 0x4B, 0x50, 0x00, 0x00, 0x35,
+    0x08, 0xC1, 0x24, 0x1E, 0xF0, 0x3F, 0x40, 0xA9, 0x5D, 0x44, 0xF7, 0x17,
+};
+constexpr std::string_view MENU_FLASH_NAME = "No black flash when the item menu closes (built-in)";
+// The branches and the call word's address, against the offsets they are meant for.
+static_assert(InstructionAt(MENU_HOOK, 0) ==
+              EncodeBl(MENU_HOOK_OFFSET, MENU_TYPE_OFFSET) - 0x80000000U);
+static_assert(InstructionAt(MENU_TYPE_STUB, 0) == MENU_STP);
+static_assert(AdrpTarget(MENU_TYPE_OFFSET + 0x8, InstructionAt(MENU_TYPE_STUB, 0x8)) +
+                  ((InstructionAt(MENU_TYPE_STUB, 0xC) >> 10) & 0xFFF) * 4 ==
+              OotHighRefreshCode::CallOffset);
+static_assert(InstructionAt(MENU_TYPE_STUB, 0x14) ==
+                  EncodeBl(MENU_TYPE_OFFSET + 0x14, MENU_ROUND_OFFSET) - 0x80000000U &&
+              InstructionAt(MENU_TYPE_STUB, 0x18) ==
+                  EncodeBl(MENU_TYPE_OFFSET + 0x18, MENU_HOOK_OFFSET + 4) - 0x80000000U &&
+              InstructionAt(MENU_ROUND_STUB, 0x14) ==
+                  EncodeBl(MENU_ROUND_OFFSET + 0x14, MENU_HOOK_OFFSET + 4) - 0x80000000U);
+// w15 = the high refresh call: mov w15, #low ; movk w15, #high, lsl #16.
+static_assert((((InstructionAt(MENU_ROUND_STUB, 0) >> 5) & 0xFFFF) << 16 |
+               ((InstructionAt(MENU_TYPE_STUB, 0x10) >> 5) & 0xFFFF)) ==
+              InstructionAt(HIGH_REFRESH_CALL, 0));
+// Past the gaps mods are known to claim (to main+0x177D1C0), below the song stubs'.
+static_assert(MENU_ROUND_OFFSET >= 0x177D1C0 &&
+              MENU_ROUND_OFFSET + MENU_ROUND_STUB.size() <= MENU_TYPE_OFFSET &&
+              MENU_TYPE_OFFSET + MENU_TYPE_STUB.size() <= HR_FIX_SLOT_STUBS.front().offset);
+constexpr auto MENU_FLASH_RECORDS = [] {
+    std::array<BuiltinPatchRecord, 1 + (MENU_TYPE_STUB.size() + MENU_ROUND_STUB.size()) / 4>
+        records{};
+    size_t i = 0;
+    records[i++] = BuiltinPatchRecord{.module_offset = MENU_HOOK_OFFSET,
+                                      .bytes = MENU_HOOK,
+                                      .checked = true,
+                                      .original = MENU_STP};
+    const auto add_stub = [&](size_t start, std::span<const u8> bytes) {
+        for (size_t offset = 0; offset < bytes.size(); offset += 4) {
+            records[i++] = BuiltinPatchRecord{.module_offset = start + offset,
+                                              .bytes = bytes.subspan(offset, 4),
+                                              .checked = true,
+                                              .original = 0};
+        }
+    };
+    add_stub(MENU_TYPE_OFFSET, MENU_TYPE_STUB);
+    add_stub(MENU_ROUND_OFFSET, MENU_ROUND_STUB);
+    return records;
+}();
+
 bool BuiltinRecordSkipped(const BuiltinPatchRecord& record) {
     const auto set = [](const char* name) {
         const char* const value = std::getenv(name);
@@ -1461,6 +1536,15 @@ constexpr std::array BUILTIN_PATCHES{
         .disable_env = "FRITCHII_NO_HR_FIXES", // =1 skips it (A/B runs, a fix that misbehaves)
         .state_offset = HR_FIX_STATE_OFFSET,
         .state_size = HR_FIX_STATE_SIZE,
+    },
+    // In both modes too, and on its own: a mod that uses its places leaves out only this fix.
+    BuiltinPatch{
+        .name = MENU_FLASH_NAME,
+        .title_id = 0x0400486024DEC000,
+        .module = "main",
+        .build_id = "E0F3CCFAF50065AE4EA01EB5AEB13B1A45DA3348",
+        .records = MENU_FLASH_RECORDS,
+        .disable_env = "HEADCHI_NO_MENU_FLASH_FIX", // =1 skips it (before / after on one exe)
     },
     BuiltinPatch{
         .name = "Occlusion Off (built-in, EDEN_NX2_OCCLUSION_OFF=1)",

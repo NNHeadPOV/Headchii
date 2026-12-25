@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/logging.h"
+#include "common/shutdown_watch.h"
 #include "input_common/main.h"
 #include "qt_config.h"
 #include "uisettings.h"
@@ -59,6 +60,7 @@ QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
 QtConfig::~QtConfig() {
     if (global) {
         QtConfig::SaveAllValues();
+        Common::ShutdownWatch::TraceStep("settings written: the main window's other members and widgets");
     }
 }
 

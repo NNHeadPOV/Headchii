@@ -20,6 +20,8 @@ add_library(input_common STATIC
     drivers/virtual_amiibo.h
     drivers/virtual_gamepad.cpp
     drivers/virtual_gamepad.h
+    helpers/rumble_mapping.cpp
+    helpers/rumble_mapping.h
     helpers/stick_from_buttons.cpp
     helpers/stick_from_buttons.h
     helpers/touch_from_buttons.cpp
@@ -58,8 +60,12 @@ else()
         drivers/joycon.h
         drivers/sdl_driver.cpp
         drivers/sdl_driver.h
+        helpers/dualsense_haptics.cpp
+        helpers/dualsense_haptics.h
+        helpers/hid_report.h
         helpers/joycon_driver.cpp
         helpers/joycon_driver.h
+        helpers/missed_joysticks.h
         helpers/joycon_protocol/calibration.cpp
         helpers/joycon_protocol/calibration.h
         helpers/joycon_protocol/common_protocol.cpp
@@ -80,6 +86,20 @@ else()
 
     target_link_libraries(input_common PRIVATE SDL3::SDL3)
     target_compile_definitions(input_common PRIVATE HAVE_SDL3)
+
+    if (ENABLE_RENHDRUM)
+        include(renhdrum.cmake)
+        target_sources(input_common PRIVATE
+            drivers/renhdrum_api.h
+            drivers/renhdrum_pad.cpp
+            drivers/renhdrum_pad.h
+            drivers/renhdrum_pro2.cpp
+            drivers/renhdrum_pro2.h
+            helpers/renhdrum_dualsense.cpp
+            helpers/renhdrum_dualsense.h)
+        target_link_libraries(input_common PRIVATE renhdrum)
+        target_compile_definitions(input_common PRIVATE HAVE_RENHDRUM)
+    endif()
 endif()
 
 if (ENABLE_LIBUSB)

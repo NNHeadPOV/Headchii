@@ -118,6 +118,18 @@ QString GroupName(const std::string& source) {
     if (source == "profiling mode") {
         return QObject::tr("Profiling mode");
     }
+    if (source == "profile 16gb-or-more") {
+        return QObject::tr("Performance profile: 16 GB or more");
+    }
+    if (source == "profile under-16gb") {
+        return QObject::tr("Performance profile: under 16 GB");
+    }
+    if (source == "profile automatic") {
+        return QObject::tr("Performance profile: automatic, complete once a game starts");
+    }
+    if (source == "graphics settings") {
+        return QObject::tr("Graphics settings");
+    }
     return QString::fromStdString(source);
 }
 

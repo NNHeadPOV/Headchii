@@ -16,12 +16,15 @@ public:
             throw std::runtime_error("Cannot create isolated System test directory");
         }
         Common::FS::SetEdenPath(Common::FS::EdenPath::NANDDir, directory);
+        // Users can come from the saves: never the ones of the PC the tests run on.
+        Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir, directory);
         Settings::values.memory_layout_mode.SetValue(Settings::MemoryLayout::Memory_4Gb);
         Settings::values.use_multi_core.SetValue(false);
     }
 
     ~ScopedSystemTestContext() {
         Common::FS::SetEdenPath(Common::FS::EdenPath::NANDDir, previous_nand);
+        Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir, previous_save);
         Settings::values.current_user = previous_user;
         Settings::values.memory_layout_mode.SetValue(previous_memory);
         Settings::values.use_multi_core.SetValue(previous_multicore);
@@ -35,6 +38,8 @@ public:
 private:
     const std::filesystem::path previous_nand =
         Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir);
+    const std::filesystem::path previous_save =
+        Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
     const s32 previous_user = Settings::values.current_user.GetValue();
     const Settings::MemoryLayout previous_memory = Settings::values.memory_layout_mode.GetValue();
     const bool previous_multicore = Settings::values.use_multi_core.GetValue();

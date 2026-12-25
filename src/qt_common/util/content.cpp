@@ -6,6 +6,7 @@
 #include "qt_common/util/game.h"
 
 #include "common/fs/fs.h"
+#include "common/fs/path_util.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "frontend_common/content_manager.h"
 #include "frontend_common/data_manager.h"
@@ -16,12 +17,39 @@
 #include "qt_common/abstract/progress.h"
 #include "qt_common/qt_common.h"
 
+#include <algorithm>
+#include <filesystem>
+
 #include <JlCompress.h>
+#include <quazip.h>
+#include <quazipfileinfo.h>
+#include <QApplication>
 #include <QFuture>
 #include <QFutureWatcher>
+#include <QMessageBox>
 #include <QtConcurrentRun>
 
 namespace QtCommon::Content {
+
+namespace {
+
+/// (From Lichii #3488, commit f72440497.)
+bool HasNoSymlinkEntries(const QString& archive_path) {
+    QuaZip zip(archive_path);
+    if (!zip.open(QuaZip::mdUnzip)) {
+        return false;
+    }
+    const auto entries = zip.getFileInfoList64();
+    const int zip_error = zip.getZipError();
+    zip.close();
+    if (zip_error != UNZ_OK) {
+        return false;
+    }
+    return std::none_of(entries.cbegin(), entries.cend(),
+                        [](const QuaZipFileInfo64& info) { return info.isSymbolicLink(); });
+}
+
+} // namespace
 
 bool CheckGameFirmware(u64 program_id) {
     if (FirmwareManager::GameRequiresFirmware(program_id) &&
@@ -289,12 +317,38 @@ void VerifyInstalledContents() {
     }
 }
 
+namespace {
+
+// A message that nothing waits for: the emulator goes on, also when nobody is there to close it.
+QMessageBox* ShowNotice(const QString& title, const QString& text,
+                        QMessageBox::StandardButtons buttons) {
+    QWidget* const dialog = QApplication::activeModalWidget();
+    auto* const box = new QMessageBox(QMessageBox::Warning, title, text, buttons,
+                                      dialog ? dialog : qobject_cast<QWidget*>(rootObject));
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setAttribute(Qt::WA_ShowWithoutActivating);
+    box->setWindowModality(Qt::NonModal);
+    box->show();
+    return box;
+}
+
+} // namespace
+
 void FixProfiles() {
     // Reset user save files after config is initialized and migration is done.
     // Doing it at init time causes profiles to read from the wrong place entirely if NAND dir is
     // not default
     // TODO: better solution
     system->GetProfileManager().ResetUserSaveFile();
+    if (system->GetProfileManager().AreUsersTemporary()) {
+        // (The notice: zortos293/Lichii#3903)
+        ShowNotice(tr("Your profiles could not be read or saved"),
+                   tr("Your saves are still on disk, but games might not find them now, and changes "
+                      "to your profiles are not kept. Close every Headchii window and other "
+                      "programs that may be using its files, then start Headchii again. If that "
+                      "doesn't help, restart the PC."),
+                   QMessageBox::Ok);
+    }
     std::vector<std::string> orphaned = system->GetProfileManager().FindOrphanedProfiles();
     std::vector<std::string> good = system->GetProfileManager().FindGoodProfiles();
 
@@ -323,20 +377,27 @@ void FixProfiles() {
         qgood = qgood % QStringLiteral("<br>") % QString::fromStdString(s);
     }
 
-    QtCommon::Frontend::Critical(
-        tr("Orphaned Profiles Detected!"),
-        tr("UNEXPECTED BAD THINGS MAY HAPPEN IF YOU DON'T READ THIS!<br>"
-           "Headchii has detected the following save directories with no attached profile:<br>"
+    LOG_WARNING(Frontend, "Save folders without a profile: {}", fmt::join(orphaned, ", "));
+    auto* const box = ShowNotice(
+        tr("Saves Without a Profile"),
+        tr("These save folders don't belong to any of your profiles, so games don't show the "
+           "saves in them:<br>"
            "%1<br><br>"
-           "The following profiles are valid:<br>"
+           "Your profiles:<br>"
            "%2<br><br>"
-           "Click \"OK\" to open your save folder and fix up your profiles.<br>"
-           "Hint: copy the contents of the largest or last-modified folder elsewhere, "
-           "delete all orphaned profiles, and move your copied contents to the good "
-           "profile.<br>")
-            .arg(qorphaned, qgood));
-
-    QtCommon::Game::OpenSaveFolder();
+           "They may hold your progress: don't delete them. They are safe where they are, and "
+           "you can go on without doing anything.<br><br>"
+           "To get them back, open \"Saves...\" in the Help menu and choose \"Fix\" next to "
+           "\"Saves that don't show up in the game\". It makes a backup first. It leaves folders "
+           "that start with \"account/\" as they are.<br><br>"
+           "\"Open\" shows your save folder.")
+            .arg(qorphaned, qgood),
+        QMessageBox::Open | QMessageBox::Close);
+    QObject::connect(box, &QDialog::finished, box, [](int result) {
+        if (result == QMessageBox::Open) {
+            QtCommon::Game::OpenSaveFolder();
+        }
+    });
 }
 
 void ClearDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& user_id) {
@@ -387,7 +448,10 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
     };
 
     QFuture<bool> future = QtConcurrent::run([=]() {
-        return QtCommon::Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
+        // Opening the zip replaces an earlier one, so there has to be something to put in it.
+        // (zortos293/Lichii#3948, commit fab2df883347)
+        return Common::FS::IsDir(dir) &&
+               QtCommon::Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
                                                QtCommon::Compress::Options(), progress_callback);
     });
 
@@ -417,8 +481,6 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
 
 void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::string& user_id,
                    std::function<void()> callback) {
-    const std::string dir = FrontendCommon::DataManager::GetDataDirString(data_dir, user_id);
-
     using namespace QtCommon::Frontend;
 
     const QString zip_dump_location =
@@ -442,53 +504,54 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
     progress->setTitle(tr("Importing"));
     progress->show();
 
-    // to prevent GUI mangling we have to run this in a thread as well
-    QFuture<bool> delete_future = QtConcurrent::run([=]() {
-        FrontendCommon::DataManager::ClearDir(data_dir, user_id);
-        return !progress->wasCanceled();
-    });
-
-    QFutureWatcher<bool>* delete_watcher = new QFutureWatcher<bool>(rootObject);
-    delete_watcher->setFuture(delete_future);
-
-    QObject::connect(delete_watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-        auto progress_callback = [=](size_t total_size, size_t processed_size) {
+    auto progress_callback = [=](size_t total_size, size_t processed_size) {
+        if (total_size != 0) {
             QMetaObject::invokeMethod(
                 progress, "setValue", Qt::DirectConnection,
                 Q_ARG(int, static_cast<int>((processed_size * 100) / total_size)));
-            return !progress->wasCanceled();
-        };
+        }
+        return !progress->wasCanceled();
+    };
 
-        QFuture<bool> future = QtConcurrent::run([=]() {
-            return !QtCommon::Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
-                                                   progress_callback)
-                        .empty();
-        });
-
-        QFutureWatcher<bool>* watcher = new QFutureWatcher<bool>(rootObject);
-
-        QObject::connect(watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
-            progress->close();
-
-            // this sucks
-            if (watcher->result()) {
-                Information(tr("Imported Successfully"), tr("Data was imported successfully."));
-            } else if (progress->wasCanceled()) {
-                Information(tr("Import Cancelled"), tr("Import was cancelled by the user."));
-            } else {
-                Critical(tr("Import Failed"),
-                         tr("Ensure you have read permissions on the targeted directory and try "
-                            "again."));
-            }
-
-            progress->deleteLater();
-            watcher->deleteLater();
-            if (callback)
-                callback();
-        });
-
-        watcher->setFuture(future);
+    // In a thread, so that the window goes on. The old data goes only once all of the archive is
+    // unpacked beside it: it was deleted first, and a damaged archive, a full disk or Cancel then
+    // left nothing.
+    QFuture<bool> future = QtConcurrent::run([=]() {
+        return FrontendCommon::DataManager::AtomicReplaceDataDir(
+            data_dir, user_id, [&](const std::filesystem::path& staging_dir) {
+                return HasNoSymlinkEntries(zip_dump_location) &&
+                       !QtCommon::Compress::extractDir(
+                            zip_dump_location,
+                            QString::fromStdString(Common::FS::PathToUTF8String(staging_dir)),
+                            progress_callback)
+                            .empty() &&
+                       !progress->wasCanceled();
+            });
     });
+
+    QFutureWatcher<bool>* watcher = new QFutureWatcher<bool>(rootObject);
+
+    QObject::connect(watcher, &QFutureWatcher<bool>::finished, rootObject, [=]() {
+        progress->close();
+
+        // this sucks
+        if (watcher->result()) {
+            Information(tr("Imported Successfully"), tr("Data was imported successfully."));
+        } else if (progress->wasCanceled()) {
+            Information(tr("Import Cancelled"), tr("Import was cancelled by the user."));
+        } else {
+            Critical(tr("Import Failed"),
+                     tr("Ensure you have read permissions on the targeted directory and try "
+                        "again."));
+        }
+
+        progress->deleteLater();
+        watcher->deleteLater();
+        if (callback)
+            callback();
+    });
+
+    watcher->setFuture(future);
 }
 
 bool CheckKeys() {
@@ -567,11 +630,12 @@ void configureFilesystemProvider(const std::string& filepath) {
         QtCommon::provider->AddEntry(FileSys::TitleType::Application,
                                      FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
                                      program_id, file);
-    } else if (res2 == Loader::ResultStatus::Success &&
-               (file_type == Loader::FileType::XCI || file_type == Loader::FileType::NSP)) {
-        const auto nsp = file_type == Loader::FileType::NSP
-                             ? std::make_shared<FileSys::NSP>(file)
-                             : FileSys::XCI{file}.GetSecurePartitionNSP();
+    } else if (res2 == Loader::ResultStatus::Success) {
+        // Compressed games (NSZ, XCZ) too: an update's files only apply over a registered base.
+        const auto nsp = Loader::OpenContainerAsNsp(file, file_type);
+        if (!nsp) {
+            return;
+        }
         for (const auto& title : nsp->GetNCAs()) {
             for (const auto& entry : title.second) {
                 QtCommon::provider->AddEntry(entry.first.first, entry.first.second, title.first,

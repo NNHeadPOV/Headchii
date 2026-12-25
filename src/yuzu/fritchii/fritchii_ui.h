@@ -70,9 +70,10 @@ void OpenHeadchiiDonate();
 void CopyDataFromOldFolder(QMainWindow& window);
 
 /// Settings backups in config/backups/<yyyy-MM-dd HHmmss>: qt-config.ini, frizti.ini and the
-/// per-game configs (custom/). Copies the current ones and keeps the newest 10; returns the
-/// folder, empty when nothing could be saved.
-QString BackupSettings();
+/// per-game configs (custom/). Copies the current ones and keeps the newest 10, and `keep` (the
+/// one about to be restored); returns the folder, empty when not everything could be saved (older
+/// backups all stay then).
+QString BackupSettings(const QString& keep = {});
 /// The backups, newest first: {folder, label like "9 Nov 2026, 21:14"}.
 [[nodiscard]] std::vector<std::pair<QString, QString>> SettingsBackups();
 /// Puts a backup's files in place of the current ones (custom/ replaced as a whole).

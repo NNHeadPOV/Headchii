@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <string>
@@ -31,6 +32,15 @@ struct MemoryInfo {
 /// minus what is committed. No value where the host reports no such limit (anything but Windows).
 /// Ported.
 [[nodiscard]] std::optional<u64> GetSystemCommitRoom();
+
+/// Whether the host is short of RAM: less than a quarter of it, and less than 4 GiB, free.
+[[nodiscard]] constexpr bool IsLowOnMemory(std::optional<u64> available, u64 total) {
+    return available.has_value() && *available < (std::min<u64>)(total / 4, u64{4} << 30);
+}
+
+/// IsLowOnMemory for this host, read again at most once a second. Windows only: false elsewhere.
+/// Ported.
+[[nodiscard]] bool IsHostLowOnMemory();
 
 #ifdef _WIN32
 /// Commits reserved pages read-write, waiting at Windows' commit limit (RAM plus the page files):
@@ -121,6 +131,8 @@ void RemoveReporter(const void* key);
 /// For reporters: which 4 KiB pages of [base, base + bytes) are in the working set (1 per page;
 /// all 1 where the query is not available). Never touches the pages.
 [[nodiscard]] std::vector<u8> ResidentPages(const void* base, u64 bytes);
+/// How many of these pages are in the working set; -1 where the system gave no answer.
+[[nodiscard]] s64 CountResidentPages(const void* base, u64 bytes);
 /// Starts the census thread when Mode() is not 0 (once per Start/Stop pair).
 void Start();
 /// Stops and joins it (before what the sampler reads goes away).

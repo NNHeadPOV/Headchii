@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -98,6 +99,59 @@ public:
     };
     [[nodiscard]] static ZeroTrimPhases LastZeroTrimPhases() noexcept;
 
+    /// EDEN_NX2_WARM_VIEW=1 (boot, default 0, Windows): read when this object is made. Without
+    /// it WarmBacking does nothing and no other function here changes what it does.
+    [[nodiscard]] bool WarmsViews() const noexcept {
+        return warm_views;
+    }
+
+    struct WarmStats {
+        u64 asked{};    ///< Pages looked up in the working set
+        u64 resident{}; ///< Already resident through the backing
+        u64 touched{};  ///< Resident through their view only: brought in through the backing
+        u64 raced{};    ///< Found to bring in but left alone: their memory was mapped or
+                        ///< unmapped during the look-up
+        u64 other{};    ///< Not looked up: their view maps another backing page than expected
+        u64 refused{};  ///< Found to bring in but left alone: the host would not lock them
+    };
+    /// Windows, with EDEN_NX2_WARM_VIEW=1: the first read of a page through the backing takes a
+    /// page fault even when the guest has the page resident through its view. For the views at
+    /// [virtual_offset, virtual_offset + length), brings each backing page whose view page is
+    /// resident into the working set, so that a later reader does not fault on it. No guest
+    /// memory is read for that: the pages are locked and unlocked again at once. Pages that are
+    /// resident through neither are left alone: bringing those in would give untouched memory
+    /// RAM. That goes for a page HintCold or TrimZeroPages took out through both, until the
+    /// guest uses it again: neither of the two runs between this function's look at a view page
+    /// and its work on the backing page. known gets a bit set per backing page found or made
+    /// resident, for a caller that skips those next time. expected, unless empty, names the
+    /// backing page the caller means for each page of the range, in order: a page whose view
+    /// maps another one by now is left alone.
+    WarmStats WarmBacking(size_t virtual_offset, size_t length, std::span<u64> known,
+                          std::span<const size_t> expected = {}) const;
+
+    /// Pages WarmBacking has brought in since start, at its caller's cost.
+    static u64 WarmedPages() noexcept;
+
+    /// With EDEN_NX2_WARM_VIEW=1: changes after every HintCold call and after every list of
+    /// backing pages TrimZeroPages took out of the working set (not for view pages alone). Here
+    /// both run all the time, not only when the host is short of RAM. 0 without the switch.
+    [[nodiscard]] u64 ColdEpoch() const noexcept;
+
+    /// The backing in pieces of 16 MiB, each with a count of its own that those calls change:
+    /// pieces ColdSlots apart share one.
+    static constexpr size_t ColdPieceBits = 24;
+    static constexpr size_t ColdSlots = 1024;
+    /// What a caller of WarmBacking has seen of those counts, for DropCold.
+    struct ColdSeen {
+        u64 epoch{};
+        std::array<u32, ColdSlots> slot_counts{};
+    };
+    /// A page WarmBacking marked in known may be out again after such a call. Clears the bits of
+    /// known for every piece of the backing a call took pages out of since the last DropCold with
+    /// this seen, and returns the pieces cleared. Call it before asking about pages: a call that
+    /// lands later is found by the next DropCold. Does nothing without the switch.
+    size_t DropCold(std::span<u64> known, ColdSeen& seen) const;
+
     /// Bytes ClearBackingRegion has filled with zeros (memset) since start.
     static u64 ZeroFilledBytes() noexcept;
 
@@ -167,6 +221,10 @@ public:
         return virtual_base;
     }
 
+    [[nodiscard]] size_t BackingSize() const noexcept {
+        return backing_size;
+    }
+
     [[nodiscard]] size_t VirtualSize() const noexcept {
         return virtual_size;
     }
@@ -197,6 +255,7 @@ private:
     // Windows requires it for kernels whom lack proper support for some functions!
     bool fallback_buffer{false};
     bool commit_on_use{false}; ///< EDEN_NX2_SEC_RESERVE (see Commit)
+    bool warm_views{false};    ///< EDEN_NX2_WARM_VIEW (see WarmsViews)
 };
 
 } // namespace Common

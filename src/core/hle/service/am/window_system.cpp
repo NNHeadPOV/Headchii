@@ -284,6 +284,9 @@ void WindowSystem::PruneTerminatedAppletsLocked() {
     for (auto it = m_applets.begin(); it != m_applets.end(); /* ... */) {
         const auto& [aruid, applet] = *it;
 
+        // Outlives the lock below: the map can hold the last reference, and erasing it would free
+        // the mutex that the lock still has to release.
+        const std::shared_ptr<Applet> keep_alive = applet;
         std::scoped_lock lk{applet->lock};
 
         if (!applet->process->IsTerminated()) {
@@ -381,7 +384,8 @@ void WindowSystem::PruneTerminatedAppletsLocked() {
     }
 
     // If the last applet has exited, exit the system.
-    if (m_applets.empty()) {
+    if (m_applets.empty() && !m_exit_sent) {
+        m_exit_sent = true;
         m_system.Exit();
     }
 }

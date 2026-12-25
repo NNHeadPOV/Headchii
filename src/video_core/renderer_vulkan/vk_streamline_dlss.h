@@ -8,6 +8,8 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <functional>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
@@ -46,16 +48,31 @@ public:
         bool reset;
         bool depth_inverted = true;
         bool hdr = true; ///< Linear HDR colour. False for tonemapped, perceptually encoded colour.
+        bool full_mask = false; ///< HEADCHI_DLSS_FULL_MASK: a "bias current colour" mask of 1.
     };
 
     /// Throws vk::Exception when Streamline has no DLSS for this device.
+    /// `ahead`: for MakeDlssAhead, with a Streamline viewport of its own.
     explicit StreamlineDlssUpscaler(const Device& device, Scheduler& scheduler,
-                                    MemoryAllocator& memory_allocator);
+                                    MemoryAllocator& memory_allocator, bool ahead = false);
     ~StreamlineDlssUpscaler();
+
+    struct Released {
+        VkResult idle{VK_SUCCESS}; ///< vkDeviceWaitIdle
+        int result{};              ///< slFreeResources (sl::Result), 0: taken
+    };
+    /// Waits for the device and gives the feature back; the destructor does it otherwise. Nothing may
+    /// be evaluated after it. A taken release is no proof that NVIDIA's own release worked.
+    Released Release();
 
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
     /// layout). Returns false when DLSS can't run, so the caller can fall back to FSR 3.1.
     bool Upscale(const Inputs& inputs);
+
+    /// Whether Inputs::hdr reaches DLSS: EDEN_NX2_DLSS_HDR=0 keeps it in its SDR mode and
+    /// EDEN_NX2_DLSS_AUTO_EXPOSURE=0 keeps its own exposure off.
+    [[nodiscard]] static bool HdrAllowed();
+    [[nodiscard]] static bool AutoExposureAllowed();
 
     [[nodiscard]] bool Failed() const noexcept {
         return failed.load();
@@ -80,10 +97,13 @@ public:
 
 private:
     void CreateOutput(VkExtent2D upscale_size);
+    void CreateFullMask(VkExtent2D render_size);
 
     const Device& device;
     Scheduler& scheduler;
     MemoryAllocator& memory_allocator;
+    bool released{};
+    const bool ahead; ///< Not the game's: other log lines, and not in Status()
     void* set_options{}; ///< slDLSSSetOptions
     void* get_optimal_settings{}; ///< slDLSSGetOptimalSettings
     VkExtent2D render_extent{};
@@ -96,10 +116,21 @@ private:
     u32 frame_index{};
     vk::Image output_image;
     vk::ImageView output_view;
+    vk::Image mask_image; ///< Inputs::full_mask
+    vk::ImageView mask_view;
     vk::Sampler point_sampler;
     vk::Sampler linear_sampler;
     std::atomic<bool> failed{};
     std::atomic<bool> vram_warned{};
 };
+
+/// HEADCHI_DLSS_WARM (video_core/headchi_dlss_warm.h). 1: draws one DLSS picture from black images
+/// for Ocarina and returns when the card is done and everything is freed, so the driver compiles
+/// the model here. Only before the game starts, on the thread that loads: the scheduler and
+/// Streamline have no other user then, and nothing has been presented.
+/// `tell`: for the loading screen, DlssWarm::LOADING_NOTE before the work and 0 after it. Not called
+/// when nothing is made.
+void MakeDlssAhead(const Device& device, Scheduler& scheduler, MemoryAllocator& memory_allocator,
+                   u64 title_id, const std::function<void(std::size_t)>& tell);
 
 } // namespace Vulkan

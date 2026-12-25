@@ -40,9 +40,14 @@ constexpr u32 Hash(TextureFormat format, ComponentType component, bool is_srgb =
 
 } // Anonymous namespace
 
+#ifdef HEADCHI_EARLY_TEXTURES
+static PixelFormat LookupFormat(TextureFormat format, ComponentType red, ComponentType green,
+                                ComponentType blue, ComponentType alpha, bool is_srgb) noexcept {
+#else
 PixelFormat PixelFormatFromTextureInfo(TextureFormat format, ComponentType red, ComponentType green,
                                        ComponentType blue, ComponentType alpha,
                                        bool is_srgb) noexcept {
+#endif
     switch (Hash(format, red, green, blue, alpha, is_srgb)) {
     case Hash(TextureFormat::A8B8G8R8, UNORM):
         return PixelFormat::A8B8G8R8_UNORM;
@@ -274,6 +279,23 @@ PixelFormat PixelFormatFromTextureInfo(TextureFormat format, ComponentType red, 
     case Hash(TextureFormat::ASTC_2D_6X5, UNORM, SRGB):
         return PixelFormat::ASTC_2D_6X5_SRGB;
     }
+#ifdef HEADCHI_EARLY_TEXTURES
+    return PixelFormat::Invalid;
+}
+
+PixelFormat TryEarlyFormat(const Tegra::Texture::TICEntry& tic) noexcept {
+    return LookupFormat(tic.format, tic.r_type, tic.g_type, tic.b_type, tic.a_type,
+                        tic.srgb_conversion);
+}
+
+PixelFormat PixelFormatFromTextureInfo(TextureFormat format, ComponentType red, ComponentType green,
+                                       ComponentType blue, ComponentType alpha,
+                                       bool is_srgb) noexcept {
+    const auto result = LookupFormat(format, red, green, blue, alpha, is_srgb);
+    if (result != PixelFormat::Invalid) {
+        return result;
+    }
+#endif
     UNIMPLEMENTED_MSG("texture format={} srgb={} components={{{} {} {} {}}}",
                       static_cast<int>(format), is_srgb, static_cast<int>(red),
                       static_cast<int>(green), static_cast<int>(blue), static_cast<int>(alpha));

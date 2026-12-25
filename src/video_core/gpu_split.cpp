@@ -29,6 +29,12 @@
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/frame_budget.h"
+#include "common/headchi_back_delay.h"
+#include "common/headchi_bind_record.h"
+#include "common/headchi_bind_sim.h"
+#include "common/headchi_fill_core.h"
+#include "common/headchi_late_bind.h"
+#include "common/headchi_second_back.h"
 #include "common/logging.h"
 #include "common/lowend_sim.h"
 #include "common/nx2_hitch.h"
@@ -47,6 +53,10 @@
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_split_cb.h"
+#include "video_core/headchi_bind_plan.h"
+#include "video_core/headchi_par_draw.h"
+#include "video_core/headchi_frame_zones.h"
+#include "video_core/headchi_gap_count.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/memory_stage_link.h"
 #include "video_core/nx2_split_stats.h"
@@ -646,6 +656,12 @@ u64* GpuSplit::ReserveSlow(size_t words) {
 }
 
 namespace {
+static_assert(static_cast<size_t>(DrainSite::Count) <= Headchii::GapCount::MaxSites);
+/// HEADCHI_GAP_COUNT: the front waits at `site`.
+constexpr u32 GapSite(DrainSite site) {
+    return Headchii::GapCount::FixedStates + static_cast<u32>(site);
+}
+
 /// The overlay's frame budget: whom the front waits for at ring position `target`. Past the
 /// back's own position only the render thread is left (without one the two are the same).
 Common::FrameBudget::Stage BudgetWaitsFor(u64 engine_position, u64 target) {
@@ -825,6 +841,7 @@ void GpuSplit::Drain(DrainSite site) {
     const u64 behind = write_position - consumed_cache;
     const Common::FrameBudget::WaitScope budget_wait{
         BudgetWaitsFor(EngineConsumedNow(), write_position)};
+    const Headchii::GapCount::FrontScope gap{GapSite(site)};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = PlayedNow(std::memory_order_acquire);
         if (consumed_cache == write_position ||
@@ -2081,6 +2098,7 @@ bool GpuSplit::WaitFor(u64 target, DrainSite site) {
     const u64 begin_ns = Common::Nx2Hitch::NowNs();
     const u64 behind = target - consumed_cache;
     const Common::FrameBudget::WaitScope budget_wait{BudgetWaitsFor(EngineConsumedNow(), target)};
+    const Headchii::GapCount::FrontScope gap{GapSite(site)};
     for (u32 spins = 0;; ++spins) {
         consumed_cache = PlayedNow(std::memory_order_acquire);
         if (consumed_cache >= target || Reached(target, on_engine, std::memory_order_acquire)) {
@@ -4679,6 +4697,113 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     SCOPE_EXIT {
         ESplit::StopE2();
     };
+    // HEADCHI_FILL_CORE=1 (boot, a measurement; headchi_fill_core.h): the helper thread that fills
+    // draws by turns. Not beside what fills on threads of its own, nor beside the late bind
+    // counter's own switch: it has its turns here (TimedFill).
+    bool fill_core = false; // everything the probe undoes below, it did in this call
+    if (Headchii::FillCore::Wanted()) [[unlikely]] {
+        if (OneFollower::OnEngineThread() && !ESplit::ThreadWanted() &&
+            Headchii::ParDraw::Mode() == 0 && !Headchii::LateBind::On()) {
+            try {
+                Headchii::FillCore::Start(
+                    [](void* host) {
+                        Common::SetCurrentThreadName("GPUBackFill");
+                        Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+                        Common::SetCurrentThreadToPerformanceCores();
+                        static_cast<Core::System*>(host)->RegisterHostThread();
+                        on_back_thread = true;
+                        OneFollower::MarkEngineHelperThread();
+                    },
+                    system);
+                fill_core = true;
+            } catch (...) {
+                Headchii::FillCore::Stop(); // a thread that did not start or stopped at its start
+                LOG_ERROR(HW_GPU, "Fill core: the helper thread did not start; off");
+            }
+        } else {
+            LOG_ERROR(HW_GPU, "Fill core: HEADCHI_FILL_CORE=1 needs FRITCHII_ONEF=1, without "
+                              "FRITCHII_ESPLIT, HEADCHI_PAR_DRAW and HEADCHI_LATE_BIND; off");
+        }
+    }
+    SCOPE_EXIT {
+        if (fill_core) [[unlikely]] {
+            Headchii::LateBind::Detail::g_mode_word.store(Headchii::LateBind::Off + 1,
+                                                          std::memory_order_relaxed);
+            Headchii::FillCore::Stop();
+        }
+    };
+    // HEADCHI_BIND_SIM=1 (boot, a measurement; headchi_bind_sim.h): what a second thread for the
+    // buffer work would save. Alone: every other probe changes the times it reads, and the work is
+    // on one thread only without the split. 2 keeps the ranges a draw's plan names: it needs one.
+    if (const int wanted = Headchii::BindSim::Wanted(); wanted != 0) [[unlikely]] {
+        if (OneFollower::OnEngineThread() && !ESplit::ThreadWanted() && !fill_core &&
+            Headchii::ParDraw::Mode() == 0 && !Headchii::LateBind::On() &&
+            Headchii::BackDelay::Ns() == 0 &&
+            Headchii::BindPlan::Mode() != Headchii::BindPlan::Check &&
+            (wanted == 1 || Headchii::BindPlan::Mode() == Headchii::BindPlan::Use)) {
+            Headchii::BindSim::Start(Headchii::BindPlan::Mode(), wanted == 2);
+        } else {
+            LOG_ERROR(HW_GPU, "Bind sim: HEADCHI_BIND_SIM=1 needs FRITCHII_ONEF=1, without "
+                              "FRITCHII_ESPLIT, HEADCHI_PAR_DRAW, HEADCHI_LATE_BIND, "
+                              "HEADCHI_FILL_CORE, HEADCHI_DELAY_BACK_NS and "
+                              "HEADCHI_BIND_PLAN=2 (and =2 needs HEADCHI_BIND_PLAN=1); off");
+        }
+    }
+    SCOPE_EXIT {
+        Headchii::BindSim::Stop();
+    };
+    // HEADCHI_BIND_RECORD=1 (boot, a measurement; headchi_bind_record.h): what it costs to hand the
+    // addresses, constants and handle values of a draw or a dispatch to another thread. It needs a
+    // draw's addresses worked out first, and would change the times every other probe reads.
+    if (Headchii::BindRecord::Wanted()) [[unlikely]] {
+        if (OneFollower::OnEngineThread() && !ESplit::ThreadWanted() && !fill_core &&
+            Headchii::ParDraw::Mode() == 0 && !Headchii::LateBind::On() &&
+            Headchii::BackDelay::Ns() == 0 && !Headchii::BindSim::t_on &&
+            Headchii::BindPlan::Mode() == Headchii::BindPlan::Use) {
+            try {
+                Headchii::BindRecord::Start([] {
+                    Common::SetCurrentThreadName("GPUBackRecord");
+                    Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);
+                    Common::SetCurrentThreadToPerformanceCores();
+                });
+            } catch (...) {
+                Headchii::BindRecord::Stop();
+                LOG_ERROR(HW_GPU, "Bind record: the thread did not start; off");
+            }
+        } else {
+            LOG_ERROR(HW_GPU, "Bind record: HEADCHI_BIND_RECORD=1 needs FRITCHII_ONEF=1 and "
+                              "HEADCHI_BIND_PLAN=1, without FRITCHII_ESPLIT, HEADCHI_PAR_DRAW, "
+                              "HEADCHI_LATE_BIND, HEADCHI_FILL_CORE, HEADCHI_DELAY_BACK_NS and "
+                              "HEADCHI_BIND_SIM; off");
+        }
+    }
+    SCOPE_EXIT {
+        Headchii::BindRecord::Stop();
+    };
+    // HEADCHI_SECOND_BACK=1 (boot, a measurement; headchi_second_back.h): what it costs to test
+    // every store of this thread against the units a second Back thread would not have finished.
+    // It needs a draw's addresses worked out first, and the write notes for itself.
+    if (Headchii::SecondBack::Parse(std::getenv("HEADCHI_SECOND_BACK"))) [[unlikely]] {
+        if (OneFollower::OnEngineThread() && !ESplit::ThreadWanted() && !fill_core &&
+            Headchii::ParDraw::Mode() == 0 && !Headchii::LateBind::On() &&
+            Headchii::BackDelay::Ns() == 0 && !Headchii::BindSim::t_on &&
+            Headchii::BindRecord::t_ring == nullptr &&
+            Headchii::BindPlan::Mode() == Headchii::BindPlan::Use) {
+            Headchii::SecondBack::Start();
+        } else {
+            LOG_ERROR(HW_GPU, "Second back: HEADCHI_SECOND_BACK=1 needs FRITCHII_ONEF=1 and "
+                              "HEADCHI_BIND_PLAN=1, without FRITCHII_ESPLIT, HEADCHI_PAR_DRAW, "
+                              "HEADCHI_LATE_BIND, HEADCHI_FILL_CORE, HEADCHI_DELAY_BACK_NS, "
+                              "HEADCHI_BIND_SIM and HEADCHI_BIND_RECORD; off");
+        }
+    }
+    SCOPE_EXIT {
+        Headchii::SecondBack::Stop();
+    };
+    // HEADCHI_GAP_COUNT=1 (boot, a measurement; headchi_gap_count.h): why this thread stands still.
+    Headchii::GapCount::StartBack(OneFollower::OnEngineThread() && !ESplit::ThreadWanted() &&
+                                      !Headchii::FillCore::Wanted(),
+                                  drain_site_names);
     u64 read_position = 0;
     if (MemStageShadow::g_on.load(std::memory_order_relaxed)) [[unlikely]] {
         MemStageShadow::Start();
@@ -4692,7 +4817,11 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         if (back_calls_pending.load(std::memory_order_acquire) != 0) [[unlikely]] {
             RunBackCalls();
         }
-        Nx2Profile::Report("GPU back thread");
+        Headchii::FrameZones::Report("GPU back thread");
+        Headchii::FillCore::MaybeReport();
+        Headchii::BindSim::MaybeReport();
+        Headchii::BindRecord::MaybeReport();
+        Headchii::SecondBack::MaybeReport();
         // FRITCHII_SIM_CPU_SLOW: one stretch of work per batch of entries.
         Common::LowEndSim::CpuWorkEnd();
         Common::LowEndSim::CpuWorkBegin(Common::LowEndSim::CpuClass::Back);
@@ -4706,6 +4835,9 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         };
         u64 available = limits.available;
         if (available == read_position) {
+            if (Headchii::FillCore::Running()) [[unlikely]] {
+                Headchii::FillCore::g_meter.NoteIdle();
+            }
             if (ring_on) {
                 // A sync of the stage's fill (Serve): the back is parked at the stage's position.
                 if (link.BackServeRequests()) {
@@ -4750,6 +4882,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 }
             };
             // The overlay's frame budget: this spin and the sleep below, not the idle hook's work.
+            Headchii::GapCount::FrontWait gap_spin{false};
             Common::FrameBudget::WaitScope budget_spin{Common::FrameBudget::Stage::Front};
             // The front usually sends more within microseconds: spin briefly before sleeping.
             for (u32 spins = 0; spins < 8192 && available == read_position &&
@@ -4761,6 +4894,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 available = limit();
             }
             budget_spin.End();
+            gap_spin.End();
             if (ring_on && link.BackRequestPending()) {
                 continue;
             }
@@ -4825,6 +4959,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                     !(ring_on && link.BackRequestPending()) && !link.BackRingStartWanted()) {
                     timeline_span.Set(0, {"phase", 2});
                     wait_phase = 2;
+                    const Headchii::GapCount::FrontWait gap_sleep{true};
                     const Common::FrameBudget::WaitScope budget_wait{
                         Common::FrameBudget::Stage::Front};
                     const Common::FrameBudget::SleepScope budget_sleep;

@@ -7,7 +7,10 @@
 #include <cstddef>
 #include <cstring>
 #include <iterator>
+#include <span>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include "common/logging.h"
 #include "core/file_sys/partition_filesystem.h"
@@ -21,7 +24,32 @@ bool PartitionFilesystem::Header::HasValidMagicValue() const {
            magic == Common::MakeMagic('P', 'F', 'S', '0');
 }
 
+// Reads the header, entries and names, in pieces: a partition's size comes from the table of its
+// container and can claim more than the container holds, so memory is taken only as bytes arrive.
+static std::vector<u8> ReadMetadata(const VfsFile& file, u64 size) {
+    constexpr u64 PieceSize = 0x100000;
+    std::vector<u8> out;
+    while (out.size() < size) {
+        const std::size_t at = out.size();
+        const auto piece = static_cast<std::size_t>((std::min)(PieceSize, size - at));
+        out.resize(at + piece);
+        const std::size_t read = file.Read(out.data() + at, piece, at);
+        if (read != piece) {
+            out.resize(at + read);
+            break;
+        }
+    }
+    return out;
+}
+
+// The checks of the table are from zortos293/Lichii#947 (commit 59e3d227a), reading it only as far
+// as the bytes arrive from zortos293/Lichii#3061 (commit 50dd33d14).
 PartitionFilesystem::PartitionFilesystem(VirtualFile file) {
+    if (file == nullptr) {
+        status = Loader::ResultStatus::ErrorNullFile;
+        return;
+    }
+
     // At least be as large as the header
     if (file->GetSize() < sizeof(Header)) {
         status = Loader::ResultStatus::ErrorBadPFSHeader;
@@ -42,29 +70,39 @@ PartitionFilesystem::PartitionFilesystem(VirtualFile file) {
 
     is_hfs = pfs_header.magic == Common::MakeMagic('H', 'F', 'S', '0');
 
-    std::size_t entry_size = is_hfs ? sizeof(HFSEntry) : sizeof(PFSEntry);
-    std::size_t metadata_size =
+    const u64 entry_size = is_hfs ? sizeof(HFSEntry) : sizeof(PFSEntry);
+    const u64 metadata_size =
         sizeof(Header) + (pfs_header.num_entries * entry_size) + pfs_header.strtab_size;
-
-    // Actually read in now...
-    std::vector<u8> file_data = file->ReadBytes(metadata_size);
-    const std::size_t total_size = file_data.size();
-    file_data.push_back(0);
-
-    if (total_size != metadata_size) {
+    if (metadata_size > file->GetSize()) {
         status = Loader::ResultStatus::ErrorIncorrectPFSFileSize;
         return;
     }
 
-    std::size_t entries_offset = sizeof(Header);
-    std::size_t strtab_offset = entries_offset + (pfs_header.num_entries * entry_size);
+    // Actually read in now...
+    const std::vector<u8> file_data = ReadMetadata(*file, metadata_size);
+    if (file_data.size() != metadata_size) {
+        status = Loader::ResultStatus::ErrorIncorrectPFSFileSize;
+        return;
+    }
+
+    const std::size_t entries_offset = sizeof(Header);
+    const std::size_t strtab_offset = entries_offset + (pfs_header.num_entries * entry_size);
+    const std::span<const char> strtab{
+        reinterpret_cast<const char*>(file_data.data()) + strtab_offset, pfs_header.strtab_size};
     content_offset = strtab_offset + pfs_header.strtab_size;
-    for (u16 i = 0; i < pfs_header.num_entries; i++) {
+    for (u32 i = 0; i < pfs_header.num_entries; i++) {
         FSEntry entry;
 
         memcpy(&entry, &file_data[entries_offset + (i * entry_size)], sizeof(FSEntry));
-        std::string name(
-            reinterpret_cast<const char*>(&file_data[strtab_offset + entry.strtab_offset]));
+        if (entry.strtab_offset >= strtab.size()) {
+            offsets.clear();
+            sizes.clear();
+            pfs_files.clear();
+            status = Loader::ResultStatus::ErrorBadPFSHeader;
+            return;
+        }
+        const auto name_bytes = strtab.subspan(entry.strtab_offset);
+        std::string name(name_bytes.data(), strnlen(name_bytes.data(), name_bytes.size()));
 
         offsets.insert_or_assign(name, content_offset + entry.offset);
         sizes.insert_or_assign(name, entry.size);

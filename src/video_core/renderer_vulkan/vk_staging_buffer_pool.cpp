@@ -3,6 +3,9 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "common/headchi_early_capture.h"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -214,6 +217,54 @@ struct SmallBarPlan {
     }
     return "all uploads";
 }
+
+/// HEADCHI_STAGING_RELEASE (boot, default 0): the window in ms after a slow frame in which the
+/// frame ticks still count as the load's, 0 while the switch is off. 1 = on with the default
+/// window, 2 or more = on with that many ms, 5000 at most. Text and negative numbers are off.
+[[nodiscard]] u64 LoadReleaseWindowMs() {
+    static const u64 window_ms = [] {
+        const char* const value = std::getenv("HEADCHI_STAGING_RELEASE");
+        if (value == nullptr || value[0] < '0' || value[0] > '9') {
+            return u64{0};
+        }
+        const u64 parsed = std::strtoull(value, nullptr, 10);
+        if (parsed == 1) {
+            return u64{StagingLoadTicks::DefaultWindowMs};
+        }
+        return (std::min<u64>)(parsed, StagingLoadTicks::MaxWindowMs);
+    }();
+    return window_ms;
+}
+
+/// HEADCHI_STAGING_RELEASE_STATS (boot, default 0).
+[[nodiscard]] bool LargeReleaseStats() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("HEADCHI_STAGING_RELEASE_STATS");
+        return value != nullptr && std::atoi(value) > 0;
+    }();
+    return enabled;
+}
+
+[[nodiscard]] const char* LargeReleaseName(StagingLargeRelease reason) {
+    switch (reason) {
+    case StagingLargeRelease::Load:
+        return "at a load's frame tick";
+    case StagingLargeRelease::OutOfMemory:
+        return "out of memory";
+    case StagingLargeRelease::Sweep:
+        break;
+    }
+    return "periodic sweep";
+}
+
+void LogLargeRelease(StagingBufferPool::StreamRole role, StagingLargeRelease reason, size_t count,
+                     u64 bytes, u64 ns) {
+    LOG_INFO(Render_Vulkan,
+             "Staging release ({}): {} upload buffers over 32 MiB, {} MiB, freed in {:.2f} ms, "
+             "pool for {}",
+             LargeReleaseName(reason), count, bytes >> 20, static_cast<double>(ns) / 1e6,
+             StreamRoleName(role));
+}
 } // Anonymous namespace
 
 // stream_divisor: FRITCHII_MEMSTAGE_SPLIT_ALLOC makes two pools (the buffer cache's and the
@@ -301,6 +352,16 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     }
     stream_pointer = stream_buffer.Mapped();
     ASSERT_MSG(!stream_pointer.empty(), "Stream buffer must be host visible!");
+    large_release_stats = LargeReleaseStats();
+    if (const u64 window_ms = LoadReleaseWindowMs(); window_ms != 0) {
+        release_large_at_loads = true;
+        load_ticks.SetWindowMs(window_ms);
+        LOG_INFO(Render_Vulkan,
+                 "Staging release (HEADCHI_STAGING_RELEASE) on, pool for {}: upload buffers over "
+                 "32 MiB the GPU is done with are freed at the frame tick after a slow frame and "
+                 "for {} ms after it, ahead of the periodic sweep",
+                 StreamRoleName(stream_role), load_ticks.WindowNs() / 1'000'000);
+    }
 }
 
 void StagingBufferPool::CreateUploadRing() {
@@ -429,10 +490,41 @@ void StagingBufferPool::LogUploadRing() {
 }
 
 StagingBufferPool::~StagingBufferPool() = default;
+#ifdef HEADCHI_EARLY_TEXTURES
+VideoCommon::Early::Lease StagingBufferPool::ObserveUpload(const StagingBufferRef& ref) {
+    using VideoCommon::Early::Lease;
+    if (ref.buffer == *stream_buffer) {
+        return Lease::Slice(ref.mapped_span, stream_cursor, ref.offset);
+    }
+    if (upload_ring && ref.buffer == *upload_ring->buffer) {
+        return Lease::Slice(ref.mapped_span, ring_cursor, ref.offset);
+    }
+    if (ref.usage == MemoryUsage::Upload && ref.log2_level < NUM_LEVELS) {
+        for (auto& entry : upload_cache[ref.log2_level].entries) {
+            if (entry.index == ref.index && *entry.buffer == ref.buffer) {
+                if (!entry.observer) {
+                    entry.observer = std::make_shared<std::atomic<u64>>(0);
+                }
+                return {ref.mapped_span, nullptr, entry.observer->load(), entry.observer};
+            }
+        }
+    }
+    return {};
+}
+#endif
 
 StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred,
                                             VideoCommon::BufferChurnStats::StagingCaller caller) {
     StagingBufferRef ref = RequestBuffer(size, usage, deferred, caller);
+#ifdef HEADCHI_EARLY_TEXTURES
+    if (Common::EarlyTextureCapture()) {
+        if (ref.buffer == *stream_buffer) {
+            stream_cursor.Publish(ref.offset, size);
+        } else if (upload_ring && ref.buffer == *upload_ring->buffer) {
+            ring_cursor.Publish(ref.offset, size);
+        }
+    }
+#endif
     if (VideoCommon::LinkStats::On()) [[unlikely]] {
         NoteLink(ref, size, usage, caller);
     }
@@ -566,6 +658,9 @@ void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
 void StagingBufferPool::TickFrame() {
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
 
+    if (release_large_at_loads) {
+        TickLoadRelease();
+    }
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
     ReleaseCache(MemoryUsage::Download);
@@ -697,6 +792,9 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
         }
     }
     const size_t position = static_cast<size_t>(std::distance(entries.begin(), it));
+#ifdef HEADCHI_EARLY_TEXTURES
+    if (it->observer) ++*it->observer;
+#endif
     const StagingBufferRef ref = it->Ref();
     if (!deferred) {
         cache_level.iterate_index = position + 1;
@@ -744,6 +842,9 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(
     }
     if (device.IsBufferDeviceAddressSupported()) {
         buffer_ci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+    if (usage == MemoryUsage::Download) {
+        device.ShareWithSideQueue(buffer_ci); // a read's copy goes here
     }
     vk::Buffer buffer;
     // EDEN_NX2_EXP104: a pooled staging buffer of this memory usage and size the GPU finished
@@ -799,11 +900,20 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(
 
 size_t StagingBufferPool::ReleaseIdleBuffers() {
     size_t freed = recycler.DropAll();
+    if (large_release_stats) {
+        // The large upload buffers the loop below would free, freed apart to time them.
+        freed += ReleaseLargeIdleUploads(StagingLargeRelease::OutOfMemory);
+    }
     for (StagingBuffersCache* cache : {&device_local_cache, &upload_cache, &download_cache}) {
         for (StagingBuffers& level : *cache) {
             const size_t before = level.entries.size();
             std::erase_if(level.entries,
-                          [this](const StagingBuffer& entry) { return clock.IsFree(entry.tick); });
+                          [this](const StagingBuffer& entry) {
+#ifdef HEADCHI_EARLY_TEXTURES
+                              if (entry.observer.use_count() > 1) return false;
+#endif
+                              return clock.IsFree(entry.tick);
+                          });
             freed += before - level.entries.size();
             level.iterate_index = 0;
             level.delete_index = 0;
@@ -842,6 +952,58 @@ void StagingBufferPool::ReleaseCache(MemoryUsage usage) {
     ReleaseLevel(GetCache(usage), current_delete_level);
 }
 
+void StagingBufferPool::TickLoadRelease() {
+    if (!load_ticks.Tick(Common::Nx2Hitch::NowNs())) {
+        return;
+    }
+    bool has_large = false;
+    for (size_t log2 = StagingLoadTicks::MinLog2; log2 < NUM_LEVELS && !has_large; ++log2) {
+        has_large = !upload_cache[log2].entries.empty();
+    }
+    if (!has_large) {
+        return;
+    }
+    // The frame tick follows the frame's flush at once, so the GPU's count as it was last read
+    // is older than this load's uploads: read it again, as StreamRegionsBusy does.
+    clock.GetScheduler().GetMasterSemaphore().Refresh();
+    ReleaseLargeIdleUploads(StagingLargeRelease::Load);
+}
+
+size_t StagingBufferPool::ReleaseLargeIdleUploads(StagingLargeRelease reason) {
+    // Retire is left out: EXP104's pool takes no buffer over 32 MiB.
+    static_assert(BufferRecycler::MaxLog2 < StagingLoadTicks::MinLog2);
+    const u64 stats_begin = large_release_stats ? Common::Nx2Hitch::NowNs() : 0;
+    size_t freed = 0;
+    u64 freed_bytes = 0;
+    for (size_t log2 = StagingLoadTicks::MinLog2; log2 < NUM_LEVELS; ++log2) {
+        StagingBuffers& staging = upload_cache[log2];
+        const size_t old_size = staging.entries.size();
+        if (old_size == 0) {
+            continue;
+        }
+        std::erase_if(staging.entries, [this](const StagingBuffer& entry) {
+#ifdef HEADCHI_EARLY_TEXTURES
+            if (entry.observer.use_count() > 1) return false;
+#endif
+            return clock.IsFree(entry.tick);
+        });
+        const size_t gone = old_size - staging.entries.size();
+        if (gone == 0) {
+            continue;
+        }
+        freed += gone;
+        freed_bytes += u64{gone} << log2;
+        // As ReleaseIdleBuffers leaves them.
+        staging.iterate_index = 0;
+        staging.delete_index = 0;
+    }
+    if (stats_begin != 0 && freed != 0) {
+        LogLargeRelease(role, reason, freed, freed_bytes,
+                        Common::Nx2Hitch::NowNs() - stats_begin);
+    }
+    return freed;
+}
+
 void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     constexpr size_t deletions_per_tick = 16;
     auto& staging = cache[log2];
@@ -858,6 +1020,9 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
         (VideoCore::Nx2Debug::Experiment(8) & 1) != 0) {
         size_t idle = 0;
         std::erase_if(entries, [this, &idle](StagingBuffer& entry) {
+#ifdef HEADCHI_EARLY_TEXTURES
+            if (entry.observer.use_count() > 1) return false;
+#endif
             if (!clock.IsFree(entry.tick) || ++idle <= KeepPerLevel) {
                 return false;
             }
@@ -871,7 +1036,16 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
         return;
     }
 
+    static_assert(StagingLoadTicks::MinLog2 == KeepMaxLog2 + 1);
+    const u64 stats_begin = large_release_stats && &cache == &upload_cache &&
+                                    log2 >= StagingLoadTicks::MinLog2 && old_size != 0
+                                ? Common::Nx2Hitch::NowNs()
+                                : 0;
+
     const auto is_deletable = [this](StagingBuffer& entry) {
+#ifdef HEADCHI_EARLY_TEXTURES
+        if (entry.observer.use_count() > 1) return false;
+#endif
         if (!clock.IsFree(entry.tick)) {
             return false;
         }
@@ -886,6 +1060,10 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     entries.erase(std::remove_if(begin, end, is_deletable), end);
 
     const size_t new_size = entries.size();
+    if (stats_begin != 0 && new_size != old_size) {
+        LogLargeRelease(role, StagingLargeRelease::Sweep, old_size - new_size,
+                        u64{old_size - new_size} << log2, Common::Nx2Hitch::NowNs() - stats_begin);
+    }
     staging.delete_index += deletions_per_tick;
     if (staging.delete_index >= new_size) {
         staging.delete_index = 0;

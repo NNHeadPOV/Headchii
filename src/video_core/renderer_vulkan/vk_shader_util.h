@@ -22,6 +22,11 @@ vk::ShaderModule BuildShader(const Device& device, std::span<const u32> code);
 /// Logs what HEADCHI_ROUTE_DIRECT has changed so far, if anything was added since the last call.
 void ReportRouteDirect();
 
+/// The same three for HEADCHI_FLOAT_ATOMICS (Device::RewritesFloatAtomics).
+[[nodiscard]] u32 FloatAtomicsStamp(const Device& device);
+[[nodiscard]] std::string FloatAtomicsStampText(const Device& device);
+void ReportFloatAtomics();
+
 /// EDEN_NX2_SPIRV_SELFCHECK=1 (off by default, read at the first emitted shader): every emitted
 /// shader is scanned with FindSpirvIdProblem before it goes to the driver, and one with a problem
 /// is logged and its pipeline dropped (its draws are skipped) instead of reaching the driver.

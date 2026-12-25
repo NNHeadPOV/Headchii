@@ -130,6 +130,18 @@ public:
         return false;
     }
 
+    // Returns true if the device smooths vibrations itself and takes every update
+    virtual bool IsVibrationStreamed([[maybe_unused]] const PadIdentifier& identifier) {
+        return false;
+    }
+
+    // Returns false if the device no longer plays the vibration it was last given (see
+    // Common::Input::OutputDevice::HoldsVibration)
+    virtual bool HoldsVibration([[maybe_unused]] const PadIdentifier& identifier,
+                                [[maybe_unused]] Common::Input::VibrationSide side) {
+        return true;
+    }
+
     // Sets polling mode to a controller
     virtual Common::Input::DriverResult SetPollingMode(
         [[maybe_unused]] const PadIdentifier& identifier,
@@ -239,10 +251,13 @@ public:
     void PreSetMotion(const PadIdentifier& identifier, int motion);
     void ResetButtonState();
     void ResetAnalogState();
+    void ResetControllerInput(const PadIdentifier& identifier);
 
     bool GetButton(const PadIdentifier& identifier, int button) const;
     bool GetHatButton(const PadIdentifier& identifier, int button, u8 direction) const;
     f32 GetAxis(const PadIdentifier& identifier, int axis) const;
+    /// Returns true if a device listens to the button
+    bool IsButtonBound(const PadIdentifier& identifier, int button) const;
     Common::Input::BatteryLevel GetBattery(const PadIdentifier& identifier) const;
     Common::Input::BodyColorStatus GetColor(const PadIdentifier& identifier) const;
     BasicMotion GetMotion(const PadIdentifier& identifier, int motion) const;

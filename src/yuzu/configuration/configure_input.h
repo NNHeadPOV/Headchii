@@ -50,6 +50,9 @@ public:
     /// Save all button configurations to settings file.
     void ApplyConfiguration();
 
+    /// Puts every player's controllers back to their saved configuration.
+    void RestoreConfiguration();
+
     QList<QWidget*> GetSubTabs() const;
 
 private:

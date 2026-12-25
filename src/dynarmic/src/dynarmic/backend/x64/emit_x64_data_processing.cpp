@@ -1246,13 +1246,13 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
         const u64 op_arg = args[1].GetImmediateU64();
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
-                // In range for a valid LEA materialisation
-                auto const in_range = s32(op_arg) >= -0x7ffffffe && s32(op_arg) <= 0x7ffffffe;
-                if (in_range && (carry_inst || nzcv_inst || overflow_inst)) {
+                // LEA leaves the flags alone, so it only serves when nobody reads them. Its
+                // displacement is a signed 32-bit value (Xbyak throws on 0x1'0000'0000).
+                if (carry_inst || nzcv_inst || overflow_inst) {
                     code.stc();
                     code.adc(result, op_arg);
                 } else {
-                    code.lea(result, code.ptr[result + op_arg + 1]);
+                    code.lea(result, code.ptr[result + s32(u32(op_arg) + 1)]);
                 }
             } else {
                 code.add(result, op_arg);

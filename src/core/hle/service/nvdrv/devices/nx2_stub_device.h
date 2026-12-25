@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -291,7 +292,8 @@ public:
 
     void AddListener(const void* owner, Listener listener, UnmapListener unmap_listener,
                      ReleaseListener release_listener = {}, SparseListener sparse_listener = {},
-                     BackListener back_listener = {}, TileListener tile_listener = {}) {
+                     BackListener back_listener = {}, TileListener tile_listener = {},
+                     std::optional<size_t> asid = {}) {
         // The replay of existing mappings runs outside `mutex`, like every other listener call:
         // the listener (an address space's Nx2Map) queues blocking GPU-thread work, and the GPU
         // thread's back reaches the registry from BackSparseWrite; under the mutex the replay
@@ -305,7 +307,7 @@ public:
                                                         std::move(release_listener),
                                                         std::move(sparse_listener),
                                                         std::move(back_listener),
-                                                        std::move(tile_listener)});
+                                                        std::move(tile_listener), asid});
             // Registered before the replay runs, so RemoveListener (which erases under the same
             // mutex and waits for in-flight calls) also protects the new owner during it.
             const auto& registered = listeners.at(owner);
@@ -340,12 +342,29 @@ public:
         // calls this, cannot destroy the object a callback captures. Ordered calls copied before
         // the erase all have tickets before `stop`; unordered ones (BackSparse) are counted per
         // owner. Calls of other owners made later are not waited for.
-        std::unique_lock lk{notify_mutex};
-        notify_cv.wait(lk, [this, owner, stop] {
-            const auto it = unordered_in_flight.find(owner);
-            return delivered_ticket >= stop && (it == unordered_in_flight.end() || it->second == 0);
-        });
-        unordered_in_flight.erase(owner);
+        WaitForCalls({&owner, 1}, stop);
+    }
+
+    // Lichii #3851: the process's session closes. Its address spaces hear of no more mappings (a
+    // library applet leaves its own open when it exits), and its ranges are no longer shared, as
+    // its ASID can be reused. Waits like RemoveListener, so not inside a DeferScope either.
+    void CloseProcess(size_t asid) {
+        std::vector<const void*> owners;
+        u64 stop{};
+        {
+            std::scoped_lock lk{mutex};
+            std::erase_if(listeners, [&](const auto& entry) {
+                if (entry.second.asid != asid) {
+                    return false;
+                }
+                owners.push_back(entry.first);
+                return true;
+            });
+            stop = next_ticket;
+        }
+        WaitForCalls(owners, stop);
+        std::scoped_lock lk{device_mutex};
+        std::erase_if(shared_ranges, [asid](const auto& entry) { return entry.first.asid == asid; });
     }
 
     // A new emulation session starts: forget the previous game's mappings and device ranges (its
@@ -391,12 +410,6 @@ public:
         }
         shared_ranges.erase(it);
         return true;
-    }
-
-    // The process's session closed and its ASID can be reused: stop sharing its ranges.
-    void ForgetDeviceRanges(size_t asid) {
-        std::scoped_lock lk{device_mutex};
-        std::erase_if(shared_ranges, [asid](const auto& entry) { return entry.first.asid == asid; });
     }
 
     // Device (SMMU) address of a CPU range an address space mapped; used to present images.
@@ -477,7 +490,24 @@ private:
         SparseListener sparse;
         BackListener back;
         TileListener tile;
+        std::optional<size_t> asid; ///< Of the process it maps for; see CloseProcess
     };
+
+    // Waits until every ordered call with a ticket before `stop` and every unordered call of the
+    // erased `owners` is done.
+    void WaitForCalls(std::span<const void* const> owners, u64 stop) {
+        std::unique_lock lk{notify_mutex};
+        notify_cv.wait(lk, [this, owners, stop] {
+            return delivered_ticket >= stop &&
+                   std::ranges::none_of(owners, [this](const void* owner) {
+                       const auto it = unordered_in_flight.find(owner);
+                       return it != unordered_in_flight.end() && it->second != 0;
+                   });
+        });
+        for (const void* owner : owners) {
+            unordered_in_flight.erase(owner);
+        }
+    }
 
     // Drops [gpu_address, +size) from the recorded mappings, keeping the parts outside it.
     void TrimMappings(u64 gpu_address, u64 size) {

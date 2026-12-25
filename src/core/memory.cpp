@@ -37,6 +37,7 @@
 #include "core/device_memory.h"
 #include "core/gpu_dirty_memory_manager.h"
 #include "core/hardware_properties.h"
+#include "core/headchi_store_short.h"
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
@@ -98,6 +99,25 @@ struct Memory::Impl {
                     LOG_INFO(HW_Memory, "FRITCHII_STORE_MEMO={}: store memo armed at boot", value);
                 }
             });
+            // HEADCHI_STORE_SHORT (core/headchi_store_short.h): rests on the memo's epoch.
+            namespace StoreShort = Headchii::StoreShort;
+            const int store_short = Common::StoreMemoArmed()
+                                        ? StoreShort::ModeFrom(std::getenv("HEADCHI_STORE_SHORT"))
+                                        : int{StoreShort::Off};
+            StoreShort::g_table.Begin(
+                store_short, current_page_table, this,
+                [](void* self, u64 vaddr, size_t size, u64 generation) {
+                    static_cast<Impl*>(self)->NoteStoredWrite(vaddr, size, generation);
+                },
+                [](void* self, size_t core, u64 vaddr, size_t size) {
+                    static_cast<Impl*>(self)->CheckStoreShort(core, vaddr, size);
+                });
+            if (store_short != StoreShort::Off) {
+                LOG_INFO(HW_Memory, "HEADCHI_STORE_SHORT={}: {}", store_short,
+                         store_short == StoreShort::Check
+                             ? "every store the short way would take is looked up both ways"
+                             : "stores into the last watched block take the short way");
+            }
         }
 
         if (process.IsApplication() && Settings::IsFastmemEnabled()) {
@@ -626,7 +646,7 @@ struct Memory::Impl {
             Common::UniformKeepPages::AfterGuestStore();
             if (unsafe && (Common::UniformKeepPages::AnyKept() ||
                            Common::WriteRing::g_on.load(std::memory_order_relaxed) ||
-                           Common::BankMarks())) [[unlikely]] {
+                           Common::BankMarks() || Headchii::LateBind::On())) [[unlikely]] {
                 NoteUnrecordedStore(GetInteger(current_vaddr), copy_amount);
             }
         });
@@ -1492,6 +1512,16 @@ struct Memory::Impl {
                  mode, ms, per_second(d_stores), mode == 2 ? "served" : "would serve",
                  per_second(d_hits), d_stores == 0 ? 0 : d_hits * 100 / d_stores,
                  per_second(d_epoch_misses), per_second(gathers), per_second(takes), per_core);
+        if (const auto& shortcut = Headchii::StoreShort::g_table; shortcut.Enabled()) {
+            static u64 last_short{}; // under log_mutex
+            const u64 served = shortcut.Served();
+            LOG_INFO(HW_Memory,
+                     "Store shortcut (HEADCHI_STORE_SHORT={}) {} ms: {}/s took the short way (not "
+                     "counted in the line above); check: {} looked up both ways, {} differ",
+                     shortcut.CurrentMode(), ms, per_second(served - last_short),
+                     shortcut.Checked(), shortcut.Differ());
+            last_short = served;
+        }
         last_stores = stores, last_hits = hits, last_epoch_misses = epoch_misses;
         last_epoch = epoch;
     }
@@ -1502,7 +1532,8 @@ struct Memory::Impl {
                                             : GetPointerImpl(
                                                   v_address, []() {}, []() {});
         constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
-        const size_t core = (std::min)(system.GetCurrentHostThreadID(),
+        const size_t host_thread = system.GetCurrentHostThreadID();
+        const size_t core = (std::min)(host_thread,
                                      sys_core); // any other calls threads go to syscore.
         if (!gpu_device_memory) [[unlikely]] {
             gpu_device_memory = &system.Host1x().MemoryManager();
@@ -1632,6 +1663,79 @@ struct Memory::Impl {
                 memo.epoch = memo_epoch;
             }
         });
+        // Only the core's own thread: the last core's memo is shared with the threads that are
+        // no cores, its shortcut is not.
+        if (Headchii::StoreShort::g_table.Enabled() && host_thread == core) [[unlikely]] {
+            KeepStoreShort(core, v_address, size, p, memo, memo_mode);
+        }
+    }
+
+    /// HEADCHI_STORE_SHORT: after a store's way through WriteToRasterizer (under its guard). When
+    /// the memo holds that store's block, its marks are all set under memo.epoch: the next store
+    /// into the block may go the short way.
+    void KeepStoreShort(size_t core, VAddr v_address, size_t size, const u8* p,
+                        const StoreMemo& memo, int memo_mode) {
+        auto& shortcut = Headchii::StoreShort::g_table;
+        if (shortcut.Self() != this || shortcut.PageTable() != current_page_table) {
+            return; // Not the game's memory
+        }
+        shortcut.Drop(core);
+        if (memo_mode != 2) {
+            return;
+        }
+        // Before the device address: a map change after it is seen by the store.
+        const u64 translation = gpu_device_memory->TranslationGeneration();
+        DAddr device = 0;
+        u32 devices = 0;
+        gpu_device_memory->ApplyOpOnPointer(p, scratch_buffers[core], [&](DAddr address) {
+            device = address;
+            ++devices;
+        });
+        if (devices != 1 || device == 0 || memo.block != device >> 6 ||
+            rasterizer_write_areas[core].last_address != device >> YUZU_PAGEBITS) {
+            return;
+        }
+        shortcut.Keep(core, v_address, size, p, device, memo.epoch, translation,
+                      gpu_device_memory);
+    }
+
+    /// HEADCHI_STORE_SHORT=2, from the core's own thread: the short way would take this store.
+    /// Looks everything up the long way; when nothing moved meanwhile, it must agree.
+    void CheckStoreShort(size_t core, u64 v_address, size_t size) {
+        auto& shortcut = Headchii::StoreShort::g_table;
+        const auto& last = shortcut.Of(core);
+        const bool shared = core == Core::Hardware::NUM_CPU_CORES - 1;
+        if (shared) {
+            sys_core_guard.lock(); // scratch_buffers, as WriteToRasterizer
+        }
+        const u8* const host = GetPointerSilent(v_address);
+        DAddr device = 0;
+        u32 devices = 0;
+        if (host != nullptr && gpu_device_memory->IsPhysicalPointer(host)) {
+            gpu_device_memory->ApplyOpOnPointer(host, scratch_buffers[core], [&](DAddr address) {
+                device = address;
+                ++devices;
+            });
+        }
+        if (shared) {
+            sys_core_guard.unlock();
+        }
+        const bool marked = devices == 1 && g_watch_write_pages.Any(device, size) &&
+                            gpu_dirty_managers[core].Overlaps(device, size) &&
+                            g_collected_write_pages.Any(device, size);
+        if (!shortcut.Holds(last, v_address)) {
+            return; // Moved during the look: nothing to compare
+        }
+        const bool same = marked && last.host + v_address == reinterpret_cast<uintptr_t>(host) &&
+                          last.device + v_address == device;
+        shortcut.CountCheck(same);
+        if (!same && shortcut.Differ() <= 16) {
+            LOG_ERROR(HW_Memory,
+                      "HEADCHI_STORE_SHORT=2: store at {:#x} ({} bytes, core {}) differs: {} device "
+                      "addresses, {:#x} against {:#x}, host the same {}, marked {}",
+                      v_address, size, core, devices, device, last.device + v_address,
+                      last.host + v_address == reinterpret_cast<uintptr_t>(host), marked);
+        }
     }
 
     /// EXP92: a store to a rasterizer-cached page that HandleRasterizerWrite did not see
@@ -1713,14 +1817,24 @@ Memory::Memory(Core::System& system_) : system{system_} {
     Reset();
 }
 
-Memory::~Memory() = default;
+Memory::~Memory() {
+    if (Headchii::StoreShort::g_table.Self() == impl.get()) {
+        Headchii::StoreShort::g_table.End();
+    }
+}
 
 void Memory::Reset() {
+    if (impl && Headchii::StoreShort::g_table.Self() == impl.get()) {
+        Headchii::StoreShort::g_table.End();
+    }
     impl = std::make_unique<Impl>(system);
 }
 
 void Memory::SetCurrentPageTable(Kernel::KProcess& process) {
     impl->SetCurrentPageTable(process);
+    if (Headchii::StoreShort::g_table.Self() == impl.get()) {
+        Headchii::StoreShort::g_table.SetOwner(this);
+    }
 }
 
 void Memory::MapMemoryRegion(Common::PageTable& page_table, Common::ProcessAddress base, u64 size,

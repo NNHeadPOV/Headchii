@@ -33,6 +33,11 @@ void SetApplied(std::string applied);
 [[nodiscard]] bool Active();
 [[nodiscard]] const std::string& Applied();
 
+/// Starts the program a second time, with the environment this one was launched with. A plain
+/// QProcess::startDetached passes on the switches this process added, and they would then beat
+/// what the player changed in a switch file or in the performance profile box.
+void StartAgain();
+
 /// Closes the window and starts Fritchii again once this one has quit, with the environment it
 /// was launched with (not the switches this process added). `closing` says, right after the
 /// close request, whether the window really closes (false: the player kept it open, no restart).

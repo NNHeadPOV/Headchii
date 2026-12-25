@@ -15,7 +15,7 @@ void CircularBufferSinkCommand::Dump(
     [[maybe_unused]] const AudioRenderer::CommandListProcessor& processor, std::string& string) {
     string += fmt::format(
         "CircularBufferSinkCommand\n\tinput_count {} ring size {:04X} ring pos {:04X}\n\tinputs: ",
-        input_count, size, pos);
+        input_count, buffer_size, pos);
     for (u32 i = 0; i < input_count; i++) {
         string += fmt::format("{:02X}, ", inputs[i]);
     }
@@ -46,7 +46,8 @@ void CircularBufferSinkCommand::Process(const AudioRenderer::CommandListProcesso
             output[sample_index] = static_cast<s16>(std::clamp(input[sample_index], min, max));
         }
 
-        WriteCircular(size, pos, std::as_bytes(std::span{output}.first(processor.sample_count)),
+        WriteCircular(buffer_size, pos,
+                      std::as_bytes(std::span{output}.first(processor.sample_count)),
                       [&](u32 at, std::span<const std::byte> part) {
                           processor.memory->WriteBlockUnsafe(address + at, part.data(),
                                                              part.size());

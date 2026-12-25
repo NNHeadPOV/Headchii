@@ -55,6 +55,7 @@ class CommandPool;
 class Device;
 class Framebuffer;
 class GraphicsPipeline;
+class ListAheadRecorder;
 class StateTracker;
 class UploadBatch;
 
@@ -180,6 +181,32 @@ public:
     void RequestOutsideRenderPassOperationContext(
         std::source_location location = std::source_location::current());
 
+    /// The same, for a caller that then writes no buffer the game can use, or tells where it
+    /// writes (NoteBufferWrites). Every other caller counts as a write to anywhere for
+    /// HEADCHI_LIST_AHEAD; with it off the two do the same.
+    void RequestOutsideRenderPassNoWrites(
+        std::source_location location = std::source_location::current());
+
+    /// The same, for the query cache: it tells every byte it then writes (NoteBufferWrite). Still
+    /// a write to anywhere for HEADCHI_LIST_AHEAD_KNOWN=0.
+    void RequestOutsideRenderPassQueryWrites(
+        std::source_location location = std::source_location::current());
+
+    /// HEADCHI_LIST_AHEAD (list_ahead.h): null while it is off.
+    [[nodiscard]] ListAheadRecorder* ListAhead() const noexcept {
+        return list_ahead.get();
+    }
+    /// An in-order copy or fill into `buffer` is recorded in this submission.
+    void NoteBufferWrites(VkBuffer buffer, std::span<const VkBufferCopy> copies);
+    void NoteBufferWrite(VkBuffer buffer, u64 offset, u64 size);
+    /// Work that may write any buffer was recorded in this submission. The request before it says
+    /// so too, but a dispatch's own preparation can end the submission in between.
+    void NoteUnknownWrites(std::source_location location = std::source_location::current());
+    /// Commands recorded into upload command buffers so far.
+    [[nodiscard]] u64 UploadSerial() const noexcept {
+        return upload_serial;
+    }
+
     void DeferFragmentBarrier() {
         fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE);
     }
@@ -190,6 +217,9 @@ public:
 
     void NoteRenderPassStores() {
         render_pass_has_stores = true;
+        if (list_ahead) [[unlikely]] {
+            NoteDrawWrites(true);
+        }
     }
 
     bool RenderPassHasStores() const {
@@ -321,6 +351,7 @@ public:
             FlushUploads();
         }
         ++record_serial;
+        upload_serial += uses_upload ? 1 : 0;
         if (AppendCommand(command, uses_upload)) {
             return;
         }
@@ -723,6 +754,17 @@ private:
     bool uploads_pending{};
     /// HEADCHI_COPY_REPLACE (1, 2 and 3): copies written over inside the open batch, null while off.
     std::unique_ptr<CopyReplace::Recorder> copy_replace;
+    /// HEADCHI_LIST_AHEAD: what this submission wrote so far, null while off. The last request
+    /// that may be followed by a write to anywhere: its submission, RecordSerial() and caller.
+    std::unique_ptr<ListAheadRecorder> list_ahead;
+    /// `told`: DrawStored may follow with the buffers (ListAheadRecorder::WroteByDraw).
+    void NoteDrawWrites(bool told);
+    void NoteUnknownRequest(u32 known_from, const std::source_location& location);
+    u64 upload_serial{};
+    u64 unknown_request_tick{~u64{0}};
+    u64 unknown_request_serial{};
+    std::source_location unknown_request_site{};
+    u32 unknown_request_from{}; ///< ListAheadRecorder::Rule: the first that knows its writes
     /// HEADCHI_CARD_COPIES: the dry batch (mode 1), the record serial after the last dry copy,
     /// and the counts for the 10 s line.
     std::unique_ptr<UploadBatch> card_dry_batch;

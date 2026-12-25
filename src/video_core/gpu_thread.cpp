@@ -26,6 +26,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_split.h"
+#include "video_core/headchi_gap_count.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/memstage_stats.h"
 #include "video_core/nx2_fastdraw_count.h"
@@ -77,6 +78,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         Common::PinCurrentThread(Common::PinnedRole::GpuFront);
         Common::SetCurrentThreadToPerformanceCores();
         system.RegisterHostThread();
+        Headchii::GapCount::StartFront(); // HEADCHI_GAP_COUNT
 
         auto current_context = context.Acquire();
         CommandDataContainer next;
@@ -93,6 +95,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         auto& wake = Tegra::Nx2PendingWake::Get();
         auto& waiters = Tegra::Nx2SemaphoreWaiters::Get();
         namespace Profile = VideoCommon::Nx2Profile;
+        namespace Gap = Headchii::GapCount;
         // Before the split's back thread starts, which reads it too.
         Profile::Initialize();
         auto& split = VideoCommon::GpuSplit::Get();
@@ -103,6 +106,14 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                                          split.PublishedNow()
                        ? Common::FrameBudget::Stage::Back
                        : Common::FrameBudget::Stage::Game;
+        };
+        // HEADCHI_GAP_COUNT: the same test for its states, which also tell the back from the
+        // render thread.
+        const auto gap_idle = [&split](u32 state) {
+            return Gap::t_front && split.Active()
+                       ? Gap::IdleState(state, split.PublishedNow(), split.EngineConsumedNow(),
+                                        split.PlayedNow(std::memory_order_acquire))
+                       : state;
         };
         while (!stop_token.stop_requested()) {
             Profile::Report();
@@ -121,6 +132,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 bool resumed = false;
                 {
                     Profile::Scope scope{Profile::Zone::ResumePending};
+                    const Gap::FrontScope gap{Gap::Resuming};
                     // FRITCHII_LAGGED_DEFER: the checks this poll puts off, only.
                     Tegra::Engines::LaggedDefer::Clear();
                     resumed = scheduler.ResumePending(system.GPU());
@@ -151,6 +163,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                         // every 20 us catches what sends no wake and changes no word, such as a
                         // release a shader wrote to the caches.
                         Profile::Scope scope{Profile::Zone::PendingSleep};
+                        const Gap::FrontScope gap{gap_idle(Gap::Semaphore)};
                         const Profile::FrontWaitScope wait_mark{Profile::FrontDid::Pending};
                         const VideoCommon::OneFollower::DryStallScope dry_stall;
                         const Common::FrameBudget::WaitScope budget_wait{idle_for()};
@@ -180,6 +193,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                     // ~330 times a second and its present waits for the work behind them; on
                     // Windows a sleep still lasts one timer tick, ~0.5 ms), 2 = always yield.
                     Profile::Scope scope{Profile::Zone::PendingSleep};
+                    const Gap::FrontScope gap{gap_idle(Gap::Semaphore)};
                     const Profile::FrontWaitScope wait_mark{Profile::FrontDid::Pending};
                     const VideoCommon::OneFollower::DryStallScope dry_stall;
                     const Common::FrameBudget::WaitScope budget_wait{idle_for()};
@@ -212,6 +226,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
                 }
             } else {
                 Profile::Scope scope{Profile::Zone::Idle};
+                const Gap::FrontScope gap{gap_idle(Gap::Empty)};
                 const Profile::FrontWaitScope wait_mark{Profile::FrontDid::Idle};
                 const Common::FrameBudget::WaitScope budget_wait{idle_for()};
                 const Common::FrameBudget::SleepScope budget_sleep;
@@ -410,6 +425,12 @@ void ThreadManager::NotifyShutdown() {
         thread.join();
     }
     VideoCommon::GpuSplit::Get().Stop();
+}
+
+void ThreadManager::DropQueuedCommands() {
+    CommandDataContainer command;
+    while (state.queue.TryPop(command)) {
+    }
 }
 
 } // namespace VideoCommon::GPUThread

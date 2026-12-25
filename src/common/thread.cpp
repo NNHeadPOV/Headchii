@@ -25,9 +25,12 @@
 #include "common/event_wait.h"
 #include "common/fritchii_lock_census.h"
 #include "common/fritchii_write_ring.h"
+#include "common/headchi_fill_core.h"
+#include "common/headchi_quiet_half.h"
 #include "common/logging.h"
 #include "common/lowend_sim.h"
 #include "common/nx2_sample_profile.h"
+#include "common/sibling_guard.h"
 #include "common/assert.h"
 #include "common/thread.h"
 #include "common/frame_budget.h"
@@ -1132,6 +1135,8 @@ void PinCurrentThread(PinnedRole role, int guest_core) {
     // (ThreadPinning::MakePlan): the split's back did about 8% more draws a second at Lake Hylia
     // (Ryzen 7 7800X3D), its worst window 29 -> 54 fps, once no SMT sibling shared its core.
     static u64 mem_mask = 0;
+    // HEADCHI_SIBLING_GUARD: the logical processor of GPUBack's core its guard takes, 0 = none.
+    static u64 guard_mask = 0;
     static const ThreadPinning::Plan plan = [] {
         const auto mode = ThreadPinning::ParseMode(std::getenv("EDEN_NX2_PIN_THREADS"));
         const ThreadPinning::Topology topology = ReadPinningTopology();
@@ -1186,6 +1191,18 @@ void PinCurrentThread(PinnedRole role, int guest_core) {
                      pin_render ? "GPURender" : "GPUMem", mem_mask,
                      pin_render ? "FRITCHII_ONEF=1" : "FRITCHII_PIN_GPUMEM=1", result.guest);
         }
+        // HEADCHI_SIBLING_GUARD (boot, default 0; common/sibling_guard.h): GPUBack keeps the lower
+        // logical processor of its core, a guard thread takes the higher one, so the two never
+        // compete for one logical processor.
+        if (SiblingGuard::Mode() != 0 && result.Enabled() && std::popcount(result.back) == 2) {
+            guard_mask = u64{1} << (63 - std::countl_zero(result.back));
+            result.back &= ~guard_mask;
+            LOG_INFO(Common,
+                     "Thread pinning: HEADCHI_SIBLING_GUARD=1: GPUBack {:#x}, its guard {:#x}; the "
+                     "guard waits in TPAUSE 100 us at a time, steps aside for equal priority every "
+                     "1 ms and waits blocked while the game is paused",
+                     result.back, guard_mask);
+        }
         return result;
     }();
     u64 mask{};
@@ -1234,12 +1251,18 @@ void PinCurrentThread(PinnedRole role, int guest_core) {
         if (!SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr)) {
             LOG_WARNING(Common, "Could not pin thread: {}", GetLastErrorMsg());
         } else if (role != PinnedRole::GuestCore) {
-            pinned_gpu_mask.fetch_or(mask, std::memory_order_relaxed);
+            // The guard's logical processor stays in the GPU threads' set, so
+            // BackgroundWorkCpuMask and FRITCHII_GPU_SIBLINGS_FREE keep off it as before.
+            const u64 guard = role == PinnedRole::GpuBack ? guard_mask : 0;
+            pinned_gpu_mask.fetch_or(mask | guard, std::memory_order_relaxed);
             // FRITCHII_SIBLING_CENSUS / FRITCHII_GPU_SIBLINGS_FREE=2 (the Pulse thread reads it).
             PinnedThread& pinned = pinned_threads[static_cast<size_t>(role)];
             pinned.mask.store(mask, std::memory_order_relaxed);
             pinned.tid.store(static_cast<u32>(GetCurrentThreadId()), std::memory_order_release);
             pin_generation.fetch_add(1, std::memory_order_release);
+            if (guard != 0) {
+                SiblingGuard::Start(static_cast<u32>(std::countr_zero(guard)), "GPU back");
+            }
         }
     } else if (role != PinnedRole::GuestCore && !plan.Enabled()) {
         // No core of its own on this CPU: EDEN_HYBRID_CORES=4 or the setting can still hold it
@@ -1666,6 +1689,27 @@ u32 PinGeneration() {
 #endif
 }
 
+// Declared in headchi_fill_core.h, its one user: thread.h is in most files.
+u64 PerformanceCoreMaskFor(int processor) {
+#ifdef _WIN32
+    static const ThreadPinning::Topology topology = ReadPinningTopology();
+    if (processor >= 0 && processor < 64 && topology.logical_processors <= 64) {
+        u8 fastest = 0;
+        for (const ThreadPinning::Core& core : topology.cores) {
+            fastest = (std::max)(fastest, core.efficiency_class);
+        }
+        for (const ThreadPinning::Core& core : topology.cores) {
+            if (((core.mask >> processor) & 1) != 0 && core.efficiency_class == fastest) {
+                return core.mask;
+            }
+        }
+    }
+#else
+    static_cast<void>(processor);
+#endif
+    return 0;
+}
+
 int CurrentProcessorNumber() {
 #ifdef _WIN32
     PROCESSOR_NUMBER processor{};
@@ -1750,8 +1794,129 @@ void KeepOffGpuCores(int& applied) {
 #endif
 }
 
+#if defined(_WIN32) && defined(_WIN64)
+namespace {
+
+/// HEADCHI_QUIET_HALF (headchi_quiet_half.h), on the Pulse thread. pinned_threads keeps the mask the
+/// thread was given: every reader of it means the core.
+void QuietHalfTick() {
+    namespace QuietHalf = Headchii::QuietHalf;
+    const int mode = QuietHalf::Mode();
+    if (mode == 0) [[likely]] {
+        return;
+    }
+    static constexpr u64 WindowNs = 10'000'000'000;
+    static u64 last_ns = 0;
+    const u64 now_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now().time_since_epoch())
+                                            .count());
+    if (last_ns != 0 && now_ns - last_ns < WindowNs) {
+        return;
+    }
+    // SystemProcessorPerformanceInformation, in 100 ns units; as in GpuCoreTick below.
+    struct ProcessorTimes {
+        LARGE_INTEGER idle;
+        LARGE_INTEGER kernel;
+        LARGE_INTEGER user;
+        LARGE_INTEGER dpc;
+        LARGE_INTEGER interrupt;
+        ULONG interrupts;
+    };
+    const auto query = NtQuerySystem();
+    std::array<ProcessorTimes, 64> times{};
+    ULONG length = 0;
+    if (query == nullptr ||
+        query(8, times.data(), static_cast<ULONG>(sizeof(times)), &length) < 0) {
+        return;
+    }
+    static std::array<u64, 64> last_noise{};
+    static std::array<u64, 64> last_busy{};
+    QuietHalf::Noise noise{};
+    std::array<double, 64> busy{};
+    const bool first = last_ns == 0;
+    const double span_s = static_cast<double>(now_ns - last_ns) / 1e9;
+    for (size_t i = 0; i < times.size(); ++i) {
+        const u64 noise_now = static_cast<u64>(times[i].dpc.QuadPart + times[i].interrupt.QuadPart);
+        const u64 busy_now = static_cast<u64>(times[i].kernel.QuadPart - times[i].idle.QuadPart +
+                                              times[i].user.QuadPart);
+        noise[i] = static_cast<double>(noise_now - last_noise[i]) / 1e4 / span_s;
+        busy[i] = static_cast<double>(busy_now - last_busy[i]) / 1e4 / span_s;
+        last_noise[i] = noise_now;
+        last_busy[i] = busy_now;
+    }
+    last_ns = now_ns;
+    if (first) {
+        return;
+    }
+
+    struct Role {
+        PinnedRole role;
+        const char* name;
+        u32 tid{};
+        QuietHalf::Placement place{};
+    };
+    static std::array<Role, 2> roles{Role{PinnedRole::GpuFront, "GPU"},
+                                     Role{PinnedRole::GpuBack, "GPUBack"}};
+    std::string text;
+    for (Role& entry : roles) {
+        const PinnedThread& pinned = pinned_threads[static_cast<size_t>(entry.role)];
+        const u32 tid = pinned.tid.load(std::memory_order_acquire);
+        if (tid == 0) {
+            continue;
+        }
+        QuietHalf::Placement& place = entry.place;
+        if (tid != entry.tid) {
+            entry.tid = tid;
+            place.Start(pinned.mask.load(std::memory_order_relaxed));
+        }
+        const QuietHalf::Placement before = place;
+        const char* what = "stays on";
+        u64 shown = place.now;
+        if (place.Step(noise)) {
+            shown = place.now;
+            what = place.gave_up ? "the noise followed it, back on" : "moves to";
+            bool done = false;
+            if (mode == 1) {
+                const HANDLE thread = OpenThread(
+                    THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, static_cast<DWORD>(tid));
+                if (thread != nullptr) {
+                    // The thread may have ended and its number be another program's by now.
+                    GROUP_AFFINITY affinity{};
+                    affinity.Mask = static_cast<KAFFINITY>(place.now);
+                    done = GetProcessIdOfThread(thread) == GetCurrentProcessId() &&
+                           SetThreadGroupAffinity(thread, &affinity, nullptr) != FALSE;
+                    CloseHandle(thread);
+                }
+                if (!done) {
+                    what = "could not be moved to";
+                }
+            } else {
+                what = "would move to";
+            }
+            if (!done) {
+                place = before; // Asked again after two more windows.
+                place.agreed = 0;
+            }
+        }
+        text += fmt::format("{}{} {} {:#x} (moves {})", text.empty() ? "" : "; ", entry.name, what,
+                            shown, place.moves);
+        for (u64 left = place.core; left != 0; left &= left - 1) {
+            const auto i = static_cast<size_t>(std::countr_zero(left));
+            text += fmt::format(", processor {} interrupts {:.1f} busy {:.0f}", i, noise[i], busy[i]);
+        }
+    }
+    if (!text.empty()) {
+        LOG_INFO(Common, "Quiet half (HEADCHI_QUIET_HALF={}), ms/s over {:.1f} s: {}", mode, span_s,
+                 text);
+    }
+}
+
+} // Anonymous namespace
+#endif
+
 std::string GpuCoreTick() {
 #if defined(_WIN32) && defined(_WIN64)
+    QuietHalfTick();
     const int siblings_free =
 #ifdef ARCHITECTURE_x86_64
         VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_gpu_siblings_free,
@@ -1942,6 +2107,50 @@ std::string GpuCoreTick() {
     return text;
 #else
     return {};
+#endif
+}
+
+u32 CurrentThreadNumber() {
+#ifdef _WIN32
+    return static_cast<u32>(GetCurrentThreadId());
+#else
+    return 0;
+#endif
+}
+
+int CurrentThreadPriorityLevel() {
+#ifdef _WIN32
+    return GetThreadPriority(GetCurrentThread());
+#else
+    return 0;
+#endif
+}
+
+bool SetCurrentThreadPriorityLevel([[maybe_unused]] int level) {
+#ifdef _WIN32
+    return SetThreadPriority(GetCurrentThread(), level) != 0;
+#else
+    return false;
+#endif
+}
+
+bool RaiseThreadToNormal([[maybe_unused]] u32 thread_number) {
+#ifdef _WIN32
+    if (thread_number == 0) {
+        return false;
+    }
+    const HANDLE thread = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE,
+                                     static_cast<DWORD>(thread_number));
+    if (thread == nullptr) {
+        return false;
+    }
+    // A failed read gives a large value: not raised.
+    const bool raised = GetThreadPriority(thread) < THREAD_PRIORITY_NORMAL &&
+                        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL) != 0;
+    CloseHandle(thread);
+    return raised;
+#else
+    return false;
 #endif
 }
 

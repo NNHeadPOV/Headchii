@@ -74,7 +74,9 @@ int total_bitsread = 0;
 uvec4 local_buff;
 
 // Color data globals
-uvec4 color_endpoint_data;
+// Starts at zero: the last group of trits or quints may reach past the color bits of the block, and
+// the format reads those bits as zero.
+uvec4 color_endpoint_data = uvec4(0);
 int color_bitsread = 0;
 
 #define MAX_WEIGHT_VALUES 64

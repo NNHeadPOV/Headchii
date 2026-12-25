@@ -1,0 +1,475 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <fstream>
+#include <map>
+#include <random>
+#include <set>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <fmt/format.h>
+
+#include "common/fs/path_util.h"
+#include "frontend_common/save_move.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <unistd.h>
+#endif
+
+namespace FrontendCommon {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int MaxDepth = 64;
+
+struct SaveFile {
+    fs::path source;
+    std::uintmax_t size{};
+    fs::file_time_type time{};
+
+    bool operator==(const SaveFile&) const = default;
+};
+
+/// Two lists of a folder differ if anything was added, removed or written in between.
+struct SaveList {
+    std::map<fs::path, SaveFile> files; ///< By relative path
+    std::set<fs::path> folders;         ///< Relative paths
+
+    bool operator==(const SaveList&) const = default;
+};
+
+std::string Tell(std::string_view what, const fs::path& path, const std::error_code& ec) {
+    // The system's own text is in the PC's code page, so only its number goes into the UTF-8 text.
+    return ec ? fmt::format("{}: {} (error {})", what, Common::FS::PathToUTF8String(path),
+                            ec.value())
+              : fmt::format("{}: {}", what, Common::FS::PathToUTF8String(path));
+}
+
+bool Fail(std::string& error, std::string_view what, const fs::path& path,
+          const std::error_code& ec = {}) {
+    error = Tell(what, path, ec);
+    return false;
+}
+
+bool Ask(const SaveHook& hook, SaveStep step) {
+    return !hook || hook(step);
+}
+
+SavesFound LookInto(const fs::path& folder, std::string& error) {
+    std::error_code ec;
+    const fs::file_type type = fs::status(folder, ec).type();
+    if (type == fs::file_type::not_found) {
+        return SavesFound::None;
+    }
+    if (type == fs::file_type::directory) {
+        const fs::directory_iterator it{folder, ec};
+        if (!ec) {
+            return it == fs::directory_iterator{} ? SavesFound::None : SavesFound::Some;
+        }
+    }
+    error = Tell("Could not read the folder", folder, ec);
+    return SavesFound::CannotCheck;
+}
+
+/// Adds all that is in `from`. Fails if anything can't be read, and at a link, which can lead
+/// anywhere (`from` itself can be one).
+bool ListFolder(const fs::path& from, const fs::path& relative, int depth, SaveList& list,
+                std::string& error) {
+    if (depth > MaxDepth) {
+        return Fail(error, "Too many folders in one another", from);
+    }
+    std::error_code ec;
+    fs::directory_iterator it{from, ec};
+    for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
+        const fs::path name = relative / it->path().filename();
+        std::error_code file_ec;
+        const fs::file_type type = it->symlink_status(file_ec).type();
+        if (type == fs::file_type::directory) {
+            list.folders.insert(name);
+            if (!ListFolder(it->path(), name, depth + 1, list, error)) {
+                return false;
+            }
+        } else if (type == fs::file_type::regular) {
+            SaveFile file{.source = it->path(), .size = fs::file_size(it->path(), file_ec)};
+            if (!file_ec) {
+                file.time = fs::last_write_time(it->path(), file_ec);
+            }
+            if (file_ec) {
+                return Fail(error, "Could not read", it->path(), file_ec);
+            }
+            list.files.insert_or_assign(name, std::move(file));
+        } else {
+            return Fail(error, "This is a link, or can't be read", it->path(), file_ec);
+        }
+    }
+    return ec ? Fail(error, "Could not read the folder", from, ec) : true;
+}
+
+bool CopyList(const SaveList& list, const fs::path& to, const SaveHook& hook, std::string& error) {
+    std::error_code ec;
+    fs::create_directories(to, ec);
+    if (ec) {
+        return Fail(error, "Could not make the folder", to, ec);
+    }
+    for (const fs::path& folder : list.folders) { // Sorted: a folder comes before those in it
+        fs::create_directory(to / folder, ec);
+        if (ec) {
+            return Fail(error, "Could not make the folder", to / folder, ec);
+        }
+    }
+    for (const auto& [name, file] : list.files) {
+        if (!Ask(hook, SaveStep::Copy)) {
+            return Fail(error, "Stopped", file.source);
+        }
+        if (!fs::copy_file(file.source, to / name, ec)) {
+            return Fail(error, "Could not copy", file.source, ec);
+        }
+    }
+    return true;
+}
+
+bool SameBytes(const fs::path& a, const fs::path& b, std::vector<char>& a_part,
+               std::vector<char>& b_part) {
+    std::ifstream a_file{a, std::ios::binary};
+    std::ifstream b_file{b, std::ios::binary};
+    if (!a_file || !b_file) {
+        return false;
+    }
+    while (true) {
+        a_file.read(a_part.data(), static_cast<std::streamsize>(a_part.size()));
+        b_file.read(b_part.data(), static_cast<std::streamsize>(b_part.size()));
+        const std::streamsize count = a_file.gcount();
+        if (a_file.bad() || b_file.bad() || b_file.gcount() != count ||
+            !std::equal(a_part.begin(), a_part.begin() + count, b_part.begin())) {
+            return false;
+        }
+        if (count < static_cast<std::streamsize>(a_part.size())) {
+            return true;
+        }
+    }
+}
+
+bool CheckList(const SaveList& list, const fs::path& to, const SaveHook& hook,
+               std::string& error) {
+    SaveList copied;
+    if (!ListFolder(to, {}, 0, copied, error)) {
+        return false;
+    }
+    if (copied.folders != list.folders || copied.files.size() != list.files.size()) {
+        return Fail(error, "The copy does not hold as many files and folders", to);
+    }
+    std::vector<char> source_part(1 << 20);
+    std::vector<char> copied_part(1 << 20);
+    for (const auto& [name, file] : list.files) {
+        if (!Ask(hook, SaveStep::Check)) {
+            return Fail(error, "Stopped", file.source);
+        }
+        if (!copied.files.contains(name) ||
+            !SameBytes(file.source, to / name, source_part, copied_part)) {
+            return Fail(error, "The copy is not the same", file.source);
+        }
+    }
+    return true;
+}
+
+/// Copies what `gather` lists into `folder`, which is ours alone, and makes sure that it is the
+/// same, and that nothing was added, removed or written while it was copied.
+bool CopyUnchanged(const std::function<bool(SaveList&)>& gather, const fs::path& folder,
+                   const SaveHook& hook, std::string& error) {
+    SaveList list;
+    if (!gather(list) || !CopyList(list, folder, hook, error) ||
+        !CheckList(list, folder, hook, error)) {
+        return false;
+    }
+    if (!Ask(hook, SaveStep::PutInPlace)) {
+        return Fail(error, "Stopped", folder);
+    }
+    SaveList after;
+    if (!gather(after)) {
+        return false;
+    }
+    if (after != list) {
+        error = "The save data changed while it was copied. Does a game run in another window?";
+        return false;
+    }
+    return true;
+}
+
+fs::path MakeCopyFolder(const fs::path& parent, std::string& error) {
+    std::random_device random;
+    fs::path folder = parent / fmt::format(".headchii-copy-{:08x}{:08x}", random(), random());
+    std::error_code ec;
+    if (!fs::create_directory(folder, ec)) {
+        Fail(error, "Could not make the folder", folder, ec);
+        return {};
+    }
+    return folder;
+}
+
+/// Renames a folder, not onto anything that exists. (Elsewhere than on Windows, the system lets it
+/// take the place of an empty folder.) Tries for half a second: a virus scanner can hold one of the
+/// fresh files, which keeps their folder from moving.
+bool RenameFolder(const fs::path& from, const fs::path& to, std::string& error) {
+    std::error_code ec;
+    for (int tries = 0; tries < 10; ++tries) {
+        if (tries != 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+#ifdef _WIN32
+        if (MoveFileExW(from.c_str(), to.c_str(), 0) != FALSE) {
+            return true;
+        }
+        ec = {static_cast<int>(GetLastError()), std::system_category()};
+#else
+        if (std::rename(from.c_str(), to.c_str()) == 0) {
+            return true;
+        }
+        ec = {errno, std::generic_category()};
+#endif
+    }
+    return Fail(error, "Could not rename the copy to", to, ec);
+}
+
+/// user/save/<space>/<profile>/<game>: what belongs together. A shorter path stands for itself.
+fs::path SaveOf(const fs::path& relative) {
+    fs::path save;
+    int parts = 0;
+    for (const fs::path& part : relative) {
+        save /= part;
+        if (++parts == 3) {
+            break;
+        }
+    }
+    return save;
+}
+
+} // Anonymous namespace
+
+RunningMark::RunningMark(std::string_view name_)
+    : name{fs::path{fmt::format("Local\\{}-running", name_)}.wstring()} {
+#ifdef _WIN32
+    handle = CreateMutexW(nullptr, FALSE, name.c_str());
+#endif
+}
+
+RunningMark::~RunningMark() {
+#ifdef _WIN32
+    if (handle != nullptr) {
+        CloseHandle(handle);
+    }
+#endif
+}
+
+RunningMark& RunningMark::OfHeadchii() {
+    static RunningMark mark{"Headchii"};
+    return mark;
+}
+
+bool RunningMark::OtherRuns() {
+#ifdef _WIN32
+    // It exists for as long as any process has it open. So without ours, only others are left.
+    if (handle != nullptr) {
+        CloseHandle(handle);
+    }
+    SetLastError(ERROR_SUCCESS);
+    handle = CreateMutexW(nullptr, FALSE, name.c_str());
+    // It can't be opened if another user's or an administrator's program made it.
+    return GetLastError() == ERROR_ALREADY_EXISTS || handle == nullptr;
+#else
+    return false;
+#endif
+}
+
+bool RemoveEmptyFolder(const fs::path& folder) {
+#ifdef _WIN32
+    // By its handle, so that what is looked at is also what is removed.
+    const HANDLE file = CreateFileW(folder.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                    OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                    nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    FILE_DISPOSITION_INFO remove{};
+    remove.DeleteFile = TRUE; // Fails for a folder with something in it
+    const bool removed =
+        GetFileInformationByHandleEx(file, FileAttributeTagInfo, &info, sizeof(info)) != FALSE &&
+        (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+        (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 &&
+        SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove)) != FALSE;
+    CloseHandle(file);
+    return removed;
+#else
+    return ::rmdir(folder.c_str()) == 0; // Fails for all but an empty folder
+#endif
+}
+
+fs::path SaveFolder(const fs::path& directory) {
+    return directory / "user" / "save";
+}
+
+SavesFound LookForSaves(const fs::path& directory, std::string& error) {
+    const SavesFound found = LookInto(SaveFolder(directory), error);
+    if (found != SavesFound::None) {
+        return found;
+    }
+    // Without the directory itself, it is not known whether it has saves.
+    std::error_code ec;
+    if (fs::is_directory(directory, ec)) {
+        return SavesFound::None;
+    }
+    error = Tell("Could not read the folder", directory, ec);
+    return SavesFound::CannotCheck;
+}
+
+SaveTarget LookAtSaveTarget(const fs::path& from, const fs::path& to, std::string& error) {
+    // Where the two really are: a folder of `to` can be a link into the old saves.
+    std::error_code ec;
+    const fs::path source = fs::canonical(SaveFolder(from), ec);
+    if (ec) {
+        error = Tell("Could not read the folder", SaveFolder(from), ec);
+        return SaveTarget::CannotCheck;
+    }
+    const fs::path target = fs::weakly_canonical(SaveFolder(to), ec);
+    if (ec) {
+        error = Tell("Could not read the folder", SaveFolder(to), ec);
+        return SaveTarget::CannotCheck;
+    }
+    for (fs::path folder = target; folder.has_relative_path(); folder = folder.parent_path()) {
+        if (fs::equivalent(source, folder, ec)) {
+            return folder == target ? SaveTarget::Same : SaveTarget::InsideOld;
+        }
+    }
+    switch (LookInto(SaveFolder(to), error)) {
+    case SavesFound::Some:
+        return SaveTarget::Filled;
+    case SavesFound::CannotCheck:
+        return SaveTarget::CannotCheck;
+    case SavesFound::None:
+        break;
+    }
+    // A link to an empty folder: replacing it would take the link away.
+    const fs::file_type type = fs::symlink_status(SaveFolder(to), ec).type();
+    if (type != fs::file_type::not_found && type != fs::file_type::directory) {
+        error = Tell("This is a link, choose the folder itself", SaveFolder(to), {});
+        return SaveTarget::CannotCheck;
+    }
+    return SaveTarget::Free;
+}
+
+bool CopySaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
+               std::string& error) {
+    const fs::path target = SaveFolder(to);
+    const SaveTarget found = LookAtSaveTarget(from, to, error);
+    if (found != SaveTarget::Free) {
+        return found == SaveTarget::CannotCheck
+                   ? false
+                   : Fail(error, "This is not a free place for a copy", target);
+    }
+    std::error_code ec;
+    fs::create_directories(target.parent_path(), ec);
+    if (ec) {
+        return Fail(error, "Could not make the folder", target.parent_path(), ec);
+    }
+    const fs::path copy = MakeCopyFolder(target.parent_path(), error);
+    if (copy.empty()) {
+        return false;
+    }
+    bool done = CopyUnchanged(
+        [&](SaveList& list) { return ListFolder(SaveFolder(from), {}, 0, list, error); }, copy,
+        hook, error);
+    if (done) {
+        // If anything else than an empty folder is there by now, it stays and the rename fails.
+        const bool was_empty = RemoveEmptyFolder(target);
+        done = RenameFolder(copy, target, error);
+        if (!done && was_empty) {
+            fs::create_directory(target, ec);
+        }
+    }
+    if (!done) {
+        fs::remove_all(copy, ec); // Made above, by us
+    }
+    return done;
+}
+
+fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
+                      std::string& error) {
+    const SaveTarget found = LookAtSaveTarget(from, to, error);
+    if (found != SaveTarget::Filled) {
+        if (found != SaveTarget::CannotCheck) {
+            Fail(error, "There are no other saves to combine with", SaveFolder(to));
+        }
+        return {};
+    }
+    const auto gather = [&](SaveList& list) {
+        SaveList there;
+        if (!ListFolder(SaveFolder(from), {}, 0, list, error) ||
+            !ListFolder(SaveFolder(to), {}, 0, there, error)) {
+            return false;
+        }
+        std::set<fs::path> taken;
+        for (const auto& [name, file] : list.files) {
+            taken.insert(SaveOf(name));
+        }
+        for (const auto& [name, file] : there.files) {
+            if (!taken.contains(SaveOf(name))) {
+                list.files.emplace(name, file);
+            }
+        }
+        for (const fs::path& name : there.folders) {
+            if (!taken.contains(SaveOf(name))) {
+                list.folders.insert(name);
+            }
+        }
+        return true;
+    };
+
+    // The whole directory is made under another name, so that no half of one is ever there.
+    const fs::path copy = MakeCopyFolder(to, error);
+    if (copy.empty()) {
+        return {};
+    }
+    fs::path directory;
+    std::error_code ec;
+    if (CopyUnchanged(gather, SaveFolder(copy), hook, error)) {
+        for (int number = 1; number < 100 && directory.empty(); ++number) {
+            const fs::path name = to / (number == 1 ? std::string{"Headchii saves"}
+                                                    : fmt::format("Headchii saves ({})", number));
+            if (fs::symlink_status(name, ec).type() == fs::file_type::not_found) {
+                if (!RenameFolder(copy, name, error)) {
+                    break;
+                }
+                directory = name;
+            }
+        }
+        if (directory.empty() && error.empty()) {
+            Fail(error, "Could not find a name for a new folder", to);
+        }
+    }
+    if (directory.empty()) {
+        fs::remove_all(copy, ec); // Made above, by us
+    }
+    return directory;
+}
+
+} // namespace FrontendCommon

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <filesystem>
 #include <iosfwd>
 #include <limits>
@@ -424,5 +425,8 @@ void SerializePipeline(const Key& key, const Envs& envs, const std::filesystem::
 void LoadPipelines(std::stop_token stop_loading, const std::filesystem::path& filename, u32 expected_cache_version,
     Common::UniqueFunction<void, std::ifstream&, FileEnvironment> load_compute,
     Common::UniqueFunction<void, std::ifstream&, std::vector<FileEnvironment>> load_graphics);
+
+/// Bytes of half written records these two cut off a list (only the tests read it)
+inline std::atomic<u64> pipeline_cache_bytes_cut{};
 
 } // namespace VideoCommon

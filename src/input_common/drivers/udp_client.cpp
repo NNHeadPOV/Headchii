@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: 2018 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <cmath>
 #include <random>
 #include <utility>
 #include <boost/asio.hpp>
@@ -13,29 +15,42 @@
 #include "common/param_package.h"
 #include "common/random.h"
 #include "common/settings.h"
+#include "common/shutdown_watch.h"
 #include "common/thread.h"
 #include "input_common/drivers/udp_client.h"
+#include "input_common/helpers/rumble_mapping.h"
 #include "input_common/helpers/udp_protocol.h"
 
 using boost::asio::ip::udp;
 
 namespace InputCommon::CemuhookUDP {
 
+static constexpr auto KEEPALIVE_INTERVAL = std::chrono::seconds(3);
+// A pad whose server is silent for this long is let go (from Lichii #2756, commit ba37239e6).
+static constexpr auto PAD_TIMEOUT = std::chrono::seconds(5);
+// The protocol asks for the rumble state two to ten times per second
+static constexpr auto RUMBLE_INTERVAL = std::chrono::milliseconds(250);
+// A vibration ends after this time unless it is requested again, like on SDL controllers. The stop
+// doesn't always get here, for example when the emulation is paused or vibration is turned off.
+static constexpr auto RUMBLE_DURATION = std::chrono::seconds(2);
+// After this many questions about the motors without an answer, a pad counts as one without motors
+static constexpr int MAX_UNANSWERED = 2;
+
 struct SocketCallback {
     std::function<void(Response::Version)> version;
     std::function<void(Response::PortInfo)> port_info;
     std::function<void(Response::PadData)> pad_data;
+    std::function<std::optional<std::chrono::steady_clock::time_point>()> expire_pads{};
 };
 
 class Socket {
 public:
-    using clock = std::chrono::system_clock;
+    using clock = std::chrono::steady_clock;
 
     explicit Socket(const std::string& host, u16 port, SocketCallback callback_)
-        : callback(std::move(callback_)), timer(io_context)
-        , socket(io_context, udp::endpoint(udp::v4(), 0))
-        , client_id(Common::Random::Random32(0))
-    {
+        : callback(std::move(callback_)), timer(io_context), pad_timer(io_context),
+          rumble_timer(io_context), socket(io_context, udp::endpoint(udp::v4(), 0)),
+          client_id(Common::Random::Random32(0)) {
         boost::system::error_code ec{};
         auto ipv4 = boost::asio::ip::make_address_v4(host, ec);
         if (ec.value() != boost::system::errc::success) {
@@ -52,10 +67,56 @@ public:
 
     void Loop() {
         io_context.run();
+        // Don't leave a motor running until the server gives up on us
+        for (std::size_t port_id = 0; port_id < pads.size(); ++port_id) {
+            SendRumble(port_id, {});
+        }
+    }
+
+    u8 GetMotorCount(std::size_t port_id) const {
+        return pads[port_id].motor_count;
+    }
+
+    // Returns false if the pad has no motors. The vibration is dropped then: it must not start
+    // later, when the server reports motors.
+    bool SetVibration(std::size_t port_id, const Common::Input::VibrationStatus& vibration) {
+        {
+            std::scoped_lock lock{rumble_mutex};
+            if (pads[port_id].motor_count == 0) {
+                return false;
+            }
+            auto& sides = pads[port_id].sides;
+            const SideRumble rumble{vibration, clock::now() + RUMBLE_DURATION};
+            // Both sides of the emulated controller can land on this pad, see SDLJoystick
+            if (vibration.side != Common::Input::VibrationSide::Right) {
+                sides[0] = rumble;
+            }
+            if (vibration.side != Common::Input::VibrationSide::Left) {
+                sides[1] = rumble;
+            }
+        }
+        boost::asio::post(io_context, [this, port_id] {
+            SendRumble(port_id, CurrentVibration(port_id));
+            if (pads[port_id].driven && !rumble_timer_armed) {
+                rumble_timer_armed = true;
+                RepeatRumble(clock::now());
+            }
+        });
+        return true;
+    }
+
+    // False from half of its time on, so that a vibration the game keeps requesting is renewed
+    // before it ends
+    bool HoldsVibration(std::size_t port_id, Common::Input::VibrationSide side) {
+        std::scoped_lock lock{rumble_mutex};
+        const auto& sides = pads[port_id].sides;
+        const auto needed_until = clock::now() + RUMBLE_DURATION / 2;
+        return (side == Common::Input::VibrationSide::Right || needed_until < sides[0].end) &&
+               (side == Common::Input::VibrationSide::Left || needed_until < sides[1].end);
     }
 
     void StartSend(const clock::time_point& from) {
-        timer.expires_at(from + std::chrono::seconds(3));
+        timer.expires_at(from + KEEPALIVE_INTERVAL);
         timer.async_wait([this](const boost::system::error_code& error) { HandleSend(error); });
     }
 
@@ -65,6 +126,22 @@ public:
             [this](const boost::system::error_code& error, std::size_t bytes_transferred) {
                 HandleReceive(error, bytes_transferred);
             });
+    }
+
+    void SchedulePadExpiry(clock::time_point deadline) {
+        if (pad_timer_armed) {
+            return;
+        }
+        pad_timer_armed = true;
+        pad_timer.expires_at(deadline);
+        pad_timer.async_wait([this](const boost::system::error_code& error) {
+            pad_timer_armed = false;
+            if (!error) {
+                if (const auto next = callback.expire_pads()) {
+                    SchedulePadExpiry(*next);
+                }
+            }
+        });
     }
 
 private:
@@ -90,12 +167,27 @@ private:
                 callback.pad_data(std::move(pad_data));
                 break;
             }
+            case Type::MotorInfo: {
+                Response::MotorInfo motor_info;
+                std::memcpy(&motor_info, &receive_buffer[sizeof(Header)],
+                            sizeof(Response::MotorInfo));
+                if (motor_info.id < pads.size()) {
+                    pads[motor_info.id].unanswered = 0;
+                    SetMotorCount(motor_info.id, motor_info.motor_count);
+                }
+                break;
+            }
+            case Type::Rumble:
+                break;
             }
         }
         StartReceive();
     }
 
-    void HandleSend(const boost::system::error_code&) {
+    void HandleSend(const boost::system::error_code& error) {
+        if (error) {
+            return;
+        }
         boost::system::error_code _ignored{};
         // Send a request for getting port info for the pad
         const Request::PortInfo port_info{4, {0, 1, 2, 3}};
@@ -112,12 +204,128 @@ private:
         const auto pad_message = Request::Create(pad_data, client_id);
         std::memcpy(send_buffer2.data(), &pad_message, PAD_DATA_SIZE);
         socket.send_to(boost::asio::buffer(send_buffer2), send_endpoint, {}, _ignored);
+
+        // Ask for the motors every time: an answer can get lost, and pads come and go
+        for (u8 port_id = 0; port_id < pads.size(); ++port_id) {
+            if (pads[port_id].unanswered == MAX_UNANSWERED) {
+                // Another server may have taken over the port, one that doesn't know rumble
+                SetMotorCount(port_id, 0);
+            } else {
+                ++pads[port_id].unanswered;
+            }
+            Send(Request::MotorInfo{Request::RegisterFlags::PadID, port_id, EMPTY_MAC_ADDRESS});
+        }
         StartSend(timer.expiry());
     }
+
+    template <typename T>
+    void Send(const T& request) {
+        boost::system::error_code _ignored{};
+        const auto message = Request::Create(request, client_id);
+        socket.send_to(boost::asio::buffer(&message, sizeof(message)), send_endpoint, {}, _ignored);
+    }
+
+    void SetMotorCount(std::size_t port_id, u8 motor_count) {
+        if (motor_count < pads[port_id].motor_count) {
+            // The motors we forget must not go on without us, they may still be there if only the
+            // answers got lost. The others go on with the next repeat.
+            SendRumble(port_id, {});
+        }
+        std::scoped_lock lock{rumble_mutex};
+        pads[port_id].motor_count = motor_count;
+        if (motor_count == 0) {
+            pads[port_id].sides = {};
+            pads[port_id].driven = false;
+        }
+    }
+
+    using SideVibrations = std::array<Common::Input::VibrationStatus, 2>;
+
+    // The vibration of each side, zero if it has ended
+    SideVibrations CurrentVibration(std::size_t port_id) {
+        std::scoped_lock lock{rumble_mutex};
+        const auto now = clock::now();
+        SideVibrations vibrations{};
+        for (std::size_t side = 0; side < vibrations.size(); ++side) {
+            const auto& rumble = pads[port_id].sides[side];
+            if (now < rumble.end) {
+                vibrations[side] = rumble.vibration;
+            }
+        }
+        return vibrations;
+    }
+
+    // Leaves pads alone that never got a vibration from us: they may be in use by another program
+    void SendRumble(std::size_t port_id, const SideVibrations& vibrations) {
+        const u8 motor_count = pads[port_id].motor_count;
+        if (motor_count == 0) {
+            return;
+        }
+        const auto map = Settings::values.rumble_frequency_mapping.GetValue() ? MapRumbleByFrequency
+                                                                              : MapRumbleByBand;
+        MotorStrengths strengths{};
+        for (const auto& side : vibrations) {
+            const bool linear = side.type == Common::Input::VibrationAmplificationType::Linear;
+            const auto strength = map(side, linear ? 0.5f : 0.35f);
+            strengths.low = (std::max)(strengths.low, strength.low);
+            strengths.high = (std::max)(strengths.high, strength.high);
+        }
+        if (motor_count == 1) {
+            strengths.low = (std::max)(strengths.low, strengths.high);
+        }
+        const auto to_intensity = [](f32 strength) {
+            return static_cast<u8>(std::lround(std::clamp(strength, 0.0f, 1.0f) * 255.0f));
+        };
+        const std::array intensities{to_intensity(strengths.low), to_intensity(strengths.high)};
+        pads[port_id].driven |= intensities[0] != 0 || intensities[1] != 0;
+        if (!pads[port_id].driven) {
+            return;
+        }
+        for (std::size_t motor = 0; motor < intensities.size() && motor < motor_count; ++motor) {
+            Send(Request::Rumble{
+                .flags = Request::RegisterFlags::PadID,
+                .port_id = static_cast<u8>(port_id),
+                .mac = EMPTY_MAC_ADDRESS,
+                .motor_id = static_cast<u8>(motor),
+                .intensity = intensities[motor],
+            });
+        }
+    }
+
+    void RepeatRumble(const clock::time_point& from) {
+        rumble_timer.expires_at(from + RUMBLE_INTERVAL);
+        rumble_timer.async_wait([this](const boost::system::error_code& error) {
+            if (error) {
+                return;
+            }
+            for (std::size_t port_id = 0; port_id < pads.size(); ++port_id) {
+                SendRumble(port_id, CurrentVibration(port_id));
+            }
+            RepeatRumble(rumble_timer.expiry());
+        });
+    }
+
+    struct SideRumble {
+        Common::Input::VibrationStatus vibration{};
+        clock::time_point end{};
+    };
+
+    struct PadRumble {
+        std::atomic<u8> motor_count{};     // 0 until the server says otherwise
+        int unanswered{};                  // questions about the motors since the last answer
+        bool driven{};                     // motors got a vibration, even if it has ended by now
+        std::array<SideRumble, 2> sides{}; // under rumble_mutex
+    };
 
     SocketCallback callback;
     boost::asio::io_context io_context;
     boost::asio::basic_waitable_timer<clock> timer;
+    boost::asio::basic_waitable_timer<clock> pad_timer;
+    bool pad_timer_armed{};
+    boost::asio::basic_waitable_timer<clock> rumble_timer;
+    bool rumble_timer_armed{};
+    std::mutex rumble_mutex;
+    std::array<PadRumble, Request::MAX_PORTS> pads{};
     udp::socket socket;
 
 
@@ -146,7 +354,7 @@ UDPClient::UDPClient(std::string input_engine_) : InputEngine(std::move(input_en
 }
 
 UDPClient::~UDPClient() {
-    Reset();
+    StopSockets();
 }
 
 UDPClient::ClientConnection::ClientConnection() = default;
@@ -154,7 +362,10 @@ UDPClient::ClientConnection::ClientConnection() = default;
 UDPClient::ClientConnection::~ClientConnection() = default;
 
 void UDPClient::ReloadSockets() {
-    Reset();
+    StopSockets();
+    for (std::size_t index = 0; index < pads.size(); ++index) {
+        ReleasePad(index);
+    }
 
     std::stringstream servers_ss(Settings::values.udp_input_servers.GetValue());
     std::string server_token;
@@ -186,7 +397,7 @@ void UDPClient::ReloadSockets() {
 
 std::size_t UDPClient::GetClientNumber(std::string_view host, u16 port) const {
     for (std::size_t client = 0; client < clients.size(); client++) {
-        if (clients[client].active == -1) {
+        if (!clients[client].socket) {
             continue;
         }
         if (clients[client].host == host && clients[client].port == port) {
@@ -224,32 +435,30 @@ void UDPClient::OnPortInfo([[maybe_unused]] Response::PortInfo data) {
 }
 
 void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
-    const std::size_t pad_index = (client * PADS_PER_CLIENT) + data.info.id;
-
-    if (pad_index >= pads.size()) {
+    if (data.info.id >= PADS_PER_CLIENT) {
         LOG_ERROR(Input, "Invalid pad id {}", data.info.id);
         return;
     }
 
+    const std::size_t pad_index = (client * PADS_PER_CLIENT) + data.info.id;
+    auto& pad = pads[pad_index];
+    const bool was_connected = pad.connected;
     LOG_TRACE(Input, "PadData packet received");
-    if (data.packet_counter == pads[pad_index].packet_sequence) {
+    if (was_connected && data.packet_counter == pad.packet_sequence) {
         LOG_WARNING(
             Input,
             "PadData packet dropped because its stale info. Current count: {} Packet count: {}",
-            pads[pad_index].packet_sequence, data.packet_counter);
-        pads[pad_index].connected = false;
+            pad.packet_sequence, data.packet_counter);
         return;
     }
 
-    clients[client].active = 1;
-    pads[pad_index].connected = true;
-    pads[pad_index].packet_sequence = data.packet_counter;
-
     const auto now = std::chrono::steady_clock::now();
-    const auto time_difference = static_cast<u64>(
-        std::chrono::duration_cast<std::chrono::microseconds>(now - pads[pad_index].last_update)
-            .count());
-    pads[pad_index].last_update = now;
+    const auto time_difference =
+        was_connected
+            ? std::chrono::duration_cast<std::chrono::microseconds>(now - pad.last_update).count()
+            : 0;
+    pad.packet_sequence = data.packet_counter;
+    pad.last_update = now;
 
     // Gyroscope values are not it the correct scale from better joy.
     // Dividing by 312 allows us to make one full turn = 1 turn
@@ -263,7 +472,7 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
         .accel_x = data.accel.x,
         .accel_y = -data.accel.z,
         .accel_z = data.accel.y,
-        .delta_timestamp = time_difference,
+        .delta_timestamp = static_cast<u64>(time_difference),
     };
     const PadIdentifier identifier = GetPadIdentifier(pad_index);
     SetMotion(identifier, 0, motion);
@@ -327,26 +536,94 @@ void UDPClient::OnPadData(Response::PadData data, std::size_t client) {
     SetButton(identifier, static_cast<int>(PadButton::TouchHardPress), data.touch_hard_press != 0);
 
     SetBattery(identifier, GetBatteryLevel(data.info.battery));
+    if (!was_connected) {
+        pad.connected = true;
+        clients[client].socket->SchedulePadExpiry(now + PAD_TIMEOUT);
+    }
+}
+
+Socket* UDPClient::GetSocket(const PadIdentifier& identifier) const {
+    if (identifier.pad >= pads.size() || identifier != GetPadIdentifier(identifier.pad)) {
+        return nullptr;
+    }
+    return clients[identifier.pad / PADS_PER_CLIENT].socket.get();
+}
+
+Common::Input::DriverResult UDPClient::SetVibration(
+    const PadIdentifier& identifier, const Common::Input::VibrationStatus& vibration) {
+    std::scoped_lock lock{clients_mutex};
+    Socket* const socket = GetSocket(identifier);
+    if (socket == nullptr) {
+        return Common::Input::DriverResult::NotSupported;
+    }
+    return socket->SetVibration(identifier.pad % PADS_PER_CLIENT, vibration)
+               ? Common::Input::DriverResult::Success
+               : Common::Input::DriverResult::NotSupported;
+}
+
+bool UDPClient::IsVibrationEnabled(const PadIdentifier& identifier) {
+    std::scoped_lock lock{clients_mutex};
+    const Socket* const socket = GetSocket(identifier);
+    return socket != nullptr && socket->GetMotorCount(identifier.pad % PADS_PER_CLIENT) != 0;
+}
+
+bool UDPClient::HoldsVibration(const PadIdentifier& identifier, Common::Input::VibrationSide side) {
+    std::scoped_lock lock{clients_mutex};
+    Socket* const socket = GetSocket(identifier);
+    return socket != nullptr && socket->HoldsVibration(identifier.pad % PADS_PER_CLIENT, side);
+}
+
+void UDPClient::ReleasePad(std::size_t pad_index) {
+    if (!pads[pad_index].connected.exchange(false)) {
+        return;
+    }
+    ResetControllerInput(GetPadIdentifier(pad_index));
+}
+
+std::optional<std::chrono::steady_clock::time_point> UDPClient::ExpirePads(std::size_t client) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto first_pad = client * PADS_PER_CLIENT;
+    std::optional<std::chrono::steady_clock::time_point> next;
+    for (std::size_t index = first_pad; index < first_pad + PADS_PER_CLIENT; ++index) {
+        const auto& pad = pads[index];
+        if (!pad.connected) {
+            continue;
+        }
+        const auto deadline = pad.last_update + PAD_TIMEOUT;
+        if (deadline <= now) {
+            ReleasePad(index);
+        } else if (!next || deadline < *next) {
+            next = deadline;
+        }
+    }
+    return next;
 }
 
 void UDPClient::StartCommunication(std::size_t client, const std::string& host, u16 port) {
     SocketCallback callback{
-        [this](Response::Version version) { OnVersion(version); },
-        [this](Response::PortInfo info) { OnPortInfo(info); },
-        [this, client](Response::PadData data) { OnPadData(data, client); }
+        .version = [this](Response::Version version) { OnVersion(version); },
+        .port_info = [this](Response::PortInfo info) { OnPortInfo(info); },
+        .pad_data = [this, client](Response::PadData data) { OnPadData(data, client); },
+        .expire_pads = [this, client] { return ExpirePads(client); },
     };
     LOG_INFO(Input, "Starting communication with UDP input server on {}:{}", host, port);
-    clients[client].uuid = GetHostUUID(host);
-    clients[client].host = host;
-    clients[client].port = port;
-    clients[client].active = 0;
-    clients[client].socket = std::make_unique<Socket>(host, port, callback);
-    clients[client].thread = std::thread{SocketLoop, clients[client].socket.get()};
+    auto& connection = clients[client];
+    {
+        std::scoped_lock lock{clients_mutex};
+        connection.uuid = GetHostUUID(host);
+        connection.host = host;
+        connection.port = port;
+    }
     for (std::size_t index = 0; index < PADS_PER_CLIENT; ++index) {
         const PadIdentifier identifier = GetPadIdentifier(client * PADS_PER_CLIENT + index);
         PreSetController(identifier);
         PreSetMotion(identifier, 0);
     }
+    {
+        std::scoped_lock lock{clients_mutex};
+        connection.socket = std::make_unique<Socket>(host, port, std::move(callback));
+    }
+    connection.thread = std::thread{SocketLoop, connection.socket.get()};
 }
 
 PadIdentifier UDPClient::GetPadIdentifier(std::size_t pad_index) const {
@@ -369,13 +646,16 @@ Common::UUID UDPClient::GetHostUUID(const std::string& host) const {
     return Common::UUID{hex_host};
 }
 
-void UDPClient::Reset() {
+void UDPClient::StopSockets() {
     for (auto& client : clients) {
         if (client.thread.joinable()) {
-            client.active = -1;
             client.socket->Stop();
+            const Common::ShutdownWatch::WaitScope wait{"UDP client: cemuhook socket thread to end"};
             client.thread.join();
         }
+        // SetVibration uses the socket from another thread
+        std::scoped_lock lock{clients_mutex};
+        client.socket.reset();
     }
 }
 
@@ -384,24 +664,19 @@ std::vector<Common::ParamPackage> UDPClient::GetInputDevices() const {
     if (!Settings::values.enable_udp_controller) {
         return devices;
     }
-    for (std::size_t client = 0; client < clients.size(); client++) {
-        if (clients[client].active != 1) {
+    std::scoped_lock lock{clients_mutex};
+    for (std::size_t pad_index = 0; pad_index < pads.size(); ++pad_index) {
+        if (!pads[pad_index].connected) {
             continue;
         }
-        for (std::size_t index = 0; index < PADS_PER_CLIENT; ++index) {
-            const std::size_t pad_index = client * PADS_PER_CLIENT + index;
-            if (!pads[pad_index].connected) {
-                continue;
-            }
-            const auto pad_identifier = GetPadIdentifier(pad_index);
-            Common::ParamPackage identifier{};
-            identifier.Set("engine", GetEngineName());
-            identifier.Set("display", fmt::format("UDP Controller {}", pad_identifier.pad));
-            identifier.Set("guid", pad_identifier.guid.RawString());
-            identifier.Set("port", static_cast<int>(pad_identifier.port));
-            identifier.Set("pad", static_cast<int>(pad_identifier.pad));
-            devices.emplace_back(identifier);
-        }
+        const auto pad_identifier = GetPadIdentifier(pad_index);
+        Common::ParamPackage identifier{};
+        identifier.Set("engine", GetEngineName());
+        identifier.Set("display", fmt::format("UDP Controller {}", pad_identifier.pad));
+        identifier.Set("guid", pad_identifier.guid.RawString());
+        identifier.Set("port", static_cast<int>(pad_identifier.port));
+        identifier.Set("pad", static_cast<int>(pad_identifier.pad));
+        devices.emplace_back(identifier);
     }
     return devices;
 }

@@ -42,7 +42,9 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/headchi_f3_events.h"
+#include "video_core/headchi_front_call.h"
 #include "video_core/headchi_front_trace.h"
+#include "video_core/headchi_list_copy.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/host1x.h"
@@ -1208,6 +1210,28 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
         // puller semaphores or other subchannels).
         trace_run_start = true;
     }
+    // HEADCHI_FRONT_CALL: a macro call whose words all lie in this submitted list goes to the front
+    // in one piece (headchi_front_call.h). Only with the lane on for the chunk: that is the 3D
+    // engine with its macros on the front and no semaphore watch.
+    namespace FrontCall = ::Headchii::FrontCall;
+    const int call_mode = lane != nullptr && !lane_verify && !trace && !f3_events &&
+                                  VideoCommon::FrontSplit::g_state == 0
+                              ? FrontCall::Mode()
+                              : FrontCall::Off;
+    size_t call_check_end = 0; // Check: where 1 would go on after the call being compared
+    DmaState call_check_state{};
+    const auto call_check = [&](size_t index) {
+        const DmaState& a = dma_state;
+        const DmaState& b = call_check_state;
+        const bool same = index == call_check_end && a.method == b.method &&
+                          a.subchannel == b.subchannel && a.method_count == b.method_count &&
+                          a.length_pending == b.length_pending && a.dma_get == b.dma_get &&
+                          a.dma_word_offset == b.dma_word_offset &&
+                          a.non_incrementing == b.non_incrementing &&
+                          a.is_last_call == b.is_last_call && dma_increment_once;
+        FrontCall::g_expected.Close(FrontCall::g_stats, FrontCall::g_differences, same);
+        call_check_end = 0;
+    };
     const auto trace_check_end_here = [&] {
         const DmaState& a = dma_state;
         const DmaState& b = trace_check_state;
@@ -1275,6 +1299,9 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
         } else {
             if (f3_events) [[unlikely]] {
                 f3_events->header = index;
+            }
+            if (call_check_end != 0) [[unlikely]] {
+                call_check(index);
             }
             if (trace) [[unlikely]] {
                 if (trace_check_pending && index == trace_check_end) {
@@ -1347,6 +1374,29 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 SetState(command_header);
                 dma_state.non_incrementing = false;
                 dma_increment_once = true;
+                // Only words the submission owns: they stay where they are until the call returns.
+                if (call_mode != FrontCall::Off && submitted_descriptor != 0 &&
+                    FrontCall::IsWhole(dma_state.method, dma_state.method_count,
+                                       commands.size() - index - 1) &&
+                    dma_state.subchannel == lane_sub && subchannels[lane_sub] == lane) {
+                    const u32 count = dma_state.method_count;
+                    // Read as CallMultiMethod's words above: a header is one word (dma_pusher.h).
+                    const u32* const words = &commands[index + 1].argument;
+                    if (call_mode == FrontCall::On) {
+                        FrontCall::g_whole = true;
+                        lane->FrontCallMultiMethod(system, VideoCommon::GpuSplit::Get(),
+                                                   dma_state.method, words, count, count);
+                        FrontCall::FinishWhole(dma_state, word_offset + index, count);
+                        index += count;
+                    } else {
+                        call_check_end = index + 1 + count;
+                        call_check_state = dma_state;
+                        FrontCall::FinishWhole(call_check_state, word_offset + index, count);
+                        FrontCall::g_expected.Open(dma_state.method);
+                        static_cast<void>(lane->FrontLaneReady()); // what the front holds so far
+                        FrontCall::g_expected.Add({words, count});
+                    }
+                }
                 break;
             default:
                 break;
@@ -1358,9 +1408,15 @@ size_t DmaPusher::ProcessCommands(std::span<const CommandHeader> commands, size_
                 trace_check_pending = false;
                 lane->FrontTraceCheckAbandon();
             }
+            if (call_check_end != 0) [[unlikely]] {
+                call_check(index);
+            }
             VideoCommon::FrontSplit::NoteParsed(headers, index);
             return index;
         }
+    }
+    if (call_check_end != 0) [[unlikely]] {
+        call_check(commands.size());
     }
     if (trace_check_pending) [[unlikely]] {
         if (trace_check_end == commands.size()) {
@@ -1801,6 +1857,127 @@ void MaybeLogRefreshLean(int mode) {
     s.differ_session = differ_session;
 }
 
+/// HEADCHI_LIST_COPY (headchi_list_copy.h). The front's only.
+struct ListCopyState {
+    std::chrono::steady_clock::time_point since{};
+    Headchii::ListCopy::Stats stats;
+    u64 differ_boot{};
+};
+thread_local ListCopyState t_list_copy;
+
+int ListCopyMode() {
+    if (VideoCommon::BackReadAudit::enabled) [[unlikely]] {
+        return Headchii::ListCopy::Off; // The audit sees every read the old way
+    }
+    return Headchii::ListCopy::Mode();
+}
+
+/// The `count` entries index(0), index(1), ... of `list` copied again from memory (`mode` is not
+/// 0). `again`: an earlier refresh copied them too.
+template <typename Index>
+void CopyListEntries(int mode, const MemoryManager& memory, CommandList& list, size_t count,
+                     Index&& index, bool again) {
+    namespace ListCopy = Headchii::ListCopy;
+    ListCopyState& state = t_list_copy;
+    ListCopy::Stats& s = state.stats;
+    // As RefreshEntryWords: an entry outside the list's words is left alone (0 bytes).
+    const auto entry = [&](size_t k) -> ListCopy::Entry {
+        const size_t i = index(k);
+        if (i >= list.command_lists.size() || i >= list.submitted_offsets.size()) {
+            return {};
+        }
+        const CommandListHeader& header = list.command_lists[i];
+        const size_t offset = list.submitted_offsets[i];
+        const size_t words = static_cast<size_t>(header.size);
+        if (offset + words > list.submitted_words.size()) {
+            return {};
+        }
+        return {header.addr, reinterpret_cast<u8*>(list.submitted_words.data() + offset),
+                words * sizeof(u32)};
+    };
+    const auto translate = [&](u64 page) { return memory.GetPointer(page); };
+    const auto old_way = [&](const ListCopy::Entry& e) {
+        memory.ReadBlockUnsafe(e.address, e.dest, e.bytes);
+    };
+
+    const auto start = std::chrono::steady_clock::now();
+    ListCopy::Pages pages;
+    if (mode == ListCopy::On) {
+        s.bytes += ListCopy::CopyEntries(count, pages, s, entry, translate, old_way);
+    } else {
+        for (size_t k = 0; k < count; ++k) {
+            if (const ListCopy::Entry e = entry(k); e.bytes != 0) {
+                old_way(e);
+                s.bytes += e.bytes;
+            }
+        }
+    }
+    const auto end = std::chrono::steady_clock::now();
+
+    ++s.refreshes;
+    s.entries += count;
+    s.again += again ? count : 0;
+    s.nanoseconds += static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+
+    if (mode == ListCopy::Check) {
+        // The words in the list are the old copy's. The new copy goes beside them.
+        thread_local std::vector<u8> beside;
+        thread_local std::vector<u8> old_again;
+        beside.assign(list.submitted_words.size() * sizeof(u32), u8{0xa5});
+        u8* const words = reinterpret_cast<u8*>(list.submitted_words.data());
+        const auto entry_beside = [&](size_t k) {
+            ListCopy::Entry e = entry(k);
+            e.dest = e.bytes != 0 ? beside.data() + (e.dest - words) : nullptr;
+            return e;
+        };
+        ListCopy::CopyEntries(count, pages, s, entry_beside, translate, old_way);
+        for (size_t k = 0; k < count; ++k) {
+            const ListCopy::Entry used = entry(k);
+            if (used.bytes == 0) {
+                continue;
+            }
+            const ListCopy::Entry other = entry_beside(k);
+            ++s.compared;
+            if (std::memcmp(used.dest, other.dest, used.bytes) == 0) {
+                continue;
+            }
+            // Written between the two reads? Both ways again, on the same translated pages.
+            bool agree = false;
+            for (int attempt = 0; attempt < 3 && !agree; ++attempt) {
+                old_again.resize(used.bytes);
+                memory.ReadBlockUnsafe(used.address, old_again.data(), used.bytes);
+                ListCopy::Stats ignored;
+                ListCopy::CopyEntries(
+                    1, pages, ignored, [&](size_t) { return other; }, translate, old_way);
+                agree = std::memcmp(old_again.data(), other.dest, used.bytes) == 0;
+            }
+            if (agree) {
+                ++s.changed;
+                continue;
+            }
+            ++s.differ;
+            if (++state.differ_boot <= 8) {
+                LOG_WARNING(HW_GPU,
+                            "List copy (HEADCHI_LIST_COPY=2, must be 0): the entry of {} words at "
+                            "{:#x} differs from ReadBlockUnsafe's copy",
+                            used.bytes / sizeof(u32), used.address);
+            }
+        }
+    }
+
+    if (state.since == std::chrono::steady_clock::time_point{}) {
+        state.since = start;
+    }
+    if (const auto window = end - state.since;
+        window >= std::chrono::nanoseconds{VideoCommon::Nx2Profile::WindowNs()}) {
+        const double seconds = std::chrono::duration<double>(window).count();
+        LOG_INFO(HW_GPU, "{}", ListCopy::Line(mode, seconds, s, state.differ_boot));
+        s = {};
+        state.since = end;
+    }
+}
+
 } // namespace
 
 void DmaPusher::RefreshEntryWords(CommandList& list, size_t i, int lean_mode, void* page_cache) {
@@ -1853,8 +2030,20 @@ void DmaPusher::RefreshEntryWords(CommandList& list, size_t i, int lean_mode, vo
 
 void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) {
     list.snapshot_suspensions = now;
-    if (VideoCommon::FrontSplit::g_state != 0) [[unlikely]] {
-        ++list.refreshes; // FRITCHII_FRONT_SPLIT_COUNT's "re-read twice" (Step)
+    const int copy_mode = ListCopyMode(); // HEADCHI_LIST_COPY
+    const bool again = list.refreshes != 0;
+    if (VideoCommon::FrontSplit::g_state != 0 || copy_mode != 0) [[unlikely]] {
+        ++list.refreshes; // FRITCHII_FRONT_SPLIT_COUNT's "re-read twice" (Step), or `again`
+    }
+    if (copy_mode != 0) [[unlikely]] {
+        const size_t end = (std::min)(list.command_lists.size(), list.submitted_offsets.size());
+        if (first_entry < end) {
+            CopyListEntries(
+                copy_mode, memory_manager, list, end - first_entry,
+                [first_entry](size_t k) { return first_entry + k; }, again);
+        }
+        list.deferred_entries.clear();
+        return;
     }
     // FRITCHII_REFRESH_LEAN: one relaxed load per refresh while off.
     const int lean_mode = RefreshLeanMode();
@@ -1873,6 +2062,13 @@ void DmaPusher::RefreshSnapshot(CommandList& list, u64 now, size_t first_entry) 
 }
 
 void DmaPusher::RefreshDeferredEntries(CommandList& list) {
+    if (const int mode = ListCopyMode(); mode != 0) [[unlikely]] { // HEADCHI_LIST_COPY
+        CopyListEntries(
+            mode, memory_manager, list, list.deferred_entries.size(),
+            [&list](size_t k) { return size_t{list.deferred_entries[k]}; }, false);
+        list.deferred_entries.clear();
+        return;
+    }
     const int lean_mode = RefreshLeanMode();
     RefreshPageCache cache;
     if (lean_mode != 0) [[unlikely]] {

@@ -399,13 +399,30 @@ bool CurrentProgramIsSwitch2() {
 }
 
 static std::optional<AstcRecompression> astc_recompression_override;
+// HEADCHI_BC7: whether the renderer takes the list's BC7 entry in this session.
+static bool astc_bc7_allowed = false;
 
 AstcRecompression GetAstcRecompression() {
-    return astc_recompression_override.value_or(values.astc_recompression.GetValue());
+    return EffectiveAstcRecompression(
+        astc_recompression_override.value_or(values.astc_recompression.GetValue()),
+        astc_bc7_allowed);
 }
 
 void SetAstcRecompressionOverride(std::optional<AstcRecompression> recompression) {
     astc_recompression_override = recompression;
+    if (!recompression) {
+        // The core clears the override on load: the next renderer decides anew.
+        astc_bc7_allowed = false;
+    }
+}
+
+bool AstcBc7Chosen() {
+    return astc_recompression_override.value_or(values.astc_recompression.GetValue()) ==
+           AstcRecompression::Bc7;
+}
+
+void AllowAstcBc7(bool allowed) {
+    astc_bc7_allowed = allowed;
 }
 
 bool IsDockedMode() {

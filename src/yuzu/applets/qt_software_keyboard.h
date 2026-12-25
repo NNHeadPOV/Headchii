@@ -7,9 +7,9 @@
 #include <array>
 #include <atomic>
 #include <memory>
-#include <thread>
 
 #include <QDialog>
+#include <QTimer>
 #include <QValidator>
 
 #include "core/frontend/applets/software_keyboard.h"
@@ -180,8 +180,11 @@ private:
      */
     void MoveTextCursorDirection(Direction direction);
 
-    void StartInputThread();
-    void StopInputThread();
+    /// Reads the pad on the window's own thread, 20 times a second. A thread of its own called into
+    /// the dialog from outside before (from Lichii #2956, commit 0318033fc).
+    void PollInput();
+    void StartInputPolling();
+    void StopInputPolling();
 
     std::unique_ptr<Ui::QtSoftwareKeyboardDialog> ui;
 
@@ -218,7 +221,7 @@ private:
     std::atomic<bool> caps_lock_enabled{false};
 
     std::unique_ptr<InputInterpreter> input_interpreter;
-    std::jthread input_thread;
+    QTimer input_timer;
 };
 
 class QtSoftwareKeyboard final : public QObject, public Core::Frontend::SoftwareKeyboardApplet {

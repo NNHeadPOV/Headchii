@@ -144,8 +144,9 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
         const bool bigger = scaled_width * 20 > layout.screen.GetWidth() * 21 ||
                             scaled_height * 20 > layout.screen.GetHeight() * 21;
         if (g_present_picture_bigger.exchange(bigger, std::memory_order_relaxed) != bigger &&
-            Settings::values.scaling_filter.GetValue() == Settings::ScalingFilter::Auto) {
-            LOG_INFO(Render_Vulkan, "Window filter Auto: {} (picture {}x{} in a {}x{} window)",
+            TakesAreaWhenBigger(Settings::values.scaling_filter.GetValue(),
+                                FsrShrinkSwitch())) {
+            LOG_INFO(Render_Vulkan, "Window filter: {} (picture {}x{} in a {}x{} window)",
                      bigger ? "Area" : "FSR 1", scaled_width, scaled_height,
                      layout.screen.GetWidth(), layout.screen.GetHeight());
         }

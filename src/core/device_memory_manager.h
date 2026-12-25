@@ -11,6 +11,8 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -74,6 +76,11 @@ public:
     void Map(DAddr address, VAddr virtual_address, size_t size, Asid asid, bool track = false);
 
     void Unmap(DAddr address, size_t size);
+#ifdef HEADCHI_EARLY_TEXTURES
+    [[nodiscard]] std::unique_lock<std::mutex> TryObserveMappings() {
+        return std::unique_lock{mapping_guard, std::try_to_lock};
+    }
+#endif
 
     void TrackContinuityImpl(DAddr address, VAddr virtual_address, size_t size, Asid asid);
     void TrackContinuity(DAddr address, VAddr virtual_address, size_t size, Asid asid) {
@@ -264,6 +271,12 @@ private:
 
     void InnerGatherDeviceAddresses(Common::ScratchBuffer<u32>& buffer, PAddr address);
 
+    /// EDEN_NX2_WARM_VIEW=1 (boot, default 0, Windows): brings the mapped device memory the
+    /// guest has resident into the working set through the backing too, ahead of the GPU
+    /// threads' first read of it and without reading it (Common::HostMemory::WarmBacking). Not
+    /// while the host is short of RAM.
+    void WarmMappedMemory(std::stop_token stop);
+
     std::unique_ptr<DeviceMemoryManagerAllocator<Traits>> impl;
 
     const uintptr_t physical_base;
@@ -348,7 +361,8 @@ private:
     /// Raised once a frame by ReleaseLingering; 0 until the first sweep.
     std::atomic<u32> linger_frame{0};
 
-
+    /// EDEN_NX2_WARM_VIEW. Last, so that it has stopped before anything it reads is destroyed.
+    std::jthread warm_thread;
 };
 
 } // namespace Core

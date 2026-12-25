@@ -155,6 +155,10 @@ struct ImageBase {
     VAddr cpu_addr_end = 0;
 
     u64 modification_tick = 0;
+    /// HEADCHI_IMAGE_READBACK (pending_download.h): the modification_tick of the newest contents
+    /// copied back to guest memory (0 = none), and the cache's tick when it was last uploaded.
+    u64 readback_tick = 0;
+    u64 load_tick = 0;
     /// FRITCHII_EARLY_COMPUTE (dry): the scheduler tick of its last GPU write (MarkModification).
     u64 early_write_tick = 0;
     size_t lru_index = SIZE_MAX;
@@ -181,6 +185,9 @@ struct ImageBase {
     /// Why a drop path deleted it without a write-back (TextureCache::LostWhy), for the lost
     /// contents counter's attribution; 0 = no write-back was tried.
     u8 lost_drop_why = 0;
+    /// HEADCHI_TEXTURE_AHEAD: prepared before its first use, and not used yet: its place in
+    /// TextureCache::ahead_images, plus one. 0 for every other image.
+    u32 ahead_index = 0;
     /// FRITCHII_COLD_SWEEP_KEEP_RESAMPLED: the re-sampled set's generation this image was last
     /// looked up at (0 = never) and the answer (bit 0), whether it was counted as newly kept
     /// (bit 1), whether covered retire kept it (bit 2: looked at again every frame until it goes

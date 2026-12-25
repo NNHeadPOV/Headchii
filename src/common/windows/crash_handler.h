@@ -4,7 +4,9 @@
 #pragma once
 
 #include <filesystem>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Common::Windows {
@@ -41,7 +43,26 @@ void ReportFatalError(const char* what);
 /// same stack on one line ("2 threads [name id (CPU ms), ...]: module+offset < caller ..."),
 /// x64 frames as module+offset (resolve them with the build's PDB, e.g. llvm-symbolizer). Each
 /// thread is suspended only to read its registers; the unwind runs after it resumes, so a
-/// waiting thread's stack is exact. `main_thread_id` is labelled "main".
-std::vector<std::string> ThreadStackLines(unsigned long main_thread_id);
+/// waiting thread's stack is exact. `main_thread_id` is labelled "main". With `only`, just the
+/// threads of these names.
+std::vector<std::string> ThreadStackLines(unsigned long main_thread_id,
+                                          std::span<const std::string_view> only = {});
+
+/// HEADCHI_PROTECT_LOG: room for one stack of ReadThreadStack.
+inline constexpr std::size_t ThreadStackFrames = 25;
+
+/// One thread's stack as ThreadStackLines reads it, innermost first; returns the frames found
+/// (0 = none). It takes no memory. `read_ns` is the time until its registers were there: Windows
+/// hands them out only once the thread leaves the parts of the kernel that cannot be interrupted.
+int ReadThreadStack(unsigned long id,
+                    std::span<unsigned long long, ThreadStackFrames> frames,
+                    unsigned long long& read_ns);
+
+/// The thread's name, "unnamed", or "ended".
+std::string ThreadNameOf(unsigned long id);
+
+/// "module+0xoffset"; in the system's call modules (ntdll, win32u, kernelbase, kernel32) the
+/// exported function before the address: "ntdll.dll!NtProtectVirtualMemory+0x14".
+std::string CodeName(unsigned long long address);
 
 } // namespace Common::Windows

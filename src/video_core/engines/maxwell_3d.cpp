@@ -22,6 +22,8 @@
 #include "common/bit_util.h"
 #include "common/cityhash.h"
 #include "common/fritchii_write_ring.h"
+#include "common/headchi_late_bind.h"
+#include "common/headchi_second_back.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -61,6 +63,7 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/textures/texture.h"
 #include "video_core/headchi_f3_events.h"
+#include "video_core/headchi_front_call.h"
 #include "video_core/headchi_front_trace.h"
 #include "video_core/macro_hle_oot.h"
 #include "video_core/macro_ops_oot.h"
@@ -1232,6 +1235,13 @@ void Maxwell3D::WriteConstantWords(const VideoCommon::ESplit::CbTarget& target, 
             : nullptr;
     if (pointer != nullptr) [[likely]] {
         std::memcpy(pointer, values, bytes);
+        // HEADCHI_LATE_BIND: the write ring is not told of this store (within one device page).
+        if (Headchii::LateBind::On()) [[unlikely]] {
+            if (const auto device_address = Headchii::SecondBack::FindForStore(
+                    [&] { return memory_manager.GpuToCpuAddress(destination); })) {
+                Headchii::LateBind::Write(*device_address, bytes);
+            }
+        }
         for (u32 i = 0; i < count; ++i) {
             memory_manager.AccumulateInvalidation(destination + u64{i} * sizeof(u32), sizeof(u32));
         }
@@ -1880,6 +1890,21 @@ struct Maxwell3D::FrontState {
     bool macro_features_logged{};
     u32 switches_seen{~u32{0}};
     u32 macro_calls{};
+    /// HEADCHI_FRONT_CALL (headchi_front_call.h), and whether a macro with a handler may take the
+    /// short body: kept by FrontRefreshSwitches, as macro_features is.
+    int front_call{};
+    bool short_body{};
+    /// Its check: set while the old body runs a call that is compared.
+    ::Headchii::FrontCall::Record* call_record{};
+    /// Every call while the switch is on: counted, and compared with what the pusher expects.
+    static void CallNoted(FrontState& fs);
+    /// The short body for real (1). False: the handler declined the call, nothing happened.
+    static bool CallShort(Maxwell3D& engine, Core::System& system, VideoCommon::GpuSplit& split,
+                          FrontState& fs, u32 method, OotMacros::Id oot);
+    /// The old body, then the short one on a copy of the state from before it, compared (2).
+    static void CallChecked(Maxwell3D& engine, Core::System& system,
+                            VideoCommon::GpuSplit& split, FrontState& fs, u32 method,
+                            OotMacros::Id oot);
     /// FRITCHII_FRONT_CALL_LEAN (live, default 0; fable_b 27.2 B): 1 = the features body takes the
     /// per-call switches from `call_switches` (read by FrontRefreshSwitches when the switch
     /// generation moves, as macro_features is) and a whole call's words straight from the
@@ -2632,6 +2657,13 @@ u32 MacroTraced() {
 }
 u32 g_macro_traced_calls{};
 
+// HEADCHI_FRONT_CALL=2: registers FrontWrite may change besides the one written (its switch).
+constexpr std::array<u32, ::Headchii::FrontCall::SideRegisters> CallSideMethods{
+    MAXWELL3D_REG_INDEX(const_buffer.offset),
+    MAXWELL3D_REG_INDEX(shadow_scratch),
+    MAXWELL3D_REG_INDEX(load_mme.start_address_ptr),
+};
+
 // FRITCHII_FRONT_CALL_LEAN: the same reads, with the same names and defaults, as
 // FrontRunMacroFeatures makes per call.
 FrontCallSwitches ReadFrontCallSwitches() {
@@ -2652,6 +2684,26 @@ FrontCallSwitches ReadFrontCallSwitches() {
         .occlusion = VideoCommon::FritchiiOcclusion::Mode(),
         .traced = MacroTraced(),
     };
+}
+
+// HEADCHI_FRONT_CALL's line, at most every 10 s. Called on every 1024th macro call, before that
+// call is counted.
+void ReportFrontCalls(int mode) {
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last == std::chrono::steady_clock::time_point{}) {
+        last = now;
+        return;
+    }
+    const double seconds = std::chrono::duration<double>(now - last).count();
+    if (seconds < 10.0) {
+        return;
+    }
+    namespace FrontCall = ::Headchii::FrontCall;
+    LOG_INFO(HW_GPU, "{}",
+             FrontCall::Line(mode, seconds, FrontCall::g_stats, FrontCall::g_differences));
+    FrontCall::g_stats = {};
+    last = now;
 }
 
 // Methods whose execution on the back writes guest memory (inline uploads, reports).
@@ -2820,6 +2872,12 @@ bool Maxwell3D::FrontLaneReady() {
         return false;
     }
     FrontLaneSync(*front);
+    if (front->front_call == ::Headchii::FrontCall::Check) [[unlikely]] {
+        // HEADCHI_FRONT_CALL=2: the pusher asks at a call's header what the front holds already.
+        if (auto& expected = ::Headchii::FrontCall::g_expected; expected.open) {
+            expected.Holds(front->executing_macro, front->parameters);
+        }
+    }
     return front_lane.block == 0;
 }
 
@@ -3489,6 +3547,12 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             VideoCore::Nx2Debug::g_switch_generation.load(std::memory_order_relaxed) ||
         (++fs.macro_calls & 1023) == 0) [[unlikely]] {
         FrontRefreshSwitches(fs);
+        if (fs.front_call != ::Headchii::FrontCall::Off) {
+            ReportFrontCalls(fs.front_call);
+        }
+    }
+    if (fs.front_call != ::Headchii::FrontCall::Off) [[unlikely]] {
+        FrontState::CallNoted(fs);
     }
     if (call_lean) [[unlikely]] {
         FrontRunMacroLean(system, split, fs);
@@ -3557,6 +3621,9 @@ void Maxwell3D::FrontRefreshSwitches(FrontState& fs) {
     if (call_lean != 0) {
         fs.call_switches = ReadFrontCallSwitches();
     }
+    fs.front_call = ::Headchii::FrontCall::Mode();
+    fs.short_body = fs.front_call != ::Headchii::FrontCall::Off && call_lean == 1 &&
+                    features != 0 && ::Headchii::FrontCall::ShortBody(fs.call_switches);
     fs.switches_seen = generation;
 }
 
@@ -3567,6 +3634,157 @@ void Maxwell3D::FrontCallMaterialize(FrontState& fs) {
     fs.parameters.insert(fs.parameters.end(), fs.call_words.begin(), fs.call_words.end());
     fs.call_words = {};
     ++fs.call_lean_stats.copied;
+    if (::Headchii::FrontCall::g_borrowed) [[unlikely]] {
+        ::Headchii::FrontCall::g_borrowed = false;
+        ++::Headchii::FrontCall::g_stats.copied;
+    }
+}
+
+void Maxwell3D::FrontState::CallNoted(FrontState& fs) {
+    namespace FrontCall = ::Headchii::FrontCall;
+    auto& stats = FrontCall::g_stats;
+    ++stats.calls;
+    FrontCall::g_borrowed = false;
+    if (std::exchange(FrontCall::g_whole, false)) {
+        FrontCall::g_borrowed = !fs.call_words.empty();
+        ++(FrontCall::g_borrowed ? stats.borrowed : stats.appended);
+    }
+    if (FrontCall::g_expected.open) [[unlikely]] {
+        FrontCall::g_expected.Runs(fs.executing_macro,
+                                   fs.call_words.empty() ? std::span<const u32>{fs.parameters}
+                                                         : fs.call_words);
+    }
+}
+
+bool Maxwell3D::FrontState::CallShort(Maxwell3D& engine, Core::System& system,
+                                      VideoCommon::GpuSplit& split, FrontState& fs, u32 method,
+                                      OotMacros::Id oot) {
+    // What RunShort does here and only on a copy with 2 (Trial): keep these as plain as they are.
+    struct LiveCall {
+        Maxwell3D& engine;
+        Core::System& system;
+        VideoCommon::GpuSplit& split;
+        FrontState& fs;
+        u32 method;
+
+        std::span<const u32> Regs() const {
+            return fs.regs;
+        }
+        u32* Dram() {
+            return engine.native_data_ram.data();
+        }
+        bool Drops(u32 address, u32 value) const {
+            return engine.FrontLaneDrops(address, value);
+        }
+        bool Write(u32 address, u32 value) {
+            if (address >= MacroRegistersStart) {
+                return false;
+            }
+            engine.FrontWrite(split, fs, address, value, true, true);
+            // MME_DMA_READ (into data RAM) and MME_DMA_READ_FIFOED (into the load FIFO).
+            if (address == 0x157 || address == 0x158) [[unlikely]] {
+                fs.e2c_defer = 0;
+                engine.FrontDmaRead(split, fs, method, address, value);
+            }
+            return true;
+        }
+        void Done(const char* error, u32 dropped) {
+            if (error != nullptr) [[unlikely]] {
+                engine.GetNativeMacroEngine().native_execution_failed = true;
+                LOG_ERROR(HW_GPU, "Native MME (split front, OoT macro {:#x}) failed: {}", method,
+                          error);
+            }
+            // The old body's counts and its end.
+            VideoCommon::Nx2Profile::CountMethod(method, false);
+            FrontLaneMacroDone(fs, dropped, 0, 0, 0);
+            ++::Headchii::FrontCall::g_stats.short_body;
+            ++fs.call_lean_stats.calls;
+            ++fs.call_lean_stats.ticks;
+            ++fs.oot_stats.native;
+            ++fs.oot_ticks;
+            fs.parameters.clear();
+            fs.call_words = {};
+        }
+        bool TakeDrawPending() {
+            return std::exchange(fs.draw_pending, false);
+        }
+        void Finish() {
+            split.Defer(StageCall::FinishMacro{&engine, &system},
+                        VideoCommon::GpuSplit::Effect::Gpu,
+                        VideoCommon::Nx2FastDrawCount::Neutral() | StageCall::FinishMacroFlags);
+        }
+    };
+    fs.executing_macro = 0;
+    fs.packet_mode = 0;
+    engine.GetNativeMacroEngine().native_interpreter.active_dram = &engine.native_data_ram;
+    LiveCall live{engine, system, split, fs, method};
+    bool ran;
+    {
+        const VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Macro};
+        ran = ::Headchii::FrontCall::RunShort(
+            live, oot,
+            fs.call_words.empty() ? std::span<const u32>{fs.parameters} : fs.call_words);
+    }
+    if (!ran) [[unlikely]] {
+        fs.executing_macro = method;
+        return false;
+    }
+    if (FrontVerifyEnabled() && (++fs.calls & 4095) == 0) [[unlikely]] {
+        engine.FrontVerify(split, fs);
+    }
+    return true;
+}
+
+void Maxwell3D::FrontState::CallChecked(Maxwell3D& engine, Core::System& system,
+                                        VideoCommon::GpuSplit& split, FrontState& fs, u32 method,
+                                        OotMacros::Id oot) {
+    namespace FrontCall = ::Headchii::FrontCall;
+    using Trial = FrontCall::Trial<Regs::NUM_REGS, OotMacros::DataRamWords>;
+    // The front thread only.
+    static FrontCall::Record record;
+    static const auto trial = std::make_unique<Trial>();
+    auto& stats = FrontCall::g_stats;
+    ++stats.body_seen;
+    // What the short body takes as given, read as the old one reads it.
+    const bool given = FrontCall::ShortBody(ReadFrontCallSwitches()) && !fs.packet_on &&
+                       !fs.op_active && !fs.guard_list_reads && !fs.e2c_call && !fs.e2c_deferred;
+    // FrontWrite may fetch these registers from the back, at a place the copy cannot follow.
+    const bool unknown =
+        fs.e2c_mode_unknown || fs.e2c_shadow_unknown || fs.list_draw_stale != 0;
+    trial->Begin(fs.regs, fs.shadow, engine.native_data_ram,
+                 fs.call_words.empty() ? std::span<const u32>{fs.parameters} : fs.call_words,
+                 engine.front_lane.block, fs.draw_pending);
+    trial->lane_methods = engine.front_lane_methods;
+    trial->side_methods = CallSideMethods;
+    trial->record = &record;
+    record.Begin(split.WritePositionPeek());
+    fs.call_record = &record;
+    engine.FrontRunMacroFeaturesT<true>(system, split, fs);
+    fs.call_record = nullptr;
+    u32 difference =
+        given && record.handler && fs.packet_mode == 0 ? 0U : u32{FrontCall::DiffSwitches};
+    if (record.reads_memory) {
+        ++stats.body_memory;
+    } else if (unknown) {
+        ++stats.body_unknown;
+    } else {
+        ++stats.body_compared;
+        difference |= Trial::Compare(*trial, oot, fs.regs, fs.shadow, engine.native_data_ram,
+                                     split.WritePositionPeek() != record.position);
+    }
+    if (difference != 0) [[unlikely]] {
+        FrontCall::CountDifferences(stats, difference);
+        static u32 logged{};
+        if (logged++ < 16) {
+            LOG_ERROR(HW_GPU,
+                      "Front calls (HEADCHI_FRONT_CALL=2): macro {:#x} ({}) with {} words differs, "
+                      "kinds {:#x}: old body {} with {} writes ({} dropped), short body the same "
+                      "for {} ({} dropped)",
+                      method, OotMacros::Name(oot), trial->words.size(), difference,
+                      record.ran ? "ran" : "declined", record.writes.size(), record.dropped,
+                      trial->next, trial->dropped);
+        }
+    }
 }
 
 void Maxwell3D::FrontRunMacroLean(Core::System& system, VideoCommon::GpuSplit& split,
@@ -3590,6 +3808,41 @@ void Maxwell3D::FrontRunMacroLean(Core::System& system, VideoCommon::GpuSplit& s
             FrontRunMacroFeaturesT<false>(system, split, fs);
         }
         return;
+    }
+    // HEADCHI_FRONT_CALL: with no tool or experiment on (short_body) a macro whose handler is known
+    // needs none of the tests below it. The old body keeps 0xe2c, macros without a handler, a slot
+    // whose code or start moved, and the calls whose turn it is to print a report.
+    if (fs.short_body) {
+        namespace FrontCall = ::Headchii::FrontCall;
+        const u32 method = fs.executing_macro;
+        const auto& engine = GetNativeMacroEngine();
+        const auto positions = GetNativeMacroPositions();
+        const size_t slot = ((method - MacroRegistersStart) >> 1) % positions.size();
+        const OotMacros::Id oot =
+            slot < FrontState::MacroSlots && fs.oot_known[slot] &&
+                    fs.oot_generation[slot] == engine.native_code_generation &&
+                    fs.oot_start[slot] == positions[slot]
+                ? fs.oot_id[slot]
+                : OotMacros::Id::None;
+        FrontCall::Old reason;
+        if (oot == OotMacros::Id::E2C) {
+            reason = FrontCall::Old::E2c;
+        } else if (oot == OotMacros::Id::None) [[unlikely]] {
+            reason = FrontCall::Old::NoHandler;
+        } else if (((fs.oot_ticks + 1) & 0xffff) == 0 ||
+                   ((fs.call_lean_stats.ticks + 1) & 0xffff) == 0) [[unlikely]] {
+            reason = FrontCall::Old::Report;
+        } else if (fs.seq_dry != nullptr) [[unlikely]] {
+            reason = FrontCall::Old::Tool;
+        } else if (fs.front_call == FrontCall::Check) [[unlikely]] {
+            FrontState::CallChecked(*this, system, split, fs, method, oot);
+            return;
+        } else if (FrontState::CallShort(*this, system, split, fs, method, oot)) [[likely]] {
+            return;
+        } else {
+            reason = FrontCall::Old::Declined;
+        }
+        ++FrontCall::g_stats.old_body[static_cast<size_t>(reason)];
     }
     FrontRunMacroFeaturesT<true>(system, split, fs);
 }
@@ -4146,7 +4399,43 @@ void Maxwell3D::FrontRunMacroFeaturesT(Core::System& system, VideoCommon::GpuSpl
             if constexpr (Lean) {
                 // The handlers but 0xe2c's never append to the FIFO (only its 0x158 does, and
                 // EXP53's predicate): they read the words where they are.
-                if (oot != OotMacros::Id::E2C && !predicate) [[likely]] {
+                if (auto* const record = fs.call_record; record != nullptr) [[unlikely]] {
+                    // HEADCHI_FRONT_CALL=2: as the branch below, each write noted once it is done.
+                    const auto noted = [&](u32 address, u32 value) {
+                        const bool known = emit(address, value);
+                        record->reads_memory |= address == 0x157 || address == 0x158;
+                        record->position = split.WritePositionPeek();
+                        auto& write = record->writes.emplace_back();
+                        write.method = address;
+                        write.value = value;
+                        write.known = known;
+                        write.draw_pending = fs.draw_pending;
+                        write.block = front_lane.block;
+                        if (known) {
+                            write.reg = fs.regs[address];
+                            write.shadow = fs.shadow[address];
+                            for (size_t i = 0; i < CallSideMethods.size(); ++i) {
+                                write.side[i] = fs.regs[CallSideMethods[i]];
+                            }
+                        }
+                        return known;
+                    };
+                    OotFrontContext<decltype(noted), std::span<const u32>, true> context{
+                        params, native_data_ram.data(), std::span<const u32>{fs.regs}, noted};
+                    OotLane lane{this, &split, &fs.packet, (sw.list_lane & 4) != 0, 0, 0, 0, 0};
+                    if ((sw.list_lane & 2) != 0 && !fs.op_active && !trace && dry == nullptr &&
+                        seq == nullptr && !oot_verify) {
+                        context.lane = &lane;
+                    }
+                    handled = run_handler(context);
+                    if (context.lane != nullptr) {
+                        FrontLaneMacroDone(fs, lane.dropped, lane.checked, lane.differ,
+                                           lane.missed);
+                    }
+                    record->handler = true;
+                    record->ran = handled;
+                    record->dropped = lane.dropped;
+                } else if (oot != OotMacros::Id::E2C && !predicate) [[likely]] {
                     OotFrontContext<decltype(emit), std::span<const u32>, true> context{
                         params, native_data_ram.data(), std::span<const u32>{fs.regs}, emit};
                     // FRITCHII_FRONT_LIST_LANE bit 2: not while the emit does more than

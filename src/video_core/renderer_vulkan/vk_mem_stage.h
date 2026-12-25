@@ -20,9 +20,11 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/headchi_bind_sim.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/buffer_cache/mem_read_log.h"
 #include "video_core/headchi_back_lines.h"
+#include "video_core/headchi_dlss_count.h"
 #include "video_core/memstage_shadow.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
@@ -348,6 +350,7 @@ public:
     public:
         Fill(MemStage& stage_, Site site_, u32 index_ = 0) : stage{stage_} {
             if (t_fill_depth++ == 0) {
+                Headchii::BindSim::Touch(Headchii::BindSim::Site::Cache); // HEADCHI_BIND_SIM
                 t_fill_lean = stage_.lean.load(std::memory_order_relaxed);
             }
             lean = t_fill_lean;
@@ -511,6 +514,16 @@ public:
     /// The back: the bytes a ring packet's fill copied for tracker slot `slot` (0 to 2) of the
     /// draw it holds, or null (read game memory then).
     [[nodiscard]] const u8* TrackerBytes(const TrackerRecord& record, size_t slot) const noexcept;
+    /// HEADCHI_DLSS_COUNT and HEADCHI_DLSS_ACTORS: hashes and the place of what a draw of a skinned
+    /// program is filled with, from the cache and game memory as they are now. Null: another
+    /// program.
+    [[nodiscard]] static std::optional<VideoCommon::DlssCount::Taken> TakeCount(
+        Cache& cache, Tegra::MaxwellDeviceMemoryManager& memory, const DrawFacts& facts,
+        bool is_indexed);
+    /// The back: TakeCount's answer from the fill of the ring packet it holds, behind the bytes of
+    /// TrackerBytes. Null: none came with it.
+    [[nodiscard]] std::optional<VideoCommon::DlssCount::Taken> PlayedCount(
+        const TrackerRecord& record) const noexcept;
     /// Step 7's verify: the cache marked [address, address + size) CPU-written for a game write
     /// (a served gather or invalidation, a game core's trapped store). Any thread; only while ring
     /// packets' reads are compared. A difference over one is "game write, marked": the tracker
@@ -753,6 +766,11 @@ public:
     void PushConvert(Pass pass, const ComputePassRun& run);
     /// `texel`: a texel buffer's descriptor (counted apart in the stats line).
     void PushDescriptor(const DescriptorUpdateEntry& entry, bool texel = false);
+    /// HEADCHI_UNIFORM_ONCE: PushDescriptor for each, in order (none of them a texel buffer's).
+    void PushDescriptors(std::span<const DescriptorUpdateEntry> descriptors);
+    /// The `count` descriptors pushed last while they wait in the arena's newest entry, else empty.
+    [[nodiscard]] std::span<const DescriptorUpdateEntry> NewestDescriptors(
+        u32 count) const noexcept;
 
 private:
     friend class SeamClock;
@@ -906,7 +924,7 @@ private:
     /// An entry that runs as pushed (not Deferring): its typed play, with PushParts's checks.
     template <typename PlayFn>
     void RunNow(Cmd kind, PlayFn&& play);
-    void CountPush(Cmd kind) noexcept;
+    void CountPush(Cmd kind, u64 amount = 1) noexcept;
     [[nodiscard]] bool Deferring() const noexcept;
     [[nodiscard]] bool OwnedHere() const noexcept;
     /// This thread took the arena, or lets it go: the owner word and the thread's own note of it.
@@ -1373,6 +1391,7 @@ public:
         VkBuffer buffer{};
         VkDeviceSize offset{};
         bool mesh{}; ///< A task/mesh draw command (group counts)
+        bool moved{}; ///< copied ahead, and checked (HEADCHI_LIST_AHEAD=3)
     };
 
     explicit MemPlayer(const Device& device, MemoryAllocator& memory_allocator,
@@ -1422,6 +1441,30 @@ public:
     /// index buffer its play bound is bound again when that was in an earlier command buffer
     /// (VertexEpoch moved since). Only right after a play of this draw (IndexPlays moved).
     void EnsureIndexBinding();
+
+    /// HEADCHI_DLSS_ACTORS: the buffers the draw being recorded was bound with. No buffer: none
+    /// bound, or not known.
+    struct DrawIndices {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkIndexType type = VK_INDEX_TYPE_UINT32;
+    };
+    [[nodiscard]] DrawIndices BoundIndices() const noexcept {
+        return last_index_valid ? DrawIndices{last_index_buffer, last_index_offset, last_index_type}
+                                : DrawIndices{};
+    }
+    struct DrawVertices {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
+    [[nodiscard]] DrawVertices BoundVertices(u32 index) const noexcept {
+        if (index >= NUM_BOUND_VERTEX_BUFFERS || bound_vertex_buffers[index].epoch == ~u64{0}) {
+            return {};
+        }
+        const BoundVertexBuffer& bound = bound_vertex_buffers[index];
+        return {bound.buffer, bound.offset, bound.size};
+    }
 
     /// The remembered index buffer is forgotten and the vertex ones are no longer trusted as
     /// bound (SEAM changed): each is recorded again at its next bind, and bound again in a new

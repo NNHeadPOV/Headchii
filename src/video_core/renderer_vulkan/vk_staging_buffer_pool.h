@@ -14,10 +14,14 @@
 #include <vector>
 
 #include "common/common_types.h"
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "video_core/texture_cache/early_texture_stats.h"
+#endif
 
 #include "video_core/buffer_churn_stats.h"
 #include "video_core/renderer_vulkan/vk_buffer_recycler.h"
 #include "video_core/renderer_vulkan/vk_staging_ring.h"
+#include "video_core/renderer_vulkan/vk_staging_slow_frames.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -59,6 +63,11 @@ public:
         VideoCommon::BufferChurnStats::StagingCaller caller =
             VideoCommon::BufferChurnStats::StagingCaller::Other);
     void FreeDeferred(StagingBufferRef& ref);
+#ifdef HEADCHI_EARLY_TEXTURES
+    VideoCommon::Early::Lease ObserveUpload(const StagingBufferRef& ref);
+    VideoCommon::Early::Cursor stream_cursor;
+    VideoCommon::Early::Cursor ring_cursor;
+#endif
 
     [[nodiscard]] VkBuffer StreamBuf() const noexcept {
         return *stream_buffer;
@@ -72,6 +81,26 @@ public:
 
     /// Bytes of the cached staging buffers of a kind, idle or in use (EDEN_NX2_MEM_TRACE).
     [[nodiscard]] u64 CachedBytes(MemoryUsage usage);
+
+    /// HEADCHI_UNIFORM_ONCE=2: the mapped bytes of an upload this pool handed out; null when the
+    /// buffer is not one of its own. Slow to read when they lie in the card's memory.
+    [[nodiscard]] const u8* UploadBytes(VkBuffer buffer, VkDeviceSize offset,
+                                        size_t size) const noexcept {
+        if (buffer == *stream_buffer) {
+            return offset + size <= stream_pointer.size() ? stream_pointer.data() + offset
+                                                          : nullptr;
+        }
+        for (const StagingBuffers& level : upload_cache) {
+            for (const StagingBuffer& entry : level.entries) {
+                if (*entry.buffer == buffer) {
+                    return offset + size <= entry.mapped_span.size()
+                               ? entry.mapped_span.data() + offset
+                               : nullptr;
+                }
+            }
+        }
+        return nullptr;
+    }
 
     /// The stream buffer's size (the "Memory owners" line).
     [[nodiscard]] u64 StreamBufferBytes() const noexcept {
@@ -117,6 +146,11 @@ private:
         u32 log2_level;
         u64 index;
         u64 tick = 0;
+#ifdef HEADCHI_EARLY_TEXTURES
+        // Reuse invalidates a pending observation. Only retirement (unmapping) needs
+        // to wait for a later sweep while the worker still holds a reference.
+        std::shared_ptr<std::atomic<u64>> observer{};
+#endif
 
         StagingBufferRef Ref() const noexcept {
             return {
@@ -199,6 +233,14 @@ private:
 
     /// EXP104: offers an idle staging buffer being released to the pool (left empty if taken).
     void Retire(StagingBuffer& entry);
+
+    /// HEADCHI_STAGING_RELEASE, at a frame tick: at the ticks of a load (StagingLoadTicks) the
+    /// upload buffers over 32 MiB the GPU is done with go now.
+    void TickLoadRelease();
+
+    /// Frees every upload buffer over 32 MiB the GPU is done with, with a log line for
+    /// HEADCHI_STAGING_RELEASE_STATS. Returns how many went.
+    size_t ReleaseLargeIdleUploads(StagingLargeRelease reason);
     size_t Region(size_t iter) const noexcept {
         return iter / region_size;
     }
@@ -249,6 +291,13 @@ private:
     u64 unique_ids{};
 
     std::optional<UploadRing> upload_ring;
+
+    /// HEADCHI_STAGING_RELEASE (boot, off by default): TickLoadRelease runs.
+    bool release_large_at_loads{};
+    /// HEADCHI_STAGING_RELEASE_STATS (boot, off by default): one log line for every free of
+    /// upload buffers over 32 MiB, with its time and its reason, the switch above on or off.
+    bool large_release_stats{};
+    StagingLoadTicks load_ticks;
 };
 
 } // namespace Vulkan

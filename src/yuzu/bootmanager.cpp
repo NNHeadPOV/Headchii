@@ -56,6 +56,7 @@
 #include "core/cpu_manager.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/frontend/graphics_context.h"
+#include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/drivers/tas_input.h"
@@ -161,6 +162,9 @@ void GRenderWindow::Exit() {
 }
 
 GRenderWindow::~GRenderWindow() {
+    // The emulated controllers, console and devices hold callbacks in the engines.
+    // (zortos293/Lichii#3852, commit a1e6c76a7)
+    QtCommon::system->HIDCore().UnloadInputDevices();
     input_subsystem->Shutdown();
 }
 
@@ -703,6 +707,13 @@ void GRenderWindow::OnCameraCapture(int requestId, const QImage& img) {
 }
 
 bool GRenderWindow::event(QEvent* event) {
+    if (event->type() == QEvent::ShortcutOverride &&
+        static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape &&
+        input_subsystem->GetKeyboard()->IsKeyBound(Qt::Key_Escape)) {
+        // The Exit Fullscreen hotkey would take the key before the game gets it.
+        event->accept();
+        return true;
+    }
     if (event->type() == QEvent::TouchBegin) {
         TouchBeginEvent(static_cast<QTouchEvent*>(event));
         return true;

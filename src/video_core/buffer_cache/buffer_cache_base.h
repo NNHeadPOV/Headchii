@@ -45,6 +45,8 @@
 #include "video_core/buffer_cache/download_read_stats.h"
 #include "video_core/memory_stage_link.h"
 #include "video_core/buffer_cache/gpu_written_mirror.h"
+#include "video_core/buffer_cache/headchi_buffer_gc_retain.h"
+#include "video_core/buffer_cache/headchi_buffer_hint.h"
 #include "video_core/buffer_cache/read_run_stats.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/buffer_cache/store_footprint_live.h"
@@ -55,6 +57,9 @@
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/fence_release_stats.h"
+#include "video_core/headchi_bind_plan.h"
+#include "video_core/headchi_read_side_make.h"
+#include "video_core/headchi_uniform_once.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_runahead.h"
@@ -414,6 +419,41 @@ public:
 
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                    bool is_written, u32 indirect_offset = ~0U);
+
+    /// HEADCHI_BIND_PLAN: BindGraphicsStorageBuffer in two halves, the reading one and the storing
+    /// one.
+    struct PlannedStorage {
+        u32 stage{};
+        u32 index{};
+        u32 cbuf_index{};
+        u32 cbuf_offset{};
+        u32 indirect_offset{~0U};
+        bool is_written{};
+        GPUVAddr holder{}; ///< the table an indirect pointer is in; 0: none, nothing is bound
+        Binding binding{};
+    };
+    /// Reads the pointer and finds its device range. Touches none of the cache's tables.
+    [[nodiscard]] PlannedStorage WorkOutGraphicsStorageBuffer(u32 stage, u32 index, u32 cbuf_index,
+                                                              u32 cbuf_offset, bool is_written,
+                                                              u32 indirect_offset) const;
+    /// Stores it, as BindGraphicsStorageBuffer does after its reads.
+    void WriteDownGraphicsStorageBuffer(const PlannedStorage& planned);
+    /// Mode 2, after today's binds: the plan against what they stored.
+    void CheckPlannedStorageBuffer(const PlannedStorage& planned) const;
+    void CheckPlannedUniformBuffers(const Headchii::BindPlan::UniformRanges& planned) const;
+    /// The geometry UpdateGraphicsBuffers takes (mode 1) or compares (mode 2); null: it works out
+    /// its own, as without the switch.
+    void SetBindPlan(const Headchii::BindPlan::Geometry* plan) noexcept {
+        bind_plan = plan;
+    }
+    /// The bindings were last updated without a plan: the planner has not seen every dirty flag.
+    [[nodiscard]] bool BindPlanStale() const noexcept {
+        return bind_plan_stale;
+    }
+    /// The bound channel's address space.
+    [[nodiscard]] const Tegra::MemoryManager& GpuMemory() const noexcept {
+        return *gpu_memory;
+    }
 
     void UnbindGraphicsTextureBuffers(size_t stage);
 
@@ -1146,7 +1186,8 @@ private:
                ((device_addr + size) & ~Core::DEVICE_PAGEMASK);
     }
 
-    void RunGarbageCollector(bool aggressive_gc);
+    /// `drop_kept`: HEADCHI_BUFFER_GC_RETAIN's buffers go (HeadchiBufferGcRetain::Keeper).
+    void RunGarbageCollector(bool aggressive_gc, bool drop_kept = false);
 
     void BindHostIndexBuffer();
 
@@ -1209,6 +1250,7 @@ private:
     /// FRITCHII_BANK_FLAGGED: guest bytes of an upload over snapshotted pages, read once here
     /// (cached), then copied to staging and into the snapshots.
     Common::ScratchBuffer<u8> native_bank_refresh_scratch;
+    boost::container::small_vector<bool, 4> copy_share_scratched;
     /// FRITCHII_BANK_CENSUS: the 10 s line.
     void LogNativeBankCensus(std::chrono::steady_clock::time_point now);
     /// Sets the page's recheck flag (and its region bit with the table).
@@ -1340,6 +1382,13 @@ private:
                                std::span<const BufferCopy> copies);
 
     void MappedUploadMemory(Buffer& buffer, u64 total_size_bytes, std::span<BufferCopy> copies);
+
+    /// HEADCHI_COPY_SHARE (headchi_copy_share.h): MappedUploadMemory's reads of guest memory into
+    /// `staging`, on several threads. False: nothing was read. Copies over snapshotted pages went
+    /// through native_bank_refresh_scratch, at their src_offset (copy_share_scratched says which).
+    /// `awake`: on HEADCHI_COPY_AWAKE's threads instead (headchi_copy_awake.h).
+    [[nodiscard]] bool ShareUploadReads(Buffer& buffer, std::span<u8> staging,
+                                        std::span<const BufferCopy> copies, bool awake);
 
     void DownloadBufferMemory(Buffer& buffer_id);
 
@@ -1966,12 +2015,14 @@ private:
         /// already submitted scheduler tick, `side_tick`: a side copy could wait for it alone.
         bool side_eligible{};
         u64 side_tick{};
+        bool side_written{}; ///< the card had finished that write when the copy was asked for
         /// FRITCHII_READ_SIDE_COPY >= 2: the side copy's value (0: none). With 2 (verify) its
         /// bytes go to `verify_staging`, compared with `staging` at the landing; with 3 they are
         /// the download (no main-queue copy was recorded).
         u64 side_value{};
         bool side_verify{};
         Async_Buffer verify_staging{};
+        Headchii::ReadSideMake::Moment side_moment{}; ///< HEADCHI_READ_SIDE_MAKE
         u64 id{}; ///< numbered from 1, to find it again after a wait without the lock
     };
     /// Oldest first, and written to guest memory in that order: none lands over newer bytes.
@@ -2079,6 +2130,10 @@ private:
     std::vector<u8> guest_uint8_indices;
     /// Guest memory large uploads came from since the last cold hint (device address, size).
     std::vector<std::pair<DAddr, u64>> uploaded_buffer_ranges;
+    /// HEADCHI_BUFFER_HINT=1: the plan of what to hint, and whether uploaded_buffer_ranges was
+    /// full since the last window closed (uploads went unrecorded).
+    HeadchiBufferHint::Planner headchi_hint;
+    bool headchi_hint_over{};
 
     struct LRUItemParams {
         using ObjectType = BufferId;
@@ -2457,6 +2512,10 @@ private:
     u64 buffer_bytes = 0; ///< The buffers' own size (total_used_memory may be the device's)
     u64 minimum_memory = 0;
     u64 critical_memory = 0;
+    u64 retain_room_mark = 0; ///< HEADCHI_BUFFER_GC_RETAIN: up to this much memory in use
+    u64 retain_unseen_bytes = 0; ///< in use by the driver's count, not in total_used_memory
+    u32 retain_budget_frames = 0;
+    HeadchiBufferGcRetain::Keeper retain_keeper;
     BufferId inline_buffer_id;
 #ifdef YUZU_LEGACY
     bool immediately_free = false;
@@ -2510,6 +2569,29 @@ private:
     std::vector<std::pair<u64, Nx2Staging>> nx2_retired_list_copies;
     boost::container::small_vector<std::pair<BufferId, DAddr>, 8> nx2_list_copy_requests;
     bool nx2_collect_list_copies{};
+
+    // HEADCHI_BIND_PLAN, at the end: nothing above moves.
+    [[nodiscard]] Binding PlannedBinding(const Headchii::BindPlan::Range& range);
+    const Headchii::BindPlan::Geometry* bind_plan{};
+    bool bind_plan_stale{true};
+
+    // HEADCHI_UNIFORM_ONCE (headchi_uniform_once.h), at the end too. Only for a runtime with its
+    // calls, whose every bind is a new descriptor (none that persist, no binding index).
+    static constexpr bool HAS_UNIFORM_ONCE =
+        !P::IS_OPENGL && !P::HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS &&
+        !P::NEEDS_BIND_UNIFORM_INDEX && Headchii::UniformOnce::OnceRuntime<typename P::Runtime>;
+    /// False: nothing bound, today's loop runs.
+    bool BindHostGraphicsUniformBuffersOnce(size_t stage);
+    /// Asks the switches again when one changed. The reasons (Hold) to leave a stage alone.
+    [[nodiscard]] u32 UniformOnceHolds();
+    struct UniformOnceState {
+        int mode{Headchii::UniformOnce::Mode()};
+        bool asked{};
+        u32 generation{};
+        u32 held{};
+        u32 max_bytes{};
+        Headchii::UniformOnce::Stats stats;
+    } uniform_once;
 };
 
 } // namespace VideoCommon

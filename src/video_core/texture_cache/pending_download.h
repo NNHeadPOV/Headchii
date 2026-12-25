@@ -6,6 +6,7 @@
 #include <memory>
 #include <unordered_set>
 #include <cstddef>
+#include <cstdlib>
 #include <utility>
 #include "common/slot_vector.h"
 
@@ -19,11 +20,47 @@ struct PendingImageDownload {
     std::shared_ptr<Image> retired_image{};
     /// The GPU tick current when the retired image was deleted (0 without one, or on OpenGL).
     u64 retired_tick{};
+    /// The image's modification_tick when its copy was recorded (CommitAsyncFlushes).
+    u64 tick{};
 
     Image& GetImage(Common::SlotVector<Image>& images) const {
         return retired_image ? *retired_image : images[object_id];
     }
 };
+
+/// HEADCHI_IMAGE_READBACK (default 0 = as before; read once): a guest read of an image the GPU
+/// wrote again after an earlier read gets the new contents. Before, only the first read of an image
+/// waited for a copy; later ones took what the last queued copy had left in guest memory.
+/// After zortos293/Lichii#3602 (commit 25989b0c4), which clears GpuModified instead of keeping
+/// readback_tick: here more depends on that flag (write-backs, joins, prepared render targets).
+[[nodiscard]] inline bool ImageReadbackOn() {
+    static const bool on = [] {
+        const char* const value = std::getenv("HEADCHI_IMAGE_READBACK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
+
+/// Whether guest memory got the image's last GPU write (ImageBase::readback_tick).
+template <class Image>
+[[nodiscard]] constexpr bool GuestHasLastWrite(const Image& image) noexcept {
+    return image.readback_tick != 0 && image.readback_tick == image.modification_tick;
+}
+
+/// Whether a copy recorded at `tick` brings nothing newer than what a read already copied back.
+template <class Image>
+[[nodiscard]] constexpr bool IsOlderReadback(const Image& image, u64 tick) noexcept {
+    return tick != 0 && image.readback_tick >= tick;
+}
+
+/// A copy recorded at `tick` was written to guest memory. It counts only if the GPU has not written
+/// the image since, and the CPU has not either (dirty now, or uploaded again since the copy).
+template <class Image>
+constexpr void NoteReadback(Image& image, u64 tick, bool cpu_modified) noexcept {
+    if (image.modification_tick == tick && image.load_tick < tick && !cpu_modified) {
+        image.readback_tick = tick;
+    }
+}
 
 // Whole-image copies are recorded together at commit time. Repeated requests
 // for the same live image therefore observe the same contents. Keep the first

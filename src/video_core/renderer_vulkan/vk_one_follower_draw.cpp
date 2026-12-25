@@ -39,7 +39,12 @@
 
 #include "common/dkb_frame_trace.h"
 #include "common/fritchii_page_flags.h"
+#include "common/headchi_back_delay.h"
+#include "common/headchi_bind_sim.h"
+#include "common/headchi_fill_core.h"
+#include "common/headchi_late_bind.h"
 #include "common/scope_exit.h"
+#include "common/thread.h"
 #include "video_core/fritchii_occl_flag.h"
 #include "video_core/fritchii_delta_path.h"
 #include "video_core/fritchii_e_split.h"
@@ -105,6 +110,112 @@ template <typename T>
 [[nodiscard]] bool SameBytes(const T& a, const T& b) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
     return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
+
+/// HEADCHI_FILL_CORE=1 (headchi_fill_core.h), on GPUBack: `fill` here, or on the helper thread
+/// while GPUBack waits, by turns; timed both ways. The helper acts as GPUBack: its per-call state
+/// goes along and comes back, as ESplit::Run moves it for FRITCHII_ESPLIT_DEPTH=0.
+template <typename Fill>
+bool TimedFill(const Maxwell3D& engine, const GraphicsPipeline* pipeline,
+               const Common::SpinRecursiveMutex& cache_mutex, Fill&& fill) {
+    namespace FillCore = Headchii::FillCore;
+    namespace LateBind = Headchii::LateBind;
+    namespace ESplit = VideoCommon::ESplit;
+    auto& meter = FillCore::g_meter;
+    const auto& flags = engine.dirty.flags;
+    const bool buffers_set =
+        flags[VideoCommon::Dirty::VertexBuffers] || flags[VideoCommon::Dirty::IndexBuffer];
+    const u64 sent = OneF::PushedNow();
+    const auto note = [&](bool filled) {
+        if (filled && pipeline != nullptr) {
+            meter.NoteDraw(pipeline, buffers_set, sent);
+        } else {
+            meter.BreakRuns();
+        }
+        return filled;
+    };
+    const bool was_counting = meter.Now() == FillCore::Counting;
+    const FillCore::Side side = meter.Begin(FillCore::Ticks());
+    if (const bool counting = side == FillCore::Counting; counting != was_counting) {
+        // The late bind counter runs in its own turns only: its hooks would be in the times.
+        static_assert(LateBind::Windows[2] == 4);
+        auto& mode = LateBind::Detail::g_mode_word;
+        if (!counting) {
+            mode.store(LateBind::Off + 1, std::memory_order_relaxed);
+        }
+        const LateBind::Totals turn = LateBind::g_window.Take();
+        if (counting) {
+            LateBind::g_window.Reset(false);
+            mode.store(LateBind::Count + 1, std::memory_order_relaxed);
+        } else {
+            meter.EndTurn({.turns = 1,
+                           .draws = turn.draws,
+                           .dispatches = turn.dispatches,
+                           .dropped = turn.reads_dropped,
+                           .flushes = turn.flush_draw[LateBind::AnyBound][2] +
+                                      turn.flush_dispatch[LateBind::AnyBound][2],
+                           .lends = turn.lent_restart});
+        }
+    }
+    if (side == FillCore::Counting) {
+        const bool filled = fill();
+        meter.EndCounted(filled);
+        return note(filled);
+    }
+    // The lock GPUBack holds would keep the helper out: left out of both turns.
+    const bool held = cache_mutex.IsHeldByCurrentThread();
+    if (side == FillCore::OnBack || held) {
+        FillCore::Marks marks;
+        const bool filled = FillCore::Timed(marks, fill);
+        meter.End(marks.at.front(), marks.at.back(), marks, filled, held);
+        if (!held && meter.CoreCheckDue()) [[unlikely]] {
+            meter.NoteLocalCore(Common::PerformanceCoreMaskFor(Common::CurrentProcessorNumber()));
+        }
+        return note(filled);
+    }
+    const u64 begin = FillCore::Ticks();
+    struct Job {
+        std::remove_reference_t<Fill>& fill;
+        OneF::EngineTls tls;
+        alignas(16) std::array<u8, ESplit::FillStateBytes> state;
+        FillCore::Marks marks;
+        int core;
+        bool look;
+        bool filled;
+    } job{fill, {}, {}, {}, -1, meter.CoreCheckDue(), false};
+    const auto take_back = [&job] {
+        OneF::PutEngineTls(job.tls);
+        ESplit::g_fill_state.install(job.state.data(), true);
+    };
+    OneF::TakeEngineTls(job.tls);
+    ESplit::g_fill_state.capture(job.state.data(), true);
+    try {
+        FillCore::g_helper->Run(
+            [](void* argument) {
+                Job& on = *static_cast<Job*>(argument);
+                OneF::PutEngineTls(on.tls);
+                ESplit::g_fill_state.install(on.state.data(), false);
+                SCOPE_EXIT {
+                    OneF::TakeEngineTls(on.tls);
+                    ESplit::g_fill_state.capture(on.state.data(), false);
+                };
+                on.filled = FillCore::Timed(on.marks, on.fill);
+                if (on.look) [[unlikely]] {
+                    on.core = Common::CurrentProcessorNumber();
+                }
+            },
+            &job);
+    } catch (...) {
+        take_back();
+        throw;
+    }
+    take_back();
+    meter.End(begin, FillCore::Ticks(), job.marks, job.filled, false);
+    if (job.look) [[unlikely]] {
+        meter.NoteCores(Common::PerformanceCoreMaskFor(Common::CurrentProcessorNumber()),
+                        Common::PerformanceCoreMaskFor(job.core));
+    }
+    return note(job.filled);
 }
 
 [[nodiscard]] constexpr size_t Padded(size_t bytes) noexcept {
@@ -646,9 +757,12 @@ bool OneFollowerDraw::FillRing(Maxwell3D& engine, GraphicsPipeline* pipeline, bo
     }
     // HEADCHI_PAR_DRAW=3: the packet gets room for the slot's values (PushRingDraw).
     r.mem_stage.SetParValues(par_serial, par_count);
+    Headchii::FillCore::Mark(1); // HEADCHI_FILL_CORE: from here on the buffer cache
     const bool filled =
         r.mem_stage.FillRingDraw(r.buffer_cache, draw_facts, is_indexed, position, seq, 0, nullptr,
                                  nullptr, &handle_values, null_pointer_handles, list_args);
+    Headchii::BindSim::EndMove(false, filled);  // HEADCHI_BIND_SIM
+    Headchii::LateBind::EndUnit(false, filled); // HEADCHI_LATE_BIND: not filled is lent
     if (par_serial != 0 && !filled) [[unlikely]] {
         Headchii::ParDraw::Cancel(par_serial); // not pushed: the draw is lent, R reads E's engine
     }
@@ -950,6 +1064,7 @@ bool OneFollowerDraw::FillAndPush(Maxwell3D& engine, bool is_indexed, u64 seq, b
                                   LentReason& reason) {
     // HEADCHI_PAR_DRAW >= 1: 1 in 16 unlent draws timed whole (off: one load and a branch).
     const Headchii::ParDraw::FillTimer par_fill_timer;
+    const Headchii::BindSim::DrawScope bind_sim_draw; // HEADCHI_BIND_SIM
     // FRITCHII_ONEF_NULL_FILL=1 (test only, the picture breaks; the front split's front-wall
     // probe): no flush, fill or push, R draws nothing; TickWork as after a push. Off: one
     // relaxed load.
@@ -1255,11 +1370,21 @@ bool OneFollowerDraw::FillAndPush(Maxwell3D& engine, bool is_indexed, u64 seq, b
         // Helper CP: FillRing's own work; the handle values and the fill ("memory fill" and
         // its fine zones) are nested zones of their own.
         const Profile::FineScope setup_zone{Profile::Zone::DrawFillSetup};
-        if (!FillRing(engine, pipeline, is_indexed, position, seq, buffer_number, reason,
-                      list)) {
+        if (Headchii::FillCore::Running()) [[unlikely]] { // HEADCHI_FILL_CORE
+            const auto fill = [&] {
+                return FillRing(engine, pipeline, is_indexed, position, seq, buffer_number, reason,
+                                list);
+            };
+            if (!TimedFill(engine, pipeline, rasterizer.buffer_cache.mutex, fill)) {
+                return false;
+            }
+        } else if (!FillRing(engine, pipeline, is_indexed, position, seq, buffer_number, reason,
+                             list)) {
             return false;
         }
     }
+    // HEADCHI_DELAY_BACK_NS (off: one load and a branch): only here, on E, never at R's play.
+    Headchii::BackDelay::Unit(false, OneF::OnEngineThread());
     {
         const Profile::FineScope push_zone{Profile::Zone::DrawPush}; // helper CP
         OneF::PushDraw(engine, seq, buffer_number, push_flags, pipeline, push_occl);

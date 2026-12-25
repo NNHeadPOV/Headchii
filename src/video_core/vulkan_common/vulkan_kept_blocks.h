@@ -5,8 +5,11 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +35,13 @@ namespace Vulkan {
 /// FRITCHII_KEEP_BLOCKS_PREMAKE=1 (boot, default 0): the cap's worth of blocks is made at boot
 /// (VMA's default block size, in the memory type images take), so the first area loads find
 /// them too.
+///
+/// HEADCHI_BLOCKS_READY (boot, default 0 = off; 1 = 8 blocks; 2 to 16 = that many): so many blocks
+/// of the allocator's default size, in the memory type images take, are kept ready by a thread of
+/// its own. A new block is mostly 0.1 to 0.3 ms in the driver, but sometimes 7 to 30 ms, on the
+/// thread that draws. The thread makes at most one block a frame, asked for at the frame's end,
+/// and only while the device budget leaves room for one more besides. After memory ran short it
+/// makes none for 30 s. Works without FRITCHII_KEEP_BLOCKS; with it both amounts add up.
 class KeptBlocks {
 public:
     struct Totals {
@@ -43,6 +53,9 @@ public:
         u64 released_bytes{};
         u64 refused{}; ///< Freed blocks not kept: over the cap or the limit
     };
+
+    static constexpr u32 DefaultReady = 8; ///< HEADCHI_BLOCKS_READY=1
+    static constexpr u32 MaxReady = 16;
 
     explicit KeptBlocks(VkDevice device, PFN_vkAllocateMemory allocate, PFN_vkFreeMemory free,
                         const VkPhysicalDeviceMemoryProperties& properties);
@@ -56,6 +69,14 @@ public:
 
     /// FRITCHII_KEEP_BLOCKS's cap in bytes (0 = off).
     [[nodiscard]] static u64 SwitchCap();
+
+    /// HEADCHI_BLOCKS_READY's number of blocks (0 = off).
+    [[nodiscard]] static u32 ReadyCount();
+    [[nodiscard]] static u32 ParseReady(const char* value);
+
+    /// Starts the thread that keeps `count` blocks ready. Once, before Activate. False (and
+    /// nothing started) when such a block cannot be kept.
+    bool StartReady(u32 memory_type, VkDeviceSize size, u32 count, VkMemoryAllocateFlags flags);
 
     /// VMA's memory calls go through these kept blocks until Close.
     void Activate() noexcept;
@@ -100,6 +121,8 @@ public:
     /// The driver's calls under VMA, for the 10 s line.
     void CountDriverAllocation(u64 bytes, u64 ns) noexcept;
     void CountDriverFree(u64 ns) noexcept;
+    /// With HEADCHI_BLOCKS_READY: a driver allocation one of the emulator's threads waited for.
+    void NoteDriverCall(const VkMemoryAllocateInfo& info, u64 ns);
 
 private:
     struct Key {
@@ -114,7 +137,12 @@ private:
     };
 
     [[nodiscard]] std::optional<Key> KeyOf(const VkMemoryAllocateInfo& info) const noexcept;
-    [[nodiscard]] u64 Allowed() const;
+    /// The most all blocks may hold; for a block that is not a ready one, 0 with the switch off.
+    [[nodiscard]] u64 Allowed(bool ready) const;
+    [[nodiscard]] u32 ReadyStock() const; ///< With the mutex held
+    void AskForReady();
+    void ReadyThread(std::stop_token token);
+    void LogReady(double seconds);
     void AddKept(const Key& key);
     void RemoveKept(const Key& key);
     void FreeTimed(VkDeviceMemory memory);
@@ -143,6 +171,27 @@ private:
     std::atomic<u64> driver_frees{0};
     std::atomic<u64> driver_free_ns{0};
     s64 last_log_ns{};
+
+    // HEADCHI_BLOCKS_READY. The first three are set once, before the thread starts.
+    struct ReadyTotals {
+        u64 handed{};      ///< Ready blocks handed out
+        u64 missed{};      ///< Driver calls for this size on the emulator's threads
+        u64 missed_ns{};
+        u64 missed_longest_ns{};
+        u64 made{};        ///< Made by the thread
+        u64 made_ns{};
+        u64 made_longest_ns{};
+        u64 failed{};
+        u32 lowest{~u32{0}}; ///< The fewest ready
+    };
+    Key ready_key;
+    u32 ready_count{};
+    u64 ready_bytes{};
+    bool ready_asked{};        ///< The thread has a block to make
+    s64 ready_pause_until_ns{};
+    ReadyTotals ready_totals;
+    std::condition_variable_any ready_wake;
+    std::jthread ready_thread;
 };
 
 } // namespace Vulkan

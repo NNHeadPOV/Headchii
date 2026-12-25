@@ -2,6 +2,8 @@
 
 #include "common/lowend_sim.h"
 #include "common/frame_budget.h"
+#include "common/frame_counts.h"
+#include "common/headchi_own_waits.h"
 
 #include <algorithm>
 #include <chrono>
@@ -267,6 +269,8 @@ struct Entry {
     Stage stage{};
     Reading last{};
     Totals totals{};
+    Reading split{};    ///< at SplitFrame's newest reading
+    u64 split_number{}; ///< the number of that call, 0 = none
 #ifdef _WIN32
     HANDLE handle{};
 #elif defined(FRITCHII_BUDGET_CLOCKID)
@@ -311,7 +315,6 @@ struct Report {
     std::array<u32, WaitTargets> second{};
 };
 Report g_report;
-constexpr double ReportSeconds = 10.0;
 constexpr std::array<const char*, WaitTargets> StageNames{"Front",  "Back", "Render", "Game",
                                                           "Worker", "GPU",  "other"};
 
@@ -490,6 +493,13 @@ void LogReport() {
              report.seconds, report.frames, frame_ms, frame_ms > 0 ? "frame" : "second", gpu,
              threads, report.windows, TallyText(report.first, "sync"),
              TallyText(report.second, "none"));
+    // HEADCHI_BUDGET_SECONDS: the work behind those numbers, from the same seconds.
+    if (const u32 wish = FrameCounts::Seconds(); wish != 0) {
+        LOG_INFO(Frontend, "Frame counts (HEADCHI_BUDGET_SECONDS={}) {:.1f} s, {:.0f} "
+                           "frames, {}",
+                 wish, report.seconds, report.frames,
+                 FrameCounts::Text(FrameCounts::TakeCounts(), report.frames));
+    }
     g_report = {};
 }
 
@@ -530,6 +540,19 @@ void NoteFrame() {
 }
 
 } // namespace Detail
+
+bool ReadOwnWaits(OwnWaits& out) noexcept {
+    const WaitSlot* const slot = t_slot;
+    if (slot == nullptr || slot->state.load(std::memory_order_relaxed) != WaitState::None) {
+        return false;
+    }
+    out.ticks = Ticks();
+    out.frames = g_frames.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < WaitTargets; ++i) {
+        out.waited[i] = slot->waited[i].load(std::memory_order_relaxed);
+    }
+    return true;
+}
 
 void RegisterThread(const char* name) {
     Stage stage{};
@@ -583,6 +606,7 @@ void Reset() {
     g_window.started = false;
     g_limit = {};
     g_report = {};
+    static_cast<void>(FrameCounts::TakeCounts());
     for (Entry& entry : g_threads) {
         entry.totals = {};
     }
@@ -672,6 +696,7 @@ Sample Take() {
             g_cycles_bad = true;
             for (Entry& entry : g_threads) {
                 entry.fresh = true;
+                entry.split_number = 0;
             }
             sample.loads = {};
         }
@@ -716,11 +741,94 @@ Sample Take() {
     ++report.windows;
     ++report.first[static_cast<size_t>(sample.verdict.first)];
     ++report.second[static_cast<size_t>(sample.verdict.second)];
-    if (report.seconds >= ReportSeconds) {
+    if (report.seconds >= FrameCounts::ReportAfter(FrameCounts::Seconds())) {
         LogReport();
     }
     g_limit.Apply(sample.verdict);
     return sample;
+}
+
+std::string SplitFrame(bool text) {
+    // The present thread's alone: this call's number and where the frame began.
+    static u64 number = 1;
+    static u64 begin_ns = 0;
+    static u64 begin_gpu_ns = 0;
+    ++number;
+    if (!Wanted()) {
+        return text ? "not split, the waits are counted only while the performance overlay shows"
+                    : std::string{};
+    }
+    std::unique_lock lock{g_mutex, std::try_to_lock};
+    if (!lock.owns_lock()) {
+        return text ? "not split, the overlay was reading the threads" : std::string{};
+    }
+    const u64 now_ns = NowNs();
+    const u64 gpu_ns = Detail::g_gpu_busy_ns.load(std::memory_order_relaxed);
+    const double frame_ms = static_cast<double>(now_ns - std::exchange(begin_ns, now_ns)) / 1e6;
+    const double gpu_ms =
+        static_cast<double>(gpu_ns - std::exchange(begin_gpu_ns, gpu_ns)) / 1e6;
+
+    std::string threads;
+    int core = 0;
+    for (size_t i = 0; i < g_threads.size(); ++i) {
+        Entry& entry = g_threads[i];
+        if (!entry.used) {
+            continue;
+        }
+        const bool game = entry.stage == Stage::Game;
+        core += game ? 1 : 0;
+        Reading now;
+        if (!ReadThread(entry, now.cpu)) {
+            continue; // it has exited; Take lets it go
+        }
+        now.clock = ThreadClock();
+        if (!ReadWaits(g_slots[i], now)) {
+            continue;
+        }
+        const Reading before = std::exchange(entry.split, now);
+        // Only with a reading at the previous present: the numbers are this frame's alone.
+        if (std::exchange(entry.split_number, number) + 1 != number || !text ||
+            now.cpu < before.cpu || now.clock <= before.clock || now.ticks <= before.ticks) {
+            continue;
+        }
+        const double ms_per_tick = frame_ms / static_cast<double>(now.ticks - before.ticks);
+        const auto ms_of = [&](u64 from, u64 to) {
+            return to > from ? static_cast<double>(to - from) * ms_per_tick : 0.0;
+        };
+        Totals waits;
+        double credited = 0;
+        u64 total_before = 0;
+        u64 total_now = 0;
+        for (size_t target = 0; target < WaitTargets; ++target) {
+            waits.waited[target] = ms_of(before.waited[target], now.waited[target]);
+            credited += waits.waited[target];
+            total_before += before.waited[target];
+            total_now += now.waited[target];
+        }
+        // As in Take: the total is exact, a wait still open can move between targets.
+        const double waited = (std::min)(ms_of(total_before, total_now), frame_ms);
+        if (credited > waited) {
+            for (double& ms : waits.waited) {
+                ms *= waited / credited;
+            }
+        }
+        const double cpu_ms = static_cast<double>(now.cpu - before.cpu) /
+                              static_cast<double>(now.clock - before.clock) * frame_ms;
+        fmt::format_to(std::back_inserter(threads),
+                       "; {}{} not waiting {:.2f} (CPU without spinning {:.2f}), waits for {}",
+                       StageNames[static_cast<size_t>(entry.stage)],
+                       game ? fmt::format(" {}", core) : "", frame_ms - waited,
+                       (std::max)(cpu_ms - ms_of(before.spun, now.spun), 0.0),
+                       WaitText(waits, 1.0));
+    }
+    if (!text) {
+        return {};
+    }
+    if (threads.empty()) {
+        return "not split, no reading at the frame's start";
+    }
+    return fmt::format("{:.2f} ms; card busy {:.2f} (submissions seen finished in it){}", frame_ms,
+                       gpu_ms, threads);
 }
 
 } // namespace Common::FrameBudget

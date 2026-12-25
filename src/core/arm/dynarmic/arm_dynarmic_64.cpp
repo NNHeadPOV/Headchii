@@ -25,6 +25,7 @@
 #include "core/arm/dynarmic/window_trace.h"
 #include "core/core_timing.h"
 #include "core/hardware_properties.h"
+#include "core/headchi_store_short.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "dynarmic/interface/A64/config.h"
@@ -193,6 +194,21 @@ private:
 
 void DynarmicCallbacks64::MemoryWrite(Dynarmic::A64::VAddr vaddr, u64 value, std::size_t size) {
     if (CheckMemoryAccess(vaddr, size, Kernel::DebugWatchpointType::Write)) {
+        // HEADCHI_STORE_SHORT: a store into the block of this core's last watched store.
+        if (auto& shortcut = Headchii::StoreShort::g_table; shortcut.Enabled()) [[unlikely]] {
+            const std::size_t core = m_parent.m_core_index;
+            bool stored = false;
+            switch (size) {
+            case sizeof(u64): stored = shortcut.Store(&m_memory, core, vaddr, u64(value)); break;
+            case sizeof(u32): stored = shortcut.Store(&m_memory, core, vaddr, u32(value)); break;
+            case sizeof(u16): stored = shortcut.Store(&m_memory, core, vaddr, u16(value)); break;
+            case sizeof(u8): stored = shortcut.Store(&m_memory, core, vaddr, u8(value)); break;
+            default: break;
+            }
+            if (stored) {
+                return;
+            }
+        }
         switch (size) {
         case sizeof(u64): return m_memory.Write64(vaddr, u64(value));
         case sizeof(u32): return m_memory.Write32(vaddr, u32(value));
@@ -204,6 +220,12 @@ void DynarmicCallbacks64::MemoryWrite(Dynarmic::A64::VAddr vaddr, u64 value, std
 }
 void DynarmicCallbacks64::MemoryWrite128(u64 vaddr, Dynarmic::A64::Vector value) {
     if (CheckMemoryAccess(vaddr, 16, Kernel::DebugWatchpointType::Write)) {
+        // HEADCHI_STORE_SHORT: all 16 bytes at once.
+        if (auto& shortcut = Headchii::StoreShort::g_table;
+            shortcut.Enabled() &&
+            shortcut.Store(&m_memory, m_parent.m_core_index, vaddr, value)) [[unlikely]] {
+            return;
+        }
         m_memory.Write64(vaddr, value[0]);
         m_memory.Write64(vaddr + 8, value[1]);
     }

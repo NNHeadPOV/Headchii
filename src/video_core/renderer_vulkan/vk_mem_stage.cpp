@@ -198,15 +198,21 @@
 
 #include "common/assert.h"
 #include "common/fritchii_write_ring.h"
+#include "common/headchi_bind_record.h"
+#include "common/headchi_bind_sim.h"
+#include "common/headchi_fill_core.h"
+#include "common/headchi_second_back.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/spin_recursive_mutex.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/gpu.h"
+#include "video_core/headchi_dlss_actors.h"
 #include "video_core/headchi_r_lean.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/memory_manager.h"
 #include "video_core/memory_stage_link.h"
+#include "video_core/fritchii_e_split.h"
 #include "video_core/fritchii_e_split_thread.h"
 #include "video_core/fritchii_fill_cuts.h"
 #include "video_core/nx2_debug_control.h"
@@ -215,6 +221,7 @@
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_runahead.h"
 #include "video_core/ocarina_upscale.h"
+#include "video_core/renderer_vulkan/list_ahead.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/link_stats.h"
@@ -225,6 +232,8 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 #include "video_core/one_follower.h"
+#include "video_core/headchi_bind_plan.h"
+#include "video_core/headchi_ring_ready.h"
 #include "video_core/headchi_par_draw.h"
 
 namespace Vulkan {
@@ -1336,6 +1345,287 @@ void MemStage::EndHeldFill() {
     }
 }
 
+namespace {
+
+/// HEADCHI_BIND_RECORD: the first `bytes` bytes of a uniform buffer, as today's upload reads them:
+/// after a report the render thread has still to write there (BeforeEngineRead).
+void RecordConstants(Headchii::BindRecord::Ring& ring, u32 slot,
+                     const Headchii::BindRecord::Range& range, u32 bytes,
+                     Tegra::MaxwellDeviceMemoryManager& memory) {
+    namespace OneF = VideoCommon::OneFollower;
+    ring.AddUniform(
+        slot, range, bytes, OneF::g_report_landing_watch.load(std::memory_order_relaxed),
+        [&] { OneF::BeforeEngineRead(range.address, bytes); },
+        [&](u8* to) { memory.ReadBlockUnsafe(range.address, to, bytes); });
+}
+
+/// HEADCHI_BIND_RECORD for a dispatch: after its storage binds, what a second thread would need to
+/// fill it. Only reads.
+struct DispatchRecord {
+    using Cache = MemStage::Cache;
+    using Range = Headchii::BindRecord::Range;
+
+    void Make(Headchii::BindRecord::Ring& ring, Cache& cache, const MemStage::DispatchFacts& facts,
+              Tegra::MaxwellDeviceMemoryManager& memory, const std::vector<u32>& handles,
+              const void* view, u32 view_bytes, std::optional<GPUVAddr> indirect) {
+        using Headchii::BindRecord::Kind;
+        constexpr u32 Slot = Headchii::BindRecord::ComputeStage * 32;
+        ring.Begin(Headchii::BindRecord::Dispatch);
+        // As UpdateComputeUniformBuffers and BindHostComputeUniformBuffers find them.
+        const VideoCommon::CacheInputs inputs = cache.Inputs();
+        const auto& launch = inputs.LaunchDescription();
+        for (u32 mask = facts.uniform_mask; mask != 0; mask &= mask - 1) {
+            const u32 index = static_cast<u32>(std::countr_zero(mask));
+            uniforms[index] = {};
+            if (((launch.const_buffer_enable_mask >> index) & 1) == 0) {
+                continue;
+            }
+            const auto& bound = launch.const_buffer_config[index];
+            const std::optional<DAddr> device = cache.GpuMemory().GpuToCpuAddress(bound.Address());
+            const u32 size = bound.size;
+            const u32 bytes = (std::min)(size, (*facts.uniform_sizes)[index]);
+            if (!device || *device == 0 || bytes == 0) {
+                continue;
+            }
+            uniforms[index] = {*device, size};
+            RecordConstants(ring, Slot + index, uniforms[index], bytes, memory);
+        }
+        cache.ForEachBoundBuffer(true, [&](u32, bool storage, u32 index, bool, const auto& binding,
+                                           u32 size, const auto*, u32) {
+            if (storage) {
+                ring.Add(Kind::Storage, Slot + index, binding.device_addr, size);
+            }
+        });
+        if (indirect) {
+            ring.Add(Kind::Indirect, 0, *indirect, 12);
+        }
+        ring.AddBytes(Kind::Handles, handles.data(), handles.size() * sizeof(u32));
+        ring.AddBytes(Kind::View, view, view_bytes);
+        ring.Post();
+    }
+
+    /// After the cache bound the dispatch's buffers: its uniform buffers against the record's.
+    void Check(Headchii::BindRecord::Ring& ring, Cache& cache, u32 mask) const {
+        u64 differ = 0;
+        u32 left = 0; // recorded and not seen in the cache
+        for (; mask != 0; mask &= mask - 1) {
+            const u32 index = static_cast<u32>(std::countr_zero(mask));
+            left |= uniforms[index] != Range{} ? 1U << index : 0U;
+        }
+        cache.ForEachBoundBuffer(true, [&](u32, bool storage, u32 index, bool, const auto& binding,
+                                           u32, const auto*, u32) {
+            if (!storage) {
+                differ += uniforms[index] != Range{binding.device_addr, binding.size} ? 1 : 0;
+                left &= ~(1U << index);
+            }
+        });
+        ring.NoteRanges(differ + static_cast<u64>(std::popcount(left)));
+    }
+
+    std::array<Range, 32> uniforms{};
+};
+
+/// HEADCHI_BIND_SIM=2 and HEADCHI_SECOND_BACK=1 for a dispatch: after its storage binds, the game
+/// memory a second thread would read for it. Only reads.
+template <typename Lanes>
+void NoteDispatchRanges(Lanes& lanes, MemStage::Cache& cache,
+                        const MemStage::DispatchFacts& facts, std::optional<GPUVAddr> indirect) {
+    // The uniform buffers as DispatchRecord::Make finds them.
+    const VideoCommon::CacheInputs inputs = cache.Inputs();
+    const auto& launch = inputs.LaunchDescription();
+    for (u32 mask = facts.uniform_mask; mask != 0; mask &= mask - 1) {
+        const u32 index = static_cast<u32>(std::countr_zero(mask));
+        if (((launch.const_buffer_enable_mask >> index) & 1) == 0) {
+            continue;
+        }
+        const auto& bound = launch.const_buffer_config[index];
+        const u32 size = bound.size;
+        if (const auto device = cache.GpuMemory().GpuToCpuAddress(bound.Address())) {
+            lanes.Constant(*device, (std::min)(size, (*facts.uniform_sizes)[index]), size);
+        }
+    }
+    cache.ForEachBoundBuffer(true, [&](u32, bool storage, u32, bool, const auto& binding, u32 size,
+                                       const auto*, u32) {
+        if (storage) {
+            lanes.Bound(binding.device_addr, size);
+        }
+    });
+    if (indirect) {
+        lanes.Bound(cache.GpuMemory().GpuToCpuAddress(*indirect).value_or(0), 12);
+    }
+}
+
+/// HEADCHI_BIND_PLAN (headchi_bind_plan.h): GPUBack's half of a draw's binds. One for the program:
+/// used with the buffer cache's lock held, and another engine or address space starts it anew.
+struct BindPlanSide {
+    using Cache = MemStage::Cache;
+
+    /// Reads game memory and the engine; the cache only for its limits.
+    void WorkOut(const Cache& cache, const MemStage::DrawFacts& facts, bool is_indexed, int mode) {
+        namespace BindPlan = Headchii::BindPlan;
+        BindPlan::Stats& stats = BindPlan::g_stats;
+        const bool timed = (++stats.draws & 63) == 0;
+        const u64 start = timed ? NowNs() : 0;
+        if (cache.BindPlanStale()) {
+            planner.Forget();
+        }
+        storages.clear();
+        for (u32 stage = 0; stage < 5; ++stage) {
+            if ((facts.stages & (1U << stage)) == 0) {
+                continue;
+            }
+            const auto add = [&](u32 index, const auto& desc) {
+                storages.push_back(cache.WorkOutGraphicsStorageBuffer(
+                    stage, index, desc.cbuf_index, desc.cbuf_offset, desc.is_written,
+                    desc.indirect_offset));
+            };
+            if (facts.staged != nullptr) {
+                for (u32 i = 0; i < facts.staged->ssbo_counts[stage]; ++i) {
+                    add(i, facts.staged->ssbos[stage][i]);
+                }
+                continue;
+            }
+            u32 index = 0;
+            for (const auto& desc : facts.stage_infos[stage].storage_buffers_descriptors) {
+                ASSERT(desc.count == 1);
+                add(index++, desc);
+            }
+        }
+        const VideoCommon::CacheInputs inputs = cache.Inputs();
+        geometry.check = mode == BindPlan::Check;
+        planner.WorkOutGeometry(inputs, cache.GpuMemory(), VideoCommon::Dirty::VertexBuffer0,
+                                is_indexed, geometry);
+        stats.storages += storages.size();
+        if (timed) {
+            ++stats.timed;
+            stats.timed_ns += NowNs() - start;
+        }
+        if (geometry.check) {
+            // Bound outside the draw: worked out only to be compared.
+            for (u32 stage = 0; stage < 5; ++stage) {
+                planner.WorkOutUniforms(inputs, cache.GpuMemory(), stage,
+                                        (*facts.uniform_masks)[stage], uniforms);
+            }
+        }
+    }
+
+    void WriteDown(Cache& cache, u32 stages) const {
+        auto planned = storages.begin(); // in stage order
+        for (u32 stage = 0; stage < 5; ++stage) {
+            if ((stages & (1U << stage)) == 0) {
+                continue;
+            }
+            cache.UnbindGraphicsStorageBuffers(stage);
+            for (; planned != storages.end() && planned->stage == stage; ++planned) {
+                cache.WriteDownGraphicsStorageBuffer(*planned);
+            }
+        }
+    }
+
+    /// HEADCHI_BIND_RECORD (headchi_bind_record.h): after WorkOut and the cache's uniform state,
+    /// what a second thread would need to fill this draw. Only reads.
+    void Record(Headchii::BindRecord::Ring& ring, const Cache& cache,
+                const MemStage::DrawFacts& facts, Tegra::MaxwellDeviceMemoryManager& memory,
+                const std::vector<u32>* handles) {
+        using Headchii::BindRecord::Kind;
+        ring.Begin(Headchii::BindRecord::Draw);
+        const VideoCommon::CacheInputs inputs = cache.Inputs();
+        for (u32 stage = 0; stage < 5; ++stage) {
+            planner.WorkOutUniforms(inputs, cache.GpuMemory(), stage,
+                                    (*facts.uniform_masks)[stage], uniforms);
+        }
+        for (u32 index = 0; index < geometry.vertex.size(); ++index) {
+            ring.AddStream(index, {geometry.vertex[index].device_addr, geometry.vertex[index].size});
+        }
+        const auto add = [&ring](Kind kind, const Headchii::BindPlan::Range& range) {
+            if (range.size != 0) {
+                ring.Add(kind, 0, range.device_addr, range.size);
+            }
+        };
+        add(Kind::Index, geometry.index);
+        add(Kind::Indirect, geometry.indirect);
+        add(Kind::Count, geometry.count);
+        for (const auto& planned : storages) {
+            ring.Add(Kind::Storage, planned.stage * 32 + planned.index, planned.binding.device_addr,
+                     planned.binding.size);
+        }
+        for (u32 stage = 0; stage < 5; ++stage) {
+            for (u32 mask = (*facts.uniform_masks)[stage]; mask != 0; mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const Headchii::BindPlan::Range& range = uniforms[stage][index];
+                // As much as the shader reads (BindHostGraphicsUniformBufferBody).
+                const u32 bytes = (std::min)(range.size, (*facts.uniform_sizes)[stage][index]);
+                RecordConstants(ring, stage * 32 + index, {range.device_addr, range.size}, bytes,
+                                memory);
+            }
+        }
+        if (handles != nullptr) {
+            ring.AddBytes(Kind::Handles, handles->data(), handles->size() * sizeof(u32));
+        }
+        if (ring.Checked()) {
+            const u64& differ = Headchii::BindPlan::g_stats.differ[Headchii::BindPlan::Uniform];
+            const u64 before = differ;
+            cache.CheckPlannedUniformBuffers(uniforms);
+            ring.NoteRanges(differ - before);
+        }
+        ring.Post();
+    }
+
+    /// HEADCHI_BIND_SIM=2 (headchi_bind_sim.h) and HEADCHI_SECOND_BACK=1 (headchi_second_back.h):
+    /// after WorkOut, the game memory a second thread would read for this draw. Only reads.
+    template <typename Lanes>
+    void NoteRanges(Lanes& lanes, const Cache& cache, const MemStage::DrawFacts& facts,
+                    bool is_indexed) {
+        const VideoCommon::CacheInputs inputs = cache.Inputs();
+        const auto add = [&lanes](const Headchii::BindPlan::Range& range) {
+            lanes.Bound(range.device_addr, range.size);
+        };
+        for (const Headchii::BindPlan::Range& stream : geometry.vertex) {
+            add(stream);
+        }
+        // The rest is left over from an earlier draw where this one does not use it.
+        if (is_indexed) {
+            add(geometry.index);
+        }
+        if (inputs.DrawIndirect() != nullptr) {
+            add(geometry.indirect);
+            add(geometry.count);
+        }
+        for (const auto& planned : storages) {
+            lanes.Bound(planned.binding.device_addr, planned.binding.size);
+        }
+        for (u32 stage = 0; stage < 5; ++stage) {
+            planner.WorkOutUniforms(inputs, cache.GpuMemory(), stage,
+                                    (*facts.uniform_masks)[stage], uniforms);
+            for (u32 mask = (*facts.uniform_masks)[stage]; mask != 0; mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const Headchii::BindPlan::Range& range = uniforms[stage][index];
+                // As much as the shader reads, of the buffer it has bound.
+                const u32 bytes = (std::min)(range.size, (*facts.uniform_sizes)[stage][index]);
+                lanes.Constant(range.device_addr, bytes, range.size);
+            }
+        }
+    }
+
+    void Compare(const Cache& cache) const {
+        for (const auto& planned : storages) {
+            cache.CheckPlannedStorageBuffer(planned);
+        }
+        cache.CheckPlannedUniformBuffers(uniforms);
+    }
+
+    Headchii::BindPlan::Planner<Tegra::MemoryManager> planner;
+    Headchii::BindPlan::Geometry geometry;
+    Headchii::BindPlan::UniformRanges uniforms{};
+    boost::container::static_vector<Cache::PlannedStorage,
+                                    VideoCommon::NUM_STAGES * VideoCommon::NUM_STORAGE_BUFFERS>
+        storages;
+};
+
+BindPlanSide g_bind_plan;
+
+} // Anonymous namespace
+
 const MemStage::DrawPacket* MemStage::FillDrawHere(Cache& cache_, const DrawFacts& facts,
                                                    bool is_indexed) {
     if (seam_value.load(std::memory_order_relaxed) < 2) {
@@ -1407,8 +1697,21 @@ const MemStage::DrawPacket* MemStage::FillDrawHere(Cache& cache_, const DrawFact
             ring_pre(ring_pre_argument);
         }
         zone(Profile::Zone::FillBindSetup);
+        // HEADCHI_BIND_PLAN: worked out first, then written down (1) or compared (2). Not beside
+        // FRITCHII_ESPLIT, whose fills read a view of the engine.
+        namespace BindPlan = Headchii::BindPlan;
+        const int plan = ring_fill && !VideoCommon::ESplit::g_thread &&
+                                 !VideoCommon::ESplit::g_records
+                             ? BindPlan::Mode()
+                             : BindPlan::Off;
+        if (plan != BindPlan::Off) [[unlikely]] {
+            g_bind_plan.WorkOut(cache_, facts, is_indexed, plan);
+        }
         cache_.SetUniformBuffersState(*facts.uniform_masks, facts.uniform_sizes);
-        for (u32 stage = 0; stage < 5; ++stage) {
+        if (plan == BindPlan::Use) [[unlikely]] {
+            g_bind_plan.WriteDown(cache_, facts.stages);
+        }
+        for (u32 stage = plan == BindPlan::Use ? 5 : 0; stage < 5; ++stage) {
             if ((facts.stages & (1U << stage)) == 0) {
                 continue;
             }
@@ -1438,12 +1741,41 @@ const MemStage::DrawPacket* MemStage::FillDrawHere(Cache& cache_, const DrawFact
         }
         last_entry = ~0U;
         zone(Profile::Zone::FillGeometry);
+        Headchii::FillCore::Mark(2); // HEADCHI_FILL_CORE: one load and a branch each
+        if (Headchii::BindRecord::Ring* const record = Headchii::BindRecord::t_ring;
+            record != nullptr && plan == BindPlan::Use && device_memory != nullptr) [[unlikely]] {
+            g_bind_plan.Record(*record, cache_, facts, *device_memory, ring_values);
+        }
+        if (plan == BindPlan::Use) [[unlikely]] {
+            Headchii::BindSim::NoteUnit([&](Headchii::BindSim::Never::Lanes& lanes) {
+                g_bind_plan.NoteRanges(lanes, cache_, facts, is_indexed);
+            });
+            Headchii::SecondBack::NoteUnit([&](Headchii::SecondBack::Table& table) {
+                g_bind_plan.NoteRanges(table, cache_, facts, is_indexed);
+            });
+        }
+        if (ring_fill) {
+            Headchii::BindSim::BeginMove(); // HEADCHI_BIND_SIM: from here on Bind's part
+        }
         {
             Fill geometry{*this, Site::Geometry};
-            cache_.UpdateGraphicsBuffers(is_indexed);
+            if (plan != BindPlan::Off) [[unlikely]] {
+                if (plan == BindPlan::Check) {
+                    g_bind_plan.Compare(cache_);
+                }
+                cache_.SetBindPlan(&g_bind_plan.geometry);
+                SCOPE_EXIT {
+                    cache_.SetBindPlan(nullptr);
+                };
+                cache_.UpdateGraphicsBuffers(is_indexed);
+                BindPlan::MaybeReport(plan);
+            } else {
+                cache_.UpdateGraphicsBuffers(is_indexed);
+            }
             cache_.BindHostGeometryBuffers(is_indexed);
         }
         zone(Profile::Zone::FillStages);
+        Headchii::FillCore::Mark(3);
         for (u32 stage = 0; stage < 5; ++stage) {
             if ((facts.stages & (1U << stage)) == 0) {
                 continue;
@@ -1455,6 +1787,7 @@ const MemStage::DrawPacket* MemStage::FillDrawHere(Cache& cache_, const DrawFact
             cache_.BindHostStageBuffers(stage);
         }
         zone(Profile::Zone::FillPacket);
+        Headchii::FillCore::Mark(4);
         last_entry = ~0U;
         if (logging) {
             if (ring_fill) {
@@ -1491,6 +1824,15 @@ const MemStage::DrawPacket* MemStage::FillDrawHere(Cache& cache_, const DrawFact
                     // Step 7: with the window open the back draws after GPUMem wrote later
                     // constant buffer words: the bytes the trackers read come with the packet.
                     CopyTrackerBytes(draw.trackers, facts.hashes[0]);
+                }
+                if ((VideoCommon::DlssCount::On() ||
+                     VideoCommon::DlssActors::Mode() != VideoCommon::DlssActors::Switch::Off) &&
+                    device_memory != nullptr) [[unlikely]] {
+                    if (const auto taken = TakeCount(cache_, *device_memory, facts, is_indexed)) {
+                        const size_t at = fill_tracker_data.size();
+                        fill_tracker_data.resize(at + sizeof(*taken));
+                        std::memcpy(fill_tracker_data.data() + at, &*taken, sizeof(*taken));
+                    }
                 }
             }
             PushRingDraw();
@@ -1554,6 +1896,93 @@ const u8* MemStage::TrackerBytes(const TrackerRecord& record, size_t slot) const
         return nullptr;
     }
     return played_tracker_data.data() + at;
+}
+
+namespace {
+/// MeshHash of the body draw `inputs` describes, read as RasterizerVulkan::ReadOcarinaActor reads
+/// it later; 0: it would not take it.
+u64 CountedMesh(const VideoCommon::CacheInputs& inputs, const Tegra::MemoryManager& gpu_memory) {
+    namespace Count = VideoCommon::DlssCount;
+    const auto& draw_state = inputs.DrawState();
+    const auto& stream = inputs.VertexStream(0);
+    if (draw_state.index_buffer.count != Count::BodyIndices ||
+        draw_state.index_buffer.FormatSizeInBytes() != sizeof(u16) ||
+        inputs.VertexStreamStride(0) != Count::BodyStride) {
+        return 0;
+    }
+    std::vector<u16> indices(Count::BodyIndices);
+    const GPUVAddr index_address = draw_state.index_buffer.IndexStart();
+    const size_t index_bytes = indices.size() * sizeof(u16);
+    if (!gpu_memory.IsFullyMappedRange(index_address, index_bytes)) {
+        return 0;
+    }
+    gpu_memory.ReadBlockUnsafe(index_address, indices.data(), index_bytes);
+    const auto [minimum, maximum] = std::ranges::minmax(indices);
+    const s64 first = s64{static_cast<s32>(draw_state.base_index)} + minimum;
+    const size_t vertex_count = size_t{maximum} - minimum + 1;
+    if (first < 0 || first > (1 << 20) || vertex_count > 16384) {
+        return 0;
+    }
+    std::vector<u8> vertices(vertex_count * Count::BodyStride);
+    const GPUVAddr vertex_address = stream.Address() + static_cast<u64>(first) * Count::BodyStride;
+    if (!gpu_memory.IsFullyMappedRange(vertex_address, vertices.size())) {
+        return 0;
+    }
+    gpu_memory.ReadBlockUnsafe(vertex_address, vertices.data(), vertices.size());
+    for (u16& index : indices) {
+        index = static_cast<u16>(index - minimum);
+    }
+    return Count::MeshHash(indices, vertices);
+}
+} // Anonymous namespace
+
+std::optional<VideoCommon::DlssCount::Taken> MemStage::TakeCount(
+    Cache& cache_, Tegra::MaxwellDeviceMemoryManager& memory, const DrawFacts& facts,
+    bool is_indexed) {
+    namespace Count = VideoCommon::DlssCount;
+    if (!is_indexed || facts.uniform_masks == nullptr || facts.uniform_sizes == nullptr) {
+        return std::nullopt;
+    }
+    const u32 bone_slot = Count::BoneSlot((*facts.uniform_masks)[0], (*facts.uniform_sizes)[0]);
+    if (bone_slot == 0) {
+        return std::nullopt;
+    }
+    Count::Taken taken{};
+    const auto [object, object_size] = cache_.BoundGraphicsUniform(0, Count::ObjectSlot);
+    const auto [bones, bones_size] = cache_.BoundGraphicsUniform(0, bone_slot);
+    taken.table = bones_size;
+    if (object_size < Count::OriginOffset + Count::OriginBytes || bones_size < Count::BoneBytes ||
+        cache_.GpuWrittenHere(object, object_size) || cache_.GpuWrittenHere(bones, bones_size)) {
+        return taken;
+    }
+    std::array<f32, Count::OriginBytes / sizeof(f32)> origin{};
+    std::array<f32, Count::BodyBones / sizeof(f32)> table{};
+    // Young Link's pose and mesh are for the counts alone.
+    const bool body = Count::On() && facts.hashes[0] == Count::BodyProgram &&
+                      bones_size == Count::BodyTable;
+    const u32 figure_bytes = (std::min)(bones_size, Count::FigureBytes);
+    memory.ReadBlockUnsafe(object + Count::OriginOffset, origin.data(), Count::OriginBytes);
+    memory.ReadBlockUnsafe(bones, table.data(), body ? Count::BodyBones : figure_bytes);
+    const std::span<const u8> place{reinterpret_cast<const u8*>(origin.data()), Count::OriginBytes};
+    const u8* const bytes = reinterpret_cast<const u8*>(table.data());
+    taken.figure = Count::Hash(place, {bytes, figure_bytes});
+    taken.at = {origin[0] + table[3], origin[1] + table[7], origin[2] + table[11]};
+    if (body) {
+        taken.pose = Count::Hash(place, {bytes, Count::BodyBones});
+        taken.mesh = CountedMesh(cache_.Inputs(), cache_.GpuMemory());
+    }
+    return taken;
+}
+
+std::optional<VideoCommon::DlssCount::Taken> MemStage::PlayedCount(
+    const TrackerRecord& record) const noexcept {
+    const size_t at = size_t{record.copied[0]} + record.copied[1] + record.copied[2];
+    VideoCommon::DlssCount::Taken taken{};
+    if (played_tracker_data.size() != at + sizeof(taken)) {
+        return std::nullopt;
+    }
+    std::memcpy(&taken, played_tracker_data.data() + at, sizeof(taken));
+    return taken;
 }
 
 // FRITCHII_OOT_CAMERA_GUEST: the camera's slot 3 as the game bound it (the draw's shader may not
@@ -1955,6 +2384,11 @@ void MemStage::PushRingDraw() {
         std::scoped_lock lock{ring_logs_mutex};
         ring_logs.emplace_back(draw.number, std::move(stage_log));
     }
+    namespace RingReady = Headchii::RingReady;
+    const bool ring_timed = RingReady::Timing(); // HEADCHI_RING_READY_TIME
+    if (ring_timed) [[unlikely]] {
+        RingReady::g_timer.Begin();
+    }
     u8* const out = ring_b.get() + index;
     std::memcpy(out, &header, sizeof(header));
     std::memcpy(out + sizeof(header), &draw, sizeof(DrawPacket));
@@ -1975,8 +2409,19 @@ void MemStage::PushRingDraw() {
         std::memcpy(out + sizeof(header) + sizeof(DrawPacket) + entries + value_count * sizeof(u32),
                     fill_tracker_data.data(), tracker_bytes);
     }
+    if (ring_timed) [[unlikely]] {
+        RingReady::g_timer.End();
+    }
     ring_b_write += bytes;
     ring_b_sent.store(ring_b_write, std::memory_order_release);
+    // HEADCHI_RING_READY: the next packets' lines, fetched for writing while the next draw is
+    // worked out. A hint only: nothing is written, and the taker's bytes stay as they are.
+    if (const int ready = RingReady::Mode(); ready != RingReady::Off) [[unlikely]] {
+        RingReady::g_window.Pushed(
+            ring_b_write - bytes, ring_b_write, RingReady::AheadBytes, RingBytes, ready,
+            [this](u64 offset) { RingReady::AskForWrite(ring_b.get() + offset); });
+    }
+    RingReady::Report();
     // GPUMem's mark goes only after the packet is in ring B (a close reads the mark first).
     stage_fill_from = 0;
     SeamTicks::SetStamp(0, true); // no packet of GPUMem's own until the next (stamps per thread)
@@ -2267,11 +2712,26 @@ u64 MemStage::FillRingDispatch(Cache& cache_, const DispatchFacts& facts, u64 po
             ++ssbo_index;
         }
         cache_.UnbindComputeTextureBuffers();
+        Headchii::BindRecord::Ring* const record = Headchii::BindRecord::t_ring;
+        std::optional<DispatchRecord> made;
+        if (record != nullptr && device_memory != nullptr) [[unlikely]] {
+            made.emplace().Make(*record, cache_, facts, *device_memory, values, view, view_bytes,
+                                indirect);
+        }
+        Headchii::BindSim::NoteUnit([&](Headchii::BindSim::Never::Lanes& lanes) {
+            NoteDispatchRanges(lanes, cache_, facts, indirect);
+        });
+        Headchii::SecondBack::NoteUnit([&](Headchii::SecondBack::Table& table) {
+            NoteDispatchRanges(table, cache_, facts, indirect);
+        });
         last_entry = ~0U;
         {
             Fill before{*this, Site::DispatchBefore};
             cache_.UpdateComputeBuffers();
             cache_.BindHostComputeBuffers();
+        }
+        if (made && record->Checked()) [[unlikely]] {
+            made->Check(*record, cache_, facts.uniform_mask);
         }
         last_entry = ~0U;
         // Configure's question to the cache after the section, answered here.
@@ -2970,7 +3430,14 @@ void MemStage::OnRenderImpl(void (*function)(void*), void* argument) {
         SeamTicks::SetStamp(state.stamp, state.stamp_stage);
     };
     State engine = capture();
+    // Back to what the caller had: a helper that fills as E (ESplit::Run, HEADCHI_FILL_CORE)
+    // borrowed E's identity, and the arena is claimed under it. E itself has 0 here.
+    const uintptr_t callers_identity = engine.identity;
     engine.identity = ThisThread();
+    SCOPE_EXIT {
+        engine.identity = callers_identity;
+        install(engine);
+    };
     MemStage* const stage = g_stage.load(std::memory_order_acquire);
     const std::thread::id engine_thread = std::this_thread::get_id();
     auto served = [&] {
@@ -2993,8 +3460,6 @@ void MemStage::OnRenderImpl(void (*function)(void*), void* argument) {
     VideoCommon::OneFollower::SetLendSite(
         t_site < Site::Count ? SITE_NAMES[static_cast<size_t>(t_site)] : "seam play");
     VideoCommon::OneFollower::Lend(VideoCommon::OneFollower::LentOp::Other, served);
-    engine.identity = 0;
-    install(engine);
 }
 
 namespace {
@@ -3858,12 +4323,12 @@ std::string MemStage::GatherFrames() const {
     return text;
 }
 
-void MemStage::CountPush(Cmd kind) noexcept {
-    Bump(counters.entries[static_cast<size_t>(kind)]);
+void MemStage::CountPush(Cmd kind, u64 amount) noexcept {
+    Bump(counters.entries[static_cast<size_t>(kind)], amount);
     if (t_fill_depth != 0 && t_site != Site::Count) {
-        Bump(counters.site_entries[static_cast<size_t>(t_site)]);
+        Bump(counters.site_entries[static_cast<size_t>(t_site)], amount);
     } else {
-        Bump(counters.outside[static_cast<size_t>(kind)]);
+        Bump(counters.outside[static_cast<size_t>(kind)], amount);
     }
 }
 
@@ -4099,6 +4564,52 @@ void MemStage::PushDescriptor(const DescriptorUpdateEntry& descriptor, bool texe
     }
     const DescriptorsPayload payload{.count = 1, .reserved = 0};
     PushParts(Cmd::Descriptors, 0, 1, {PartOf(payload), PartOf(descriptor)});
+}
+
+std::span<const DescriptorUpdateEntry> MemStage::NewestDescriptors(u32 count) const noexcept {
+    if (count == 0 || !Deferring() || last_entry == ~0U) {
+        return {};
+    }
+    const Entry& last = *reinterpret_cast<const Entry*>(arena.At(last_entry));
+    if (last.kind != Cmd::Descriptors || last_entry + last.bytes != arena.Size()) {
+        return {};
+    }
+    const auto& payload =
+        *reinterpret_cast<const DescriptorsPayload*>(arena.At(last_entry + sizeof(Entry)));
+    if (payload.count < count) {
+        return {};
+    }
+    const u32 bytes = count * static_cast<u32>(sizeof(DescriptorUpdateEntry));
+    return {reinterpret_cast<const DescriptorUpdateEntry*>(arena.At(arena.Size() - bytes)), count};
+}
+
+void MemStage::PushDescriptors(std::span<const DescriptorUpdateEntry> descriptors) {
+    if (descriptors.empty()) {
+        return;
+    }
+    // The first one decides as ever: recorded at once, a new entry, or one more in the last entry.
+    PushDescriptor(descriptors.front());
+    const std::span<const DescriptorUpdateEntry> rest = descriptors.subspan(1);
+    if (rest.empty()) {
+        return;
+    }
+    if (NewestDescriptors(1).empty()) {
+        for (const DescriptorUpdateEntry& descriptor : rest) {
+            PushDescriptor(descriptor);
+        }
+        return;
+    }
+    // It waits as the arena's newest entry, which PushDescriptor would grow by one at a time.
+    CountPush(Cmd::Descriptors, rest.size());
+    const u32 bytes = static_cast<u32>(rest.size_bytes());
+    const u32 at = arena.Reserve(bytes);
+    std::memcpy(arena.At(at), rest.data(), bytes);
+    Entry& grown = *reinterpret_cast<Entry*>(arena.At(last_entry));
+    grown.bytes += bytes;
+    auto& payload = *reinterpret_cast<DescriptorsPayload*>(arena.At(last_entry + sizeof(Entry)));
+    payload.count += static_cast<u32>(rest.size());
+    grown.count = static_cast<u16>((std::min)(payload.count, 0xffffU));
+    Bump(counters.deferred, rest.size());
 }
 
 void MemStage::Note(SeamHook::Use use, const std::source_location& location, bool around) {
@@ -5274,7 +5785,16 @@ void MemPlayer::Exec(const MemStage::Entry& entry) {
     default:
         break;
     }
-    BeginPlay(entry.flags);
+    if (entry.kind == Cmd::PreCopyBarrier || entry.kind == Cmd::PostCopyBarrier ||
+        entry.kind == Cmd::Clear || entry.kind == Cmd::QuadLutUpload) {
+        // BeginPlay for entries that write nothing or say below where they write.
+        CheckBack("Exec");
+        if ((entry.flags & MemStage::OutsideRenderPass) != 0) {
+            scheduler.RequestOutsideRenderPassNoWrites();
+        }
+    } else {
+        BeginPlay(entry.flags);
+    }
     switch (entry.kind) {
     case Cmd::UploadAhead:
     case Cmd::UploadBatched:
@@ -5307,6 +5827,7 @@ void MemPlayer::Exec(const MemStage::Entry& entry) {
         break;
     case Cmd::Clear: {
         const auto& payload = *PayloadAt<MemStage::ClearPayload>(entry, HEAD);
+        scheduler.NoteBufferWrite(payload.dst, payload.offset, payload.size);
         scheduler.Record([dest_buffer = payload.dst, offset = payload.offset, size = payload.size,
                           value = payload.value](vk::CommandBuffer cmdbuf) {
             cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
@@ -5320,6 +5841,7 @@ void MemPlayer::Exec(const MemStage::Entry& entry) {
     }
     case Cmd::QuadLutUpload: {
         const auto& payload = *PayloadAt<MemStage::QuadLutPayload>(entry, HEAD);
+        scheduler.NoteBufferWrite(payload.dst, 0, payload.size);
         scheduler.Record([src_buffer = payload.src, src_offset = payload.src_offset,
                           dst_buffer = payload.dst,
                           size_bytes = payload.size](vk::CommandBuffer cmdbuf) {
@@ -5422,7 +5944,14 @@ void MemPlayer::BeginPlay(u8 flags) {
 void MemPlayer::PlayCopy(MemStage::Cmd kind, u8 flags, VkBuffer src_buffer, VkBuffer dst_buffer,
                          std::span<const VkBufferCopy> copies, u32 site) {
     using Cmd = MemStage::Cmd;
-    BeginPlay(flags);
+    // BeginPlay, with the copy's target known.
+    CheckBack("Exec");
+    if ((flags & MemStage::OutsideRenderPass) != 0) {
+        scheduler.RequestOutsideRenderPassNoWrites();
+    }
+    if (kind != Cmd::UploadAhead) {
+        scheduler.NoteBufferWrites(dst_buffer, copies);
+    }
     if (kind == Cmd::UploadBatched) {
         scheduler.RecordUpload(src_buffer, dst_buffer, copies);
         return;
@@ -5887,6 +6416,61 @@ void MemPlayer::PlayIndexAndVertices(MemStage::Cmd idx_kind, u8 idx_flags, VkBuf
 // tick and the draw takes its result here: facts about what the GPU thread recorded. Its two
 // buffers are created with the main allocator.
 
+namespace {
+/// HEADCHI_LIST_AHEAD=1, right after a list draw's copy in place: the two words copied ahead, as
+/// mode 2 would, and once more in place, into a buffer the host compares later.
+void CheckListAhead(Scheduler& scheduler, MemoryAllocator& memory_allocator,
+                    ListAheadRecorder& list_ahead, VkBuffer source, VkDeviceSize offset) {
+    if (!list_ahead.check_buffer) {
+        const VkBufferCreateInfo create_info{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = VkDeviceSize{ListAheadRecorder::CheckSlots} * ListAheadRecorder::CheckBytes,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        };
+        list_ahead.check_buffer = memory_allocator.CreateBuffer(
+            create_info, MemoryUsage::Download, MemoryAllocator::HostMapping::Coherent);
+    }
+    const std::optional<u32> slot = list_ahead.TakeCheck(scheduler.CurrentTick());
+    if (!slot) {
+        return;
+    }
+    const VkDeviceSize pair = VkDeviceSize{*slot} * ListAheadRecorder::CheckBytes;
+    const auto copy_words = [source, offset, check = *list_ahead.check_buffer](
+                                vk::CommandBuffer cmdbuf, VkDeviceSize to) {
+        static constexpr VkMemoryBarrier HOST_BARRIER{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        };
+        const VkBufferCopy words{.srcOffset = offset, .dstOffset = to, .size = 2 * sizeof(u32)};
+        cmdbuf.CopyBuffer(source, check, words);
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                               HOST_BARRIER);
+    };
+    const auto before = list_ahead.Place(scheduler.CurrentTick(), scheduler.UploadSerial());
+    scheduler.RecordWithUploadBuffer(
+        [copy_words, pair, before](vk::CommandBuffer, vk::CommandBuffer upload) {
+            ListAheadRecorder::RecordBarrier(upload, before);
+            copy_words(upload, pair);
+        });
+    // The barrier before the copy in place covers this one: nothing was recorded in between.
+    scheduler.Record([copy_words, pair](vk::CommandBuffer cmdbuf) {
+        copy_words(cmdbuf, pair + 2 * sizeof(u32));
+    });
+}
+
+/// HEADCHI_LIST_AHEAD=3 reads the arguments and the kept words back.
+VkBufferUsageFlags ListAheadReadback() {
+    return ListAheadRecorder::Mode() == 3 ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0;
+}
+} // Anonymous namespace
+
 void MemPlayer::RecordListDrawArgs(VkBuffer source, VkDeviceSize offset, bool mesh) {
     CheckBack("RecordListDrawArgs");
     if (source == VK_NULL_HANDLE) {
@@ -5900,7 +6484,8 @@ void MemPlayer::RecordListDrawArgs(VkBuffer source, VkDeviceSize offset, bool me
             .pNext = nullptr,
             .flags = 0,
             .size = VkDeviceSize{LIST_DRAW_SLOTS} * LIST_DRAW_SLOT_BYTES,
-            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                     ListAheadReadback(),
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
@@ -5947,7 +6532,94 @@ void MemPlayer::RecordListDrawArgs(VkBuffer source, VkDeviceSize offset, bool me
     const VkDeviceSize slot = VkDeviceSize{list_draw_cursor} * LIST_DRAW_SLOT_BYTES;
     list_draw_cursor = (list_draw_cursor + 1) % LIST_DRAW_SLOTS;
     const VkDeviceSize args = slot + (mesh ? 16 : 0);
-    scheduler.RequestOutsideRenderPassOperationContext();
+    // HEADCHI_LIST_AHEAD (list_ahead.h): the copy can go before this submission's work, and the
+    // render pass stays open.
+    ListAheadRecorder* const list_ahead = scheduler.ListAhead();
+    bool goes_ahead = false;
+    if (list_ahead != nullptr) [[unlikely]] {
+        const u64 tick = scheduler.CurrentTick();
+        const ListKeep& old_keep = list_keeps[list_draw_keep_id % LIST_KEEP_SLOTS];
+        u64& args_tick = list_ahead->args_ticks[slot / LIST_DRAW_SLOT_BYTES];
+        goes_ahead = list_ahead->Judge({
+                         .source = source,
+                         .offset = offset,
+                         .size = 2 * sizeof(u32),
+                         .tick = tick,
+                         .in_pass = scheduler.IsRenderPassActive(),
+                         .slots_free = scheduler.IsFree(args_tick) &&
+                                       (list_draw_keep_id == 0 || !old_keep.on_gpu ||
+                                        scheduler.IsFree(old_keep.tick)),
+                         .first_fill = fill_source != VK_NULL_HANDLE,
+                         .shared_source = MultiRangeBuffers().Has(source),
+                     }) == ListAhead::Verdict::Ahead;
+        args_tick = tick;
+    }
+    if (goes_ahead && ListAheadRecorder::Mode() >= 2) [[unlikely]] {
+        VkBuffer kept = VK_NULL_HANDLE;
+        VkDeviceSize kept_offset = 0;
+        if (const u64 keep_id = list_draw_keep_id; keep_id != 0) {
+            EnsureListKeepBuffer();
+            const u32 keep_slot = static_cast<u32>(keep_id % LIST_KEEP_SLOTS);
+            kept = *list_keep_buffer;
+            kept_offset = VkDeviceSize{keep_slot} * LIST_KEEP_SLOT_BYTES;
+            list_keeps[keep_slot] = {keep_id, scheduler.CurrentTick(), true, 2, {}};
+        }
+        const auto before = list_ahead->Place(scheduler.CurrentTick(), scheduler.UploadSerial());
+        scheduler.RecordWithUploadBuffer([source, offset, destination = *list_draw_buffer, args,
+                                          mesh, kept, kept_offset,
+                                          before](vk::CommandBuffer, vk::CommandBuffer upload) {
+            const std::array<VkBufferCopy, 2> copies{{
+                {.srcOffset = offset, .dstOffset = args, .size = sizeof(u32)},
+                {.srcOffset = offset + sizeof(u32), .dstOffset = args + 2 * sizeof(u32),
+                 .size = sizeof(u32)},
+            }};
+            ListAheadRecorder::RecordBarrier(upload, before);
+            upload.CopyBuffer(source, destination,
+                              std::span<const VkBufferCopy>{copies.data(), mesh ? 1U : 2U});
+            // The draw sees the arguments through the barrier that ends every upload command
+            // buffer (Scheduler::SubmitExecution). It does not reach the host.
+            if (kept != VK_NULL_HANDLE) {
+                static constexpr VkMemoryBarrier HOST_BARRIER{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                };
+                const VkBufferCopy keep{
+                    .srcOffset = offset, .dstOffset = kept_offset, .size = 2 * sizeof(u32)};
+                upload.CopyBuffer(source, kept, keep);
+                upload.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                       0, HOST_BARRIER);
+            }
+        });
+        if (list_ahead->ChecksMoved()) [[unlikely]] {
+            if (!list_ahead->moved_buffer) {
+                const VkBufferCreateInfo create_info{
+                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                    .size = VkDeviceSize{ListAheadRecorder::CheckSlots} *
+                            ListAheadRecorder::MovedBytes,
+                    .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                    .queueFamilyIndexCount = 0,
+                    .pQueueFamilyIndices = nullptr,
+                };
+                list_ahead->moved_buffer = memory_allocator.CreateBuffer(
+                    create_info, MemoryUsage::Download, MemoryAllocator::HostMapping::Coherent);
+            }
+            list_ahead->NoteMoved(scheduler.CurrentTick(), {.args = *list_draw_buffer,
+                                                            .args_offset = args,
+                                                            .source = source,
+                                                            .source_offset = offset,
+                                                            .kept = kept,
+                                                            .kept_offset = kept_offset,
+                                                            .mesh = mesh});
+        }
+        list_draw_args = {*list_draw_buffer, args, mesh, list_ahead->ChecksMoved()};
+        return;
+    }
+    scheduler.RequestOutsideRenderPassNoWrites();
     // The front's copy of the words, with the same barriers.
     VkBuffer keep_buffer = VK_NULL_HANDLE;
     VkDeviceSize keep_offset = 0;
@@ -6011,6 +6683,12 @@ void MemPlayer::RecordListDrawArgs(VkBuffer source, VkDeviceSize offset, bool me
                                0, WRITE_BARRIER);
     });
     list_draw_args = {*list_draw_buffer, args, mesh};
+    if (list_ahead != nullptr && ListAheadRecorder::Mode() == 1) [[unlikely]] {
+        list_ahead->Compare(scheduler.GetMasterSemaphore().KnownGpuTick());
+        if (goes_ahead) {
+            CheckListAhead(scheduler, memory_allocator, *list_ahead, source, offset);
+        }
+    }
 }
 
 void MemPlayer::EnsureListKeepBuffer() {
@@ -6022,7 +6700,7 @@ void MemPlayer::EnsureListKeepBuffer() {
         .pNext = nullptr,
         .flags = 0,
         .size = VkDeviceSize{LIST_KEEP_SLOTS} * LIST_KEEP_SLOT_BYTES,
-        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | ListAheadReadback(),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .queueFamilyIndexCount = 0,
         .pQueueFamilyIndices = nullptr,
@@ -6043,7 +6721,7 @@ void MemPlayer::KeepListWords(u64 keep_id, VkBuffer source, VkDeviceSize offset,
     EnsureListKeepBuffer();
     const u32 slot = static_cast<u32>(keep_id % LIST_KEEP_SLOTS);
     const VkDeviceSize keep_offset = VkDeviceSize{slot} * LIST_KEEP_SLOT_BYTES;
-    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.RequestOutsideRenderPassNoWrites();
     list_keeps[slot] = {keep_id, scheduler.CurrentTick(), true, count, {}};
     scheduler.Record([source, offset, destination = *list_keep_buffer, keep_offset,
                       count](vk::CommandBuffer cmdbuf) {
@@ -6181,6 +6859,35 @@ void NoteValue(Kind kind, Tegra::MemoryManager* memory, u64 address, u64 value, 
         .data = nullptr,
         .memory = memory,
     });
+}
+
+// HEADCHI_LATE_BIND: GPUBack's reads while it fills a unit. Reads on other threads (the render
+// thread's own fills and lent draws) are not GPUBack's and are left out.
+void LateBytes(Kind kind, Tegra::MaxwellDeviceMemoryManager& memory, u64 address, u64 size) {
+    if (!VideoCommon::OneFollower::OnEngineThread() || kind == Kind::InlinePageWrite) {
+        return; // an inline upload reads back its own write: no unit depends on it
+    }
+    Headchii::LateBind::Read(
+        Headchii::LateBind::Class::Value, address, size, &memory,
+        [](void* context, u64 at, u8* out, u32 bytes) {
+            static_cast<Tegra::MaxwellDeviceMemoryManager*>(context)->ReadBlockUnsafe(at, out,
+                                                                                      bytes);
+        });
+}
+
+void LateValue(Tegra::MemoryManager* memory, u64 address, u32 size) {
+    if (!VideoCommon::OneFollower::OnEngineThread() || memory == nullptr) {
+        return;
+    }
+    if (const auto device_address = memory->GpuToCpuAddress(address)) {
+        Headchii::LateBind::Read(Headchii::LateBind::Class::Word, *device_address, size);
+    }
+}
+
+void LateRange(Headchii::LateBind::Class cls, u64 address, u64 size) {
+    if (VideoCommon::OneFollower::OnEngineThread()) {
+        Headchii::LateBind::Read(cls, address, size);
+    }
 }
 
 void NoteRange(Kind kind, u64 address, u64 size) {

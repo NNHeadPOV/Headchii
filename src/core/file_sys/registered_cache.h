@@ -43,6 +43,7 @@ enum class InstallResult {
     ErrorCopyFailed,
     ErrorMetaFailed,
     ErrorBaseInstall,
+    ErrorPartial, ///< Some titles of a container were installed before a later one failed.
 };
 
 struct ContentProviderEntry {
@@ -192,6 +193,10 @@ public:
     bool Delete(const NcaID& id) const;
 
 private:
+    // Installs the title of one metadata NCA in the container and the content it lists.
+    InstallResult InstallMeta(const NSP& nsp, const NCA& meta_nca, bool overwrite_if_exists,
+                              const VfsCopyFunction& copy);
+
     template <typename T>
     void IterateAllMetadata(std::vector<T>& out,
                             std::function<T(const CNMT&, const ContentRecord&)> proc,

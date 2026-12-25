@@ -14,6 +14,7 @@
 
 #include "common/cityhash.h"
 #include "common/logging.h"
+#include "video_core/vulkan_common/driver_allocator.h"
 #include "video_core/vulkan_common/shader_fallback.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 
@@ -120,6 +121,7 @@ VkResult Create(VkDevice device, const DeviceDispatch& dld, VkPipelineCache cach
                 VkGraphicsPipelineCreateInfo ci,
                 std::span<const VkPipelineShaderStageCreateInfo> stages, VkPipeline* pipeline) {
     ci.pStages = stages.data();
+    const PipelineBuildMemory build_memory;
     return dld.vkCreateGraphicsPipelines(device, cache, 1, &ci, nullptr, pipeline);
 }
 
@@ -127,6 +129,7 @@ VkResult Create(VkDevice device, const DeviceDispatch& dld, VkPipelineCache cach
                 VkComputePipelineCreateInfo ci,
                 std::span<const VkPipelineShaderStageCreateInfo> stages, VkPipeline* pipeline) {
     ci.stage = stages.front();
+    const PipelineBuildMemory build_memory;
     return dld.vkCreateComputePipelines(device, cache, 1, &ci, nullptr, pipeline);
 }
 

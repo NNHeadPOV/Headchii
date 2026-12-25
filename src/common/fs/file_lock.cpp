@@ -115,6 +115,11 @@ FileLock::FileLock(const std::filesystem::path& path, std::chrono::milliseconds 
             return;
         }
         held = TryLock(handle, busy);
+        if (held) {
+            ++won_retries;
+        } else if (busy) {
+            ++failed_retries;
+        }
     }
     if (held && stuck) {
         std::scoped_lock lock{stuck_mutex};

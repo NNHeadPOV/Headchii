@@ -1,0 +1,25 @@
+# Performance profile for graphics cards with less than 16 GB of memory, and for graphics that share
+# the PC's memory.
+# Read when Headchii starts. One NAME=VALUE per line, lines starting with # are ignored.
+# An update replaces this file: put your own values in nx2_switches.txt, which wins over it.
+
+# The game's memory is kept ready, so the first turn after loading stutters less.
+EDEN_NX2_WARM_VIEW=1
+
+# Large copies to the card are shared among up to 8 idle processor threads.
+HEADCHI_COPY_SHARE=8
+
+# Groups of draws that take their sizes from the card are prepared earlier.
+HEADCHI_LIST_AHEAD=2
+HEADCHI_LIST_AHEAD_KNOWN=2
+HEADCHI_LIST_AHEAD_CUT=1
+
+# The card's own instruction adds decimal numbers in shaders. Turning this on or off prepares the
+# shaders once more, so it is the same in both profiles.
+HEADCHI_FLOAT_ATOMICS=1
+
+# The way a texture is looked at is prepared once and used again. Takes no graphics memory.
+HEADCHI_VIEW_ONCE=2
+
+# What costs graphics memory is not in a profile. It has its own rows in the graphics settings:
+# "Make textures ahead while loading" and "Keep freed buffers".

@@ -1,22 +1,23 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "common/fs/file.h"
 #include "compress.h"
 #include "quazipfileinfo.h"
 
+#include <filesystem>
 #include <QDirIterator>
+#include <QFileInfo>
 #include <quazipfile.h>
 
 /** This is a modified version of JlCompress **/
 namespace QtCommon::Compress {
 
-bool compressDir(QString fileCompressed, QString dir, const Options& options,
-                 QtCommon::QtProgressCallback callback) {
-    // Create zip
+/// Writes the zip into a file that compressDir made for it and removes again when this fails.
+static bool writeZip(const QString& fileCompressed, const QString& dir, const Options& options,
+                     const QtCommon::QtProgressCallback& callback) {
     QuaZip zip(fileCompressed);
-    QDir().mkpath(QFileInfo(fileCompressed).absolutePath());
     if (!zip.open(QuaZip::mdCreate)) {
-        QFile::remove(fileCompressed);
         return false;
     }
 
@@ -36,18 +37,23 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
 
     // Add the files and subdirectories
     if (!compressSubDir(&zip, dir, dir, options, total, progress, callback)) {
-        QFile::remove(fileCompressed);
         return false;
     }
 
     // Close zip
     zip.close();
-    if (zip.getZipError() != 0) {
-        QFile::remove(fileCompressed);
-        return false;
-    }
+    return zip.getZipError() == 0;
+}
 
-    return true;
+bool compressDir(QString fileCompressed, QString dir, const Options& options,
+                 QtCommon::QtProgressCallback callback) {
+    // An earlier export of that name stays when this one fails or is cancelled.
+    const QFileInfo target(fileCompressed);
+    QDir().mkpath(target.absolutePath());
+    return Common::FS::ReplaceFileWith(
+        target.filesystemAbsoluteFilePath(), [&](const std::filesystem::path& unfinished) {
+            return writeZip(QFileInfo(unfinished).filePath(), dir, options, callback);
+        });
 }
 
 bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& options,
@@ -280,6 +286,12 @@ bool extractFile(QuaZip* zip, QString fileName, QString fileDest, std::size_t to
 
     // Copy data
     if (!copyData(inFile, outFile, total, progress, callback) || inFile.getZipError() != UNZ_OK) {
+        outFile.close();
+        removeFile(QStringList(fileDest));
+        return false;
+    }
+    // The last part leaves the file's buffer only here: on a full disk this is what fails.
+    if (!outFile.flush()) {
         outFile.close();
         removeFile(QStringList(fileDest));
         return false;

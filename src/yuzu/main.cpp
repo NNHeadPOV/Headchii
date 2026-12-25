@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include <vector>
 #include <fmt/format.h>
 
+#include "common/headchi_card_class.h"
 #include "common/scm_rev.h"
 
 #include <QApplication>
@@ -48,6 +50,8 @@
 #include "main_window.h"
 #include "fritchii/fritchii_ui.h"
 #include "fritchii/switches_window.h"
+#include "util/memory_options.h"
+#include "util/performance_profile.h"
 #include "util/profiling_mode.h"
 
 #ifdef _WIN32
@@ -279,6 +283,9 @@ constexpr std::pair<const char*, const char*> BuiltinSwitches[] = {
     {"FRITCHII_COVERED_RETIRE", "4"},
     {"FRITCHII_COLLECT_LAND_UNDER", "1"},
     // Upgrades retain the existing switch file. Explicit values still take precedence.
+    // DLSS and FSR read the camera as the game bound it, also when a shader uses little of it
+    // (zortos293/Lichii #1659, Water Temple).
+    {"FRITCHII_OOT_CAMERA_GUEST", "0"},
     {"HEADCHI_ROUTE_DIRECT", "1"},
     {"HEADCHI_BIND_WALK", "1"},
     {"HEADCHI_CARD_COPIES", "2"},
@@ -287,6 +294,27 @@ constexpr std::pair<const char*, const char*> BuiltinSwitches[] = {
     {"HEADCHI_CB_COUNT_LEAN", "1"},
     {"HEADCHI_LAND_PARALLEL", "8"},
     {"HEADCHI_ASTC_VIEW_OVERLAP", "1"},
+    // Headchii 1.6: the gains of 1.6, on for every player.
+    {"EDEN_NX2_WARM_VIEW", "1"},
+    {"HEADCHI_COPY_SHARE", "8"},
+    {"HEADCHI_LIST_AHEAD", "2"},
+    {"HEADCHI_LIST_AHEAD_KNOWN", "2"},
+    {"HEADCHI_LIST_AHEAD_CUT", "1"},
+    {"HEADCHI_FLOAT_ATOMICS", "1"},
+    {"HEADCHI_VIEW_ONCE", "2"},
+    {"HEADCHI_LAND_DIRECT", "1"},
+    {"HEADCHI_LAND_TOUCH", "1"},
+    {"HEADCHI_RESERVED_FAST_FAULT", "1"},
+    {"HEADCHI_TEXTURE_LEARN", "1024"},
+    {"HEADCHI_TARGET_LEARN", "256"},
+    {"HEADCHI_PROGRAM_LEARN", "1"},
+    {"HEADCHI_FSR_SHRINK", "1"},
+    {"HEADCHI_DLSS_WARM", "1"},
+    {"HEADCHI_DLSS_LINK_KEEP", "1"},
+    {"HEADCHI_DLSS_WAITS", "1"},
+    {"HEADCHI_DLSS_GUEST_KEY", "1"},
+    {"HEADCHI_BC7", "1"},
+    // HEADCHI_BC7=1: the list entry "BC7 (High quality)" does what it says.
 #ifdef _WIN32
     // Tested on Windows only (the Linux test builds ran without them).
     {"FRITCHII_JIT_PIN", "1"},            {"FRITCHII_JIT_PIN_REGS", "x8,x0"},
@@ -351,10 +379,381 @@ std::filesystem::path Nx2LegacyUserSwitchFile() {
     return file;
 }
 
+static void SetVariable(const std::string& name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name.c_str(), value.c_str());
+#else
+    setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+// The switches as LoadNx2Switches collected them, kept because an automatic performance profile is
+// only settled when the first game starts.
+static PerformanceProfile::Table g_switches;
+static std::string g_switch_files; // which nx2_switches.txt files were read
+
+// The performance profile of this launch (util/performance_profile.h).
+struct ProfileState {
+    PerformanceProfile::Choice choice{}; // the saved setting when this launch started
+    bool waits_for_card{};               // automatic: settled when the first game starts
+    std::string name{"none"};            // as the switch list shows it after "profile "
+    std::string reason;
+    size_t listed{}; // the usable lines in its file
+    PerformanceProfile::Switches wanted; // what it sets; until the first game what both files set
+    PerformanceProfile::Contents from_16gb;
+    PerformanceProfile::Contents under_16gb;
+    std::vector<std::string> notes;
+};
+static ProfileState g_profile;
+
+// The two rows under the profile that cost card memory (util/memory_options.h), and what became of
+// them in this launch, for the log.
+struct OptionState {
+    MemoryOptions::Saved saved; // when this launch started
+    bool turned_off{};          // by HEADCHI_PROFILE=0
+    bool waits_for_card{};      // keep freed buffers, automatic: settled when the first game starts
+    std::string textures{"off"};
+    std::string buffers{"off"};
+};
+static OptionState g_options;
+
+// Rebuilds the switch list for the log and Tools > Switches.
+// "environment: A=1; user nx2_switches.txt: B=2; nx2_switches.txt next to the exe: C=1;
+// built in: D=1, E=0; profiling mode: F=1; profile 16gb-or-more: G=1; graphics settings: H=1".
+// Anything else under these prefixes (a typo, a retired name) shows too, so it can be spotted.
+static void PublishSwitches() {
+    const std::string profile_source = "profile " + g_profile.name;
+    const std::string_view source_names[] = {"environment", "user nx2_switches.txt",
+                                             "nx2_switches.txt next to the exe", "built in",
+                                             "profiling mode", profile_source,
+                                             "graphics settings"};
+    std::vector<std::string> groups(std::size(source_names));
+    const auto add = [&groups](int source, const std::string& name, const std::string& value) {
+        groups[source] += fmt::format("{}{}={}", groups[source].empty() ? "" : ", ", name, value);
+    };
+    for (const auto& [name, value] : g_switches.environment) {
+        add(0, name, value);
+    }
+    for (const auto& [name, value] : g_switches.values) {
+        if (!g_switches.environment.contains(name)) {
+            add(g_switches.origin[name], name, value);
+        }
+    }
+    g_switch_summary.clear();
+    g_switch_groups.clear();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (!groups[i].empty()) {
+            g_switch_summary += fmt::format("{}{}: {}", g_switch_summary.empty() ? "" : "; ",
+                                            source_names[i], groups[i]);
+            g_switch_groups.emplace_back(source_names[i], groups[i]);
+        }
+    }
+    g_switch_summary += (g_switch_summary.empty() ? "" : "; ") + g_switch_files;
+}
+
+// profiles/<name>.txt next to the executable. A missing or unreadable file sets nothing.
+static PerformanceProfile::Contents ReadProfileFile(const std::filesystem::path& exe_dir,
+                                                    PerformanceProfile::Profile profile) {
+    const std::string file_name = fmt::format("{}.txt", PerformanceProfile::Name(profile));
+    PerformanceProfile::Contents contents;
+    try {
+        const auto path = exe_dir / "profiles" / file_name;
+        std::ifstream input;
+        if (!exe_dir.empty() && !Common::FS::IsFritchiiDataPath(path)) {
+            input.open(path, std::ios::binary);
+        }
+        if (input.is_open()) {
+            std::string text(PerformanceProfile::MaxFileBytes + 1, '\0');
+            input.read(text.data(), static_cast<std::streamsize>(text.size()));
+            text.resize(static_cast<size_t>(input.gcount()));
+            contents = PerformanceProfile::Parse(text);
+        } else {
+            contents.notes.emplace_back("the file is missing, the built-in values stay");
+        }
+    } catch (const std::exception&) {
+        contents = {};
+        contents.notes.emplace_back("the file could not be read, the built-in values stay");
+    }
+    for (std::string& note : contents.notes) {
+        note = fmt::format("profiles/{}: {}", file_name, note);
+    }
+    return contents;
+}
+
+// qt-config.ini's text, for the rows in the graphics settings that set switches. Read straight from
+// the file as profiling mode does: the settings load after the switches are in use. Empty when
+// there is no file.
+static std::string ReadSettingsText() {
+    const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "qt-config.ini";
+    if (Common::FS::IsFritchiiDataPath(path)) {
+        return {};
+    }
+    std::ifstream input{path, std::ios::binary};
+    if (!input) {
+        return {};
+    }
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
+// HEADCHI_PROFILE, from the environment or an nx2_switches.txt: our tests turn the profile and the
+// memory options off with it, so their results stay comparable with the ones from before them.
+static std::string ForcedProfileText() {
+    if (const auto it = g_switches.environment.find("HEADCHI_PROFILE");
+        it != g_switches.environment.end()) {
+        return it->second;
+    }
+    const auto file = g_switches.values.find("HEADCHI_PROFILE");
+    return file != g_switches.values.end() ? file->second : std::string{};
+}
+
+static std::uint64_t CardLimitMib() {
+    const char* const limit = std::getenv("EDEN_NX2_VRAM_LIMIT_MIB");
+    return limit != nullptr ? std::strtoull(limit, nullptr, 10) : 0;
+}
+
+// The card an automatic choice went by, for the log.
+static std::string CardText(std::string_view card, bool separate, std::uint64_t memory) {
+    std::string text = memory == 0 ? std::string{"the card's memory is not known"}
+                                   : fmt::format("{} with {} MiB{}", card, memory >> 20,
+                                                 separate ? "" : " shared with the PC");
+    if (const std::uint64_t limit_mib = CardLimitMib(); limit_mib != 0) {
+        text += fmt::format(" (EDEN_NX2_VRAM_LIMIT_MIB={})", limit_mib);
+    }
+    return text;
+}
+
+static void UseProfile(PerformanceProfile::Profile profile, std::string reason,
+                       PerformanceProfile::Contents&& contents, bool at_start) {
+    g_profile.name = PerformanceProfile::Name(profile);
+    g_profile.reason = std::move(reason);
+    g_profile.listed = contents.switches.size();
+    g_profile.wanted = contents.switches;
+    g_profile.notes.insert(g_profile.notes.end(), contents.notes.begin(), contents.notes.end());
+    const auto applied =
+        PerformanceProfile::Apply(g_switches, contents.switches, at_start, g_profile.notes);
+    if (!at_start) {
+        for (const auto& [name, value] : applied) {
+            SetVariable(name, value);
+        }
+    }
+}
+
+// Before anything reads a switch. A profile picked in the settings is used from here on. Automatic
+// needs the card games run on, which is known when a game starts (Nx2SettleProfile): until then
+// only what both files agree on is set. Never stops the start: the built-in values stay.
+static void StartProfile(const std::filesystem::path& exe_dir) {
+    using namespace PerformanceProfile;
+    try {
+        // Windows' names ignore case: a name the environment has in another spelling is taken too.
+        for (const AllowedSwitch& allowed : AllowedSwitches) {
+            const std::string name{allowed.name};
+            if (const char* const value = std::getenv(name.c_str()); value != nullptr) {
+                g_switches.environment.emplace(name, value);
+            }
+        }
+        g_profile.choice = ReadChoice(ReadSettingsText());
+
+        const std::string forced_text = ForcedProfileText();
+        const auto forced = ParseForced(forced_text);
+        if (forced && *forced == Profile::None) {
+            g_profile.reason = "turned off by HEADCHI_PROFILE";
+            return;
+        }
+        if (forced) {
+            UseProfile(*forced, "HEADCHI_PROFILE", ReadProfileFile(exe_dir, *forced), true);
+            return;
+        }
+        if (!forced_text.empty()) {
+            g_profile.notes.emplace_back(
+                "HEADCHI_PROFILE is not 0, off, 16gb-or-more or under-16gb, the setting decides");
+        }
+        if (g_profile.choice != Choice::Automatic) {
+            const Profile picked =
+                g_profile.choice == Choice::From16Gb ? Profile::From16Gb : Profile::Under16Gb;
+            UseProfile(picked, "picked in the settings", ReadProfileFile(exe_dir, picked), true);
+            return;
+        }
+#ifdef _WIN32
+        g_profile.from_16gb = ReadProfileFile(exe_dir, Profile::From16Gb);
+        g_profile.under_16gb = ReadProfileFile(exe_dir, Profile::Under16Gb);
+        g_profile.name = "automatic";
+        g_profile.reason = "waits for the first game";
+        g_profile.waits_for_card = true;
+        g_profile.wanted = Shared(g_profile.from_16gb.switches, g_profile.under_16gb.switches);
+        static_cast<void>(Apply(g_switches, g_profile.wanted, true, g_profile.notes));
+#else
+        // Changing the environment beside running threads is only safe on Windows, whose runtime
+        // locks it, so here Automatic does not wait for the card.
+        UseProfile(Profile::Under16Gb, "automatic, always this one on this system",
+                   ReadProfileFile(exe_dir, Profile::Under16Gb), true);
+#endif
+    } catch (const std::exception&) {
+        g_profile.notes.emplace_back("the profile could not be applied, the built-in values stay");
+    }
+}
+
+static void UseOption(MemoryOptions::Option option, bool at_start) {
+    const auto applied =
+        PerformanceProfile::Apply(g_switches, MemoryOptions::SwitchesOf(option), at_start,
+                                  g_profile.notes, PerformanceProfile::FromOption);
+    if (!at_start) {
+        for (const auto& [name, value] : applied) {
+            SetVariable(name, value);
+        }
+    }
+}
+
+// The rows that cost card memory, after the profile. Never stops the start.
+static void StartOptions() {
+    using namespace MemoryOptions;
+    try {
+        // As in StartProfile: names the environment has in another spelling.
+        for (const Option option : {Option::TexturesAhead, Option::KeepBuffers}) {
+            for (const auto& [name, unused] : SwitchesOf(option)) {
+                if (const char* const value = std::getenv(name.c_str()); value != nullptr) {
+                    g_switches.environment.emplace(name, value);
+                }
+            }
+        }
+        g_options.saved = ReadSaved(ReadSettingsText());
+        if (PerformanceProfile::ParseForced(ForcedProfileText()) ==
+            PerformanceProfile::Profile::None) {
+            g_options.turned_off = true;
+            g_options.textures = g_options.buffers = "off, turned off by HEADCHI_PROFILE";
+            return;
+        }
+        if (g_options.saved.textures_ahead) {
+            UseOption(Option::TexturesAhead, true);
+            g_options.textures = "on";
+        }
+        if (g_options.saved.keep_buffers == Keep::On) {
+            UseOption(Option::KeepBuffers, true);
+            g_options.buffers = "on";
+        } else if (g_options.saved.keep_buffers == Keep::Automatic) {
+#ifdef _WIN32
+            g_options.waits_for_card = true;
+            g_options.buffers = "automatic, waits for the first game";
+#else
+            // The environment cannot change later here (StartProfile).
+            g_options.buffers = "automatic, always off on this system";
+#endif
+        }
+    } catch (const std::exception&) {
+        g_profile.notes.emplace_back("the memory options could not be applied");
+    }
+}
+
+static void SettleOptions(std::string_view card, bool separate, std::uint64_t memory) {
+    if (!g_options.waits_for_card) {
+        return;
+    }
+    g_options.waits_for_card = false;
+    try {
+        const bool keep = MemoryOptions::KeepsOnCard(separate, memory, CardLimitMib());
+        if (keep) {
+            UseOption(MemoryOptions::Option::KeepBuffers, false);
+        }
+        g_options.buffers = fmt::format("automatic, {}, {}", keep ? "on" : "off",
+                                        CardText(card, separate, memory));
+    } catch (const std::exception&) {
+        g_profile.notes.emplace_back("the memory options could not be applied");
+    }
+    PublishSwitches();
+}
+
+// main_window.cpp, before each game loads, with the card the renderer will take. The first call
+// settles an automatic profile and an automatic "Keep freed buffers", which then hold until the
+// program is started again: most switches are read once. `memory`: the card's largest own heap in
+// bytes, 0 when no card is known.
+void Nx2SettleProfile(std::string_view card, bool separate, std::uint64_t memory) {
+    using namespace PerformanceProfile;
+    SettleOptions(card, separate, memory);
+    if (!g_profile.waits_for_card) {
+        return;
+    }
+    g_profile.waits_for_card = false;
+    try {
+        const Profile profile = ForCard(separate, memory, CardLimitMib());
+        std::string reason = "automatic, " + CardText(card, separate, memory);
+        UseProfile(profile, std::move(reason),
+                   std::move(profile == Profile::From16Gb ? g_profile.from_16gb
+                                                          : g_profile.under_16gb),
+                   false);
+    } catch (const std::exception&) {
+        g_profile.notes.emplace_back("the profile could not be applied, the built-in values stay");
+    }
+    PublishSwitches();
+}
+
+// One line on the profile, then one for each thing left out, for the log at each game start.
+std::vector<std::string> Nx2ProfileReport() {
+    std::vector<std::string> lines{
+        fmt::format("{} ({}), {}", g_profile.name, g_profile.reason,
+                    PerformanceProfile::UsedText(g_switches, g_profile.listed))};
+    constexpr size_t most_notes = 12;
+    for (size_t i = 0; i < g_profile.notes.size() && i < most_notes; ++i) {
+        lines.push_back(g_profile.notes[i]);
+    }
+    if (g_profile.notes.size() > most_notes) {
+        lines.push_back(fmt::format("and {} more", g_profile.notes.size() - most_notes));
+    }
+    return lines;
+}
+
+// The box's saved value when this launch started: a change waits for the next start.
+std::uint32_t Nx2ProfileChoiceAtStart() {
+    return static_cast<std::uint32_t>(g_profile.choice);
+}
+
+// Every switch that wins over the profile box in this launch.
+std::vector<MemoryOptions::Override> Nx2ProfileOverrides() {
+    auto all = MemoryOptions::FindProfileOverrides(g_switches, g_profile.wanted);
+    if (PerformanceProfile::ParseForced(ForcedProfileText())) {
+        if (auto forced = MemoryOptions::FindOverride(g_switches, "HEADCHI_PROFILE")) {
+            all.push_back(std::move(*forced));
+        }
+    }
+    return all;
+}
+
+// The memory options' saved values when this launch started, for the same reason.
+MemoryOptions::Saved Nx2OptionsAtStart() {
+    return g_options.saved;
+}
+
+// Every switch that wins over a memory option's row in this launch.
+std::vector<MemoryOptions::Override> Nx2OptionOverrides(MemoryOptions::Option option) {
+    auto all = MemoryOptions::FindOverrides(g_switches, option);
+    if (g_options.turned_off) {
+        if (auto off = MemoryOptions::FindOverride(g_switches, "HEADCHI_PROFILE")) {
+            all.push_back(std::move(*off));
+        }
+    }
+    return all;
+}
+
+// The memory options for the log at each game start, and every switch that wins over one.
+std::vector<std::string> Nx2OptionReport() {
+    using namespace MemoryOptions;
+    std::vector<std::string> lines;
+    const auto add = [&lines](std::string_view name, const std::string& state, Option option) {
+        std::string line = fmt::format("{}: {}", name, state);
+        for (const Override& found : FindOverrides(g_switches, option)) {
+            if (!found.goes_with || state == "on") {
+                line += fmt::format("; {}={} is set elsewhere and wins", found.name, found.value);
+            }
+        }
+        lines.push_back(std::move(line));
+    };
+    add("Make textures ahead while loading", g_options.textures, Option::TexturesAhead);
+    add("Keep freed buffers", g_options.buffers, Option::KeepBuffers);
+    return lines;
+}
+
 static void LoadNx2Switches(const char* argv0) {
     // The test switches already in the real environment (a launcher script's), before the files
     // add theirs.
-    std::map<std::string, std::string> from_environment;
+    std::map<std::string, std::string>& from_environment = g_switches.environment;
 #ifdef _WIN32
     char** const environment = _environ;
 #else
@@ -369,8 +768,8 @@ static void LoadNx2Switches(const char* argv0) {
     }
 
     // Later files overwrite earlier entries; the real environment is checked only at the end.
-    std::map<std::string, std::string> entries;
-    std::map<std::string, int> origin; // index into the source names below
+    std::map<std::string, std::string>& entries = g_switches.values;
+    std::map<std::string, int>& origin = g_switches.origin; // index into PublishSwitches' names
     const auto take = [&](std::map<std::string, std::string>&& file, int source) {
         for (auto& [name, value] : file) {
             origin.insert_or_assign(name, source);
@@ -436,48 +835,21 @@ static void LoadNx2Switches(const char* argv0) {
     }
     ProfilingMode::SetApplied(std::move(profiling_applied));
 
-    // "environment: A=1; user nx2_switches.txt: B=2; nx2_switches.txt next to the exe: C=1;
-    // built in: D=1, E=0; profiling mode: F=1". Anything else under these prefixes (a typo, a
-    // retired name) shows too, so it can be spotted.
-    constexpr const char* SourceNames[] = {"environment", "user nx2_switches.txt",
-                                           "nx2_switches.txt next to the exe", "built in",
-                                           "profiling mode"};
-    std::vector<std::string> groups(std::size(SourceNames));
-    const auto add = [&groups](int source, const std::string& name, const std::string& value) {
-        groups[source] += fmt::format("{}{}={}", groups[source].empty() ? "" : ", ", name, value);
-    };
-    for (const auto& [name, value] : from_environment) {
-        add(0, name, value);
-    }
-    for (const auto& [name, value] : entries) {
-        if (!from_environment.contains(name)) {
-            add(origin[name], name, value);
-        }
-    }
-    g_switch_summary.clear();
-    g_switch_groups.clear();
-    for (size_t i = 0; i < groups.size(); ++i) {
-        if (!groups[i].empty()) {
-            g_switch_summary += fmt::format("{}{}: {}", g_switch_summary.empty() ? "" : "; ",
-                                            SourceNames[i], groups[i]);
-            g_switch_groups.emplace_back(SourceNames[i], groups[i]);
-        }
-    }
-
     // Include opened inputs even if all their values were overridden. Never log profile paths.
-    g_switch_summary += fmt::format("{}opened nx2_switches.txt: exe={}, headchii={}, eden={}",
-                                    g_switch_summary.empty() ? "" : "; ", exe_opened,
-                                    user_opened && !legacy, user_opened && legacy);
+    g_switch_files = fmt::format("opened nx2_switches.txt: exe={}, headchii={}, eden={}", exe_opened,
+                                 user_opened && !legacy, user_opened && legacy);
+
+    // The performance profile: over the built-in values, under everything else.
+    StartProfile(GetSwitchExeDirectory(argv0));
+    // The two rows that cost card memory: over the profile, under everything else.
+    StartOptions();
+    PublishSwitches();
 
     for (const auto& [name, value] : entries) {
         if (std::getenv(name.c_str()) != nullptr) {
             continue;
         }
-#ifdef _WIN32
-        _putenv_s(name.c_str(), value.c_str());
-#else
-        setenv(name.c_str(), value.c_str(), 1);
-#endif
+        SetVariable(name, value);
     }
 }
 

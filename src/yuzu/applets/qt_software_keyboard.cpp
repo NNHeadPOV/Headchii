@@ -367,10 +367,13 @@ QtSoftwareKeyboardDialog::QtSoftwareKeyboardDialog(
     if (system.IsPoweredOn()) {
         input_interpreter = std::make_unique<InputInterpreter>(system);
     }
+
+    input_timer.setInterval(50);
+    connect(&input_timer, &QTimer::timeout, this, &QtSoftwareKeyboardDialog::PollInput);
 }
 
 QtSoftwareKeyboardDialog::~QtSoftwareKeyboardDialog() {
-    StopInputThread();
+    StopInputPolling();
 }
 
 void QtSoftwareKeyboardDialog::ShowNormalKeyboard(QPoint pos, QSize size) {
@@ -398,22 +401,22 @@ void QtSoftwareKeyboardDialog::ShowTextCheckDialog(
     default:
         break;
     case SwkbdTextCheckResult::Failure: {
-        StopInputThread();
+        StopInputPolling();
 
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              QString{}, tr("OK"), Qt::AlignCenter);
         dialog.exec();
 
-        StartInputThread();
+        StartInputPolling();
         break;
     }
     case SwkbdTextCheckResult::Confirm: {
-        StopInputThread();
+        StopInputPolling();
 
         OverlayDialog dialog(this, system, QString{}, QString::fromStdU16String(text_check_message),
                              tr("Cancel"), tr("OK"), Qt::AlignCenter);
         if (dialog.exec() != QDialog::Accepted) {
-            StartInputThread();
+            StartInputPolling();
             break;
         }
 
@@ -457,7 +460,7 @@ void QtSoftwareKeyboardDialog::ShowInlineKeyboard(
 }
 
 void QtSoftwareKeyboardDialog::HideInlineKeyboard() {
-    StopInputThread();
+    StopInputPolling();
     QDialog::hide();
 }
 
@@ -470,7 +473,7 @@ void QtSoftwareKeyboardDialog::InlineTextChanged(
 }
 
 void QtSoftwareKeyboardDialog::ExitKeyboard() {
-    StopInputThread();
+    StopInputPolling();
     QDialog::done(QDialog::Accepted);
 }
 
@@ -501,7 +504,7 @@ void QtSoftwareKeyboardDialog::open() {
         break;
     }
 
-    StartInputThread();
+    StartInputPolling();
 }
 
 void QtSoftwareKeyboardDialog::reject() {
@@ -1267,6 +1270,32 @@ void QtSoftwareKeyboardDialog::HandleButtonHold() {
     (f(T), ...);
 }
 
+void QtSoftwareKeyboardDialog::PollInput() {
+    if (!input_interpreter || !isVisible()) {
+        return;
+    }
+
+    input_interpreter->PollInput();
+    HandleButtonPressedOnce<
+        Core::HID::NpadButton::A, Core::HID::NpadButton::B, Core::HID::NpadButton::X,
+        Core::HID::NpadButton::Y, Core::HID::NpadButton::StickL, Core::HID::NpadButton::StickR,
+        Core::HID::NpadButton::L, Core::HID::NpadButton::R, Core::HID::NpadButton::Plus,
+        Core::HID::NpadButton::Left, Core::HID::NpadButton::Up, Core::HID::NpadButton::Right,
+        Core::HID::NpadButton::Down, Core::HID::NpadButton::StickLLeft,
+        Core::HID::NpadButton::StickLUp, Core::HID::NpadButton::StickLRight,
+        Core::HID::NpadButton::StickLDown, Core::HID::NpadButton::StickRLeft,
+        Core::HID::NpadButton::StickRUp, Core::HID::NpadButton::StickRRight,
+        Core::HID::NpadButton::StickRDown>();
+    HandleButtonHold<
+        Core::HID::NpadButton::B, Core::HID::NpadButton::L, Core::HID::NpadButton::R,
+        Core::HID::NpadButton::Left, Core::HID::NpadButton::Up, Core::HID::NpadButton::Right,
+        Core::HID::NpadButton::Down, Core::HID::NpadButton::StickLLeft,
+        Core::HID::NpadButton::StickLUp, Core::HID::NpadButton::StickLRight,
+        Core::HID::NpadButton::StickLDown, Core::HID::NpadButton::StickRLeft,
+        Core::HID::NpadButton::StickRUp, Core::HID::NpadButton::StickRRight,
+        Core::HID::NpadButton::StickRDown>();
+}
+
 void QtSoftwareKeyboardDialog::TranslateButtonPress(Core::HID::NpadButton button) {
     switch (button) {
     case Core::HID::NpadButton::A:
@@ -1492,37 +1521,17 @@ void QtSoftwareKeyboardDialog::MoveTextCursorDirection(Direction direction) {
     }
 }
 
-void QtSoftwareKeyboardDialog::StartInputThread() {
-    input_thread = std::jthread([&](std::stop_token stoken) {
-        while (!stoken.stop_requested()) {
-            input_interpreter->PollInput();
-            HandleButtonPressedOnce<
-                Core::HID::NpadButton::A, Core::HID::NpadButton::B, Core::HID::NpadButton::X,
-                Core::HID::NpadButton::Y, Core::HID::NpadButton::StickL,
-                Core::HID::NpadButton::StickR, Core::HID::NpadButton::L, Core::HID::NpadButton::R,
-                Core::HID::NpadButton::Plus, Core::HID::NpadButton::Left, Core::HID::NpadButton::Up,
-                Core::HID::NpadButton::Right, Core::HID::NpadButton::Down,
-                Core::HID::NpadButton::StickLLeft, Core::HID::NpadButton::StickLUp,
-                Core::HID::NpadButton::StickLRight, Core::HID::NpadButton::StickLDown,
-                Core::HID::NpadButton::StickRLeft, Core::HID::NpadButton::StickRUp,
-                Core::HID::NpadButton::StickRRight, Core::HID::NpadButton::StickRDown>();
-            HandleButtonHold<Core::HID::NpadButton::B, Core::HID::NpadButton::L,
-                             Core::HID::NpadButton::R, Core::HID::NpadButton::Left,
-                             Core::HID::NpadButton::Up, Core::HID::NpadButton::Right,
-                             Core::HID::NpadButton::Down, Core::HID::NpadButton::StickLLeft,
-                             Core::HID::NpadButton::StickLUp, Core::HID::NpadButton::StickLRight,
-                             Core::HID::NpadButton::StickLDown, Core::HID::NpadButton::StickRLeft,
-                             Core::HID::NpadButton::StickRUp, Core::HID::NpadButton::StickRRight,
-                             Core::HID::NpadButton::StickRDown>();
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    });
+void QtSoftwareKeyboardDialog::StartInputPolling() {
+    if (input_interpreter) {
+        input_timer.start();
+    }
 }
 
-void QtSoftwareKeyboardDialog::StopInputThread() {
-    input_thread.request_stop();
-    if (input_interpreter)
+void QtSoftwareKeyboardDialog::StopInputPolling() {
+    input_timer.stop();
+    if (input_interpreter) {
         input_interpreter->ResetButtonStates();
+    }
 }
 
 QtSoftwareKeyboard::QtSoftwareKeyboard(MainWindow& main_window) {

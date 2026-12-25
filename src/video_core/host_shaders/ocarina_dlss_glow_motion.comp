@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+// HEADCHI_DLSS_GLOW: the motion DLSS gets, with the game's glows cut out. They write no depth and
+// have no motion of their own, so DLSS would look them up in the last picture, where they were not.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D current_effects;
+layout(binding = 1) uniform sampler2D previous_effects;
+layout(binding = 2) uniform sampler2D motion;
+layout(binding = 3, rg16f) uniform writeonly image2D glow_motion;
+layout(push_constant) uniform Controls { uint flags; } controls; // 1: previous is valid, 2: changes only, 4: levels
+
+float Nearby(sampler2D effects, ivec2 center) {
+    ivec2 last = textureSize(effects, 0) - 1;
+    float value = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            value = max(value, texelFetch(effects, clamp(center + ivec2(x, y), ivec2(0), last), 0).r);
+        }
+    }
+    return value;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = imageSize(glow_motion);
+    if (any(greaterThanEqual(pixel, extent))) {
+        return;
+    }
+    vec2 pixels = texelFetch(motion, pixel, 0).rg;
+    float now = Nearby(current_effects, pixel);
+    float before = 0.0;
+    if ((controls.flags & 1u) != 0u) {
+        before = Nearby(previous_effects, ivec2(floor(vec2(pixel) + 0.5 + pixels)));
+    }
+    float glow = (controls.flags & 2u) != 0u ? abs(now - before) : max(now, before);
+    bool cut = glow > 0.5;
+    if ((controls.flags & 4u) != 0u) {
+        // Levels of ocarina_dlss_glow_mark.comp: a glow is cut wherever it is or just was. A steady
+        // darkening is the same in both pictures and keeps its history; one that came or went is cut.
+        cut = max(now, before) > 0.75 || abs(now - before) > 0.25;
+    }
+    if (cut) {
+        // One picture width to the farther side: outside the last picture, so there is nothing to
+        // reuse, and still within Streamline's [-1, 1] motion range.
+        pixels = vec2(pixel.x < extent.x / 2 ? float(extent.x) : -float(extent.x), 0.0);
+    }
+    imageStore(glow_motion, pixel, vec4(pixels, 0.0, 0.0));
+}

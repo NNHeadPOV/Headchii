@@ -40,7 +40,8 @@ constexpr u32 OutputImageHandleOffset = 0xd0;
 constexpr bool IsTonemapShader(u64 hash) {
     return hash == 0xbded5ce917183214ULL || // outdoors
            hash == 0x6cb06edf14be1d79ULL || // indoors
-           hash == 0x3ac011bd2d772994ULL;   // outdoors at another time of day
+           hash == 0x3ac011bd2d772994ULL || // outdoors, for an HDR display
+           hash == 0x96d6efdbfe52605cULL;   // indoors, for an HDR display
 }
 
 /// Owned by the rasterizer: the tonemap pass draws on the 3D engine, and the network's passes do

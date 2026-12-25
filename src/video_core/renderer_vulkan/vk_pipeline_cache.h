@@ -226,7 +226,7 @@ public:
     };
     [[nodiscard]] MemoryOwnerCounts MemoryOwners();
 
-    [[nodiscard]] ComputePipeline* CurrentComputePipeline();
+    [[nodiscard]] ComputePipeline* CurrentComputePipeline(u64* guest_key = nullptr);
 
     /// FRITCHII_ASYNC_COMPUTE_SKIP: waits for `pipeline` at most what is left of this frame's
     /// FRITCHII_PIPELINE_WAIT_BUDGET (shared with the draws; 0 = no wait). True when built by
@@ -239,7 +239,7 @@ public:
     /// does for a hit (ComputeShader's checks and hooks included, which may throw) and returns
     /// the pipeline. Anything else returns nullptr having changed nothing: the dispatch is lent
     /// and the lent call runs CurrentComputePipeline as before.
-    [[nodiscard]] ComputePipeline* OneFollowerComputePipeline();
+    [[nodiscard]] ComputePipeline* OneFollowerComputePipeline(u64* guest_key = nullptr);
 
     void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                            const VideoCore::DiskResourceLoadCallback& callback);

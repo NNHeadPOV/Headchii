@@ -2,6 +2,8 @@
 
 #include "yuzu/fritchii/saves_window.h"
 
+#include "common/fs/file.h"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -33,7 +35,9 @@
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
+#include "common/fs/symlink.h"
 #include "common/common_types.h"
+#include "core/file_sys/savedata_factory.h"
 
 namespace FritchiiUi {
 namespace {
@@ -52,7 +56,8 @@ fs::path SaveRoot(const fs::path& nand) {
 
 std::vector<Place> Places() {
     using namespace Common::FS;
-    const auto active = SaveRoot(GetEdenPath(EdenPath::NANDDir));
+    // The games' own folder: the NAND, or the save folder picked in the settings.
+    const auto active = SaveRoot(GetEdenPath(EdenPath::SaveDir));
     const auto user = active.parent_path().parent_path();
     if (IsFritchiiDataPath(active) || IsFritchiiDataPath(user / "save-import") ||
         IsFritchiiDataPath(user / "save-backups")) {
@@ -136,8 +141,12 @@ fs::path Backup(const fs::path& root, const fs::path& target) {
 /// <nand>/system/save/8000000000000010/su/avators/profiles.dat (8 users of 0xC8 bytes after a
 /// 0x10 header; a user's id is 16 bytes, written as its high then low 64-bit half in hex).
 std::vector<std::string> SystemProfiles(const fs::path& save_root) {
-    // save_root: <nand>/user/save/0000000000000000
-    const fs::path nand = save_root.parent_path().parent_path().parent_path();
+    // save_root: <nand>/user/save/0000000000000000. Headchii's saves may be in a folder of their
+    // own (the settings), its user profiles are always in its NAND.
+    using Common::FS::EdenPath;
+    const fs::path nand = save_root == SaveRoot(Common::FS::GetEdenPath(EdenPath::SaveDir))
+                              ? Common::FS::GetEdenPath(EdenPath::NANDDir)
+                              : save_root.parent_path().parent_path().parent_path();
     const auto profiles = nand / "system" / "save" / "8000000000000010" / "su" / "avators" /
                           "profiles.dat";
     if (Common::FS::IsFritchiiDataPath(profiles)) {
@@ -158,6 +167,28 @@ std::vector<std::string> SystemProfiles(const fs::path& save_root) {
     return ids;
 }
 
+/// The folder of the saves that belong to the whole console, not to a user: only zeros.
+bool IsSystemFolder(const fs::path& profile) {
+    return profile.filename().string().find_first_not_of('0') == std::string::npos;
+}
+
+/// Anything but empty folders and the size file of a save that was never filled. What can't be read
+/// counts as a save.
+bool HoldsSaves(const fs::path& folder) {
+    try {
+        for (const auto& file : fs::recursive_directory_iterator(folder)) {
+            if (Common::FS::IsSymlink(file.path()) ||
+                (!file.is_directory() &&
+                 file.path().filename() != FileSys::GetSaveDataSizeFileName())) {
+                return true;
+            }
+        }
+    } catch (const fs::filesystem_error&) {
+        return true;
+    }
+    return false;
+}
+
 /// Each game's saves from `from` into `to`, replacing that game's saves there. Each install
 /// makes its own user profile, so the saves go into the profile the target really has (its
 /// profiles.dat): v5.8.3 kept the source's folder name when the target had no saves yet, and the
@@ -176,8 +207,8 @@ int CopySaves(const fs::path& from, const fs::path& to) {
         });
     }
     const auto target_profile = [&](const fs::path& source) {
-        if (users.empty()) {
-            return to / source.filename(); // no profile file: keep the folder as it was
+        if (users.empty() || IsSystemFolder(source)) {
+            return to / source.filename(); // no profile file, or no user's: keep the folder
         }
         // The target user with saves already, else its first user.
         for (const auto& id : users) {
@@ -297,7 +328,17 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
                                  QObject::tr("Choose a destination outside the upstream data folder."));
             return;
         }
-        if (!SaveTreeAllowed(fritchii) || !JlCompress::compressDir(file, Text(fritchii), true)) {
+        bool written = false;
+        if (SaveTreeAllowed(fritchii)) {
+            const fs::path zip{Common::FS::ToU8String(file.toStdString())};
+            std::error_code ec;
+            fs::create_directories(zip.parent_path(), ec);
+            // An earlier export of that name stays when this one fails.
+            written = Common::FS::ReplaceFileWith(zip, [&](const fs::path& unfinished) {
+                return JlCompress::compressDir(Text(unfinished), Text(fritchii), true);
+            });
+        }
+        if (!written) {
             QMessageBox::warning(&dialog, QObject::tr("Saves"),
                                  QObject::tr("Could not write %1").arg(file));
             return;
@@ -428,7 +469,13 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
             return result;
         }
         for (const auto& profile : Profiles(fritchii)) {
-            if (std::ranges::find(users, profile.filename().string()) == users.end()) {
+            // The IDs are written in capitals; some file systems change the folders' names.
+            std::string id = profile.filename().string();
+            std::ranges::transform(id, id.begin(), [](char c) {
+                return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            });
+            if (!IsSystemFolder(profile) && std::ranges::find(users, id) == users.end() &&
+                HoldsSaves(profile)) {
                 result.push_back(profile);
             }
         }
@@ -447,7 +494,8 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
             }
             const auto backup_path = BackupPath(fritchii);
             if (!confirm(QObject::tr("Move the saves that don't show up into your Headchii "
-                                     "profile?"),
+                                     "profile? Where the profile already has a save of the same "
+                                     "game, that save is replaced."),
                          backup_path)) {
                 return;
             }
@@ -466,17 +514,31 @@ void ShowSavesWindow(QWidget* parent, const std::function<bool()>& emulation_run
                 }
                 fs::create_directories(user);
                 int games = 0;
+                std::vector<fs::path> moved;
                 for (const auto& orphan : orphans()) {
+                    std::vector<fs::path> saves;
                     for (const auto& game : fs::directory_iterator(orphan)) {
-                        if (Common::FS::IsFritchiiDataPath(game.path()) || !game.is_directory()) {
+                        if (!Common::FS::IsFritchiiDataPath(game.path()) && game.is_directory() &&
+                            HoldsSaves(game.path())) {
+                            saves.push_back(game.path());
+                        }
+                    }
+                    for (const auto& save : saves) {
+                        // A second save of the same game stays where it is, and so does what
+                        // isn't a save: only what was moved is taken out of the folder.
+                        const auto title = save.filename();
+                        if (std::ranges::find(moved, title) != moved.end()) {
                             continue;
                         }
-                        const auto target = user / game.path().filename();
+                        const auto target = user / title;
                         fs::remove_all(target);
-                        fs::copy(game.path(), target, fs::copy_options::recursive);
+                        fs::copy(save, target, fs::copy_options::recursive);
+                        moved.push_back(title);
                         ++games;
+                        fs::remove_all(save); // copied just now, and in the backup
                     }
-                    fs::remove_all(orphan); // copied above, and in the backup
+                    std::error_code ec;
+                    fs::remove(orphan, ec); // only if nothing is left in it
                 }
                 fix_button->setEnabled(false);
                 Done(&dialog, games, backup);

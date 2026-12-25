@@ -17,10 +17,12 @@
 #include <ranges>
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "core/core.h"
 #include "core/core_timing.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
+#include "video_core/ocarina_hdr.h"
 #include "video_core/present.h"
 #include "video_core/render_trace.h"
 #include "video_core/renderer_vulkan/present/hdr_convert.h"
@@ -35,6 +37,7 @@
 #include "video_core/renderer_vulkan/vk_state_tracker.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "video_core/textures/decoders.h"
+#include "video_core/vulkan_common/driver_allocator.h"
 #include "video_core/vulkan_common/vulkan_debug_callback.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_instance.h"
@@ -52,6 +55,30 @@
 #endif
 namespace Vulkan {
 namespace {
+
+/// HEADCHI_ZELDA_HDR=2 and 3, right after the frame that shows the game's picture was submitted: for a
+/// frame whose pictures around DLSS were measured, logs which of the game's programs were recorded in
+/// it and what the submitted picture holds. Runs behind the submission on the thread that made it.
+void LogOcarinaHdrFrame(Scheduler& scheduler, size_t layers) {
+    auto& probe = VideoCommon::OcarinaHdr::g_probe;
+    const auto source = std::exchange(probe.source, std::nullopt);
+    // With a second layer it is not known here which one is the game's.
+    if (!source || layers != 1 || probe.measured_frame != source->frame) {
+        return;
+    }
+    probe.measured_frame.reset();
+    const u64 present = Core::g_nx2_present_count.load(std::memory_order_relaxed);
+    scheduler.Record([source = *source, present](vk::CommandBuffer) {
+        const auto& recorded = VideoCommon::OcarinaHdr::g_probe.recorded;
+        LOG_INFO(Render_Vulkan,
+                 "Ocarina HDR frame={} present={}: recorded {}; submitted {}, {}x{}, {} by the last "
+                 "pass",
+                 source.frame, present, recorded.Text(source.frame),
+                 VideoCommon::OcarinaHdr::WindowText(source.pixel_format, source.color_space),
+                 source.width, source.height,
+                 recorded.LastPassWrote(source.frame, source.image) ? "written" : "not written");
+    });
+}
 
 constexpr VkExtent2D CaptureImageSize{
     .width = VideoCore::Capture::LinearWidth,
@@ -102,6 +129,46 @@ std::string BuildCommaSeparatedExtensions(
     return fmt::format("{}", fmt::join(available_extensions, ","));
 }
 
+// The game's instance. A small AMD card needs one made with host memory callbacks
+// (driver_allocator.h), and which card the game runs on is only known with an instance: that one is
+// made as always, and made again when the card CreateDevice will pick is such a card.
+vk::Instance CreateGameInstance(const Common::DynamicLibrary& library, vk::InstanceDispatch& dld,
+                                Core::Frontend::WindowSystemType window_type,
+                                bool enable_validation) {
+    const auto create = [&] {
+        return CreateInstance(library, dld, VK_API_VERSION_1_1, window_type, enable_validation);
+    };
+    vk::Instance instance = create();
+    if (!vk::MayWantDriverAllocator()) {
+        return instance;
+    }
+    const std::vector<VkPhysicalDevice> devices = instance.EnumeratePhysicalDevices();
+    if (devices.empty()) {
+        return instance; // CreateDevice says so
+    }
+    const auto summaries = SummarizePhysicalDevices(dld, devices);
+    const size_t index = PickPhysicalDevice(summaries, Settings::values.vulkan_device.GetValue(),
+                                            Settings::values.vulkan_device_name.GetValue())
+                             .index;
+    const u32 vendor_id = vk::PhysicalDevice(devices[index], dld).GetProperties().vendorID;
+    if (!vk::WantsDriverAllocator(vendor_id, summaries[index].local_memory)) {
+        return instance;
+    }
+    LOG_INFO(Render_Vulkan,
+             "HEADCHI_AMD_DRIVER_ALLOC: {} ({} MiB) gets an instance with host memory callbacks, a "
+             "pipeline build without memory fails as a whole",
+             summaries[index].name, summaries[index].local_memory >> 20);
+    instance = vk::Instance{};
+    try {
+        const vk::DriverAllocatorScope scope;
+        return create();
+    } catch (const vk::Exception& exception) {
+        LOG_ERROR(Render_Vulkan, "HEADCHI_AMD_DRIVER_ALLOC: no such instance ({}); without",
+                  exception.what());
+    }
+    return create();
+}
+
 } // Anonymous namespace
 
 Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld, VkSurfaceKHR surface) {
@@ -148,11 +215,10 @@ try
     , streamline_started(Streamline::Start())
 #endif
     // Create raw Vulkan instance first
-    , instance(CreateInstance(*library,
-                            dld,
-                            VK_API_VERSION_1_1,
-                            render_window.GetWindowInfo().type,
-                            Settings::values.renderer_debug.GetValue()))
+    , instance(CreateGameInstance(*library,
+                                  dld,
+                                  render_window.GetWindowInfo().type,
+                                  Settings::values.renderer_debug.GetValue()))
     // Create debug messenger if debug is enabled
     , debug_messenger(Settings::values.renderer_debug ? CreateDebugUtilsCallback(instance)
                                                     : vk::DebugUtilsMessenger{})
@@ -236,7 +302,7 @@ RendererVulkan::~RendererVulkan() {
         scheduler.WaitWorker();
         present_manager.WaitPresent();
     }
-    void(device.GetLogical().WaitIdle());
+    view_check_final.Closing(device.GetLogical().WaitIdle());
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
@@ -286,6 +352,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         scheduler.MarkFrameEnd(++trace_frame);
     }
     frame->render_tick = scheduler.Flush(*frame->render_ready);
+    if (VideoCommon::OcarinaHdr::Measuring()) [[unlikely]] {
+        LogOcarinaHdrFrame(scheduler, framebuffers.size());
+    }
 
     const auto presenting = trace ? std::chrono::steady_clock::now()
                                   : std::chrono::steady_clock::time_point{};

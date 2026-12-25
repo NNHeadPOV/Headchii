@@ -11,6 +11,7 @@ TEST_CASE("Ocarina of Time tonemap shaders are recognized", "[video_core][oot_ne
     STATIC_REQUIRE(IsTonemapShader(0xbded5ce917183214ULL));
     STATIC_REQUIRE(IsTonemapShader(0x6cb06edf14be1d79ULL));
     STATIC_REQUIRE(IsTonemapShader(0x3ac011bd2d772994ULL));
+    STATIC_REQUIRE(IsTonemapShader(0x96d6efdbfe52605cULL));
     STATIC_REQUIRE_FALSE(IsTonemapShader(0));
     STATIC_REQUIRE_FALSE(IsTonemapShader(PrepassProgramKey));
 }

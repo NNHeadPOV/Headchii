@@ -391,6 +391,28 @@ public:
     bool SetVibration(bool should_vibrate);
 
     /**
+     * Sends a vibration to try a controller out, also while the game is paused or none runs
+     * @param strength In percent, used instead of the player's vibration settings
+     * @param trigger_percent Strength of the motors in the triggers, instead of the setting
+     * @return true if vibration had no errors
+     */
+    bool TestVibration(DeviceIndex device_index, const VibrationValue& vibration, int strength,
+                       u8 trigger_percent);
+
+    /**
+     * Stops the vibration this controller started on its output devices, whatever the vibration
+     * settings say. The next request goes through even if it repeats the last one. Can be called
+     * from any thread.
+     */
+    void StopVibration();
+
+    /**
+     * While suspended (the game is paused or closed) the game's vibration is stopped and a request
+     * that comes late, from a service thread, is refused. Can be called from any thread.
+     */
+    void SuspendVibration(bool suspended);
+
+    /**
      * Sends an GC vibration to the left device
      * @return true if vibration had no errors
      */
@@ -400,7 +422,8 @@ public:
      * Sends a specific vibration to the output device
      * @return true if vibration had no errors
      */
-    bool SetVibration(DeviceIndex device_index, const VibrationValue& vibration);
+    bool SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                      bool nx2_mode2 = false);
 
     /**
      * @return The last sent vibration
@@ -511,7 +534,8 @@ private:
     /// Whether a copy from LoadOutputDevices holds loaded devices (not an unloaded controller's).
     static bool AllLoaded(const OutputDevices& outputs);
 
-    /// Swaps in new motion and output devices (empty ones to unload) under device_mutex, then
+    /// Stops the vibration on the old output devices and swaps in new motion and output devices
+    /// (empty ones to unload) under vibration_mutex, which keeps new vibrations out, then
     /// destroys the old ones on this thread once no other thread is still calling them. Only
     /// with load_mutex held.
     void ReplaceSharedDevices(ControllerMotionDevices&& motion, OutputDevices&& output);
@@ -521,6 +545,24 @@ private:
 
     /// Set the params for virtual pad devices
     void LoadVirtualGamepadParams();
+
+    /// What TestVibration uses instead of the settings
+    struct TestStrength {
+        int strength;
+        u8 trigger_percent;
+    };
+
+    /// Sends a vibration to the output device for the given side of the controller
+    bool SetVibration(DeviceIndex device_index, const VibrationValue& vibration,
+                      Common::Input::VibrationSide side, bool nx2_mode2 = false,
+                      const std::optional<TestStrength>& test = std::nullopt);
+
+    /// StopVibration with vibration_mutex already held
+    void StopVibrationLocked();
+
+    /// Stops the given sides on one output device, if it was sent a vibration for them. Under
+    /// vibration_mutex.
+    void StopVibrationSides(const OutputDevices& outputs, std::size_t index, u8 sides);
 
     /**
      * @param use_temporary_value If true tmp_npad_type will be used
@@ -619,9 +661,17 @@ private:
     f32 motion_sensitivity{Core::HID::MotionInput::IsAtRestStandard};
     u32 turbo_button_state{0};
     std::size_t nfc_handles{0};
+    // The vibration state, all under vibration_mutex
     std::array<VibrationValue, 2> last_vibration_value{DEFAULT_VIBRATION_VALUE,
                                                        DEFAULT_VIBRATION_VALUE};
     std::array<std::chrono::steady_clock::time_point, 2> last_vibration_timepoint{};
+    std::array<bool, 2> last_vibration_streamed{};
+    std::array<Common::Input::VibrationSide, 2> last_vibration_side{};
+    std::array<bool, 2> last_vibration_nx2_mode2{};
+    /// The sides of the controller that the left and the right output device were sent a vibration
+    /// for and took no stop for since: 1 for the left side, 2 for the right side
+    std::array<u8, 2> vibration_on{};
+    bool vibration_suspended{};
 
     // Atomically synched values
     std::atomic<HID::NpadStyleIndex> npad_type{HID::NpadStyleIndex::None};
@@ -656,6 +706,10 @@ private:
     /// Guards which devices motion_devices and output_devices hold (not the devices' state), for
     /// the threads that call them. Never held while a device is called or destroyed.
     mutable std::mutex device_mutex;
+    /// Held for a whole vibration request and for a whole stop, calls into the output devices
+    /// included, so that no request follows the stop it came before. Taken after load_mutex and
+    /// before device_mutex and the locks of an input engine.
+    mutable std::mutex vibration_mutex;
     ControllerMotionDevices motion_devices;
     TriggerDevices trigger_devices;
     BatteryDevices battery_devices;

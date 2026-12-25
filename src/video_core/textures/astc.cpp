@@ -2143,4 +2143,91 @@ bool IsOpaque(std::span<const uint8_t> data) {
     return true;
 }
 
+LumaAlpha BlockLumaAlpha(std::span<const uint8_t, 16> block) {
+    // LDR luminance (0, 1) and LDR luminance+alpha (4, 5). Everything else holds colour or is
+    // HDR. The block's layout is read as IsOpaque reads it.
+    constexpr u32 LumaModes = (1U << 0) | (1U << 1);
+    constexpr u32 BothModes = (1U << 4) | (1U << 5);
+    static const std::array<BlockModeInfo, 2048> mode_infos = MakeBlockModeInfos();
+    u32 low;
+    std::memcpy(&low, block.data(), sizeof(low));
+    const BlockModeInfo& info = mode_infos[low & 0x7FF];
+    if (info.error) {
+        return LumaAlpha::Luma;
+    }
+    if (info.void_extent) {
+        if ((low & 0xC00) != 0xC00) {
+            return LumaAlpha::Luma; // the error colour
+        }
+        if (info.void_extent_hdr) {
+            return LumaAlpha::Neither;
+        }
+        // One RGBA16 colour in bits 64-127; a texel gets the high byte of each channel.
+        const auto channel = [&block](size_t index) { return u32{block[9 + index * 2]}; };
+        if (channel(0) != channel(1) || channel(1) != channel(2)) {
+            return LumaAlpha::Neither;
+        }
+        return channel(3) != 0xFFU ? LumaAlpha::Both : LumaAlpha::Luma;
+    }
+    const u32 partitions = ((low >> 11) & 3) + 1;
+    if (partitions == 4 && info.dual_plane) {
+        return LumaAlpha::Luma; // the error colour
+    }
+    const u32 weight_bits = info.weight_bits;
+    if (weight_bits < 24 || weight_bits > 96) {
+        return LumaAlpha::Luma; // the error colour
+    }
+    const auto bits = [&block](u32 offset, u32 count) {
+        u32 value = 0;
+        for (u32 bit = 0; bit < count; ++bit) {
+            const u32 position = offset + bit;
+            value |= ((block[position / 8] >> (position % 8)) & 1U) << bit;
+        }
+        return value;
+    };
+    const u32 base_cem = (low >> 23) & 0x3F;
+    const u32 base_mode = base_cem & 3;
+    const u32 extra_bits =
+        partitions == 1 || base_mode == 0 ? 0 : partitions == 2 ? 2 : partitions == 3 ? 5 : 8;
+    const u32 extra_offset = 128 - weight_bits - extra_bits;
+    // With two weight planes one channel gets weights of its own, and grey endpoints give
+    // colour unless that channel is alpha. Its number stands in the two bits under the weights
+    // and the extra endpoint mode bits.
+    if (info.dual_plane && bits(extra_offset - 2, 2) != 3) {
+        return LumaAlpha::Neither;
+    }
+    bool both = false;
+    const auto take = [&both](u32 mode) {
+        if ((BothModes >> mode) & 1) {
+            both = true;
+            return true;
+        }
+        return ((LumaModes >> mode) & 1) != 0;
+    };
+    if (partitions == 1) {
+        if (!take((low >> 13) & 0xF)) {
+            return LumaAlpha::Neither;
+        }
+        return both ? LumaAlpha::Both : LumaAlpha::Luma;
+    }
+    if (base_mode == 0) {
+        if (!take(base_cem >> 2)) {
+            return LumaAlpha::Neither;
+        }
+        return both ? LumaAlpha::Both : LumaAlpha::Luma;
+    }
+    const u32 extra = bits(extra_offset, extra_bits);
+    u32 cem = ((extra << 6) | base_cem) >> 2;
+    const u32 classes = cem;
+    cem >>= partitions;
+    for (u32 i = 0; i < partitions; ++i) {
+        const u32 mode = ((base_mode - (((classes >> i) & 1) != 0 ? 0 : 1)) << 2) |
+                         ((cem >> (2 * i)) & 3);
+        if (!take(mode)) {
+            return LumaAlpha::Neither;
+        }
+    }
+    return both ? LumaAlpha::Both : LumaAlpha::Luma;
+}
+
 } // namespace Tegra::Texture::ASTC

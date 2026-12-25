@@ -5,8 +5,12 @@
 
 #pragma once
 
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "common/headchi_early_capture.h"
+#endif
 #include <algorithm>
 #include <mutex>
+#include "video_core/back_read_audit.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/textures/astc_v2.h"
 #include <atomic>
@@ -33,6 +37,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
+#include "video_core/buffer_cache/headchi_buffer_gc_retain.h"
 #include "video_core/buffer_cache/mem_read_log.h"
 #include "video_core/compute_skip_hook.h"
 #include "video_core/control/channel_state.h"
@@ -48,9 +53,17 @@
 #include "video_core/nx2_fastdraw_count.h"
 #include "video_core/small_card.h"
 #include "video_core/texture_cache/dirty_layers.h"
+#ifdef HEADCHI_EARLY_TEXTURES
+#include "video_core/texture_cache/early_texture_stats.h"
+#endif
+#include "video_core/texture_cache/headchi_bc7.h"
 #include "video_core/texture_cache/host_memory_limit.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/conversion.h"
+#include "video_core/texture_cache/land_direct.h"
+#include "video_core/texture_cache/land_one_big.h"
+#include "video_core/headchi_copy_share.h"
+#include "video_core/headchi_zero_share.h"
 #include "video_core/texture_cache/land_parallel.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/texture_cache_base.h"
@@ -60,6 +73,7 @@
 #include "video_core/nx2.h"
 #include "video_core/churn_counters.h"
 #include "video_core/nx2_profile.h"
+#include "common/headchi_long_work.h"
 #include "common/nx2_hitch.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/nx2_report_census.h"
@@ -82,6 +96,19 @@ using VideoCore::Surface::PixelFormat;
 using VideoCore::Surface::SurfaceType;
 using namespace Common::Literals;
 
+/// HEADCHI_BC7: whether a copy between two such pictures is refused (HeadchiBc7::RefusesCopy tells
+/// what `by_flag` is). `written`: the copy was due and the card wrote the source; a refused one is
+/// counted.
+template <typename Runtime>
+[[nodiscard]] bool Bc7RefusesCopy(Runtime& runtime, const ImageInfo& dst, const ImageInfo& src,
+                                  bool by_flag, bool written) {
+    if constexpr (requires { runtime.Bc7RefusesCopy(dst, src, by_flag, written); }) {
+        return runtime.Bc7RefusesCopy(dst, src, by_flag, written);
+    } else {
+        return false;
+    }
+}
+
 [[nodiscard]] inline bool HeadchiCollectQueueCheck() noexcept {
     static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_COLLECT_QUEUE_CHECK") != 0;
     return on;
@@ -90,6 +117,18 @@ using namespace Common::Literals;
 [[nodiscard]] inline bool HeadchiCollectOversize() noexcept {
     static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_COLLECT_OVERSIZE") == 1;
     return on;
+}
+
+/// See land_one_big.h.
+[[nodiscard]] inline bool HeadchiLandOneBig() noexcept {
+    static const bool on = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_LAND_ONE_BIG") == 1;
+    return on;
+}
+
+/// See lost_exact.h.
+[[nodiscard]] inline int HeadchiLostExact() noexcept {
+    static const int mode = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_LOST_EXACT");
+    return mode == 1 || mode == 2 ? mode : 0;
 }
 
 [[nodiscard]] inline bool HeadchiPaddedSquare() noexcept {
@@ -337,6 +376,12 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
                 queued = QueueCollectDownload(image_id);
             }
         }
+        // No memory for its download now (the request freed every idle buffer and asked again): the
+        // image stays for a later pass. Nothing of it has changed yet.
+        if (!queued && must_download &&
+            collector_hold.Blocks(frame_tick, image.unswizzled_size_bytes)) [[unlikely]] {
+            return false;
+        }
         // EDEN_NX2_EXP57 (live, 0 = off): at most one download with a full wait for the GPU per
         // frame unless an allocation failed. A player's first high-priority pass downloaded
         // image after image and froze for 3 s (fable52_answer_3 s7); the rest wait for later
@@ -360,8 +405,13 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory) {
                     collect_queue_check.last_why = "waited";
                     collect_queue_check.cap_refused = false;
                 }
+                auto staging = CollectorStaging(image.unswizzled_size_bytes, false);
+                if (!staging) [[unlikely]] {
+                    HoldCollector(image.unswizzled_size_bytes);
+                    return false;
+                }
                 gc_waited_frame = frame_tick;
-                auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
+                auto& map = *staging;
                 const auto copies = FullDownloadCopies(image.info);
                 image.DownloadMemory(map, copies);
                 runtime.Finish();
@@ -542,8 +592,16 @@ bool TextureCache<P>::QueueCollectDownload(ImageId image_id) {
             collect_queue_check.largest_cap =
                 (std::max)(collect_queue_check.largest_cap, staging_bytes);
         }
+        if (collector_hold.Blocks(frame_tick, staging_bytes)) [[unlikely]] {
+            return false;
+        }
         // Deferred: the pool must not hand the buffer to anyone else until it is freed here.
-        auto map = runtime.DownloadStagingBuffer(staging_bytes, true);
+        const auto staging = CollectorStaging(staging_bytes, true);
+        if (!staging) [[unlikely]] {
+            HoldCollector(staging_bytes);
+            return false;
+        }
+        const auto map = *staging;
         const auto copies = FullDownloadCopies(image.info);
         image.DownloadMemory(map, copies);
         const u64 memory_bytes = (image.HasScaled() ? GetScaledImageSizeBytes(image) : 0) +
@@ -561,7 +619,22 @@ bool TextureCache<P>::QueueCollectDownload(ImageId image_id) {
             .memory_bytes = memory_bytes,
             .cpu_modified = True(image.flags & ImageFlagBits::CpuModified),
             .lost_path = 0,
+            .left_out = false,
         });
+        if (const int touch_mode = LandTouch::Mode(); touch_mode != 0) [[unlikely]] {
+            // HEADCHI_LAND_TOUCH: the helper threads have until the GPU is done with the copy.
+            // Memory ahead only for what the store writes whole: one level of one layer.
+            const bool whole =
+                image.info.resources.levels == 1 && image.info.resources.layers == 1;
+            land_touch.Queued(
+                collect_downloads.back().touch, touch_mode, image.gpu_addr,
+                image.guest_size_bytes, map.mapped_span,
+                [this](GPUVAddr address) { return LandTouchPointer(address); },
+                [whole](GPUVAddr address, u64 size) {
+                    return whole ? LandTouch::BackAhead(address, size) : LandTouch::Backed{};
+                },
+                [] { return Common::GetProcessMemoryUsage().available_physical; });
+        }
         image.flags |= ImageFlagBits::CollectPending;
         collect_download_staging += staging_bytes;
         collect_download_memory += memory_bytes;
@@ -581,13 +654,28 @@ bool TextureCache<P>::QueueCollectDownload(ImageId image_id) {
 }
 
 template <class P>
+u8* TextureCache<P>::LandTouchPointer(GPUVAddr address) {
+    // Hidden from the back read audit, as the pointer getter of a write is: nothing is read.
+    return gpu_memory != nullptr
+               ? BackReadAudit::Unaudited([&] { return gpu_memory->GetPointer(address); })
+               : nullptr;
+}
+
+template <class P>
 void TextureCache<P>::DropCollectDownload(size_t index) {
     CollectDownload& entry = collect_downloads[index];
+    if (entry.left_out) [[unlikely]] {
+        ++LostExactState().counts.used_first; // its LostLeftOut stays: followed at its next use
+    }
     slot_images[entry.image_id].flags &= ~ImageFlagBits::CollectPending;
     // The image stays: its memory counts again (TickFrame leaves out the rest still queued).
     total_used_memory += entry.memory_bytes;
     collect_download_staging -= entry.staging_bytes;
     collect_download_memory -= entry.memory_bytes;
+    if (LandTouch::Mode() != 0) [[unlikely]] {
+        // HEADCHI_LAND_TOUCH: the helpers leave the download buffer before it is given back.
+        land_touch.Left(entry.touch);
+    }
     runtime.FreeDeferredStagingBuffer(entry.map);
     collect_downloads.erase(collect_downloads.begin() + static_cast<std::ptrdiff_t>(index));
 }
@@ -598,6 +686,10 @@ void TextureCache<P>::DropCollectDownloadsIn(DAddr cpu_addr, size_t size) {
     for (size_t i = collect_downloads.size(); i-- > 0;) {
         const ImageBase& image = slot_images[collect_downloads[i].image_id];
         if (image.cpu_addr < cpu_addr + size && cpu_addr < image.cpu_addr + image.guest_size_bytes) {
+            if (collect_downloads[i].left_out) [[unlikely]] {
+                ++LostExactState().counts.written_first; // it stays, and so does its LostLeftOut
+                collect_downloads[i].left_out = false;
+            }
             DropCollectDownload(i);
             ++collect_stats.dropped_written;
         }
@@ -611,6 +703,7 @@ void TextureCache<P>::LandCollectDownloads() {
         const DeleteReasonScope delete_reason_scope{*this, DeleteReason::GarbageCollect};
         u64 land_ns = 0;
         u64 land_bytes = 0;
+        LandOneBig::Pass one_big{HeadchiLandOneBig()};
         for (size_t i = 0; i < collect_downloads.size();) {
             CollectDownload& entry = collect_downloads[i];
             Image& image = slot_images[entry.image_id];
@@ -630,9 +723,14 @@ void TextureCache<P>::LandCollectDownloads() {
                 written = true;
                 ++collect_stats.dropped_cpu;
             }
+            // HEADCHI_LAND_ONE_BIG: waits as if its GPU work was not done yet, and so does all
+            // behind it. The tests below run when it is its turn, as for any waiting entry.
+            const bool held = !written && one_big.Holds(image.guest_size_bytes,
+                                                        collect_download_staging,
+                                                        collect_downloads.size());
             bool overlap_written = false;
             bool landed_under = false;
-            if (!written && runtime.IsFree(entry.tick)) {
+            if (!written && !held && runtime.IsFree(entry.tick)) {
                 // An overlapping image the GPU wrote since holds newer bytes for this memory.
                 // FRITCHII_COLLECT_LAND_UNDER: unless it is still GPU-only. Its bytes are not in
                 // guest memory, its own download lands over ours later, and one that lands first
@@ -659,9 +757,14 @@ void TextureCache<P>::LandCollectDownloads() {
                                      });
             }
             // FRITCHII_LOST_WRITEBACK: a newer write-back landed over some of its bytes since.
-            const bool newer_landed = entry.lost_path != 0 && !written && !overlap_written &&
-                                      runtime.IsFree(entry.tick) && NewerWritebackOver(image);
+            const bool newer_landed = entry.lost_path != 0 && !written && !held &&
+                                      !overlap_written && runtime.IsFree(entry.tick) &&
+                                      NewerWritebackOver(image);
             if (overlap_written || newer_landed) {
+                if (entry.left_out) [[unlikely]] {
+                    ++LostExactState().counts.not_today;
+                    entry.left_out = false;
+                }
                 // FRITCHII_COVERED_RETIRE: newer GPU writes cover all of it, so nothing of it is
                 // left to land: deleted now instead of kept for the next pass to queue again.
                 if (VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_covered_retire,
@@ -696,11 +799,15 @@ void TextureCache<P>::LandCollectDownloads() {
                 }
             }
             if (written) {
+                if (entry.left_out) [[unlikely]] {
+                    ++LostExactState().counts.written_first; // as in DropCollectDownloadsIn
+                    entry.left_out = false;
+                }
                 DropCollectDownload(i);
                 ++collect_stats.dropped_written;
                 continue;
             }
-            if (!runtime.IsFree(entry.tick)) {
+            if (held || !runtime.IsFree(entry.tick)) {
                 ++i;
                 continue;
             }
@@ -721,6 +828,20 @@ void TextureCache<P>::LandCollectDownloads() {
                     }
                 }
             }
+            if (entry.left_out) [[unlikely]] {
+                auto& before = LostExactState().before;
+                before.resize(image.guest_size_bytes);
+                device_memory.ReadBlockUnsafe(image.cpu_addr, before.data(), before.size());
+            }
+            // HEADCHI_LAND_TOUCH: the helper threads are out of this image's pages from here on.
+            const int touch_mode = LandTouch::Mode();
+            LandTouch::Store touch_store{};
+            if (touch_mode != 0) [[unlikely]] {
+                touch_store = land_touch.BeforeStore(
+                    entry.touch, touch_mode, image.gpu_addr, image.guest_size_bytes,
+                    [this](GPUVAddr address) { return LandTouchPointer(address); });
+            }
+            const size_t touch_scratch = swizzle_data_buffer.capacity();
             const auto land_begin = std::chrono::steady_clock::now();
             SwizzleImage(*gpu_memory, image.gpu_addr, image.info, entry.copies,
                          entry.map.mapped_span, swizzle_data_buffer, LandParallel::Threads(),
@@ -729,7 +850,36 @@ void TextureCache<P>::LandCollectDownloads() {
                 static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                      std::chrono::steady_clock::now() - land_begin)
                                      .count());
+            if (LandDirect::Mode() != 0 && image.guest_size_bytes > 1024 * 1024 &&
+                LandDirect::g_counts.named < 100) {
+                ++LandDirect::g_counts.named;
+                LOG_INFO(HW_GPU,
+                         "Large old image written back: format {} {}x{} at {:#x}, {} KiB in {:.2f} "
+                         "ms, drop path {}, frame {}",
+                         static_cast<u32>(image.info.format), image.info.size.width,
+                         image.info.size.height, image.gpu_addr, image.guest_size_bytes >> 10,
+                         image_ns / 1e6, entry.lost_path, frame_tick);
+            }
+            if (entry.left_out) [[unlikely]] {
+                entry.left_out = false;
+                auto& state = LostExactState();
+                auto& after = state.after;
+                after.resize(image.guest_size_bytes);
+                device_memory.ReadBlockUnsafe(image.cpu_addr, after.data(), after.size());
+                u64 changed = 0;
+                for (size_t at = 0; at < after.size(); ++at) {
+                    changed += after[at] != state.before[at] ? 1 : 0;
+                }
+                ++state.counts.landed;
+                state.counts.changed += changed != 0 ? 1 : 0;
+                state.counts.changed_bytes += changed;
+                state.saved.Keep(LostExactPicture(image), after);
+            }
             land_ns += image_ns;
+            if (Common::Nx2Hitch::LongFrame()) [[unlikely]] {
+                Common::HeadchiLongWork::g_counters.NotePicture(image_ns, image.guest_size_bytes);
+            }
+            one_big.Landed(image.guest_size_bytes);
             u64 image_bytes = 0;
             for (const BufferImageCopy& copy : entry.copies) {
                 // Of a linear image the buffer holds the whole pitch, but only the texels go back.
@@ -743,6 +893,35 @@ void TextureCache<P>::LandCollectDownloads() {
             if (image_ns > land_counts.longest_ns) {
                 land_counts.longest_ns = image_ns;
                 land_counts.longest_bytes = image_bytes;
+            }
+            if (touch_store.active) [[unlikely]] {
+                land_touch.AfterStore(touch_store, image_ns);
+                if (land_touch.counts.named < 100) {
+                    ++land_touch.counts.named;
+                    LOG_INFO(HW_GPU,
+                             "Large write-back (HEADCHI_LAND_TOUCH={}): format {} {}x{} at {:#x}, "
+                             "{} KiB in {:.2f} ms with {} page faults in the process meanwhile; "
+                             "{} of {} pages touched ahead, {} present before the store (-1: not "
+                             "asked or no answer), download buffer {} of {} pages read ahead, work buffer {}; "
+                             "of its {} pages {} had no memory when it was queued (-1: not looked "
+                             "at), {} blocks of 4 MiB got it then, {} were left to the store, {} "
+                             "pages have none right before it (-1: not asked); queued in {:.3f} ms "
+                             "on this thread, helpers through after {:.2f} ms (-1: not through), "
+                             "store after {:.2f} ms; queued {} frames before, drop path {}, frame {}",
+                             touch_mode, static_cast<u32>(image.info.format),
+                             image.info.size.width, image.info.size.height, image.gpu_addr,
+                             image.guest_size_bytes >> 10, image_ns / 1e6, touch_store.faults,
+                             touch_store.ahead, touch_store.pages, touch_store.present,
+                             touch_store.download_ahead, touch_store.download_pages,
+                             swizzle_data_buffer.capacity() != touch_scratch ? "grew" : "as it was",
+                             touch_store.covers, entry.touch.no_memory, entry.touch.backed.given,
+                             entry.touch.backed.left, touch_store.no_memory,
+                             entry.touch.queue_ns / 1e6,
+                             touch_store.through_ns < 0 ? -1.0 : touch_store.through_ns / 1e6,
+                             touch_store.waited_ns < 0 ? -1.0 : touch_store.waited_ns / 1e6,
+                             frame_tick - entry.frame, static_cast<u32>(entry.lost_path),
+                             frame_tick);
+                }
             }
             ++collect_stats.landed;
             NoteWriteback(image); // FRITCHII_LOST_WRITEBACK's order check
@@ -765,6 +944,7 @@ void TextureCache<P>::LandCollectDownloads() {
             UnregisterImage(image_id);
             DeleteImage(image_id, image.scale_tick > frame_tick + 5);
         }
+        land_counts.held += one_big.Holding() ? 1 : 0;
         land_counts.ns += land_ns;
         land_counts.bytes += land_bytes;
         if (land_ns > land_counts.frame_ns) {
@@ -1030,6 +1210,13 @@ auto TextureCache<P>::FindStaleDrop(DAddr addr, size_t size) -> StaleDrop* {
 
 template <class P>
 void TextureCache<P>::NoteLostContents(ImageBase& image, bool is_modification, bool invalidate) {
+    if ((image.lost_contents & LostLeftOut) != 0 && (invalidate || !is_modification)) [[unlikely]] {
+        NoteLeftOutUse(image, invalidate);
+        if ((image.lost_contents & (LostSkipped | LostUploaded)) == 0) {
+            image.lost_contents = 0; // nothing lost without the switch
+            return;
+        }
+    }
     LostContentStats& s = lost_stats;
     if (invalidate) {
         // Overwritten whole (a full clear, a copy over all of it): nothing lost shows.
@@ -1098,7 +1285,10 @@ void TextureCache<P>::NoteLostContents(ImageBase& image, bool is_modification, b
     if (reason != 8 && (cold_keep_mode >= 3 ||
                         VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_lost_keep,
                                                          "FRITCHII_LOST_KEEP", 1) > 0)) {
-        LearnLostRead(image.cpu_addr, image.guest_size_bytes);
+        const LearnedRange learned = LearnLostRead(image.cpu_addr, image.guest_size_bytes);
+        if (HeadchiLostExact() != 0) {
+            LearnLostReader(image, learned);
+        }
     }
     // The first 40 of the session, then 2 per 10 s window (the flashes a tester reports come
     // late in long sessions).
@@ -1140,20 +1330,143 @@ bool TextureCache<P>::OverlapsLostRead(DAddr addr, u64 size) const {
 }
 
 template <class P>
-void TextureCache<P>::LearnLostRead(DAddr addr, u64 size) {
-    if (size == 0) {
+LostExact::State& TextureCache<P>::LostExactState() {
+    if (!lost_exact) {
+        lost_exact = std::make_unique<LostExact::State>();
+        lost_exact->ranges.resize(LostReadRing);
+    }
+    return *lost_exact;
+}
+
+template <class P>
+LostExact::Picture TextureCache<P>::LostExactPicture(const ImageBase& image) {
+    LostExact::Picture picture{image.cpu_addr, image.guest_size_bytes, {}};
+    constexpr ImageFlagBits unusual =
+        ImageFlagBits::Sparse | ImageFlagBits::SparseLayers | ImageFlagBits::SparseTiles |
+        ImageFlagBits::UnwrittenSparse | ImageFlagBits::Unbacked | ImageFlagBits::TrimmedLevels |
+        ImageFlagBits::Remapped;
+    if (False(image.flags & unusual)) {
+        picture.layout = LostExact::LayoutOf(image.info);
+    }
+    return picture;
+}
+
+template <class P>
+void TextureCache<P>::LearnLostReader(const ImageBase& image, LearnedRange learned) {
+    if (learned.index >= LostReadRing) {
         return;
+    }
+    LostExact::State& state = LostExactState();
+    const LostExact::Reader reader{
+        LostExactPicture(image),
+        LostExact::LostBefore(state.ranges, image.cpu_addr) ||
+            LostExact::Matches(std::span{stale_drops}.first(stale_drop_count), image.cpu_addr,
+                               image.guest_size_bytes)};
+    LostExact::Range& range = state.ranges[learned.index];
+    if (learned.added) {
+        range.Reset();
+    }
+    const bool match = range.Learn(reader);
+    if (image.guest_size_bytes > LostExact::AlwaysLearned) {
+        ++(match ? state.counts.lost_match : state.counts.lost_other);
+    }
+}
+
+template <class P>
+LostExact::Why TextureCache<P>::LostExactWhy(const ImageBase& image) {
+    using LostExact::Why;
+    const LostExact::Picture picture = LostExactPicture(image);
+    const Why why = LostExact::Decide(std::span{lost_read_ranges}.first(lost_read_count),
+                                      LostExactState().ranges, picture);
+    if (why != Why::Out) {
+        return why;
+    }
+    // The game's processor reads this picture or one of its kind: it sees the write-back only.
+    const auto shape = relocation_shapes.find(RelocationShapeKey(image.info));
+    const auto address = relocation_guarded_addresses.find(image.gpu_addr);
+    if (image.info.forced_flushed || image.info.dma_downloaded ||
+        (shape != relocation_shapes.end() && (shape->second.guard & GuardCpuRead) != 0) ||
+        (address != relocation_guarded_addresses.end() && (address->second & GuardCpuRead) != 0)) {
+        return Why::Cpu;
+    }
+    // MarkStale marks whole pages only, and none at all without TcSkipStale: the next picture
+    // there would show what was in memory before this one.
+    if (!TcSkipStale() || image.cpu_addr % LostExact::PageBytes != 0 ||
+        image.guest_size_bytes % LostExact::PageBytes != 0) {
+        return Why::Edge;
+    }
+    for (const CollectDownload& entry : collect_downloads) {
+        const ImageBase& other = slot_images[entry.image_id];
+        if (!entry.left_out && LostExact::Overlaps(other.cpu_addr, other.guest_size_bytes,
+                                                   image.cpu_addr, image.guest_size_bytes)) {
+            return Why::Queue;
+        }
+    }
+    return Why::Out;
+}
+
+template <class P>
+void TextureCache<P>::CountLostExact(const ImageBase& image, LostExact::Why why) {
+    auto& c = LostExactState().counts;
+    if (why == LostExact::Why::Out) {
+        ++c.left_out;
+        c.left_out_bytes += image.guest_size_bytes;
+    } else {
+        ++c.kept[static_cast<size_t>(why)];
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteLeftOutUpload(ImageBase& image) {
+    image.lost_contents &= static_cast<u8>(~(LostLeftOut | LostLeftOutFits)); // other bytes now
+    const auto found = LostExactState().saved.StillThere(
+        LostExactPicture(image), [this](DAddr address, std::span<u8> page) {
+            device_memory.ReadBlockUnsafe(address, page.data(), page.size());
+        });
+    if (found.pages != 0) {
+        ++LostExactState().counts.uploaded;
+        image.lost_contents |= found.fits ? LostLeftOut | LostLeftOutFits : LostLeftOut;
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteLeftOutUse(ImageBase& image, bool invalidate) {
+    const bool drawn = (image.lost_contents & LostDrawn) != 0;
+    const bool fits = (image.lost_contents & LostLeftOutFits) != 0;
+    image.lost_contents &= static_cast<u8>(~(LostLeftOut | LostLeftOutFits)); // counted once
+    auto& c = LostExactState().counts;
+    if (invalidate) {
+        ++c.overwritten;
+        return;
+    }
+    ++(drawn ? c.sampled_drawn : c.sampled);
+    c.fits += fits ? 1 : 0;
+    LOG_WARNING(HW_GPU,
+                "Sampled bytes that HEADCHI_LOST_EXACT=1 would not have saved: format {} {}x{} at "
+                "{:#x} ({} KiB), {}, {}",
+                static_cast<u32>(image.info.format), image.info.size.width, image.info.size.height,
+                image.gpu_addr, image.guest_size_bytes >> 10,
+                drawn ? "drawn into without a full clear" : "not drawn into",
+                fits ? "it could show that picture" : "laid out unlike that picture");
+}
+
+template <class P>
+auto TextureCache<P>::LearnLostRead(DAddr addr, u64 size) -> LearnedRange {
+    if (size == 0) {
+        return {LostReadRing, false};
     }
     for (size_t i = 0; i < lost_read_count; ++i) {
         const LostReadRange& range = lost_read_ranges[i];
         if (range.begin <= addr && addr + size <= range.end) {
-            return; // known
+            return {i, false}; // known
         }
     }
-    lost_read_ranges[lost_read_next] = LostReadRange{addr, addr + size};
+    const size_t index = lost_read_next;
+    lost_read_ranges[index] = LostReadRange{addr, addr + size};
     lost_read_next = (lost_read_next + 1) % LostReadRing;
     lost_read_count = (std::min)(lost_read_count + 1, LostReadRing);
     ++lost_stats.learned_new;
+    return {index, true};
 }
 
 template <class P>
@@ -1249,6 +1562,34 @@ void TextureCache<P>::LogLostContents() {
                  r[1], r[2], r[7], r[5], r[4], r[8], r[3], r[6], r[0], r[9], s.relocation_guards,
                  wb);
     }
+    if (HeadchiLostExact() != 0) {
+        auto& c = LostExactState().counts;
+        constexpr double mib = 1024.0 * 1024.0;
+        const auto kept = [&c](LostExact::Why why) { return c.kept[static_cast<size_t>(why)]; };
+        using LostExact::Why;
+        LOG_INFO(HW_GPU,
+                 "Large old pictures over lost ranges in 10 s (HEADCHI_LOST_EXACT={}): {} {} "
+                 "({:.1f} MiB); as without the switch: {} over a small reader, {} laid out like a "
+                 "reader, {} over a reader that counts for all, {} of a kind the processor reads, "
+                 "{} not in whole pages, {} under another write-back; large readers after a loss: "
+                 "{} count for all, {} for what is laid out like them",
+                 HeadchiLostExact(), c.left_out,
+                 HeadchiLostExact() == 1 ? "left out" : "to leave out", c.left_out_bytes / mib,
+                 kept(Why::Small), kept(Why::Layout), kept(Why::Match), kept(Why::Cpu),
+                 kept(Why::Edge), kept(Why::Queue), c.lost_match, c.lost_other);
+        if (HeadchiLostExact() == 2) {
+            LOG_INFO(HW_GPU,
+                     "Check of the write-backs to leave out in 10 s: {} landed, {} changed memory "
+                     "({:.1f} MiB), {} not landed without the switch either, {} used again first, "
+                     "{} kept as newer bytes came first, {} deleted first; {} pictures made from their bytes; {} cleared whole first, "
+                     "sampled {} not drawn into and {} drawn over, {} of these could show that "
+                     "picture",
+                     c.landed, c.changed, c.changed_bytes / mib, c.not_today, c.used_first,
+                     c.written_first, c.deleted_first, c.uploaded, c.overwritten, c.sampled, c.sampled_drawn,
+                     c.fits);
+        }
+        c = {};
+    }
     const u64 last = s.last_log_ns;
     const u64 logged = s.logged;
     s = {};
@@ -1304,6 +1645,7 @@ auto TextureCache<P>::QueueLostWriteback(ImageId image_id, Image& image, u8 path
         // (learned) or an image read in a later frame than its write (guarded) is written back
         // all the same, within the byte budget.
         u64 budget_taken = 0;
+        LostExact::Why exact = LostExact::Why::None; // HEADCHI_LOST_EXACT
         if (over_cap) {
             ++s.wb_over_cap[path];
             const bool learned =
@@ -1315,8 +1657,22 @@ auto TextureCache<P>::QueueLostWriteback(ImageId image_id, Image& image, u8 path
                 image.lost_drop_why = LostWhyOverCap;
                 return LostWriteback::Drop;
             }
+            if (HeadchiLostExact() != 0 && !guarded) {
+                exact = LostExactWhy(image);
+                if (HeadchiLostExact() == 1 && exact == LostExact::Why::Out) {
+                    CountLostExact(image, exact);
+                    LostExactState().NoteLeftOut(
+                        {image.cpu_addr, image.guest_size_bytes, image.modification_tick});
+                    image.lost_drop_why = LostWhyOverCap;
+                    return LostWriteback::Drop;
+                }
+            }
             if (!TakeLostKeepBudget(image.guest_size_bytes, learned, keep)) {
                 ++s.wb_over_budget[path];
+                if (exact != LostExact::Why::None) {
+                    CountLostExact(image, exact);
+                    LostExactState().counts.not_today += exact == LostExact::Why::Out ? 1 : 0;
+                }
                 image.lost_drop_why = LostWhyBudget;
                 return LostWriteback::Drop;
             }
@@ -1335,6 +1691,16 @@ auto TextureCache<P>::QueueLostWriteback(ImageId image_id, Image& image, u8 path
             return LostWriteback::Keep;
         }
         collect_downloads.back().lost_path = path;
+        if (exact != LostExact::Why::None) {
+            CountLostExact(image, exact);
+            if (exact == LostExact::Why::Out) { // 2 only: queued all the same, and followed
+                collect_downloads.back().left_out = true;
+                image.lost_contents |= LostLeftOut | LostLeftOutFits; // if it is used again first
+                // Remembered bindings skip PrepareImage, which counts that use: look all up again.
+                ++bindings_epoch;
+                ++texture_memo_epoch;
+            }
+        }
         ++s.wb_queued[path];
         return LostWriteback::Queued;
     }
@@ -1361,7 +1727,10 @@ bool TextureCache<P>::NewerWritebackOver(const ImageBase& image) const {
             return true;
         }
     }
-    return false;
+    // HEADCHI_LOST_EXACT=1: nor over the place of a newer one that was not written back.
+    return HeadchiLostExact() == 1 && lost_exact &&
+           lost_exact->NewerLeftOut(image.cpu_addr, image.guest_size_bytes,
+                                    image.modification_tick);
 }
 
 template <class P>
@@ -1389,8 +1758,10 @@ void TextureCache<P>::ApplyThresholdOverrides(bool log) {
     // 5/8 of the budget only passes 5 GiB above an 8 GiB budget, so cards up to 8 GB (and
     // integrated GPUs, whose budget is capped at 4-6 GiB) keep the 5 GiB cap.
     u64 max_critical = MaxCriticalMemory;
+    u64 driver_budget = 0;
     if constexpr (requires { runtime.GetDeviceMemoryBudget(); }) {
         const u64 budget = runtime.GetDeviceMemoryBudget();
+        driver_budget = budget;
         max_critical = (std::max)(max_critical, budget / 8 * 5);
         // Cards with 10 GiB or more of budget: 5/8 left ~7.3 GiB on a 12 GB RX 6700 XT, under what
         // Ocarina's Kokiri Forest keeps alive, so every aggressive pass evicted its CostlyLoad ASTC
@@ -1425,9 +1796,11 @@ void TextureCache<P>::ApplyThresholdOverrides(bool log) {
     // which only ever lowers them, so cards with a smaller budget keep theirs. Fritchii builds it
     // in at 7680 (2026-11-10, owner's playtests: 16 GB card, VRAM 10 -> ~6 GB, 4-6 GB of RAM kept
     // free instead of ~1.5 since Windows charges device memory to commit, 58.8 fps over 30 min).
+    // "auto" (Make textures ahead while loading): by the driver's budget, see TextureCeiling.
     if (const char* value = std::getenv("EDEN_NX2_TC_CEILING_MIB")) {
-        const u64 ceiling = std::strtoull(value, nullptr, 10) << 20;
-        if (ceiling >= 2_GiB) {
+        const u64 ceiling = HeadchiBufferGcRetain::TextureCeiling(
+            value, TextureAhead::Mode() > 0 && TextureAhead::Learn() == 0, driver_budget);
+        if (ceiling != 0) {
             critical_memory = (std::min)(critical_memory, ceiling);
             expected_memory = (std::min)(expected_memory, ceiling - 1536_MiB);
             minimum_memory = (std::min)(minimum_memory,
@@ -1550,10 +1923,16 @@ void TextureCache<P>::BudgetControl() {
         if (mode == 0) {
             budget_cap = ~0ULL;
         } else if (usage > target) {
-            const u64 over = usage - target;
-            const u64 from = (std::min)(budget_cap, total_used_memory);
-            budget_cap = (std::max)(from - (std::min)(from, (std::min)(over, u64{1_GiB})),
-                                    budget / 2);
+            // HEADCHI_TEXTURE_AHEAD: the usage counts unused prepared images, total_used_memory
+            // does not, and TickTexturesAhead drops all of them under this pressure. Textures in
+            // use only make up for what is over the target without them.
+            const u64 over = TextureAhead::OverWithoutPrepared(usage - target,
+                                                               ahead_held + ahead_sentenced_bytes);
+            if (over != 0) {
+                const u64 from = (std::min)(budget_cap, total_used_memory);
+                budget_cap = (std::max)(from - (std::min)(from, (std::min)(over, u64{1_GiB})),
+                                        budget / 2);
+            }
         } else if (budget_cap != ~0ULL) {
             // A dead band of half the headroom, so the cap does not chase the usage up and down.
             const u64 room = target - usage;
@@ -1817,6 +2196,7 @@ void TextureCache<P>::TickThrashGuard() {
                     bytes += ImageMemoryBytes(*image);
                 }
             }
+            bytes -= (std::min)(bytes, ahead_held);
             thrash_image_bytes = bytes;
             if constexpr (requires { runtime.GetDeviceMemoryBudget(); }) {
                 const u64 budget = runtime.GetDeviceMemoryBudget();
@@ -1918,6 +2298,13 @@ void TextureCache<P>::LogVramOwners() {
 
 template <class P>
 void TextureCache<P>::TickFrame() {
+#ifdef HEADCHI_EARLY_TEXTURES
+    if constexpr (requires { runtime.early; }) {
+        if (Common::EarlyTextureCapture()) {
+            runtime.early.Tick();
+        }
+    }
+#endif
     // Upload buffers grown for one huge image (title 1's 341 MiB terrain layer pools) are freed
     // rather than kept for the rest of the session.
     for (auto* const scratch : {&swizzle_data_buffer, &unswizzle_data_buffer}) {
@@ -1980,8 +2367,9 @@ void TextureCache<P>::TickFrame() {
                 // pressure has been gone for a while.
                 if (native_thresholds_applied) {
                     const u32 events = runtime.MemoryPressureEvents();
-                    if (events != seen_pressure_events) {
-                        seen_pressure_events = events;
+                    const bool answer = pressure_answer.Due(events != seen_pressure_events);
+                    seen_pressure_events = events;
+                    if (answer) {
                         // FRITCHII_SMALL_CARD (part Fit): at most 1/8 of the budget. An RTX
                         // 2080 (budget ~7 GiB) loading Castle Town had ~60 refused images in
                         // 0.5 s: the margin climbed to 3 GiB, critical fell to ~3.6 GiB and the
@@ -1999,7 +2387,8 @@ void TextureCache<P>::TickFrame() {
                         budget_check_frames = 0; // thresholds are recomputed below
                         LOG_WARNING(HW_GPU, "Out of device memory: keeping {} MiB more free",
                                     pressure_margin >> 20);
-                    } else if (pressure_margin != 0 && ++pressure_quiet_frames % 600 == 0) {
+                    } else if (pressure_margin != 0 && !pressure_answer.Waiting() &&
+                               ++pressure_quiet_frames % 600 == 0) {
                         pressure_margin -= (std::min)(pressure_margin, 128_MiB);
                         budget_check_frames = 0;
                     }
@@ -2032,7 +2421,11 @@ void TextureCache<P>::TickFrame() {
                     // shrinking: 1/16 of the budget, at most 512 MiB.
                     u64 critical_margin = margin;
                     if (VideoCore::SmallCard::On(VideoCore::SmallCard::Fit)) {
-                        const u64 held = UncountedDeviceBytes();
+                        // HEADCHI_TEXTURE_AHEAD: unused prepared images on their way out are gone
+                        // within a few frames; in this margin they would cost the textures in use
+                        // their memory for many checks.
+                        const u64 uncounted = UncountedDeviceBytes();
+                        const u64 held = uncounted - (std::min)(uncounted, ahead_sentenced_bytes);
                         held_margin = held >= held_margin
                                           ? held
                                           : held_margin - (std::min)(held_margin - held, 16_MiB);
@@ -2051,10 +2444,16 @@ void TextureCache<P>::TickFrame() {
                     // free, less 2 GiB (HostCriticalMemory; an OoT out-of-memory crash on a PC
                     // with 16 GiB of RAM). The usage is the driver's.
                     const std::optional<u64> commit_room = Common::GetSystemCommitRoom();
-                    const u64 host_critical =
-                        commit_room
-                            ? HostCriticalMemory(runtime.GetDeviceMemoryUsage(), *commit_room)
-                            : (std::numeric_limits<u64>::max)();
+                    // HEADCHI_TEXTURE_AHEAD: critical_memory is compared with a usage without the
+                    // unused prepared images, so they are left out here too. Not with the small
+                    // card profile: there they have to fit under it as well (RoomBeside).
+                    u64 host_usage = runtime.GetDeviceMemoryUsage();
+                    if (!VideoCore::SmallCard::On(VideoCore::SmallCard::Fit)) {
+                        host_usage -= (std::min)(host_usage, ahead_held);
+                    }
+                    const u64 host_critical = commit_room
+                                                  ? HostCriticalMemory(host_usage, *commit_room)
+                                                  : (std::numeric_limits<u64>::max)();
                     critical_memory = (std::min)(critical_memory, host_critical);
                     expected_memory = critical_memory - (std::min)(margin, critical_memory / 2);
                     ApplyThresholdOverrides(false);
@@ -2110,6 +2509,9 @@ void TextureCache<P>::TickFrame() {
                 runtime.FreeImageLater(gpu_sentenced_images.front().image);
             }
             gpu_sentenced_bytes -= gpu_sentenced_images.front().bytes;
+            if (gpu_sentenced_images.front().ahead) {
+                ahead_sentenced_bytes -= gpu_sentenced_images.front().bytes;
+            }
             gpu_sentenced_images.pop_front();
         }
         // Fritchii's free guard: images deleted with a download queued. The download records
@@ -2160,6 +2562,9 @@ void TextureCache<P>::TickFrame() {
         if constexpr (requires { runtime.PooledImageBytes(); }) {
             total_used_memory -= (std::min)(total_used_memory, runtime.PooledImageBytes());
         }
+        // HEADCHI_TEXTURE_AHEAD: images nothing has used yet have a limit of their own, and must
+        // not make the collector delete images in use.
+        total_used_memory -= (std::min)(total_used_memory, ahead_held);
     }
     // FRITCHII_VRAM_BUDGET_MODE / FRITCHII_VRAM_OWNERS: once a second / every 10 s, with the
     // usage just read (the collector below already sees a moved cap).
@@ -2301,6 +2706,32 @@ void TextureCache<P>::TickFrame() {
         }
         s = {};
     }
+    if (frame_tick % 600 == 0 && LandTouch::Mode() != 0) {
+        auto& t = land_touch.counts;
+        if (t.queued != 0 || t.stores != 0 || t.over_cap != 0 || t.low_ram != 0 ||
+            t.failed != 0 || t.dropped != 0 || t.no_memory != 0) {
+            LOG_INFO(HW_GPU,
+                     "Pages touched ahead of write-backs (HEADCHI_LAND_TOUCH={}) last 600 frames: "
+                     "{} write-backs handed to the helper ({} pages, {:.2f} ms here), {} not "
+                     "handed over ({} over {} MiB waiting, {} low on RAM, {} failed), {} given up "
+                     "after {} pages; {} large stores of {} pages in {:.2f} ms with {} page "
+                     "faults, {} pages touched ahead, {} stores before the helper was through; "
+                     "{} pages had no memory when queued, {} blocks of 4 MiB got it then, {} were "
+                     "left to the store, {} pages had none right before it (=2, =5); "
+                     "download buffers {} of {} pages read ahead; {} of {} pages present before "
+                     "the store, no answer for {} stores; {} touched yet absent, {} changed while "
+                     "touched (all three must be 0); {} MiB waiting now",
+                     LandTouch::Mode(), t.queued, t.queued_pages, t.queue_ns / 1e6,
+                     t.over_cap + t.low_ram + t.failed, t.over_cap,
+                     LandTouch::MaxAheadBytes >> 20, t.low_ram, t.failed, t.dropped,
+                     t.dropped_pages, t.stores, t.store_pages, t.store_ns / 1e6, t.store_faults,
+                     t.ahead_pages, t.late_stores, t.no_memory, t.blocks_given, t.blocks_left,
+                     t.store_no_memory, t.download_ahead_pages, t.download_pages,
+                     t.present, t.asked, t.not_known, t.absent_after_touch, t.changed,
+                     land_touch.AheadBytes() >> 20);
+        }
+        t = {.named = t.named};
+    }
     if (frame_tick % 600 == 0 && land_counts.images != 0) {
         auto& l = land_counts;
         LOG_INFO(HW_GPU,
@@ -2312,6 +2743,23 @@ void TextureCache<P>::TickFrame() {
                  LandParallel::Threads(), l.images, l.bytes >> 10, l.ns / 1e6, l.longest_ns / 1e6,
                  l.longest_bytes >> 10, l.frame_ns / 1e6, l.frame_bytes >> 10, l.cut, l.shared,
                  l.cut - l.shared, l.none_free, l.failed, l.asked, l.helped, l.helper_bytes >> 10);
+        if (HeadchiLandOneBig()) {
+            LOG_INFO(HW_GPU,
+                     "One large write-back a frame (HEADCHI_LAND_ONE_BIG=1) last 600 frames: {} "
+                     "frames left the rest for the next one",
+                     l.held);
+        }
+        if (LandDirect::Mode() != 0) {
+            auto& d = LandDirect::g_counts;
+            LOG_INFO(HW_GPU,
+                     "Large write-backs without reading first (HEADCHI_LAND_DIRECT={}) last 600 "
+                     "frames: {} written, {} of them with workers, {} pages left to this thread; "
+                     "the usual way: {} in one range, {} by shape, {} without memory, {} with the "
+                     "same memory twice, {} failed; {} compared, {} different (must be 0)",
+                     LandDirect::Mode(), d.written, d.helped, d.left_pages, d.in_place, d.shape,
+                     d.no_memory, d.twice, d.failed, d.compared, d.different);
+            d = {.named = d.named};
+        }
         l = {};
     }
     if (HeadchiCollectQueueCheck() && frame_tick % 600 == 0) {
@@ -2379,9 +2827,28 @@ void TextureCache<P>::TickFrame() {
     if (out_of_memory) {
         cold_keep_failed_frame = (std::max)(frame_tick, u64{1}); // the cold sweep keep's gate
     }
-    if (out_of_memory || total_used_memory > minimum_memory) {
-        RunGarbageCollector(out_of_memory);
+    if (TextureAhead::Mode() != 0) {
+        // Before the collector: unused images go first. All of them if it had no memory to work.
+        TickTexturesAhead(out_of_memory || ahead_no_memory);
+        ahead_no_memory = false;
     }
+    // HEADCHI_BUFFER_GC_RETAIN: the buffer cache, whose turn is next, stops keeping unused buffers
+    // before they push this usage to critical_memory.
+    HeadchiBufferGcRetain::g_texture_room.store(
+        out_of_memory ? 0 : critical_memory - (std::min)(critical_memory, total_used_memory),
+        std::memory_order_relaxed);
+    // And the ones it keeps go before a texture does: first when an image found no memory, and the
+    // collector does not count them. With the switch off: 0, and hard when out of memory.
+    const bool collect_hard = failed_answer.Due(out_of_memory);
+    const u64 kept_buffers =
+        collect_hard ? 0
+                     : (std::min)(total_used_memory, HeadchiBufferGcRetain::g_kept_bytes.load(
+                                                         std::memory_order_relaxed));
+    total_used_memory -= kept_buffers;
+    if (collect_hard || total_used_memory > minimum_memory) {
+        RunGarbageCollector(collect_hard);
+    }
+    total_used_memory += kept_buffers;
     if (out_of_memory) {
         // Textures left out for lack of memory are made again on their next read, once a frame
         // while images keep failing.
@@ -2412,6 +2879,9 @@ void TextureCache<P>::TickFrame() {
 
     runtime.TickFrame();
     ++frame_tick;
+    if (ahead_lru_index != SIZE_MAX) {
+        lru_cache.Touch(ahead_lru_index, frame_tick);
+    }
     if (const int lru_switch = VideoCore::Nx2Debug::Experiment(90); lru_switch != 0) {
         const auto now = std::chrono::steady_clock::now();
         if (nx2_lru_touch_report == std::chrono::steady_clock::time_point{}) {
@@ -2833,6 +3303,8 @@ void TextureCache<P>::SweepColdImages() {
     if (cold_frames == 0) {
         return;
     }
+    // HEADCHI_LONG_FRAME_LOG: the pass's time and deletes for the Hitch line.
+    const u64 long_frame_start = Common::Nx2Hitch::LongFrame() ? Common::Nx2Hitch::NowNs() : 0;
     static const bool sweep_guarded = [] {
         const char* value = std::getenv("EDEN_NX2_TC_COLD_GUARDED");
         return value != nullptr && value[0] == '1';
@@ -3277,6 +3749,14 @@ void TextureCache<P>::SweepColdImages() {
         cold_keep_stats.released += keep ? 1 : 0;
         drop();
     }
+    if (long_frame_start != 0 && (deleted != 0 || covered_deleted != 0)) {
+        // Hitch line skips count 0: a covered-only pass still needs a non-zero ColdSweep count
+        // so the pass time is printed. Covered retire keeps its own count.
+        Common::Nx2Hitch::AddCount(Common::Nx2Hitch::Cause::ColdSweep,
+                                   Common::Nx2Hitch::NowNs() - long_frame_start,
+                                   deleted != 0 ? deleted : 1);
+        Common::Nx2Hitch::AddCount(Common::Nx2Hitch::Cause::CoveredRetire, 0, covered_deleted);
+    }
     cold_deleted += deleted;
     cold_cap_frames += deleted >= MaxPerFrame ? 1 : 0;
     covered_stats.capped_frames += covered_capped ? 1 : 0;
@@ -3523,6 +4003,10 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
                                               dry_last_views.call_serial + 1};
         }
     };
+
+    if (ahead_due && !compute) [[unlikely]] {
+        PrepareTexturesAhead();
+    }
 
     // HEADCHI_R_LEAN_VIEWS: memoised graphics view-set fast path.
     const bool lean_views = VideoCommon::HeadchiR::LeanViewsOn() && !compute;
@@ -4218,6 +4702,16 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
             ++bindings_epoch;
         }
     }
+#ifdef HEADCHI_EARLY_TEXTURES
+    if constexpr (requires { runtime.early; }) {
+        if (Common::EarlyTextureCapture()) {
+            const auto& table = compute ? channel_state->compute_image_table
+                                        : channel_state->graphics_image_table;
+            runtime.early.Table(*gpu_memory, table.current_gpu_addr, table.current_limit,
+                                current_channel_id, compute);
+        }
+    }
+#endif
 }
 
 template <class P>
@@ -4606,8 +5100,19 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
     }
     auto const [descriptor, is_new] = table.Read(*gpu_memory, index);
     if (is_new) {
+#ifdef HEADCHI_EARLY_TEXTURES
+        if constexpr (requires { runtime.early; }) {
+            if (Common::EarlyTextureCapture()) {
+                runtime.early.Visit(*gpu_memory, table.current_gpu_addr, index, descriptor);
+            }
+        }
+#endif
         if (IsValidEntry(*gpu_memory, descriptor)) {
             const auto [pair, is_new_tc] = channel_state->image_views.try_emplace(descriptor);
+            const bool count_made = is_new_tc && TextureAhead::Mode() != 0;
+            const u64 made_before = images_created;
+            const auto made_start = count_made ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
             if (is_new_tc) {
                 const auto failed_images = [&]() -> u32 {
                     if constexpr (requires { runtime.FailedImages(); }) {
@@ -4618,6 +5123,13 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
                 };
                 const u32 failed_before = failed_images();
                 pair->second = CreateImageView(descriptor);
+#ifdef HEADCHI_EARLY_TEXTURES
+                if constexpr (requires { runtime.early; }) {
+                    if (Common::EarlyTextureCapture()) {
+                        runtime.early.End(pair->second != NULL_IMAGE_VIEW_ID);
+                    }
+                }
+#endif
                 if (pair->second == NULL_IMAGE_VIEW_ID && failed_images() != failed_before) {
                     // No memory for its image: TickFrame invalidates the table after collecting,
                     // and the descriptor's next read makes the image again.
@@ -4631,6 +5143,10 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
                 }
             }
             PrepareImageView(pair->second, false, false);
+            if (count_made && images_created != made_before) {
+                NoteDrawMadeImage(pair->second, index, compute, descriptor,
+                                  NsSince(made_start));
+            }
             table.bound_ids[index] = pair->second;
             return pair->second;
         }
@@ -4801,6 +5317,7 @@ void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
             SwizzleImage(*gpu_memory, image.gpu_addr, image.info, entry.copies,
                          entry.map.mapped_span, swizzle_data_buffer);
             ClearStaleImage(image);
+            image.readback_tick = image.modification_tick;
         }
         pending.clear();
         pending_bytes = 0;
@@ -4829,9 +5346,30 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         CheckTombstoneCpuRead(cpu_addr, size); // EXP43=4
     }
     std::optional<VideoCore::RasterizerDownloadArea> area{};
-    ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) {
+    const bool readback = ImageReadbackOn();
+    const auto take = [&](ImageBase& image) {
         if (False(image.flags & ImageFlagBits::GpuModified)) {
             return;
+        }
+        const bool guest_current = GuestHasLastWrite(image);
+        if (readback && guest_current) {
+            return;
+        }
+        // Read before and written by the GPU since. Not for images DownloadMemory leaves out: the
+        // read would ask the GPU thread each time and get nothing.
+        const bool again = image.info.forced_flushed && !guest_current && IsDownloadable(image);
+        if (again) {
+            static u64 count = 0;
+            ++count;
+            if ((count & (count - 1)) == 0) {
+                LOG_INFO(HW_GPU,
+                         "Image read-back: {} reads of an image the GPU wrote since its last copy "
+                         "(HEADCHI_IMAGE_READBACK={}: {}), now gpu={:#x} {}x{} format={}",
+                         count, readback ? 1 : 0,
+                         readback ? "copied again" : "not copied again",
+                         image.gpu_addr, image.info.size.width, image.info.size.height,
+                         static_cast<u32>(image.info.format));
+            }
         }
         if (!area) {
             area.emplace();
@@ -4845,7 +5383,7 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
             auto& image_view = slot_image_views[image_view_id];
             image_view.flags |= ImageViewFlagBits::PreemtiveDownload;
         }
-        area->preemtive &= image.info.forced_flushed;
+        area->preemtive &= image.info.forced_flushed && !(readback && again);
         // EDEN_NX2_FLUSH_AREA_LOG=1: which CPU reads turn an image into a per-bind download.
         static const bool flush_area_log = std::getenv("EDEN_NX2_FLUSH_AREA_LOG") != nullptr;
         static int flush_area_logged = 0;
@@ -4863,7 +5401,21 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
         if ((image.relocation_guard_noted & GuardCpuRead) == 0 && RelocationShaped(image.info)) {
             NoteRelocationGuard(image, GuardCpuRead);
         }
-    });
+    };
+    ForEachImageInRegion(cpu_addr, size, [&](ImageId, ImageBase& image) { take(image); });
+    if (readback) {
+        // A read that finds nothing is answered for its whole 4 KiB pages, and the core then reads
+        // the rest of them without asking: take the small images beside it on those pages too.
+        const DAddr page_begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr page_end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, ImageBase& image) {
+            if (False(image.flags & ImageFlagBits::Sparse) &&
+                image.guest_size_bytes <= Core::DEVICE_PAGESIZE &&
+                !image.Overlaps(cpu_addr, size)) {
+                take(image);
+            }
+        });
+    }
     return area;
 }
 
@@ -5510,6 +6062,7 @@ void TextureCache<P>::CommitAsyncFlushes() {
         bool any_none_dma = false;
         for (PendingDownload& download_info : download_ids) {
             if (download_info.is_swizzle) {
+                download_info.tick = download_info.GetImage(slot_images).modification_tick;
                 total_size_bytes +=
                     Common::AlignUp(download_info.GetImage(slot_images).unswizzled_size_bytes, 64);
                 any_none_dma = true;
@@ -5518,6 +6071,11 @@ void TextureCache<P>::CommitAsyncFlushes() {
         }
 
         if (any_none_dma) {
+            if (ImageReadbackOn()) {
+                // Draws that keep prepared render targets do not mark them again: the next one has
+                // to, or these copies would pass for the image's last contents.
+                rt_prepared.valid = false;
+            }
             if (NativeDrawDiagnostics() && total_size_bytes >= 64_MiB) {
                 LOG_WARNING(HW_GPU, "Large image readback batch: bytes={}, entries={}, duplicates_removed={}, submitted_batches={}, retained_buffers={}",
                             total_size_bytes, download_ids.size(), redundant_images,
@@ -5597,9 +6155,17 @@ void TextureCache<P>::PopAsyncFlushes() {
                 download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
+                if (ImageReadbackOn() && !download_info.retired_image &&
+                    IsOlderReadback(image, download_info.tick)) {
+                    continue; // a read copied these contents or newer ones back meanwhile
+                }
                 DropCollectDownloadsIn(image.cpu_addr, image.guest_size_bytes);
                 SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span, swizzle_data_buffer);
                 ClearStaleImage(image);
+                if (!download_info.retired_image) {
+                    NoteReadback(slot_images[download_info.object_id], download_info.tick,
+                                 True(image.flags & ImageFlagBits::CpuModified));
+                }
             } else {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
                 std::span<u8> download_span =
@@ -5805,6 +6371,19 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     // FRITCHII_ONEF_INVAL_E: pages E wrote after R's place, in an invalidation it ran without
     // R (must be 0): the image takes that write as WriteMemory would have at its place, once
     // this upload is done, so its next use uploads again.
+#ifdef HEADCHI_EARLY_TEXTURES
+    const auto early_upload_start = Common::EarlyTextureCapture() ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+    SCOPE_EXIT {
+        if constexpr (requires { runtime.early; }) {
+            if (Common::EarlyTextureCapture()) {
+                runtime.early.Time('R', std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           early_upload_start.time_since_epoch()).count(),
+                                   runtime.early.Now());
+            }
+        }
+    };
+#endif
     const DAddr onef_addr = image.cpu_addr;
     const size_t onef_size = image.guest_size_bytes;
     const bool onef_ahead =
@@ -5825,6 +6404,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         }
     }
     image.flags &= ~ImageFlagBits::CpuModified;
+    image.load_tick = modification_tick;
     // EXP76 & 2: the hash of the last whole upload, cleared here so any other way this refresh
     // changes the texels (layers, sparse pieces, the stale skip) leaves no hash behind.
     const u64 last_hash_lo = image.nx2_content_hash_lo;
@@ -5868,6 +6448,9 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         // The upload below brings guest bytes older than the dropped image's GPU writes.
         ++lost_stats.made_uploaded;
         image.lost_contents = LostUploaded;
+    }
+    if (HeadchiLostExact() == 2 && False(image.flags & ImageFlagBits::Sparse)) [[unlikely]] {
+        NoteLeftOutUpload(image);
     }
 
     if (True(image.flags & ImageFlagBits::SparseLayers)) {
@@ -5980,10 +6563,34 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         if (upload_trace) [[unlikely]] {
             staging_end = std::chrono::steady_clock::now();
         }
+#ifdef HEADCHI_EARLY_TEXTURES
+        VideoCommon::Early::Lease observed;
+        if constexpr (requires { runtime.early; }) {
+            if (Common::EarlyTextureCapture()) {
+                if (runtime.early.Measuring(image)) {
+                    observed = runtime.ObserveUpload(staging);
+                }
+            }
+        }
+#endif
         // FRITCHII_HITCH_SPLIT: the CPU side of texture uploads in the hitch line.
         const Common::Nx2Hitch::SplitScope hitch_timed{Common::Nx2Hitch::Cause::TextureUpload,
                                                        MapSizeBytes(image)};
         UploadImageContents(image, staging);
+#ifdef HEADCHI_EARLY_TEXTURES
+        if constexpr (requires { runtime.early; }) {
+            if (Common::EarlyTextureCapture()) {
+                if (runtime.early.Measuring(image) &&
+                    False(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::Unbacked |
+                                        ImageFlagBits::TrimmedLevels | ImageFlagBits::GpuModified |
+                                        ImageFlagBits::CpuModified | ImageFlagBits::Remapped)) &&
+                    (True(image.flags & ImageFlagBits::AcceleratedUpload) ||
+                     False(image.flags & ImageFlagBits::Converted))) {
+                    runtime.early.Uploaded(image, std::move(observed));
+                }
+            }
+        }
+#endif
         runtime.InsertUploadMemoryBarrier();
     }
     // EXP76 & 2: the bytes just uploaded, hashed after the upload read them. A CPU write since
@@ -6061,6 +6668,71 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
 }
 
 template <class P>
+bool TextureCache<P>::LookForData(const Image& image, bool slice, Headchii::ZeroShare::Runs runs,
+                                  size_t& looked) {
+    namespace Zero = Headchii::ZeroShare;
+    // FRITCHII_BACK_READ_AUDIT counts this thread's reads: it looks alone then.
+    const u32 threads = BackReadAudit::ActiveHere() ? 0
+                        : slice                     ? Zero::SliceThreads
+                                                    : Zero::ImageThreads;
+    const GPUVAddr gpu_addr = image.gpu_addr;
+    const size_t total = image.guest_size_bytes;
+    // As GpuGuestMemory reads memory that is not one stretch: unmapped pages as zeros.
+    const auto read = [&memory = *gpu_memory, gpu_addr](u64 at, u8* to, u64 size) noexcept {
+        memory.ReadBlockUnsafe(gpu_addr + at, to, size);
+    };
+    const auto in_place = [&]() -> const u8* { return gpu_memory->GetSpan(gpu_addr, total); };
+    u64 bytes = 0;
+    bool one_stretch = false;
+    const bool zero = Zero::AllZero(
+        total, runs, threads, read, in_place, bytes, one_stretch, Zero::g_counts.share,
+        [](Common::UniqueFunction<void> task) {
+            return Tegra::Texture::GetThreadWorkers().TryQueueWork(std::move(task));
+        });
+    looked += bytes;
+    if (!slice) {
+        Zero::g_counts.images += bytes > Zero::FirstBytes ? 1 : 0;
+        Zero::g_counts.bytes += bytes;
+        Zero::g_counts.one_stretch += one_stretch ? 1 : 0;
+    }
+    return zero;
+}
+
+template <class P>
+bool TextureCache<P>::CompareLooks(const Image& image, bool slice, Headchii::ZeroShare::Runs runs,
+                                   bool shared, bool alone) {
+    namespace Zero = Headchii::ZeroShare;
+    if (slice) {
+        if (!shared) {
+            return false; // uploaded as before, right in any case
+        }
+        const Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> tiled(
+            *gpu_memory, image.gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+        std::vector<u8> texels(image.unswizzled_size_bytes);
+        const auto copies = UnswizzleImage(*gpu_memory, image.gpu_addr, image.info,
+                                           std::span<const u8>(tiled.data(), tiled.size()), texels);
+        alone = !copies.empty() && Zero::IsZero(texels.data(), texels.size());
+    }
+    ++Zero::g_counts.compared;
+    if (shared != alone) {
+        // The game may have written between the two looks: then a third one agrees with the later.
+        size_t again = 0;
+        if (LookForData(image, slice, runs, again) == alone) {
+            ++Zero::g_counts.changed;
+        } else if (++Zero::g_counts.wrong <= 20) {
+            LOG_ERROR(HW_GPU,
+                      "HEADCHI_ZERO_SHARE=2: WRONG, shared look {}, slow way {}: format {} type {} "
+                      "{}x{}x{} at {:#x}, {} KiB guest",
+                      shared ? "zero" : "data", alone ? "zero" : "data",
+                      static_cast<u32>(image.info.format), static_cast<u32>(image.info.type),
+                      image.info.size.width, image.info.size.height, image.info.size.depth,
+                      image.gpu_addr, image.guest_size_bytes >> 10);
+        }
+    }
+    return alone;
+}
+
+template <class P>
 bool TextureCache<P>::TryZeroUpload(Image& image) {
     const int mode = VideoCore::Nx2Debug::SwitchValue(VideoCore::Nx2Debug::g_zero_upload,
                                                       "FRITCHII_ZERO_UPLOAD");
@@ -6091,9 +6763,24 @@ bool TextureCache<P>::TryZeroUpload(Image& image) {
         }
         // A slice of a deep block-linear 3D texture spans 16x its texels in guest memory: looking
         // at all of it costs more than the upload's own read.
-        if (u64{image.guest_size_bytes} > 2 * u64{image.unswizzled_size_bytes}) {
-            ++zero_upload.sparse_skipped;
-            return false;
+        // HEADCHI_ZERO_SHARE looks only where the slice's own bytes lie.
+        const int share = Headchii::ZeroShare::Mode();
+        const bool slice = u64{image.guest_size_bytes} > 2 * u64{image.unswizzled_size_bytes};
+        Headchii::ZeroShare::Runs runs = Headchii::ZeroShare::Everything;
+        if (slice) {
+            std::optional<Headchii::ZeroShare::Runs> own;
+            if (share != 0 &&
+                (image.info.type == ImageType::e2D || image.info.type == ImageType::e3D) &&
+                image.info.size.depth == 1 && image.info.resources.levels == 1 &&
+                image.info.resources.layers == 1) {
+                const Extent3D block = MipBlockSize(image.info, 0); // as UnswizzleImage takes it
+                own = Headchii::ZeroShare::SliceRuns(block.height, block.depth);
+            }
+            if (!own) {
+                ++zero_upload.sparse_skipped;
+                return false;
+            }
+            runs = *own;
         }
         const u64 start = Common::Nx2Hitch::NowNs();
         // The bytes the upload would read (GpuGuestMemory, unmapped pages as zeros), in pieces so
@@ -6102,7 +6789,42 @@ bool TextureCache<P>::TryZeroUpload(Image& image) {
         const size_t total = image.guest_size_bytes;
         size_t looked = 0;
         bool zero = true;
-        for (size_t offset = 0; offset < total; offset += Piece) {
+        const bool shared_zero = share == 0 || LookForData(image, slice, runs, looked);
+        if (share != 0) {
+            zero = shared_zero;
+        }
+        // The look as it was: without HEADCHI_ZERO_SHARE, and to compare with (2).
+        const bool look_alone = share == 0 || (share == 2 && !slice);
+        if (look_alone) {
+            looked = 0;
+            zero = true;
+        }
+        for (size_t offset = look_alone ? 0 : total; offset < total; offset += Piece) {
+            // HEADCHI_COPY_SHARE: the first piece was all zero, so the rest probably is, and all
+            // of it has to be looked at. On several threads if it is one stretch of memory.
+            if (const u32 threads = Headchii::CopyShare::Threads();
+                offset == Piece && threads != 0) {
+                if (const u8* const rest = gpu_memory->GetSpan(image.gpu_addr + Piece, total - Piece)) {
+                    std::atomic<bool> data{};
+                    std::atomic<size_t> seen{};
+                    Headchii::CopyShare::Counts counts{};
+                    const auto look = [rest, &data, &seen](u64 at, u64 size) noexcept {
+                        if (data.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        const size_t prefix = ZeroPrefixBytes(std::span<const u8>(rest + at, size));
+                        seen.fetch_add(prefix, std::memory_order_relaxed);
+                        if (prefix != size) {
+                            data.store(true, std::memory_order_relaxed);
+                        }
+                    };
+                    if (Headchii::CopyShare::Share(total - Piece, threads, look, counts)) {
+                        looked += seen.load(std::memory_order_relaxed);
+                        zero = !data.load(std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
             const size_t size = (std::min)(Piece, total - offset);
             Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> bytes(
                 *gpu_memory, image.gpu_addr + offset, size, &swizzle_data_buffer);
@@ -6113,8 +6835,26 @@ bool TextureCache<P>::TryZeroUpload(Image& image) {
                 break;
             }
         }
+        if (share == 2) [[unlikely]] {
+            zero = CompareLooks(image, slice, runs, shared_zero, zero);
+        }
         const u64 ns = Common::Nx2Hitch::NowNs() - start;
         Common::Nx2Hitch::Add(Common::Nx2Hitch::Cause::ZeroUpload, ns, looked);
+        if (slice) {
+            Headchii::ZeroShare::Counts& counts = Headchii::ZeroShare::g_counts;
+            ++(zero ? counts.slices_zero : counts.slices_data);
+            counts.slices_ns += ns;
+            if (!zero || mode != 1) {
+                return false;
+            }
+            image.ClearToZero();
+            return true;
+        }
+        if (share != 0) {
+            Headchii::ZeroShare::g_counts.images_ns += ns;
+            Headchii::ZeroShare::g_counts.longest_ns =
+                (std::max)(Headchii::ZeroShare::g_counts.longest_ns, ns);
+        }
         if (!zero) {
             ++zero_upload.data_images;
             zero_upload.data_bytes += looked;
@@ -6190,6 +6930,22 @@ void TextureCache<P>::LogZeroUploads() {
                  mode == 1 ? "cleared on the GPU" : "uploaded as before (count only)",
                  s.data_images, s.data_bytes >> 20, static_cast<double>(s.data_ns) / 1e6,
                  s.sparse_skipped);
+    }
+    if (Headchii::ZeroShare::Counts& c = Headchii::ZeroShare::g_counts;
+        c.images + c.slices_zero + c.slices_data != 0) {
+        LOG_INFO(HW_GPU,
+                 "Zero looks in 10 s (HEADCHI_ZERO_SHARE={}): {} whole images past the first 256 KiB, "
+                 "{} MiB in {:.1f} ms, longest {:.1f} ms, {} in one stretch of memory; {} slices of "
+                 "3D textures all zero, {} with data, {:.1f} ms; {} looks divided, {} with help, {} "
+                 "had no free worker, {} failed to ask, workers asked {}, helped {}; since the start "
+                 "{} compared with the slow way, {} changed meanwhile, must be 0: {} wrong",
+                 Headchii::ZeroShare::Mode(), c.images, c.bytes >> 20,
+                 static_cast<double>(c.images_ns) / 1e6, static_cast<double>(c.longest_ns) / 1e6,
+                 c.one_stretch, c.slices_zero, c.slices_data,
+                 static_cast<double>(c.slices_ns) / 1e6, c.share.cut, c.share.shared,
+                 c.share.none_free, c.share.failed, c.share.asked, c.share.helped, c.compared,
+                 c.changed, c.wrong);
+        c = {.compared = c.compared, .changed = c.changed, .wrong = c.wrong};
     }
     s.zero_images = s.zero_bytes = s.zero_ns = 0;
     s.data_images = s.data_bytes = s.data_ns = 0;
@@ -6703,6 +7459,13 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config) {
     const GPUVAddr image_gpu_addr = config.Address() - layer_offset;
     ImageId image_id = FindImage(info, image_gpu_addr, RelaxedOptions{});
     if (!image_id) {
+#ifdef HEADCHI_EARLY_TEXTURES
+        if constexpr (requires { runtime.early; }) {
+            if (Common::EarlyTextureCapture()) {
+                runtime.early.Begin();
+            }
+        }
+#endif
         image_id = InsertImage(info, image_gpu_addr, RelaxedOptions{});
         // EXP77 (live; fable52_answer_keeptex_2 2b): the game samples memory where the cold
         // sweep just took a GPU-written target: that shape's contents are read in later frames,
@@ -6793,6 +7556,907 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config) {
 }
 
 template <class P>
+void TextureCache<P>::HoldCollector(u64 bytes) {
+    collector_hold.Start(frame_tick, bytes);
+    if (TextureAhead::Mode() != 0) {
+        // Not an image that failed, so FailedImages does not count it.
+        ahead_paused_until = frame_tick + TextureAhead::FailedPauseFrames;
+        ahead_no_memory = true;
+    }
+}
+
+template <class P>
+void TextureCache<P>::PrepareTexturesAhead() {
+    using namespace TextureAhead;
+#ifdef HEADCHI_EARLY_TEXTURES
+    if (Common::EarlyTextureCapture()) {
+        return; // that probe records what the draws make
+    }
+#endif
+    const auto& table = channel_state->graphics_image_table;
+    const u32 frame = static_cast<u32>(frame_tick);
+    if (!ahead_slots.Follow(gpu_memory->GetID(), table.current_gpu_addr, table.current_limit,
+                            frame)) {
+        return; // another table: a later lookup of this frame may be with the one followed
+    }
+    ahead_due = false;
+    const auto start = std::chrono::steady_clock::now();
+    const bool by_place = NearBytes() != 0;
+    if (by_place) {
+        ahead_near.Match(ahead_slots.Generation(), ahead_slots.Size(), frame);
+    }
+    const u64 prepared_before = ahead_counts.prepared_ns;
+    CheckPreparedImages();
+
+    ahead_short = false;
+    if (VideoCore::SmallCard::On(VideoCore::SmallCard::Fit)) {
+        // The buffers and images made since the frame began count too.
+        ahead_limit = (std::min)(ahead_limit, RoomBeside(total_used_memory, 0, critical_memory));
+    }
+    const u64 budget = static_cast<u64>((std::max)(Mode(), 0)) * 1000;
+    const bool full = ahead_held >= ahead_limit;
+    // LookNear asks for each texture whether there is room.
+    const bool looking = budget != 0 && !ahead_busy && frame_tick >= ahead_paused_until;
+    // HEADCHI_TEXTURE_LEARN first finds all that the list knows, whether there is room or not, and
+    // then makes them in the list's order.
+    const bool learning = budget != 0 && Learn() != 0;
+    const bool making = looking && (!full || by_place || learning);
+    if (learning && learn_generation != ahead_slots.Generation()) {
+        learn_generation = ahead_slots.Generation();
+        learn_passes = 0;
+        ahead_wishes.clear();
+    }
+    if (budget != 0) {
+        ++ahead_counts.frames;
+        ahead_counts.busy += ahead_busy ? 1 : 0;
+        ahead_counts.full += full && !ahead_busy ? 1 : 0;
+        ahead_counts.paused += frame_tick < ahead_paused_until ? 1 : 0;
+    }
+    // Entries are read as VisitImageView reads one for a draw. One caught half written changes
+    // again, and has to settle first.
+    std::array<TICEntry, ReadSlots> headers;
+    const u32 looks = (std::min)(ScanSlots, ahead_slots.Size());
+    bool spent = false;
+    for (u32 looked = 0; looked < looks && !spent;) {
+        const u32 first = ahead_slots.Cursor();
+        const u32 count =
+            (std::min)({ReadSlots, looks - looked, ahead_slots.Size() - first});
+        gpu_memory->ReadBlockUnsafe(table.current_gpu_addr + u64{first} * sizeof(TICEntry),
+                                    headers.data(), count * sizeof(TICEntry));
+        u32 done = 0;
+        while (done < count && !spent) {
+            const u32 slot = first + done;
+            const TICEntry& header = headers[done++];
+            const u64 hash = HashHeader(header);
+            const bool ready = ahead_slots.Ready(slot, hash, frame);
+            if (by_place) {
+                spent = hash != 0 && LookNear(slot, hash, header, ready, making, start);
+                continue;
+            }
+            if (learning) {
+                ahead_slots.AgainAfterRoom(slot, frame);
+            }
+            if (!ready || !making || ahead_short) {
+                continue;
+            }
+            const Refusal refusal = PrepareTextureAhead(slot, hash, header, learning);
+            if (refusal != Refusal::None) {
+                ++ahead_counts.refused[static_cast<size_t>(refusal)];
+                ahead_slots.Set(slot, hash, SlotState::Refused);
+            }
+            spent = NsSince(start) >= budget || (!learning && ahead_held >= ahead_limit) ||
+                    frame_tick < ahead_paused_until;
+        }
+        ahead_slots.MoveTo(first + done);
+        looked += done;
+        if (by_place && ahead_slots.Cursor() == 0) {
+            ahead_near.EndPass(frame, ahead_limit - (std::min)(ahead_limit, ahead_held));
+        }
+        learn_passes += learning && ahead_slots.Cursor() == 0 ? 1 : 0;
+    }
+    // The first pass only notes the entries, the second compares those that have settled.
+    if (learning && looking && learn_passes >= 2) {
+        MakeWishedTextures(table.current_gpu_addr, start, budget);
+    }
+    ahead_counts.full += !full && (ahead_short || (by_place && ahead_want != Tier::Count)) ? 1 : 0;
+    const u64 ns = NsSince(start);
+    const u64 made_ns = ahead_counts.prepared_ns - prepared_before;
+    ahead_counts.look_ns += ns - (std::min)(ns, made_ns);
+    ahead_counts.frame_ns = (std::max)(ahead_counts.frame_ns, ns);
+}
+
+template <class P>
+void TextureCache<P>::MakeWishedTextures(GPUVAddr table,
+                                         std::chrono::steady_clock::time_point start, u64 budget) {
+    using namespace TextureAhead;
+    const u32 reached = ahead_learned.Reached();
+    if (!ahead_wishes_sorted || ahead_wishes_reached != reached) {
+        SortWishes(ahead_wishes, ahead_slots, reached);
+        ahead_wishes_sorted = true;
+        ahead_wishes_reached = reached;
+    }
+    const std::optional<Wish> no_room = MakeWished(
+        ahead_wishes, ahead_slots,
+        [&](const Wish& wish) {
+            // Those let go hold their memory until the GPU is past them.
+            return ahead_held + ahead_sentenced_bytes + wish.device <= ahead_limit;
+        },
+        [&](const Wish& wish) {
+            TICEntry header;
+            gpu_memory->ReadBlockUnsafe(table + u64{wish.slot} * sizeof(TICEntry), &header,
+                                        sizeof(header));
+            if (HashHeader(header) == wish.hash) { // if not, the next pass over the table sees it
+                const Refusal refusal = PrepareTextureAhead(wish.slot, wish.hash, header);
+                if (refusal != Refusal::None) {
+                    ++ahead_counts.refused[static_cast<size_t>(refusal)];
+                    ahead_slots.Set(wish.slot, wish.hash, SlotState::Refused);
+                }
+            }
+            return NsSince(start) < budget && frame_tick >= ahead_paused_until;
+        });
+    if (!no_room) {
+        return;
+    }
+    ahead_short = true;
+    if (ahead_sentenced_bytes == 0 && no_room->device <= ahead_limit) {
+        // A turn is over, or the game filled the table while those of a later one were made.
+        const u32 marked = MarkFartherTurns(ahead_images, no_room->turn, reached,
+                                            (std::max)(RoomStep(ahead_limit), no_room->device));
+        learn_counts.gave_way += marked;
+        ahead_drops |= marked != 0; // TickTexturesAhead deletes them
+    }
+}
+
+template <class P>
+bool TextureCache<P>::LookNear(u32 slot, u64 hash, const TICEntry& header, bool ready, bool making,
+                               std::chrono::steady_clock::time_point start) {
+    using namespace TextureAhead;
+    const auto measure = [&](Slots::Sizes& sizes) {
+        const TICEntry config = TextureViewHeader(header, gpu_memory->UsesNativeTiling());
+        if (const Refusal refusal = CheckHeader(config, true); refusal != Refusal::None) {
+            return refusal;
+        }
+        const ImageInfo info(config);
+        const ImageBytes bytes = BytesOf(info);
+        if (bytes.guest == 0 || bytes.guest > MaxNearTextureBytes) {
+            return Refusal::Size;
+        }
+        // As for a device that cannot sample ASTC. HEADCHI_BC7: one that stays RGBA8 by its
+        // shape counts in full (two-channel data is only known once the image is made).
+        sizes = {.guest = static_cast<u32>(bytes.guest),
+                 .device = static_cast<u32>(DeviceBytes(bytes.guest, bytes.unswizzled, info.format,
+                                                        IsPixelFormatASTC(info.format),
+                                                        Bc7KeepsRgba8(info))),
+                 .any_size = IsArray(config)};
+        return Refusal::None;
+    };
+    const bool few = ahead_turns.Few(); // never without HEADCHI_TEXTURE_AHEAD_KEEP
+    const std::optional<Tier> tried = TextureAhead::LookNear(
+        ahead_slots, ahead_near, ahead_counts, ahead_want,
+        Room{.held = ahead_held,
+             .limit = ahead_limit,
+             .making = making && (!few || ahead_images.size() < KeepPictures()),
+             .few = few},
+        slot, hash, ready,
+        static_cast<u32>(frame_tick), [&] { return NoteIfDrawn(slot, header); }, measure,
+        [&] { return PrepareTextureAhead(slot, hash, header); });
+    return tried && ((*tried == Tier::Large && !ahead_near.AllFit()) ||
+                     frame_tick < ahead_paused_until ||
+                     NsSince(start) >= static_cast<u64>((std::max)(Mode(), 0)) * 1000);
+}
+
+template <class P>
+bool TextureCache<P>::NoteIfDrawn(u32 slot, const TICEntry& header) {
+    ++ahead_counts.lookups;
+    const auto it = channel_state->image_views.find(header);
+    if (it == channel_state->image_views.end()) {
+        return false;
+    }
+    const ImageViewId view_id = it->second;
+    if (!view_id || view_id == NULL_IMAGE_VIEW_ID || !slot_image_views.contains(view_id) ||
+        slot_image_views[view_id].IsBuffer()) {
+        return true;
+    }
+    const ImageBase& image = slot_images[slot_image_views[view_id].image_id];
+    if (image.ahead_index == 0 && image.lru_index != SIZE_MAX) {
+        const u64 used = (std::min)(u64{lru_cache.Tick(image.lru_index)}, frame_tick);
+        if (frame_tick - used < TextureAhead::DrawnFrames) {
+            ahead_near.NoteDrawn(slot, image.guest_size_bytes, static_cast<u32>(used),
+                                 static_cast<u32>(frame_tick));
+        }
+    }
+    return true;
+}
+
+template <class P>
+TextureAhead::Refusal TextureCache<P>::PrepareTextureAhead(u32 slot, u64 hash,
+                                                           const TICEntry& header,
+                                                           bool only_look) {
+    using namespace TextureAhead;
+    const TICEntry config = TextureViewHeader(header, gpu_memory->UsesNativeTiling());
+    const bool chosen = NearBytes() != 0 || Learn() != 0; // not one after another
+    if (const Refusal refusal = CheckHeader(config, chosen); refusal != Refusal::None) {
+        return refusal;
+    }
+    if (channel_state->image_views.contains(header)) {
+        ahead_slots.Set(slot, hash, SlotState::Drawn);
+        return Refusal::None;
+    }
+    if (!IsValidEntry(*gpu_memory, header)) {
+        return Refusal::Unmapped;
+    }
+    const ImageInfo info(config);
+    const GPUVAddr gpu_addr = config.Address();
+    const ImageBytes sizes = BytesOf(info);
+    if (sizes.guest == 0 ||
+        sizes.guest > (chosen ? MaxNearTextureBytes : MaxTextureBytes)) {
+        return Refusal::Size;
+    }
+    const u32 size = static_cast<u32>(sizes.guest);
+    // MakeWishedTextures has asked for room itself.
+    if (Learn() == 0 && VideoCore::SmallCard::On(VideoCore::SmallCard::Fit) &&
+        ahead_held + DeviceBytes(sizes.guest, sizes.unswizzled, info.format,
+                                 IsPixelFormatASTC(info.format), Bc7KeepsRgba8(info)) >
+            ahead_limit) {
+        ahead_short = true;
+        return Refusal::None; // stays Waiting: the next pass looks again
+    }
+    if constexpr (requires { runtime.Bc7HoldAhead(info); }) {
+        // HEADCHI_BC7_AHEAD_MS: this frame's card time for encoding is used up. Only here: a
+        // texture a draw waits for is made by the draw, whatever the balance.
+        if (!only_look && runtime.Bc7HoldAhead(info)) {
+            return Refusal::None; // stays Waiting: the next pass looks again
+        }
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr || !gpu_memory->IsContinuousRange(gpu_addr, size)) {
+        return Refusal::Unmapped;
+    }
+    u64 mark = 0;
+    u32 turn = 0;
+    if (Learn() != 0) {
+        mark = TextureMark(info, gpu_addr, size); // again when it is made: the memory may be new
+        turn = ahead_learned.TurnOf(mark);
+        learn_counts.looked += only_look ? 1 : 0;
+        if (turn == 0) {
+            learn_counts.strange += only_look ? 1 : 0;
+            ahead_slots.NotLearned(slot, hash, static_cast<u32>(frame_tick));
+            return Refusal::None;
+        }
+        if (only_look) {
+            ahead_wishes.push_back(
+                Wish{.hash = hash,
+                     .device = DeviceBytes(sizes.guest, sizes.unswizzled, info.format,
+                                           IsPixelFormatASTC(info.format), Bc7KeepsRgba8(info)),
+                     .slot = slot,
+                     .turn = turn});
+            ahead_wishes_sorted = false;
+            ahead_slots.MarkWished(slot, hash);
+            return Refusal::None;
+        }
+    }
+    // With nothing else in its memory, making it deletes, joins and copies no other image.
+    bool overlaps = false;
+    const auto found = [&overlaps](ImageId, ImageBase&) {
+        overlaps = true;
+        return true;
+    };
+    ForEachImageInRegion(*cpu_addr, size, found);
+    if (!overlaps) {
+        ForEachSparseImageInRegion(gpu_memory->GetID(), gpu_addr, size, found);
+    }
+    if (overlaps) {
+        return Refusal::Overlap;
+    }
+    // Memory the GPU wrote, or where a sweep deleted a GPU-written image (making a texture there
+    // is noted as the game sampling it), is left to the draw.
+    if (Tegra::Nx2MayBeGpuWritten(*cpu_addr, size) ||
+        (stale_page_count != 0 && IsAnyStale(*cpu_addr, size)) ||
+        nx2_swept_shapes.find(gpu_addr) != nx2_swept_shapes.end() ||
+        superseded_swept.find(gpu_addr) != superseded_swept.end() ||
+        covered_swept.find(gpu_addr) != covered_swept.end()) {
+        return Refusal::Written;
+    }
+    if (VideoCommon::OneFollower::WrittenAheadOfRender(*cpu_addr, size)) {
+        return Refusal::None; // stays Waiting: the next pass looks again
+    }
+
+    const auto failed_images = [&]() -> u32 {
+        if constexpr (requires { runtime.FailedImages(); }) {
+            return runtime.FailedImages();
+        } else {
+            return 0;
+        }
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const u32 failed_before = failed_images();
+    const u64 created_before = images_created;
+    // As VisitImageView does for a draw. The table's own record of the entry is left alone, so the
+    // first draw still reads it as new, and finds this view.
+    const auto [pair, is_new] = channel_state->image_views.try_emplace(header);
+    const ImageViewId view_id = CreateImageView(header);
+    pair->second = view_id;
+    if (!view_id || view_id == NULL_IMAGE_VIEW_ID) {
+        channel_state->image_views.erase(pair);
+        ahead_slots.Set(slot, hash, SlotState::Refused);
+        ++ahead_counts.failed;
+        if (failed_images() != failed_before) {
+            ahead_paused_until = frame_tick + FailedPauseFrames;
+        }
+        return Refusal::None;
+    }
+    image_view_descriptors[view_id].emplace_back(current_channel_id, header);
+    if (images_created == created_before) {
+        ahead_slots.Set(slot, hash, SlotState::Drawn); // a view of an image already there
+        return Refusal::None;
+    }
+    const ImageId image_id = slot_image_views[view_id].image_id;
+    Image& image = slot_images[image_id];
+    const u64 ns = NsSince(start);
+
+    // Out of total_used_memory, and off the LRU's old end: its place there is one node shared by
+    // all prepared images, which is always as young as the frame.
+    const u64 bytes = ImageMemoryBytes(image);
+    total_used_memory -= (std::min)(total_used_memory, bytes);
+    ahead_held += bytes;
+    if (ahead_lru_index == SIZE_MAX) {
+        ahead_lru_index = lru_cache.Insert(NULL_IMAGE_ID, frame_tick);
+    }
+    lru_cache.Free(image.lru_index);
+    image.lru_index = ahead_lru_index;
+    ahead_images.push_back(Prepared{.image_id = image_id,
+                                    .slot = slot,
+                                    .generation = ahead_slots.Generation(),
+                                    .hash = hash,
+                                    .bytes = bytes,
+                                    .ns = ns,
+                                    .frame = frame_tick,
+                                    .guest = image.guest_size_bytes,
+                                    .any_size = IsArray(config),
+                                    .mark = mark,
+                                    .turn = turn});
+    image.ahead_index = static_cast<u32>(ahead_images.size());
+    ahead_slots.Set(slot, hash, SlotState::Made);
+
+    ++ahead_counts.prepared;
+    ahead_counts.prepared_bytes += image.guest_size_bytes;
+    ahead_counts.prepared_ns += ns;
+    ahead_counts.longest_ns = (std::max)(ahead_counts.longest_ns, ns);
+    return Refusal::None;
+}
+
+template <class P>
+void TextureCache<P>::CheckPreparedImages() {
+    const size_t checks = (std::min)(TextureAhead::CheckImages, ahead_images.size());
+    for (size_t i = 0; i < checks; ++i) {
+        if (++ahead_checked >= ahead_images.size()) {
+            ahead_checked = 0;
+        }
+        TextureAhead::Prepared& prepared = ahead_images[ahead_checked];
+        const ImageBase& image = slot_images[prepared.image_id];
+        // The game loaded something else there, unmapped it, or put another texture in the entry.
+        // It would still be drawn right (it is uploaded again at its first use), but holds memory.
+        const bool written = True(image.flags & ImageFlagBits::CpuModified);
+        if (written || True(image.flags & ImageFlagBits::Remapped) ||
+            (prepared.generation == ahead_slots.Generation() &&
+             !ahead_slots.Holds(prepared.slot, prepared.hash))) {
+            prepared.drop = true;
+            prepared.retry = written;
+            prepared.gone = TextureAhead::Gone::Changed;
+            prepared.change = TextureAhead::WhatChanged(
+                True(image.flags & ImageFlagBits::Remapped), written);
+            ahead_drops = true;
+        } else if (TextureAhead::Learn() != 0 && !prepared.drop) {
+            if (frame_tick - prepared.frame >= TextureAhead::UnusedFrames) {
+                prepared.drop = true;
+                prepared.gone = TextureAhead::Gone::Old;
+                ahead_drops = true;
+            }
+        } else if (TextureAhead::NearBytes() != 0 && !prepared.drop) {
+            if (const auto gone = TextureAhead::WhyLetGo(prepared, ahead_slots, ahead_near,
+                                                         frame_tick)) {
+                prepared.drop = true;
+                prepared.gone = *gone;
+                ahead_drops = true;
+            }
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::UsePreparedImage(ImageBase& image) {
+    if (Tegra::Nx2MayBeGpuWritten(image.cpu_addr, image.guest_size_bytes)) {
+        // Not so when it was prepared: the GPU wrote there since, which no page trap sees. Without
+        // the preparing it would be uploaded now, so it is.
+        image.flags |= ImageFlagBits::CpuModified;
+    }
+    const bool rewritten = True(image.flags & ImageFlagBits::CpuModified);
+    const u64 guest_bytes = image.guest_size_bytes;
+    const TextureAhead::Prepared prepared = ReleasePreparedImage(image);
+    if (TextureAhead::NearBytes() != 0 && prepared.generation == ahead_slots.Generation()) {
+        const u32 frame = static_cast<u32>(frame_tick);
+        ahead_near.NoteDrawn(prepared.slot, static_cast<u32>(guest_bytes), frame, frame);
+        ahead_slots.Set(prepared.slot, prepared.hash, TextureAhead::SlotState::Drawn);
+    }
+    ++ahead_frame.ready;
+    if (rewritten) {
+        ++ahead_frame.rewritten; // its upload is done again now: nothing is counted as saved
+        return;
+    }
+    ahead_learned.Note(prepared.mark); // 0 without HEADCHI_TEXTURE_LEARN: not noted
+    ahead_frame.ready_bytes += guest_bytes;
+    ahead_frame.ready_ns += prepared.ns;
+}
+
+template <class P>
+TextureAhead::Prepared TextureCache<P>::ReleasePreparedImage(ImageBase& image) {
+    const size_t index = image.ahead_index - 1;
+    const TextureAhead::Prepared prepared = ahead_images[index];
+    if (index + 1 != ahead_images.size()) {
+        ahead_images[index] = ahead_images.back();
+        slot_images[ahead_images[index].image_id].ahead_index = image.ahead_index;
+    }
+    ahead_images.pop_back();
+    image.ahead_index = 0;
+    ahead_held -= prepared.bytes;
+    total_used_memory += prepared.bytes;
+    image.lru_index = lru_cache.Insert(prepared.image_id, frame_tick);
+    image.lru_touched_tick = ~u64{0};
+    return prepared;
+}
+
+template <class P>
+void TextureCache<P>::DropPreparedImage(ImageId image_id, bool retry) {
+    const DeleteReasonScope delete_reason_scope{*this, DeleteReason::Other};
+    Image& image = slot_images[image_id];
+    const TextureAhead::Prepared prepared = ahead_images[image.ahead_index - 1];
+    ahead_dropping = true;
+    MarkStale(image); // before UntrackImage (see MarkStale)
+    if (True(image.flags & ImageFlagBits::Tracked)) {
+        UntrackImage(image, image_id);
+    }
+    UnregisterImage(image_id); // releases it
+    DeleteImage(image_id);
+    ahead_dropping = false;
+    if (retry && prepared.generation == ahead_slots.Generation()) {
+        ahead_slots.Retry(prepared.slot, prepared.hash, static_cast<u32>(frame_tick));
+    }
+}
+
+template <class P>
+void TextureCache<P>::PreparedGiveWay(u64 incoming) {
+    using namespace TextureAhead;
+    const u64 room = RoomBeside(total_used_memory, incoming, critical_memory);
+    if (ahead_held <= room) {
+        return;
+    }
+    (void)GiveWay(ahead_images, ahead_slots, ahead_near, room, static_cast<u32>(frame_tick));
+    for (size_t i = ahead_images.size(); i-- > 0;) {
+        const Prepared prepared = ahead_images[i];
+        if (!prepared.drop) {
+            continue;
+        }
+        NotePreparedGone(prepared);
+        ahead_counts.gave_way += prepared.gone == Gone::Room ? 1 : 0;
+        DropPreparedImage(prepared.image_id, prepared.retry);
+    }
+    ahead_drops = false;
+}
+
+template <class P>
+void TextureCache<P>::NotePreparedGone(const TextureAhead::Prepared& prepared) {
+    ++ahead_counts.gone[static_cast<size_t>(prepared.gone)];
+    if (prepared.gone == TextureAhead::Gone::Changed) {
+        ++ahead_counts.changed[static_cast<size_t>(prepared.change)];
+    }
+}
+
+template <class P>
+void TextureCache<P>::DropPreparedImagesIn(DAddr cpu_addr, size_t size) {
+    boost::container::small_vector<ImageId, 8> prepared;
+    ForEachImageInRegion(cpu_addr, size, [&prepared](ImageId image_id, ImageBase& image) {
+        if (image.ahead_index != 0) {
+            prepared.push_back(image_id);
+        }
+    });
+    for (const ImageId image_id : prepared) {
+        DropPreparedImage(image_id, false);
+    }
+}
+
+template <class P>
+u64 TextureCache<P>::TextureMark(const ImageInfo& info, GPUVAddr gpu_addr, u32 size) {
+    using namespace TextureLearned;
+    const auto start = std::chrono::steady_clock::now();
+    SampleData bytes{};
+    for (u32 i = 0; i < Samples; ++i) {
+        if (const Piece piece = PieceOf(size, i); piece.size != 0) {
+            gpu_memory->ReadBlockUnsafe(gpu_addr + piece.offset,
+                                        bytes.data() + size_t{i} * SampleBytes, piece.size);
+        }
+    }
+    const u64 mark = MarkOf(info, bytes);
+    learn_counts.mark_ns += NsSince(start);
+    return mark;
+}
+
+template <class P>
+void TextureCache<P>::NoteLearnedTexture(const TICEntry& header, u64 ns) {
+    using namespace TextureAhead;
+    const TICEntry config = TextureViewHeader(header, gpu_memory->UsesNativeTiling());
+    if (CheckHeader(config, true) != Refusal::None) {
+        return; // never prepared, so nothing to remember
+    }
+    const ImageInfo info(config);
+    const u64 size = BytesOf(info).guest;
+    if (size == 0 || size > MaxNearTextureBytes ||
+        !gpu_memory->IsContinuousRange(config.Address(), size)) {
+        return;
+    }
+    const u64 mark = TextureMark(info, config.Address(), static_cast<u32>(size));
+    const bool known = ahead_learned.Knows(mark);
+    ++(known ? learn_counts.made_known : learn_counts.made_strange);
+    (known ? learn_counts.made_known_ns : learn_counts.made_strange_ns) += ns;
+    ahead_learned.Note(mark);
+}
+
+template <class P>
+void TextureCache<P>::LogTexturesLearned() {
+    const TextureLearned::Counts& c = learn_counts;
+    LOG_INFO(HW_GPU,
+             "Textures learned (HEADCHI_TEXTURE_LEARN={}) last 600 frames: run {}, the list has {} "
+             "textures, {} from earlier runs, {} new; {} table entries compared, {} not in it; "
+             "draws made {} it has ({:.2f} ms) and {} it did not have ({:.2f} ms); comparing took "
+             "{:.3f} ms",
+             TextureAhead::Learn(), ahead_learned.Run(), ahead_learned.Size(),
+             ahead_learned.FromFile(), c.added, c.looked, c.strange, c.made_known,
+             c.made_known_ns / 1e6, c.made_strange, c.made_strange_ns / 1e6, c.mark_ns / 1e6);
+    if (TextureAhead::Learn() > 0) {
+        u32 waiting = 0;
+        u64 waiting_bytes = 0;
+        for (const TextureAhead::Wish& wish : ahead_wishes) {
+            if (ahead_slots.Wished(wish.slot, wish.hash)) {
+                ++waiting;
+                waiting_bytes += wish.device;
+            }
+        }
+        u32 first = 0;
+        u32 last = 0;
+        for (const TextureAhead::Prepared& prepared : ahead_images) {
+            first = first == 0 ? prepared.turn : (std::min)(first, prepared.turn);
+            last = (std::max)(last, prepared.turn);
+        }
+        LOG_INFO(HW_GPU,
+                 "Textures learned, order: {} not made yet ({} MiB), turn {} reached; {} held ({} "
+                 "MiB) for turns {} to {}; {} had to go for a nearer turn; {} passes over the "
+                 "table",
+                 waiting, waiting_bytes >> 20, ahead_learned.Reached(), ahead_images.size(),
+                 ahead_held >> 20, first, last, c.gave_way, learn_passes);
+    }
+    learn_counts = {};
+}
+
+template <class P>
+void TextureCache<P>::NoteDrawMadeImage(ImageViewId view_id, u32 slot, bool compute,
+                                        const TICEntry& header, u64 ns) {
+    using namespace TextureAhead;
+    if (view_id == NULL_IMAGE_VIEW_ID || !slot_image_views.contains(view_id) ||
+        slot_image_views[view_id].IsBuffer()) {
+        return;
+    }
+    const Image& image = slot_images[slot_image_views[view_id].image_id];
+    if (CheckFormat(header) != Refusal::None) {
+        ++ahead_frame.other;
+        ahead_frame.other_ns += ns;
+        return;
+    }
+    const auto& table =
+        compute ? channel_state->compute_image_table : channel_state->graphics_image_table;
+    const SlotState state =
+        ahead_slots.Follows(gpu_memory->GetID(), table.current_gpu_addr)
+            ? ahead_slots.At(slot, HashHeader(header), static_cast<u32>(frame_tick))
+            : SlotState::New;
+    ++ahead_frame.made;
+    ahead_frame.made_bytes += image.guest_size_bytes;
+    ahead_frame.made_ns += ns;
+    ++ahead_frame.made_state[static_cast<size_t>(state)];
+    ahead_frame.made_state_bytes[static_cast<size_t>(state)] += image.guest_size_bytes;
+    if (Learn() != 0 && !compute) {
+        NoteLearnedTexture(header, ns);
+        if (Learn() > 0 && state == SlotState::Waiting) {
+            ahead_slots.Set(slot, HashHeader(header), SlotState::Drawn); // no wish any more
+        }
+    }
+    if (NearBytes() == 0) {
+        return;
+    }
+    if (!ahead_slots.Follows(gpu_memory->GetID(), table.current_gpu_addr)) {
+        ++ahead_frame.unplaced;
+        return;
+    }
+    const u32 frame = static_cast<u32>(frame_tick);
+    const u64 hash = HashHeader(header);
+    const TICEntry config = TextureViewHeader(header, gpu_memory->UsesNativeTiling());
+    const size_t tier = static_cast<size_t>(ahead_near.Of(
+        slot, image.guest_size_bytes, ImageMemoryBytes(image), frame, IsArray(config)));
+    ++ahead_frame.made_tier[tier];
+    ahead_frame.made_tier_ns[tier] += ns;
+    ahead_frame.unseen += ahead_slots.Holds(slot, hash) ? 0 : 1;
+    ahead_near.NoteDrawn(slot, image.guest_size_bytes, frame, frame);
+    if (state == SlotState::New || state == SlotState::Waiting || state == SlotState::Dropped) {
+        ahead_slots.Set(slot, hash, SlotState::Drawn);
+    }
+    constexpr u32 RefusedLines = 30;
+    if ((state == SlotState::Refused || image.guest_size_bytes > MaxTextureBytes ||
+         CheckHeader(config, true) != Refusal::None) &&
+        ahead_counts.refused_lines < RefusedLines) {
+        ++ahead_counts.refused_lines;
+        LOG_INFO(HW_GPU,
+                 "Texture order, a draw made a refused or large one: entry {}, state {}, tier {}, "
+                 "format {:#x}, type {}, {}x{}x{}, layer {}, {} levels, block depth {}, {} KiB, "
+                 "{:.2f} ms",
+                 slot, static_cast<u32>(state), tier, static_cast<u32>(config.format.Value()),
+                 static_cast<u32>(config.texture_type.Value()), config.Width(), config.Height(),
+                 config.Depth(), config.BaseLayer(), image.info.resources.levels,
+                 config.block_depth.Value(), image.guest_size_bytes >> 10, ns / 1e6);
+    }
+}
+
+template <class P>
+void TextureCache<P>::LetGoAfterTurns() {
+    using namespace TextureAhead;
+    const Neighbours::Left& last = ahead_near.LastLeft();
+    u32 left = 0;
+    for (const u32 count : last.count) {
+        left += count;
+    }
+    if (ahead_turns.Few()) {
+        ahead_counts.missed += ahead_frame.made_state[static_cast<size_t>(SlotState::Dropped)];
+    }
+    switch (ahead_turns.Frame(ahead_frame, ahead_slots.Generation(), left)) {
+    case Turns::Event::Place:
+        ++ahead_counts.places;
+        break;
+    case Turns::Event::Fewer:
+        ++ahead_counts.fewer;
+        break;
+    case Turns::Event::All:
+        ++ahead_counts.all_again;
+        break;
+    case Turns::Event::None:
+        break;
+    }
+    if (ahead_turns.Few() && !ahead_drops) {
+        ahead_drops = MarkPassed(ahead_images, ahead_slots, ahead_near, KeepPictures(),
+                                 static_cast<u32>(frame_tick));
+    }
+}
+
+template <class P>
+void TextureCache<P>::TickTexturesAhead(bool out_of_memory) {
+    using namespace TextureAhead;
+    if (out_of_memory) {
+        ahead_paused_until = frame_tick + FailedPauseFrames;
+    }
+    if (Mode() > 0 && (frame_tick % 30 == 0 || budget_pressure || out_of_memory)) {
+        ahead_limit = 0;
+        if (!budget_pressure && !out_of_memory) {
+            u64 budget = 0;
+            u64 usage = 0;
+            u64 local = 0;
+            if constexpr (requires { runtime.GetDeviceMemoryBudget(); }) {
+                budget = runtime.GetDeviceMemoryBudget();
+            }
+            if (runtime.CanReportMemoryUsage()) {
+                usage = runtime.GetDeviceMemoryUsage();
+            }
+            if constexpr (requires { runtime.GetDeviceLocalMemory(); }) {
+                local = runtime.GetDeviceLocalMemory();
+            }
+            ahead_budget = budget;
+            ahead_local = local;
+            if (NearBytes() == 0) {
+                ahead_limit = HeldLimit(budget, usage, local, ahead_held);
+                if (Learn() > 0) {
+                    ahead_limit = (std::min)(ahead_limit, static_cast<u64>(Learn()) << 20);
+                }
+            } else if (runtime.CanReportMemoryUsage()) {
+                ahead_limit = NearLimit(budget, usage, ahead_held, NearBytes());
+            }
+            if (const std::optional<u64> commit_room = Common::GetSystemCommitRoom()) {
+                ahead_limit = (std::min)(ahead_limit, CommitLimit(ahead_held, *commit_room));
+            }
+        }
+    }
+    const bool by_place = NearBytes() != 0;
+    if (Mode() > 0 && VideoCore::SmallCard::On(VideoCore::SmallCard::Fit)) {
+        // A small card has no room for what comes between two checks: the limit follows the
+        // textures in use in every frame, and what critical_memory has no room for goes at once.
+        const u64 usage = total_used_memory + held_margin + ahead_held;
+        const u64 room = RoomBeside(total_used_memory, 0, critical_memory);
+        const u64 limit = by_place ? NearLimit(ahead_budget, usage, ahead_held, NearBytes())
+                                   : HeldLimit(ahead_budget, usage, ahead_local, ahead_held);
+        ahead_limit = (std::min)({ahead_limit, limit, room});
+        ahead_counts.over =
+            (std::max)(ahead_counts.over, ahead_held - (std::min)(ahead_held, room));
+        PreparedGiveWay(0);
+    }
+    if (by_place) {
+        ahead_near.Flush(static_cast<u32>(frame_tick), Mode() < 0 ? CountDelayFrames : 0);
+        ahead_drops |= MakeRoom(ahead_images, ahead_slots, ahead_near, ahead_want, ahead_held,
+                                ahead_limit, static_cast<u32>(frame_tick));
+        if (Mode() > 0 && KeepPictures() != 0) {
+            LetGoAfterTurns();
+        }
+    }
+    const bool few = ahead_turns.Few(); // never without HEADCHI_TEXTURE_AHEAD_KEEP
+    if (!ahead_images.empty() &&
+        (ahead_drops || out_of_memory || ahead_held > ahead_limit + MaxTextureBytes * u64{16})) {
+        // The limit is passed by at most one texture while preparing, so more than a decoded one
+        // over means that the limit came down.
+        size_t left = out_of_memory                       ? ahead_images.size()
+                      : few && ahead_held <= ahead_limit ? PassedDropsPerFrame
+                                                         : MaxDropsPerFrame;
+        const auto drop_start = few ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+        bool more = false;
+        for (size_t i = ahead_images.size(); i-- > 0;) {
+            Prepared& prepared = ahead_images[i];
+            if (!prepared.drop && !out_of_memory && (by_place || ahead_held <= ahead_limit)) {
+                continue;
+            }
+            if (left == 0) {
+                more = true;
+                break;
+            }
+            if (True(slot_images[prepared.image_id].flags & ImageFlagBits::IsDecoding)) {
+                more = true;
+                continue;
+            }
+            --left;
+            if (!prepared.drop) {
+                prepared.gone = Gone::Room;
+            }
+            NotePreparedGone(prepared);
+            DropPreparedImage(prepared.image_id, prepared.retry);
+        }
+        ahead_drops = more;
+        if (few) {
+            const u64 ns = NsSince(drop_start);
+            ahead_counts.let_go_ns += ns;
+            ahead_counts.frame_let_go_ns = (std::max)(ahead_counts.frame_let_go_ns, ns);
+        }
+    }
+
+    const Work& work = ahead_frame;
+    ahead_busy = work.made >= BusyTextures;
+    constexpr u64 ReportNs = 2'000'000;
+    constexpr u32 ReportLines = 100;
+    if (work.ready_ns + work.made_ns + work.other_ns >= ReportNs &&
+        ahead_counts.lines < ReportLines) {
+        ++ahead_counts.lines;
+        const auto of = [&work](SlotState state) {
+            return fmt::format("{} ({} KiB)", work.made_state[static_cast<size_t>(state)],
+                               work.made_state_bytes[static_cast<size_t>(state)] >> 10);
+        };
+        LOG_INFO(HW_GPU,
+                 "Textures ahead, frame {}: {} first used that were ready ({} KiB, {:.2f} ms "
+                 "spent before, {} written since); draws made {} themselves ({} KiB, {:.2f} ms): "
+                 "{} not known {} frames before, {} known but not reached, {} refused, {} dropped, "
+                 "{} other; other images {} ({:.2f} ms)",
+                 frame_tick, work.ready, work.ready_bytes >> 10, work.ready_ns / 1e6,
+                 work.rewritten, work.made, work.made_bytes >> 10, work.made_ns / 1e6,
+                 of(SlotState::New), SettleFrames, of(SlotState::Waiting), of(SlotState::Refused),
+                 of(SlotState::Dropped),
+                 work.made_state[static_cast<size_t>(SlotState::Drawn)] +
+                     work.made_state[static_cast<size_t>(SlotState::Made)],
+                 work.other, work.other_ns / 1e6);
+        if (by_place && work.made != 0) {
+            LogTextureOrder(work, "frame", frame_tick);
+        }
+    }
+    ahead_counts.frame_ready_ns = (std::max)(ahead_counts.frame_ready_ns, work.ready_ns);
+    ahead_counts.frame_made_ns = (std::max)(ahead_counts.frame_made_ns, work.made_ns);
+    ahead_counts.work.Add(work);
+    if (Learn() != 0) {
+        learn_counts.added += static_cast<u32>(ahead_learned.EndFrame(frame_tick));
+        if (frame_tick % 1800 == 0 && !ahead_busy) {
+            ahead_learned.SaveBeside();
+        }
+    }
+    ahead_frame = {};
+    if (frame_tick % 600 == 0) {
+        LogTexturesAhead();
+        ahead_counts = {};
+        if (Learn() != 0) {
+            LogTexturesLearned();
+        }
+    }
+    ahead_due = true;
+}
+
+template <class P>
+void TextureCache<P>::LogTextureOrder(const TextureAhead::Work& work, const char* what,
+                                      u64 number) {
+    using TextureAhead::Tier;
+    const auto of = [&work](Tier tier) {
+        return fmt::format("{} ({:.2f} ms)", work.made_tier[static_cast<size_t>(tier)],
+                           work.made_tier_ns[static_cast<size_t>(tier)] / 1e6);
+    };
+    LOG_INFO(HW_GPU,
+             "Texture order, {} {}: draws made {} close, {} near, {} large, {} of a size not drawn "
+             "lately, {} far, {} with another table; {} never read before",
+             what, number, of(Tier::Close), of(Tier::Near), of(Tier::Large), of(Tier::Other),
+             of(Tier::Far), work.unplaced, work.unseen);
+}
+
+template <class P>
+void TextureCache<P>::LogTexturesAhead() {
+    using namespace TextureAhead;
+    const Counts& c = ahead_counts;
+    const Work& w = c.work;
+    const auto refused = [&c](Refusal refusal) { return c.refused[static_cast<size_t>(refusal)]; };
+    const auto made = [&w](SlotState state) { return w.made_state[static_cast<size_t>(state)]; };
+    LOG_INFO(HW_GPU,
+             "Textures ahead (HEADCHI_TEXTURE_AHEAD={}) last 600 frames: {} prepared ({} KiB, "
+             "{:.2f} ms, longest {:.2f} ms), looking {:.2f} ms, longest step {:.2f} ms; {} first "
+             "used that were ready ({} KiB, {:.2f} ms left their frames, most in one {:.2f} ms, {} "
+             "written since); draws made {} themselves ({} KiB, {:.2f} ms, most in one frame "
+             "{:.2f} ms): {} not known before, {} not reached, {} refused, {} dropped",
+             Mode(), c.prepared, c.prepared_bytes >> 10, c.prepared_ns / 1e6, c.longest_ns / 1e6,
+             c.look_ns / 1e6, c.frame_ns / 1e6, w.ready, w.ready_bytes >> 10, w.ready_ns / 1e6,
+             c.frame_ready_ns / 1e6, w.rewritten, w.made, w.made_bytes >> 10, w.made_ns / 1e6,
+             c.frame_made_ns / 1e6, made(SlotState::New), made(SlotState::Waiting),
+             made(SlotState::Refused), made(SlotState::Dropped));
+    if (NearBytes() != 0) {
+        const Neighbours::Left& left = ahead_near.LastLeft();
+        const auto gone = [&c](Gone why) { return c.gone[static_cast<size_t>(why)]; };
+        LOG_INFO(HW_GPU,
+                 "Texture order (HEADCHI_TEXTURE_AHEAD_NEAR={}): the last pass took {} frames and "
+                 "left {} close ({} MiB), {} near ({} MiB), {} large ({} MiB); let go {} far, {} "
+                 "old, {} for room, {} changed; {} let go may come back; {} lookups",
+                 NearBytes() >> 20, ahead_near.LastPassFrames(), left.count[0],
+                 left.bytes[0] >> 20, left.count[1], left.bytes[1] >> 20, left.count[2],
+                 left.bytes[2] >> 20, gone(Gone::Far), gone(Gone::Old), gone(Gone::Room),
+                 gone(Gone::Changed), c.back, c.lookups);
+        LogTextureOrder(w, "600 frames to", frame_tick);
+    }
+    if (Mode() <= 0) {
+        return;
+    }
+    if (KeepPictures() != 0) {
+        LOG_INFO(HW_GPU,
+                 "Texture order, after the turns (HEADCHI_TEXTURE_AHEAD_KEEP={}): {} kept now, {} "
+                 "first used since the place appeared; let go {}, deleting took {:.3f} ms, most in "
+                 "one frame {:.3f} ms; draws made {} let go before; a place appeared {} times, "
+                 "fewer from then on {} times, all again {} times",
+                 KeepPictures(), ahead_turns.Few() ? "few" : "all", ahead_turns.Used(),
+                 c.gone[static_cast<size_t>(Gone::Passed)], c.let_go_ns / 1e6,
+                 c.frame_let_go_ns / 1e6, c.missed, c.places, c.fewer, c.all_again);
+    }
+    if (c.gone[static_cast<size_t>(Gone::Changed)] + c.gave_way + c.paused + c.over != 0) {
+        const auto changed = [&c](Change what) { return c.changed[static_cast<size_t>(what)]; };
+        LOG_INFO(HW_GPU,
+                 "Texture order, of those let go: {} changed because their memory was written, {} "
+                 "because it was unmapped, {} because their entry holds another texture; {} gave "
+                 "way to textures in use on a small card, at most {} KiB past its limit at a "
+                 "frame's end before; {} steps paused after memory ran out",
+                 changed(Change::Written), changed(Change::Unmapped), changed(Change::Replaced),
+                 c.gave_way, c.over >> 10, c.paused);
+    }
+    LOG_INFO(HW_GPU,
+             "Textures ahead: {} unused now ({} MiB of at most {} MiB), {} deleted unused ({} "
+             "MiB), {} failed; refused: {} format, {} shape, {} size, {} unmapped, {} overlap, {} "
+             "GPU-written; of {} steps {} waited for a busy frame, {} had no room; table of {} "
+             "entries, next {}",
+             ahead_images.size(), ahead_held >> 20, ahead_limit >> 20, c.deleted,
+             c.deleted_bytes >> 20, c.failed, refused(Refusal::Format), refused(Refusal::Shape),
+             refused(Refusal::Size), refused(Refusal::Unmapped), refused(Refusal::Overlap),
+             refused(Refusal::Written), c.frames, c.busy, c.full, ahead_slots.Size(),
+             ahead_slots.Cursor());
+}
+
+template <class P>
 ImageId TextureCache<P>::FindOrInsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
                                            RelaxedOptions options) {
     if (const ImageId image_id = FindImage(info, gpu_addr, options); image_id) {
@@ -6816,6 +8480,14 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
     boost::container::small_vector<ImageId, 8> image_ids;
     const int keep_mode = VideoCore::Nx2Debug::Experiment(76);
     const auto lambda = [&](ImageId existing_image_id, ImageBase& existing_image) {
+        // HEADCHI_TEXTURE_AHEAD: only the texture it was made for finds a prepared image. For any
+        // other lookup there is none, as before, and InsertImage deletes it.
+        if (existing_image.ahead_index != 0 &&
+            (options != RelaxedOptions{} || existing_image.gpu_addr != gpu_addr ||
+             True(existing_image.flags & ImageFlagBits::Remapped) ||
+             !TextureAhead::SameTexture(existing_image.info, info))) [[unlikely]] {
+            return false;
+        }
         if (True(existing_image.flags & ImageFlagBits::Remapped)) {
             // EXP76 & 1 (fable52_answer_keeptex 2a): the game remapped the range and the same
             // texture is asked for at the same GPU and device address: keep the image instead of
@@ -7043,13 +8715,22 @@ u64 TextureCache<P>::ImageMemoryBytes(const Image& image) const {
         }
         return 0;
     }
-    u64 tentative_size = (std::max)(image.guest_size_bytes, image.unswizzled_size_bytes);
-    if ((IsPixelFormatASTC(image.info.format) &&
-         True(image.flags & ImageFlagBits::AcceleratedUpload)) ||
-        True(image.flags & ImageFlagBits::Converted)) {
-        tentative_size = TranscodedAstcSize(tentative_size, image.info.format);
+    const bool decoded = (IsPixelFormatASTC(image.info.format) &&
+                          True(image.flags & ImageFlagBits::AcceleratedUpload)) ||
+                         True(image.flags & ImageFlagBits::Converted);
+    return TextureAhead::DeviceBytes(image.guest_size_bytes, image.unswizzled_size_bytes,
+                                     image.info.format, decoded, Bc7KeepsRgba8(image.info));
+}
+
+template <class P>
+bool TextureCache<P>::Bc7KeepsRgba8(const ImageInfo& info) const {
+    // HEADCHI_BC7: an ASTC picture that stays RGBA8 with BC7 on takes four times the memory of
+    // one that is encoded.
+    if constexpr (requires { runtime.Bc7KeepsRgba8(info); }) {
+        return runtime.Bc7KeepsRgba8(info);
+    } else {
+        return false;
     }
-    return Common::AlignUp(tentative_size, 1024);
 }
 
 template <class P>
@@ -7088,8 +8769,11 @@ void TextureCache<P>::QueueAsyncDecode(Image& image, ImageId image_id) {
                 bool queued = false;
                 if constexpr (requires { runtime.scheduler.Record([](auto) {}); }) {
                     const auto mode = Settings::GetAstcRecompression();
+                    // HEADCHI_BC7: never on the processor; a picture that comes here with BC7
+                    // on stays RGBA8.
                     if (IsPixelFormatASTC(image.info.format) && out_size >= 16384 &&
-                        mode != Settings::AstcRecompression::Uncompressed) {
+                        mode != Settings::AstcRecompression::Uncompressed &&
+                        mode != Settings::AstcRecompression::Bc7) {
                         using Upload = Tegra::Texture::ASTC::BCUpload;
                         using Clock = std::chrono::steady_clock;
                         auto layout = copies;
@@ -7616,6 +9300,12 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
     // FRITCHII_TC_CRITICAL_ENFORCE: room first when the cache is past critical and the budget is
     // short (the guest size stands in for the host image's).
     const auto guest_size = CalculateGuestSizeInBytes(info);
+    if (!ahead_images.empty() && VideoCore::SmallCard::On(VideoCore::SmallCard::Fit)) {
+        const TextureAhead::ImageBytes bytes = TextureAhead::BytesOf(info);
+        PreparedGiveWay(TextureAhead::DeviceBytes(bytes.guest, bytes.unswizzled, info.format,
+                                                  IsPixelFormatASTC(info.format),
+                                                  Bc7KeepsRgba8(info)));
+    }
     EnforceCriticalAtCreate(guest_size);
     std::optional<DAddr> cpu_addr = ImageCpuAddress(gpu_addr, guest_size);
     if (!cpu_addr) {
@@ -7624,6 +9314,9 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
         cpu_addr = std::optional<DAddr>(fake_addr);
     }
     ASSERT_MSG(cpu_addr, "Tried to insert an image to an invalid gpu_addr={:#x}", gpu_addr);
+    if (!ahead_images.empty()) {
+        DropPreparedImagesIn(*cpu_addr, guest_size);
+    }
     ImageInfo storage_info = info;
     storage_info.native_tiling = gpu_memory->UsesNativeTiling();
     if (storage_info.native_tiling && info.type == ImageType::e3D) {
@@ -7920,6 +9613,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             gpu_addr = solution->gpu_addr;
             cpu_addr = solution->cpu_addr;
             new_info.resources = solution->resources;
+            TakeLayerPitch(new_info, overlap.info); // Lichii #3828
             join_overlap_ids.push_back(overlap_id);
             join_copies_to_do.emplace_back(JoinCopy{false, overlap_id});
             return;
@@ -7998,6 +9692,38 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
                     new_info.astc_opaque = AstcDataLooksOpaque(astc_scan_buffer);
                 }
                 ++(new_info.astc_opaque ? astc_opaque_images : astc_alpha_images);
+            }
+        }
+    }
+    if constexpr (requires { runtime.Bc7WantsScan(new_info); }) {
+        // HEADCHI_BC7: ASTC data of luminance and alpha only stays RGBA8. A few blocks are
+        // read, and for a colour texture the first one settles it.
+        if (runtime.Bc7WantsScan(new_info)) {
+            new_info.astc_rgba8 =
+                AstcLooksTwoChannel(*gpu_memory, gpu_addr, CalculateGuestSizeInBytes(new_info));
+        }
+    }
+    if constexpr (requires { runtime.Bc7Encodes(new_info); }) {
+        // HEADCHI_BC7: a picture that takes over texels the card wrote into an RGBA8 one is RGBA8.
+        // HEADCHI_BC7_FRAME_MS: so is one over the frame's card time for encoding. It stays so.
+        // Here, as its format is chosen by what follows; new_info has its final levels and layers.
+        if (runtime.Bc7Encodes(new_info)) {
+            using HeadchiBc7::JoinedKinds;
+            JoinedKinds joined;
+            for (const JoinCopy& copy : join_copies_to_do) {
+                const ImageBase& other = slot_images[copy.id];
+                joined.Add(other.info.astc_rgba8_cap           ? JoinedKinds::Kind::Capped
+                           : runtime.Bc7Encodes(other.info)    ? JoinedKinds::Kind::Bc7
+                           : runtime.Bc7KeepsRgba8(other.info) ? JoinedKinds::Kind::Raw
+                                                               : JoinedKinds::Kind::Other,
+                           True(other.flags & ImageFlagBits::GpuModified));
+            }
+            // As full as this the collector starts to delete pictures: BC7 then, for a quarter of
+            // the memory.
+            const bool room = total_used_memory + ahead_held + HeadchiBc7::Rgba8Bytes(new_info) <
+                              expected_memory;
+            if (runtime.Bc7MakeRaw(new_info, joined.Ask(), room)) {
+                HeadchiBc7::MarkCapped(new_info);
             }
         }
     }
@@ -8255,7 +9981,30 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         }
     }
     const auto create_start = std::chrono::steady_clock::now();
+    if constexpr (requires { runtime.making_target = true; }) {
+        runtime.making_target = render_target_lookup; // HEADCHI_TARGET_STOCK
+    }
     const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+#ifdef HEADCHI_EARLY_TEXTURES
+    if constexpr (requires { runtime.early; }) {
+        if (Common::EarlyTextureCapture()) {
+            runtime.early.Time('I', std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       create_start.time_since_epoch()).count(), runtime.early.Now());
+            // The walk is complete, no registered owner has been removed by the normal join
+            // yet. In particular the new slot has NOT entered either page index.
+            const ImageBase& made = slot_images[new_image_id];
+            if (runtime.early.Measuring(made)) {
+                const u32 risks = (!join_ignore_textures.empty() ? 1U : 0U) |
+                                  (!join_overlap_ids.empty() ? 2U : 0U) |
+                                  (!join_left_aliased_ids.empty() || !join_right_aliased_ids.empty()
+                                       ? 4U : 0U) |
+                                  (!join_bad_overlap_ids.empty() ? 8U : 0U);
+                runtime.early.BeforeInsert(made, risks, stale_page_count != 0 &&
+                    made.cpu_addr < (1ULL << 36) && IsAnyStale(made.cpu_addr, made.guest_size_bytes));
+            }
+        }
+    }
+#endif
     rt_stats.create_ns += NsSince(create_start);
     if (depth_census_on && !render_target_lookup) [[unlikely]] {
         // EDEN_NX2_DEPTH_CENSUS: a texture lookup's image takes census targets in.
@@ -8400,7 +10149,8 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
                 True(overlap.flags & unusual) ||
                 GetFormatType(overlap.info.format) != GetFormatType(image_info.format) ||
                 BytesPerBlock(overlap.info.format) != BytesPerBlock(image_info.format) ||
-                overlap.info.astc_opaque != image_info.astc_opaque) {
+                overlap.info.astc_opaque != image_info.astc_opaque ||
+                Bc7RefusesCopy(runtime, image_info, overlap.info, true, false)) {
                 continue;
             }
             if (!copy.is_alias) {
@@ -8621,7 +10371,10 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             new_image.modification_tick = overlap.modification_tick;
             continue;
         }
-        if (True(overlap.flags & ImageFlagBits::GpuModified)) {
+        // HEADCHI_BC7: not between a BC7 picture and any other. That part of the new image keeps
+        // what was uploaded from guest memory above.
+        if (True(overlap.flags & ImageFlagBits::GpuModified) &&
+            !Bc7RefusesCopy(runtime, new_image.info, overlap.info, false, true)) {
             new_image.flags |= ImageFlagBits::GpuModified;
             CountGpuModified(new_image); // EXP100 (a no-op until RegisterImage below counts it)
             const auto& resolution = Settings::values.resolution_info;
@@ -8751,7 +10504,8 @@ ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr) 
     ImageId image_id{};
     boost::container::small_vector<ImageId, 8> image_ids;
     const auto lambda = [&](ImageId existing_image_id, ImageBase& existing_image) {
-        if (True(existing_image.flags & ImageFlagBits::Remapped)) {
+        if (True(existing_image.flags & ImageFlagBits::Remapped) ||
+            existing_image.ahead_index != 0) {
             return false;
         }
         if (info.type == ImageType::Linear || existing_image.info.type == ImageType::Linear)
@@ -9334,7 +11088,22 @@ ImageViewId TextureCache<P>::FindOrEmplaceImageView(ImageId image_id, const Imag
                  info.range.base.level, info.range.extent.levels, info.range.base.layer,
                  info.range.extent.layers);
     }
-    const ImageViewId image_view_id = slot_image_views.insert(runtime, info, image_id, image, slot_images);
+#ifdef HEADCHI_EARLY_TEXTURES
+    const auto early_view_start = Common::EarlyTextureCapture() ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+#endif
+    const ImageViewId image_view_id = [&] {
+        const Common::Nx2Hitch::LongScope hitch_scope{Common::Nx2Hitch::Cause::ImageViewMade};
+        return slot_image_views.insert(runtime, info, image_id, image, slot_images);
+    }();
+#ifdef HEADCHI_EARLY_TEXTURES
+    if constexpr (requires { runtime.early; }) {
+        if (Common::EarlyTextureCapture()) {
+            runtime.early.Time('V', std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       early_view_start.time_since_epoch()).count(), runtime.early.Now());
+        }
+    }
+#endif
     Churn::Add(Churn::ImageViewsCreated);
     image.InsertView(info, image_view_id);
     ++bindings_epoch;
@@ -9369,6 +11138,14 @@ void TextureCache<P>::RegisterImage(ImageId image_id) {
         }
         ForEachCPUPage(image.cpu_addr, image.guest_size_bytes,
                        [this, map_id](u64 page) { page_table[page].push_back(map_id); });
+#ifdef HEADCHI_EARLY_TEXTURES
+        if constexpr (requires { runtime.early; }) {
+            if (Common::EarlyTextureCapture()) {
+                runtime.early.Register(image_id.Value(), gpu_memory->GetID(), image.gpu_addr,
+                                       image.cpu_addr, image.guest_size_bytes);
+            }
+        }
+#endif
         image.map_view_id = map_id;
         return;
     }
@@ -9381,6 +11158,14 @@ void TextureCache<P>::RegisterImage(ImageId image_id) {
             ForEachCPUPage(cpu_addr, size,
                            [this, map_id](u64 page) { page_table[page].push_back(map_id); });
             sparse_maps.push_back(map_id);
+#ifdef HEADCHI_EARLY_TEXTURES
+            if constexpr (requires { runtime.early; }) {
+                if (Common::EarlyTextureCapture()) {
+                    runtime.early.Register(image_id.Value(), gpu_memory->GetID(), gpu_addr,
+                                           cpu_addr, size);
+                }
+            }
+#endif
         });
     sparse_views.emplace(image_id, std::move(sparse_maps));
     ForEachGPUPage(image.gpu_addr, image.guest_size_bytes, [this, image_id](u64 page) {
@@ -9390,11 +11175,28 @@ void TextureCache<P>::RegisterImage(ImageId image_id) {
 
 template <class P>
 void TextureCache<P>::UnregisterImage(ImageId image_id) {
+#ifdef HEADCHI_EARLY_TEXTURES
+    if constexpr (requires { runtime.early; }) {
+        if (Common::EarlyTextureCapture()) {
+            runtime.early.Remove(image_id.Value());
+        }
+    }
+#endif
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already registered image");
     image.flags &= ~ImageFlagBits::Registered;
     image.flags &= ~ImageFlagBits::BadOverlap;
+    if (image.ahead_index != 0) [[unlikely]] {
+        // Whichever path deletes it: no draw has used it.
+        const TextureAhead::Prepared prepared = ReleasePreparedImage(image);
+        ++ahead_counts.deleted;
+        ahead_counts.deleted_bytes += prepared.bytes;
+        if (prepared.generation == ahead_slots.Generation()) {
+            ahead_slots.Drop(prepared.slot, prepared.hash, static_cast<u32>(frame_tick),
+                             prepared.gone);
+        }
+    }
     image.last_use_tick = lru_cache.Tick(image.lru_index);
     lru_cache.Free(image.lru_index);
     const auto& clear_page_table =
@@ -9539,6 +11341,10 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         // EXP121: deleted by another path before its queued download landed.
         for (size_t i = 0; i < collect_downloads.size(); ++i) {
             if (collect_downloads[i].image_id == image_id) {
+                if (collect_downloads[i].left_out) [[unlikely]] {
+                    ++LostExactState().counts.deleted_first;
+                    collect_downloads[i].left_out = false;
+                }
                 DropCollectDownload(i);
                 ++collect_stats.dropped_deleted;
                 break;
@@ -9550,7 +11356,9 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     if constexpr (requires { slot_images[image_id].CountUnusedDecodeViews(); }) {
         slot_images[image_id].CountUnusedDecodeViews();
     }
-    NoteThrashDelete(slot_images[image_id]);
+    if (!ahead_dropping) {
+        NoteThrashDelete(slot_images[image_id]);
+    }
     if (image.unmapped_tick != 0) {
         // Still flagged by an unmap. Unused since: no upload or full overwrite took the
         // CpuModified the unmap set, so nothing could have downloaded it either.
@@ -9677,6 +11485,10 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     DropOverlapLinks(image_id);
     for (const ImageViewId image_view_id : image_view_ids) {
         if (!immediate_delete) {
+            // HEADCHI_VIEW_ONCE=2: what the image's next life can use stays with the image.
+            if constexpr (requires(Image& owner, ImageView& view) { owner.KeepView(view); }) {
+                slot_images[image_id].KeepView(slot_image_views[image_view_id]);
+            }
             sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
         }
         slot_image_views.erase(image_view_id);
@@ -9701,8 +11513,14 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     } else if (!immediate_delete) {
         if constexpr (requires { runtime.CurrentTick(); }) {
             gpu_sentenced_images.push_back(
-                {runtime.CurrentTick(), freed_bytes, std::move(slot_images[image_id])});
+                {runtime.CurrentTick(), freed_bytes, std::move(slot_images[image_id]),
+                 ahead_dropping});
             gpu_sentenced_bytes += freed_bytes;
+            ahead_sentenced_bytes += ahead_dropping ? freed_bytes : 0;
+            if constexpr (requires(Image& queued) { queued.NoteQueued(u64{}); }) {
+                const auto& entry = gpu_sentenced_images.back();
+                entry.image.NoteQueued(entry.tick); // HEADCHI_VIEW_CHECK
+            }
         } else {
             sentenced_images.Push(std::move(slot_images[image_id]));
             sentenced_image_bytes[sentenced_image_index] += freed_bytes;
@@ -9995,6 +11813,14 @@ void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
         VideoCommon::ComputeSkipHook::NoteWrite(image.cpu_addr,
                                                 image.cpu_addr_end - image.cpu_addr);
     }
+    // Guest memory had the image's contents until now, so a core may hold a read area over it that
+    // it reads without asking: this makes every core ask again (as the buffer cache's GPU writes
+    // do). With reactive flushing the call protects no page. A sparse image has no single range.
+    if (ImageReadbackOn() && Settings::values.use_reactive_flushing.GetValue() &&
+        (False(image.flags & ImageFlagBits::GpuModified) || GuestHasLastWrite(image)) &&
+        False(image.flags & ImageFlagBits::Sparse) && image.cpu_addr < ~(1ULL << 40)) {
+        device_memory.ArmReadTraps(image.cpu_addr, 1);
+    }
     image.flags |= ImageFlagBits::GpuModified;
     CountGpuModified(image); // EXP100
     // EXP76: GPU-written texels no longer match a hash of guest bytes.
@@ -10171,7 +11997,8 @@ ImageId TextureCache<P>::RelocationCandidate(const ImageInfo& new_info, GPUVAddr
                info.native_tiling == new_info.native_tiling &&
                info.rescaleable == new_info.rescaleable &&
                info.downscaleable == new_info.downscaleable &&
-               info.is_sparse == new_info.is_sparse && info.astc_opaque == new_info.astc_opaque;
+               info.is_sparse == new_info.is_sparse && info.astc_opaque == new_info.astc_opaque &&
+               info.astc_rgba8 == new_info.astc_rgba8;
     };
     // Predecessors: images of the shape the GPU did not write in this frame (one it did may
     // still be read in this frame; it is never taken, and not counted).
@@ -10488,6 +12315,9 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
 template <class P>
 void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool invalidate) {
     Image& image = slot_images[image_id];
+    if (image.ahead_index != 0) [[unlikely]] {
+        UsePreparedImage(image);
+    }
     CheckCrossFrameUse(image, is_modification, invalidate);
     if (!tombstone_born.empty()) {
         CheckTombstonePrepare(image_id, image, is_modification, invalidate); // EXP43=4
@@ -10606,9 +12436,12 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
         True(src.flags & ImageFlagBits::UnwrittenSparse)) {
         return;
     }
-    if (dst.info.astc_opaque != src.info.astc_opaque) {
+    if (dst.info.astc_opaque != src.info.astc_opaque ||
+        Bc7RefusesCopy(runtime, dst.info, src.info, true,
+                       True(src.flags & ImageFlagBits::GpuModified))) {
         // BC1 and BC3 blocks differ in size, so the host can't copy between them; both hold the
-        // same guest data, which is uploaded from guest memory instead.
+        // same guest data, which is uploaded from guest memory instead. HEADCHI_BC7: the same
+        // between a BC7 picture and any other.
         return;
     }
     const bool is_rescaled = True(src.flags & ImageFlagBits::Rescaled);

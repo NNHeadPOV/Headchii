@@ -8,6 +8,7 @@
 #include <QString>
 #include <QWidget>
 #include "hid_core/hid_types.h"
+#include "yuzu/hotkey_press.h"
 
 class QDialog;
 class QSettings;
@@ -47,7 +48,7 @@ private:
     void ControllerUpdateEvent(Core::HID::ControllerTriggerType type);
 
     bool is_enabled{};
-    bool active{};
+    HotkeyPress press;
     int callback_key{};
     ControllerButtonSequence button_sequence{};
     std::string name{};

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <span>
+
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/renderer/command/resample/downmix_6ch_to_2ch.h"
 
@@ -19,51 +22,61 @@ void DownMix6chTo2chCommand::Dump(
 }
 
 void DownMix6chTo2chCommand::Process(const AudioRenderer::CommandListProcessor& processor) {
-    auto in_front_left{
-        processor.mix_buffers.subspan(inputs[0] * processor.sample_count, processor.sample_count)};
-    auto in_front_right{
-        processor.mix_buffers.subspan(inputs[1] * processor.sample_count, processor.sample_count)};
-    auto in_center{
-        processor.mix_buffers.subspan(inputs[2] * processor.sample_count, processor.sample_count)};
-    auto in_lfe{
-        processor.mix_buffers.subspan(inputs[3] * processor.sample_count, processor.sample_count)};
-    auto in_back_left{
-        processor.mix_buffers.subspan(inputs[4] * processor.sample_count, processor.sample_count)};
-    auto in_back_right{
-        processor.mix_buffers.subspan(inputs[5] * processor.sample_count, processor.sample_count)};
+    // The game chooses the mix buffers. One that does not exist is read as silence and is not
+    // written.
+    const auto mix_buffer = [&processor](s16 index) -> std::span<s32> {
+        if (index < 0 || static_cast<u32>(index) >= processor.buffer_count) {
+            return {};
+        }
+        const auto offset{static_cast<std::size_t>(index) * processor.sample_count};
+        if (offset + processor.sample_count > processor.mix_buffers.size()) {
+            return {};
+        }
+        return processor.mix_buffers.subspan(offset, processor.sample_count);
+    };
+    const auto sample = [](std::span<const s32> buffer, u32 i) {
+        return buffer.empty() ? 0 : buffer[i];
+    };
 
-    auto out_front_left{
-        processor.mix_buffers.subspan(outputs[0] * processor.sample_count, processor.sample_count)};
-    auto out_front_right{
-        processor.mix_buffers.subspan(outputs[1] * processor.sample_count, processor.sample_count)};
-    auto out_center{
-        processor.mix_buffers.subspan(outputs[2] * processor.sample_count, processor.sample_count)};
-    auto out_lfe{
-        processor.mix_buffers.subspan(outputs[3] * processor.sample_count, processor.sample_count)};
-    auto out_back_left{
-        processor.mix_buffers.subspan(outputs[4] * processor.sample_count, processor.sample_count)};
-    auto out_back_right{
-        processor.mix_buffers.subspan(outputs[5] * processor.sample_count, processor.sample_count)};
+    const auto in_front_left{mix_buffer(inputs[0])};
+    const auto in_front_right{mix_buffer(inputs[1])};
+    const auto in_center{mix_buffer(inputs[2])};
+    const auto in_lfe{mix_buffer(inputs[3])};
+    const auto in_back_left{mix_buffer(inputs[4])};
+    const auto in_back_right{mix_buffer(inputs[5])};
+
+    const auto out_front_left{mix_buffer(outputs[0])};
+    const auto out_front_right{mix_buffer(outputs[1])};
+    const auto out_center{mix_buffer(outputs[2])};
+    const auto out_lfe{mix_buffer(outputs[3])};
+    const auto out_back_left{mix_buffer(outputs[4])};
+    const auto out_back_right{mix_buffer(outputs[5])};
 
     for (u32 i = 0; i < processor.sample_count; i++) {
-        const auto left_sample{(in_front_left[i] * down_mix_coeff[0] +
-                                in_center[i] * down_mix_coeff[1] + in_lfe[i] * down_mix_coeff[2] +
-                                in_back_left[i] * down_mix_coeff[3])
+        const auto left_sample{(sample(in_front_left, i) * down_mix_coeff[0] +
+                                sample(in_center, i) * down_mix_coeff[1] +
+                                sample(in_lfe, i) * down_mix_coeff[2] +
+                                sample(in_back_left, i) * down_mix_coeff[3])
                                    .to_int()};
 
-        const auto right_sample{(in_front_right[i] * down_mix_coeff[0] +
-                                 in_center[i] * down_mix_coeff[1] + in_lfe[i] * down_mix_coeff[2] +
-                                 in_back_right[i] * down_mix_coeff[3])
+        const auto right_sample{(sample(in_front_right, i) * down_mix_coeff[0] +
+                                 sample(in_center, i) * down_mix_coeff[1] +
+                                 sample(in_lfe, i) * down_mix_coeff[2] +
+                                 sample(in_back_right, i) * down_mix_coeff[3])
                                     .to_int()};
 
-        out_front_left[i] = left_sample;
-        out_front_right[i] = right_sample;
+        if (!out_front_left.empty()) {
+            out_front_left[i] = left_sample;
+        }
+        if (!out_front_right.empty()) {
+            out_front_right[i] = right_sample;
+        }
     }
 
-    std::memset(out_center.data(), 0, out_center.size_bytes());
-    std::memset(out_lfe.data(), 0, out_lfe.size_bytes());
-    std::memset(out_back_left.data(), 0, out_back_left.size_bytes());
-    std::memset(out_back_right.data(), 0, out_back_right.size_bytes());
+    std::ranges::fill(out_center, 0);
+    std::ranges::fill(out_lfe, 0);
+    std::ranges::fill(out_back_left, 0);
+    std::ranges::fill(out_back_right, 0);
 }
 
 bool DownMix6chTo2chCommand::Verify(const AudioRenderer::CommandListProcessor& processor) {

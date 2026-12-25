@@ -29,6 +29,7 @@
 #include "common/thread.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/vk_pipeline_binary.h"
+#include "video_core/vulkan_common/driver_allocator.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
 namespace Vulkan::PipelineBinary {
@@ -1158,11 +1159,13 @@ bool TakesBinaries(const CreateInfo& ci) {
 
 VkResult CreateRaw(const vk::DeviceDispatch& dld, VkDevice device,
                    const VkGraphicsPipelineCreateInfo& ci, VkPipeline* pipeline) {
+    const vk::PipelineBuildMemory build_memory;
     return dld.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, pipeline);
 }
 
 VkResult CreateRaw(const vk::DeviceDispatch& dld, VkDevice device,
                    const VkComputePipelineCreateInfo& ci, VkPipeline* pipeline) {
+    const vk::PipelineBuildMemory build_memory;
     return dld.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, pipeline);
 }
 

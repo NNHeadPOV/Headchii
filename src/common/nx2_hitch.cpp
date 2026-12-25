@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -16,8 +17,12 @@
 #include <fmt/format.h>
 
 #include "common/cpu_features.h"
+#include "common/frame_budget.h"
 #include "common/fritchii_jit_list.h"
 #include "common/fs/path_util.h"
+#include "common/headchi_long_work.h"
+#include "common/headchi_protect_log.h"
+#include "common/headchi_stop_log.h"
 #include "common/host_memory.h"
 #include "common/logging.h"
 #include "common/nx2_hitch.h"
@@ -39,13 +44,38 @@ namespace {
 
 // EDEN_NX2_HITCH_MS=<ms> (boot, default 50): the present gap that logs a Hitch line. Under 50
 // (e.g. 25 for the single long frames of NPC dips) the cap rises from 60 to 600 lines a minute.
+// HEADCHI_LONG_FRAME_LOG=<ms> (boot, default 0 = off) sets it too, wins over EDEN_NX2_HITCH_MS,
+// and turns on the causes counted only for it (nx2_hitch.h g_long_frame). First read at the
+// session's first present.
 long long ThresholdUs() {
     static const long long threshold = [] {
+        if (const char* const long_frame = std::getenv("HEADCHI_LONG_FRAME_LOG")) {
+            const long long ms = std::strtoll(long_frame, nullptr, 10);
+            if (ms > 0) {
+                g_long_frame.store(true, std::memory_order_relaxed);
+                LOG_INFO(Render, "HEADCHI_LONG_FRAME_LOG={}: a Hitch line for every present gap "
+                                 "over {} ms, with memory blocks, buffers, the buffer hint, "
+                                 "pipelines and the cold sweep counted",
+                         ms, ms);
+                return ms * 1000;
+            }
+        }
         const char* const value = std::getenv("EDEN_NX2_HITCH_MS");
         const long long ms = value != nullptr ? std::strtoll(value, nullptr, 10) : 0;
         return ms > 0 ? ms * 1000 : 50'000LL;
     }();
     return threshold;
+}
+/// HEADCHI_FRAME_SPLIT=1 (boot, default 0 = off): each Hitch line is followed by a "Frame split:"
+/// line with what the GPU front, back, render thread, Vulkan worker and the game's cores did in
+/// that same frame, and for whom they waited (common/frame_budget.h SplitFrame). It needs the
+/// performance overlay on. With HEADCHI_LONG_FRAME_LOG=<ms> for frames under 50 ms.
+bool FrameSplitEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("HEADCHI_FRAME_SPLIT");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
 }
 constexpr size_t Causes = static_cast<size_t>(Cause::Count);
 constexpr size_t MaxThreads = 56;
@@ -596,6 +626,116 @@ private:
     std::thread thread; ///< last: the members above exist before it runs
 };
 
+// HEADCHI_STOP_LOG (headchi_stop_log.h).
+std::mutex g_stop_state_mutex;
+std::string (*g_stop_state)(){}; ///< Under g_stop_state_mutex
+std::mutex g_pictures_mutex;
+HeadchiStopLog::Pictures g_pictures; ///< Under g_pictures_mutex; only with HEADCHI_STOP_LOG
+
+HeadchiStopLog::Pictures PicturesNow() {
+    std::scoped_lock lock{g_pictures_mutex};
+    return g_pictures;
+}
+
+class StopLogThread {
+public:
+    explicit StopLogThread(u64 threshold)
+        : watch{threshold}, thread{[this](std::stop_token stop) { Run(stop); }} {}
+
+private:
+    void Run(std::stop_token stop) {
+        Common::SetCurrentThreadName("HeadchiStopLog");
+        while (!stop.stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            Poll();
+        }
+    }
+
+    void Poll() {
+        using Step = HeadchiStopLog::Watch::Step;
+        bool running = false;
+        {
+            std::scoped_lock lock{g_hang_mutex};
+            running = g_hang_hooks.armed_seconds != nullptr &&
+                      g_hang_hooks.armed_seconds(g_hang_hooks.context) > 0;
+        }
+        const u64 session = g_hang_session.load(std::memory_order_acquire);
+        const u64 now = NowNs(); // before the pictures (Watch::Poll)
+        switch (watch.Poll(now, PicturesNow(), session, running)) {
+        case Step::Sample:
+            if (watch.Samples() == 1) {
+                lines.clear();
+                kept = 0;
+            }
+            if (stops < HeadchiStopLog::MaxStops) {
+                Sample();
+            }
+            break;
+        case Step::Write:
+            if (stops < HeadchiStopLog::MaxStops) {
+                ++stops;
+                LOG_INFO(Render,
+                         "Stop log: no picture for {:.1f} ms (0 = length not known), {} samples "
+                         "taken before the next picture ({} of at most {} stops)",
+                         static_cast<double>(watch.Length()) / 1e6, kept, stops,
+                         HeadchiStopLog::MaxStops);
+                for (const std::string& line : lines) {
+                    LOG_INFO(Render, "Stop log: {}", line);
+                }
+            }
+            break;
+        case Step::None:
+            break;
+        }
+    }
+
+    void Sample() {
+        const size_t before = lines.size();
+        const std::string at =
+            fmt::format("at {:.0f} ms: ", static_cast<double>(watch.Since(NowNs())) / 1e6);
+        {
+            std::scoped_lock lock{g_stop_state_mutex};
+            if (g_stop_state != nullptr) {
+                try { // as the hang report: a diagnostic never ends the process
+                    lines.push_back(at + g_stop_state());
+                } catch (const std::exception& e) {
+                    lines.push_back(at + "no state (" + e.what() + ")");
+                }
+            }
+        }
+#ifdef _WIN32
+        static constexpr std::array<std::string_view, 4> names{"GPU", "GPUBack", "GPURender",
+                                                               "VulkanWorker"};
+        for (const std::string& line : Common::Windows::ThreadStackLines(0, names)) {
+            lines.push_back(at + line);
+        }
+#endif
+        if (watch.StillStopped(PicturesNow())) {
+            ++kept;
+        } else {
+            lines.resize(before); // a picture came meanwhile: these may be from after the stop
+        }
+    }
+
+    HeadchiStopLog::Watch watch;
+    std::vector<std::string> lines; ///< of the stop now
+    u32 kept{};                     ///< samples in `lines`
+    u32 stops{};
+    std::jthread thread; ///< last: the members above exist before it runs
+};
+
+/// The threshold in ns, 0 = off.
+u64 StartStopLog() {
+    const u64 threshold = HeadchiStopLog::ParseThresholdNs(std::getenv("HEADCHI_STOP_LOG"));
+    if (threshold == 0) {
+        return 0;
+    }
+    LOG_INFO(Render, "HEADCHI_STOP_LOG: stacks of the GPU threads in every stop over {} ms",
+             threshold / 1'000'000);
+    static StopLogThread log{threshold};
+    return threshold;
+}
+
 } // Anonymous namespace
 
 void SetHangHooks(const HangHooks& hooks) {
@@ -1078,9 +1218,16 @@ void OnPresent(long long gap_us) {
     g_hang_last_present_ns.store(NowNs(), std::memory_order_relaxed);
     g_hang_presents.fetch_add(1, std::memory_order_relaxed);
     [[maybe_unused]] static const bool hang_watch = StartHangWatch();
+    static const u64 stop_log = StartStopLog();
+    [[maybe_unused]] static const bool protect_log = HeadchiProtectLog::Start();
+    if (stop_log != 0) {
+        std::scoped_lock lock{g_pictures_mutex};
+        g_pictures.Note(NowNs(), stop_log);
+    }
     static Snapshot last = Take();
     static u64 window_start_ns = NowNs();
     static int lines_in_window = 0;
+    static int long_lines_in_window = 0;
     static RestWindow rest_window;
     if (!Enabled()) {
         return;
@@ -1095,7 +1242,11 @@ void OnPresent(long long gap_us) {
         static PulseThread pulse; // started at the first present
     }
 #endif
+    const std::string split =
+        FrameSplitEnabled() ? FrameBudget::SplitFrame(gap_us >= ThresholdUs()) : std::string{};
     const Snapshot now = Take();
+    const HeadchiLongWork::Frame long_work =
+        LongFrame() ? HeadchiLongWork::g_counters.Take() : HeadchiLongWork::Frame{};
     const u64 present_ns = NowNs();
     const s64 rest_now = static_cast<s64>(now.system_busy_100ns) -
                          static_cast<s64>(now.user_100ns + now.kernel_100ns);
@@ -1106,8 +1257,13 @@ void OnPresent(long long gap_us) {
         if (now_ns - window_start_ns >= 60'000'000'000ULL) {
             window_start_ns = now_ns;
             lines_in_window = 0;
+            long_lines_in_window = 0;
         }
-        if (lines_in_window++ < (ThresholdUs() < 50'000 ? 600 : 60)) {
+        // With a low threshold the gaps from 40 ms count apart: at 14 ms the short ones used up
+        // the 600 lines in ten seconds and hid a 75 ms gap (2026-12-24, HEADCHI_LONG_FRAME_LOG).
+        int& lines =
+            ThresholdUs() < 50'000 && gap_us >= 40'000 ? long_lines_in_window : lines_in_window;
+        if (lines++ < (ThresholdUs() < 50'000 ? 600 : 60)) {
             std::string causes;
             for (size_t i = 0; i < Causes; ++i) {
                 const u64 ns = now.ns[i] - last.ns[i];
@@ -1127,6 +1283,10 @@ void OnPresent(long long gap_us) {
                 causes += fmt::format("{}a zero-page pass running for {:.0f} ms",
                                       causes.empty() ? "" : ", ",
                                       static_cast<double>(now_ns - trim_since) / 1e6);
+            }
+            if (const std::string more = HeadchiLongWork::Text(long_work); !more.empty()) {
+                causes += causes.empty() ? "" : ", ";
+                causes += more;
             }
             std::string machine;
 #ifdef _WIN32
@@ -1151,6 +1311,9 @@ void OnPresent(long long gap_us) {
                      static_cast<double>(now.user_100ns - last.user_100ns) / 1e4,
                      static_cast<double>(now.kernel_100ns - last.kernel_100ns) / 1e4,
                      BusiestThreads(last, now), machine);
+            if (!split.empty()) {
+                LOG_INFO(Render, "Frame split: {}", split);
+            }
             if (gap_us >= 100'000 && StallOn()) {
                 LOG_INFO(Render, "{}", StallSnapshotLine(gap_us));
             }
@@ -1164,3 +1327,8 @@ void OnPresent(long long gap_us) {
 }
 
 } // namespace Common::Nx2Hitch
+
+void Common::HeadchiStopLog::SetState(std::string (*state)()) {
+    std::scoped_lock lock{Nx2Hitch::g_stop_state_mutex};
+    Nx2Hitch::g_stop_state = state;
+}

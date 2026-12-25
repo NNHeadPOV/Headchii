@@ -4,13 +4,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <filesystem>
+#include <QCoreApplication>
+#include <QDesktopServices>
+#include <QDir>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QProgressDialog>
+#include <QPushButton>
+#include <QUrl>
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
+#include "core/core.h"
+#include "frontend_common/save_move.h"
 #include "qt_common/config/uisettings.h"
+#include "qt_common/qt_common.h"
 #include "qt_common/qt_compat.h"
 #include "qt_common/util/game.h"
 #include "ui_configure_filesystem.h"
@@ -81,8 +89,7 @@ void ConfigureFilesystem::ApplyConfiguration() {
                             ui->nand_directory_edit->text().toStdString());
     Common::FS::SetEdenPath(Common::FS::EdenPath::SDMCDir,
                             ui->sdmc_directory_edit->text().toStdString());
-    Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir,
-                            ui->save_directory_edit->text().toStdString());
+    ApplySaveDirectory();
     Common::FS::SetEdenPath(Common::FS::EdenPath::DumpDir,
                             ui->dump_path_edit->text().toStdString());
     Common::FS::SetEdenPath(Common::FS::EdenPath::LoadDir,
@@ -166,102 +173,237 @@ void ConfigureFilesystem::SetSaveDirectory() {
         }
 
         if (new_path != current_path) {
-            PromptSaveMigration(current_path, new_path);
-            ui->save_directory_edit->setText(new_path);
+            ui->save_directory_edit->setText(new_path); // The saves are asked about with OK
         }
     } else if (msgBox.clickedButton() == resetButton) {
         if (current_path != nand_path) {
-            PromptSaveMigration(current_path, nand_path);
-            ui->save_directory_edit->setText(nand_path);
+            ui->save_directory_edit->setText(nand_path); // The saves are asked about with OK
         }
     }
 }
 
-void ConfigureFilesystem::PromptSaveMigration(const QString& from_path, const QString& to_path) {
+namespace {
+
+/// The saves are at the new location, and that is in the settings file. The old ones are only named
+/// and shown, never deleted.
+void TellSavesMoved(QWidget* parent, const std::filesystem::path& from,
+                    const std::filesystem::path& to) {
+    if (Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir) != to) {
+        return; // Changed again before the settings were closed
+    }
+    const auto text = [](const std::filesystem::path& directory) {
+        return QDir::toNativeSeparators(QString::fromStdString(
+            Common::FS::PathToUTF8String(FrontendCommon::SaveFolder(directory))));
+    };
+    const QString old_folder = text(from);
+    const QString what_next =
+        FrontendCommon::RunningMark::OfHeadchii().OtherRuns()
+            ? ConfigureFilesystem::tr(
+                  "Another Headchii was opened meanwhile and may still save in the old folder. "
+                  "Close it, and check this setting again before you delete anything.")
+            : ConfigureFilesystem::tr(
+                  "Start your games first and check that your saves are there. After that you can "
+                  "delete the old folder yourself. Headchii never deletes it.");
+    QMessageBox box(QMessageBox::Information, ConfigureFilesystem::tr("Save Data Moved"),
+                    ConfigureFilesystem::tr("Your save data was copied and compared. Headchii uses "
+                                            "this folder now:\n%1\n\n"
+                                            "Your old save data is still in this folder. Headchii "
+                                            "no longer uses it:\n%2")
+                            .arg(text(to), old_folder) +
+                        QStringLiteral("\n\n") + what_next,
+                    QMessageBox::Ok, parent);
+    const auto* const open =
+        box.addButton(ConfigureFilesystem::tr("Open Old Folder"), QMessageBox::ActionRole);
+    box.setDefaultButton(QMessageBox::Ok);
+    box.exec();
+    if (box.clickedButton() == open && !QDesktopServices::openUrl(QUrl::fromLocalFile(old_folder))) {
+        QMessageBox::warning(
+            parent, ConfigureFilesystem::tr("Save Data Moved"),
+            ConfigureFilesystem::tr("The old folder could not be opened. It is here:\n%1")
+                .arg(old_folder));
+    }
+}
+
+} // Anonymous namespace
+
+void ConfigureFilesystem::ApplySaveDirectory() {
+    using Common::FS::EdenPath;
+    const auto shown = [] {
+        return QString::fromStdString(Common::FS::GetEdenPathString(EdenPath::SaveDir));
+    };
+    const QString wanted = ui->save_directory_edit->text();
+    if (wanted == shown()) {
+        return;
+    }
+    // As UTF-16: Windows reads a narrow path in the PC's own code page, and saves below a folder
+    // with other letters in its name (a user name, say) were then not found and not offered.
+    const std::filesystem::path from = Common::FS::GetEdenPath(EdenPath::SaveDir);
+    ChangeSaveDirectory(from, std::filesystem::path{wanted.toStdU16String()});
+    ui->save_directory_edit->setText(shown());
+}
+
+QWidget* ConfigureFilesystem::MessageParent() const {
+    // With OK, the settings are applied when their window is closed already.
+    return window()->isVisible() ? window() : window()->parentWidget();
+}
+
+void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
+                                              const std::filesystem::path& to) {
+    using namespace FrontendCommon;
     namespace fs = std::filesystem;
 
-    const fs::path source_save_dir = fs::path(from_path.toStdString()) / "user" / "save";
-    const fs::path dest_save_dir = fs::path(to_path.toStdString()) / "user" / "save";
+    QWidget* const parent = MessageParent();
+    const auto text = [](const fs::path& path) {
+        return QString::fromStdString(Common::FS::PathToUTF8String(path));
+    };
+    const auto stay = [parent](const QString& title, const QString& why) {
+        QMessageBox::warning(parent, title,
+                             why + QStringLiteral("\n\n") +
+                                 tr("The save data directory was not changed."));
+    };
+    const auto set = [](const fs::path& path) {
+        Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir, path);
+        return Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir) == path;
+    };
+    const auto use = [&] {
+        if (!set(to)) {
+            stay(tr("Save Data Directory"), tr("This folder cannot be used:\n%1").arg(text(to)));
+        }
+    };
+    const auto game_runs = [] { return QtCommon::system->IsPoweredOn(); };
+    const auto other_runs = [] { return RunningMark::OfHeadchii().OtherRuns(); };
+    const QString close_game =
+        tr("Close the game first. It goes on saving in the old location.");
+    const QString close_other = tr("Another Headchii is open. Close it first: it goes on saving in "
+                                   "the old location.");
 
+    if (game_runs()) {
+        return stay(tr("Migrate Save Data"), close_game);
+    }
+    if (other_runs()) {
+        return stay(tr("Migrate Save Data"), close_other);
+    }
     std::error_code ec;
-
-    bool source_has_saves = false;
-    if (Common::FS::Exists(source_save_dir)) {
-        bool source_empty = fs::is_empty(source_save_dir, ec);
-        source_has_saves = !ec && !source_empty;
+    if (!fs::is_directory(to, ec)) {
+        return stay(tr("Save Data Directory"),
+                    tr("This folder does not exist or cannot be opened:\n%1").arg(text(to)));
+    }
+    if (Common::FS::IsFritchiiDataPath(to)) { // SetEdenPath would refuse it after the copy
+        return stay(tr("Save Data Directory"),
+                    tr("This folder belongs to another emulator:\n%1").arg(text(to)));
     }
 
-    // Check if destination already has saves
-    bool dest_has_saves = false;
-    if (Common::FS::Exists(dest_save_dir)) {
-        bool dest_empty = fs::is_empty(dest_save_dir, ec);
-        dest_has_saves = !ec && !dest_empty;
+    std::string error;
+    switch (LookForSaves(from, error)) {
+    case SavesFound::None:
+        return use();
+    case SavesFound::CannotCheck:
+        // Going on would look as if every save were gone.
+        return stay(tr("Migrate Save Data"),
+                    tr("It could not be checked whether there is save data in the old location. If "
+                       "it is on another drive, connect that drive.") +
+                        QStringLiteral("\n\n") + QString::fromStdString(error));
+    case SavesFound::Some:
+        break;
     }
 
-    if (!source_has_saves) {
-        return;
+    const QString places =
+        tr("Close older versions of Headchii first: they would go on saving in the old location.") +
+        QStringLiteral("\n\n") +
+        tr("Old: %1\nNew: %2").arg(text(SaveFolder(from)), text(SaveFolder(to)));
+    bool combine = false;
+    switch (LookAtSaveTarget(from, to, error)) {
+    case SaveTarget::Same:
+        return use();
+    case SaveTarget::InsideOld:
+        return stay(tr("Migration Failed"), tr("The new location is inside the old save data."));
+    case SaveTarget::CannotCheck:
+        return stay(tr("Migration Failed"),
+                    tr("It could not be checked whether there is save data in the new location.") +
+                        QStringLiteral("\n\n") + QString::fromStdString(error));
+    case SaveTarget::Free: {
+        const auto reply = QMessageBox::question(
+            parent, tr("Migrate Save Data"),
+            tr("Would you like to copy your save data to the new location?\n\n"
+               "If not, your games start without it there.") +
+                QStringLiteral("\n\n") + places,
+            QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel, QMessageBox::Yes);
+        if (reply == QMessageBox::No) {
+            return use();
+        }
+        if (reply != QMessageBox::Yes) {
+            return;
+        }
+        break;
+    }
+    case SaveTarget::Filled: {
+        QMessageBox box(QMessageBox::Question, tr("Migrate Save Data"),
+                        tr("Save data exists in both the old and new locations. Neither will be "
+                           "changed or deleted.\n\n"
+                           "Combine: copy both to a new folder in the new location, and use that. "
+                           "Where both have a save of the same game, the old location's is taken.\n"
+                           "Use New: use the save data that is in the new location.") +
+                            QStringLiteral("\n\n") + places,
+                        QMessageBox::Cancel, parent);
+        const auto* const both = box.addButton(tr("Combine"), QMessageBox::ActionRole);
+        const auto* const theirs = box.addButton(tr("Use New"), QMessageBox::ActionRole);
+        box.setDefaultButton(QMessageBox::Cancel);
+        box.exec();
+        if (box.clickedButton() == theirs) {
+            return use();
+        }
+        if (box.clickedButton() != both) {
+            return;
+        }
+        combine = true;
+        break;
+    }
     }
 
-    QString message;
-    if (dest_has_saves) {
-        message = tr("Save data exists in both the old and new locations.\n\n"
-                     "Old: %1\n"
-                     "New: %2\n\n"
-                     "Would you like to migrate saves from the old location?\n"
-                     "WARNING: This will overwrite any conflicting saves in the new location!")
-                      .arg(QString::fromStdString(source_save_dir.string()))
-                      .arg(QString::fromStdString(dest_save_dir.string()));
-    } else {
-        message = tr("Would you like to migrate your save data to the new location?\n\n"
-                     "From: %1\n"
-                     "To: %2")
-                      .arg(QString::fromStdString(source_save_dir.string()))
-                      .arg(QString::fromStdString(dest_save_dir.string()));
-    }
-
-    QMessageBox::StandardButton reply =
-        QMessageBox::question(this, tr("Migrate Save Data"), message,
-                              QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
-
-    if (reply != QMessageBox::Yes) {
-        return;
-    }
-
-    QProgressDialog progress(tr("Migrating save data..."), tr("Cancel"), 0, 0, this);
-    progress.setWindowModality(Qt::WindowModal);
+    QProgressDialog progress(tr("Copying save data..."), tr("Cancel"), 0, 0, parent);
+    progress.setWindowModality(Qt::ApplicationModal);
     progress.setMinimumDuration(0);
     progress.show();
 
-    if (!Common::FS::Exists(dest_save_dir)) {
-        if (!Common::FS::CreateDirs(dest_save_dir)) {
-            progress.close();
-            QMessageBox::warning(this, tr("Migration Failed"),
-                                 tr("Failed to create destination directory."));
-            return;
+    QString in_use;
+    const auto hook = [&](SaveStep step) {
+        QCoreApplication::processEvents();
+        if (step == SaveStep::PutInPlace) { // One can have been started during the copy
+            in_use = game_runs() ? close_game : other_runs() ? close_other : QString{};
         }
+        return in_use.isEmpty() && !progress.wasCanceled();
+    };
+    fs::path made;
+    if (combine) {
+        made = CombineSaves(from, to, hook, error);
+    } else if (CopySaves(from, to, hook, error)) {
+        made = to;
     }
-
-    fs::copy(source_save_dir, dest_save_dir,
-             fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-
+    // Right after the last look at the old saves: no event is handled and nothing shown in between.
+    const bool changed = !made.empty() && set(made);
+    const bool cancelled = progress.wasCanceled();
     progress.close();
 
-    if (ec) {
-        QMessageBox::warning(
-            this, tr("Migration Failed"),
-            tr("Failed to migrate save data:\n%1").arg(QString::fromStdString(ec.message())));
+    if (!changed) {
+        if (!in_use.isEmpty()) {
+            stay(tr("Migration Failed"), in_use);
+        } else if (!made.empty()) {
+            stay(tr("Migration Failed"), tr("This folder cannot be used:\n%1").arg(text(made)));
+        } else if (!cancelled) {
+            stay(tr("Migration Failed"),
+                 tr("Failed to copy the save data.") + QStringLiteral("\n\n") +
+                     QString::fromStdString(error));
+        }
         return;
     }
 
-    QMessageBox::StandardButton deleteReply =
-        QMessageBox::question(this, tr("Migration Complete"),
-                              tr("Save data has been migrated successfully.\n\n"
-                                 "Would you like to delete the old save data?"),
-                              QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-
-    if (deleteReply == QMessageBox::Yes) {
-        Common::FS::RemoveDirRecursively(source_save_dir);
-    }
+    // Told when the settings window is gone: the settings file is written before that. Until then a
+    // crash would bring the old location back, and it must not have been deleted.
+    QWidget* const main_window = window()->parentWidget();
+    connect(
+        this, &QObject::destroyed, main_window,
+        [main_window, from, made] { TellSavesMoved(main_window, from, made); },
+        Qt::QueuedConnection);
 }
 
 void ConfigureFilesystem::ResetMetadata() {

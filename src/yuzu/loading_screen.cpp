@@ -12,10 +12,12 @@
 #include <QPixmap>
 #include <QPropertyAnimation>
 #include <QStyleOption>
+#include <QTimer>
 #include "common/container/unordered_map.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/loader/loader.h"
 #include "ui_loading_screen.h"
+#include "video_core/headchi_dlss_warm.h"
 #include "video_core/rasterizer_interface.h"
 #include "yuzu/loading_screen.h"
 #include "yuzu/fritchii/launch_panel.h"
@@ -94,6 +96,21 @@ LoadingScreen::LoadingScreen(QWidget* parent)
     connect(this, &LoadingScreen::LoadProgress, this, &LoadingScreen::OnLoadProgress,
             Qt::QueuedConnection);
     qRegisterMetaType<VideoCore::LoadCallbackStage>();
+
+    // HEADCHI_DLSS_WARM=1: the driver compiles the DLSS model for seconds. Say so when it does.
+    dlss_note = new QTimer(this);
+    dlss_note->setSingleShot(true);
+    dlss_note->setInterval(VideoCommon::DlssWarm::LOADING_NOTE_AFTER_MS);
+    connect(dlss_note, &QTimer::timeout, this, [this] {
+        using FritchiiUi::Launch::Panel;
+        const QString text =
+            tr("Preparing DLSS. The first time on a PC this takes about 10 seconds.");
+        if (auto* panel = Panel::Find(ui->fade_parent)) {
+            panel->Progress(Panel::Step::Loading, 0, 0, text);
+        } else {
+            ui->stage->setText(text);
+        }
+    });
 
     stage_translations = {
         {VideoCore::LoadCallbackStage::Prepare, tr("Loading...")},
@@ -175,6 +192,12 @@ void LoadingScreen::OnLoadComplete() {
 void LoadingScreen::OnLoadProgress(VideoCore::LoadCallbackStage stage, std::size_t value,
                                    std::size_t total) {
     using namespace std::chrono;
+    dlss_note->stop();
+    if (VideoCommon::DlssWarm::IsLoadingNote(stage == VideoCore::LoadCallbackStage::Prepare, value,
+                                             total)) {
+        dlss_note->start();
+        value = 0;
+    }
     const auto now = steady_clock::now();
     using Panel = FritchiiUi::Launch::Panel;
     auto* panel = Panel::Find(ui->fade_parent);
@@ -257,6 +280,7 @@ void LoadingScreen::paintEvent(QPaintEvent* event) {
 }
 
 void LoadingScreen::Clear() {
+    dlss_note->stop();
     if (FritchiiUi::Launch::Modern()) {
         fadeout_animation->stop();
         opacity_effect->setOpacity(1);

@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 #include <QComboBox>
 #include <QPushButton>
@@ -20,6 +21,7 @@
 #include "ui_configure_audio.h"
 #include "yuzu/configuration/configuration_shared.h"
 #include "yuzu/configuration/configure_audio.h"
+#include "yuzu/configuration/own_value.h"
 #include "yuzu/configuration/shared_widget.h"
 
 ConfigureAudio::ConfigureAudio(const Core::System& system_,
@@ -94,15 +96,30 @@ void ConfigureAudio::Setup(const ConfigurationShared::Builder& builder) {
                 widget->layout()->addWidget(restore_sink_button);
                 connect(restore_sink_button, &QAbstractButton::clicked, [this](bool) {
                     Settings::values.sink_id.SetGlobal(true);
-                    const int sink_index = static_cast<int>(Settings::values.sink_id.GetValue());
+                    const auto sink_name =
+                        Settings::CanonicalizeEnum(Settings::values.sink_id.GetValue());
+                    const int sink_index =
+                        qMax(0, sink_combo_box->findText(
+                                    QString::fromStdString(std::string{sink_name})));
+                    // Showing the global engine is not choosing it: the handler below ignores
+                    // this change, so that it cannot make the three values the game's own again.
+                    restoring_sink = true;
                     sink_combo_box->setCurrentIndex(sink_index);
+                    restoring_sink = false;
                     ConfigureAudio::UpdateAudioDevices(sink_index);
                     Settings::values.audio_output_device_id.SetGlobal(true);
                     Settings::values.audio_input_device_id.SetGlobal(true);
+                    SetOutputDevicesFromDeviceID();
+                    SetInputDevicesFromDeviceID();
                     restore_sink_button->setVisible(false);
+                    restore_output_device_button->setVisible(false);
+                    restore_input_device_button->setVisible(false);
                 });
                 connect(sink_combo_box, qOverload<int>(&QComboBox::currentIndexChanged),
                         [this, global_sink_match](const int slot) {
+                            if (restoring_sink) {
+                                return;
+                            }
                             Settings::values.sink_id.SetGlobal(false);
                             Settings::values.audio_output_device_id.SetGlobal(false);
                             Settings::values.audio_input_device_id.SetGlobal(false);
@@ -211,6 +228,9 @@ void ConfigureAudio::SetOutputSinkFromSinkID() {
 }
 
 void ConfigureAudio::SetOutputDevicesFromDeviceID() {
+    // Showing the device is not choosing it: without this a game's Properties kept the global
+    // device as the game's own (from Lichii #2599, commit 48430faf2).
+    const bool was_updating = std::exchange(updating_devices, true);
     int new_device_index = 0;
 
     const QString output_device_id =
@@ -223,6 +243,7 @@ void ConfigureAudio::SetOutputDevicesFromDeviceID() {
     }
 
     output_device_combo_box->setCurrentIndex(new_device_index);
+    updating_devices = was_updating;
 }
 
 /// Restore the saved input selection when this configuration page owns an input selector.
@@ -230,6 +251,7 @@ void ConfigureAudio::SetInputDevicesFromDeviceID() {
     if (!input_device_combo_box) {
         return;
     }
+    const bool was_updating = std::exchange(updating_devices, true);
     int new_device_index = 0;
     const QString input_device_id =
         QString::fromStdString(Settings::values.audio_input_device_id.GetValue());
@@ -241,6 +263,7 @@ void ConfigureAudio::SetInputDevicesFromDeviceID() {
     }
 
     input_device_combo_box->setCurrentIndex(new_device_index);
+    updating_devices = was_updating;
 }
 
 /// Save this page's audio settings without overwriting the separate microphone selector.
@@ -263,11 +286,14 @@ void ConfigureAudio::ApplyConfiguration() {
         return u32(0);
     }();
 
-    Settings::values.sink_id.SetValue(Settings::AudioEngine(new_sink_id));
-    Settings::values.audio_output_device_id.SetValue(
+    using ConfigurationShared::SaveOwnValue;
+    SaveOwnValue(Settings::values.sink_id, Settings::AudioEngine(new_sink_id));
+    SaveOwnValue(
+        Settings::values.audio_output_device_id,
         output_device_combo_box->itemText(output_device_combo_box->currentIndex()).toStdString());
     if (input_device_combo_box) {
-        Settings::values.audio_input_device_id.SetValue(
+        SaveOwnValue(
+            Settings::values.audio_input_device_id,
             input_device_combo_box->itemText(input_device_combo_box->currentIndex()).toStdString());
     }
 }

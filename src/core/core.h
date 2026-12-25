@@ -120,9 +120,22 @@ namespace Core {
 /// Frames the guest has presented (Switch 2 vi2 present calls); input replay is locked to it.
 extern std::atomic<u64> g_nx2_present_count;
 /// Headchii: steady-clock time of each present, slot present % 4096 (debug server frame_history).
+/// Stored before the present is counted.
 extern std::array<std::atomic<u64>, 4096> g_nx2_present_times_ns;
 /// Headchii: counts a present and stores its time in g_nx2_present_times_ns.
 void RecordGuestPresent();
+
+/// Headchii: from Lichii #3882.
+struct GuestPresents {
+    /// The game session the count belongs to: every game counts from 1 again.
+    u64 session;
+    u64 count;
+};
+/// Restarts the count at 0 in a new session.
+void ResetGuestPresents();
+/// The presents of the current session up to the last one before before_ns on the steady clock
+/// (default: all). Throws std::runtime_error if the ring no longer reaches back to it.
+[[nodiscard]] GuestPresents ReadGuestPresents(u64 before_ns = ~u64{});
 
 class CpuManager;
 class Debugger;

@@ -130,6 +130,14 @@ enum class ThreadPlacement : u32 {
 };
 
 void SetCurrentThreadPriority(ThreadPriority new_priority);
+/// This thread's number for RaiseThreadToNormal, 0 where that does nothing (Windows only).
+[[nodiscard]] u32 CurrentThreadNumber();
+/// This thread's priority as the system has it, for SetCurrentThreadPriorityLevel.
+[[nodiscard]] int CurrentThreadPriorityLevel();
+/// False when the system refused it; the thread then keeps the level it had.
+bool SetCurrentThreadPriorityLevel(int level);
+/// Raises a live thread of this process to normal priority. False when it was not below that.
+bool RaiseThreadToNormal(u32 thread_number);
 void SetCurrentThreadName(const char* name);
 void SetCurrentThreadToPerformanceCores();
 

@@ -9,6 +9,7 @@
 #include <ranges>
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
+#include "common/shutdown_watch.h"
 #include "common/thread.h"
 #include "input_common/drivers/joycon.h"
 #include "input_common/helpers/joycon_driver.h"
@@ -35,7 +36,10 @@ Joycons::~Joycons() {
 }
 
 void Joycons::Reset() {
-    scan_thread = {};
+    {
+        const Common::ShutdownWatch::WaitScope wait{"Joy-Con driver: JoyconScanThread to end"};
+        scan_thread = {};
+    }
     for (const auto& device : left_joycons) {
         if (!device) {
             continue;
@@ -54,6 +58,7 @@ void Joycons::Reset() {
         }
         device->Stop();
     }
+    const Common::ShutdownWatch::WaitScope wait{"Joy-Con driver: SDL_hid_exit"};
     SDL_hid_exit();
 }
 
@@ -206,8 +211,7 @@ void Joycons::RegisterNewDevice(SDL_hid_device_info* device_info) {
             }},
         };
 
-        handle->InitializeDevice();
-        handle->SetCallbacks(callbacks);
+        handle->InitializeDevice(callbacks);
     }
 }
 

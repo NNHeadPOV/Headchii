@@ -31,6 +31,10 @@
 
 #include "common/dkb_cpu_trace.h"
 #include "common/frame_budget.h"
+#include "common/headchi_bind_sim.h"
+#include "common/headchi_fill_core.h"
+#include "common/headchi_late_bind.h"
+#include "common/headchi_stop_log.h"
 #include "common/lowend_sim.h"
 #include "common/fs/path_util.h"
 #include "common/spin_recursive_mutex.h"
@@ -44,6 +48,8 @@
 #include "video_core/gpu_split.h"
 #include "video_core/gpu_wait_site.h"
 #include "video_core/headchi_back_lines.h"
+#include "video_core/headchi_frame_zones.h"
+#include "video_core/headchi_gap_count.h"
 #include "video_core/headchi_r_lean.h"
 #include "video_core/nx2.h"
 #include "video_core/nx2_debug_control.h"
@@ -613,7 +619,23 @@ u64 EngineWait(Ready&& ready, EWait kind = EWait::Room, u64 number = 0) {
         g.e_wait.store(static_cast<u8>(EWait::None), std::memory_order_relaxed);
     };
     const Common::LowEndSim::CpuWaitScope sim_wait;
+    Headchii::GapCount::RenderWait gap_wait; // HEADCHI_GAP_COUNT
+    if (Headchii::GapCount::t_back) [[unlikely]] {
+        const bool parked = kind == EWait::Park;
+        gap_wait.Begin(parked ? t_lend_site : e_wait_names[static_cast<size_t>(kind)],
+                       parked ? lent_op_names[g.e_wait_op.load(std::memory_order_relaxed)] : "-",
+                       parked);
+    }
     const Common::FrameBudget::WaitScope budget_wait{Common::FrameBudget::Stage::Render};
+    // HEADCHI_FILL_CORE: every wait of E's for R is here; none of them is E's own work.
+    const u64 fill_core_begin =
+        Detail::t_engine && Headchii::FillCore::Running() ? Headchii::FillCore::Ticks() : 0;
+    SCOPE_EXIT {
+        if (fill_core_begin != 0) [[unlikely]] {
+            Headchii::FillCore::g_meter.NoteWait(Headchii::FillCore::Ticks() - fill_core_begin);
+        }
+    };
+    const Headchii::BindSim::WaitScope bind_sim_wait; // HEADCHI_BIND_SIM
     const bool timing = Stats::Timing();
     const u64 begin = timing ? Stats::Now() : 0;
     // FRITCHII_ONEF_E_SPIN (live): pauses before E sleeps (default SpinLimit, as before).
@@ -1202,6 +1224,7 @@ Stats::RenderTime Play(const PacketHeader& header, const u8* spans) {
         }
         const bool timing = Stats::Timing();
         const u64 begin = timing ? Stats::Now() : 0;
+        Headchii::GapCount::NoteCallBegin(); // HEADCHI_GAP_COUNT
         ++t_lent_depth;
         try {
             header.call.function(header.call.argument);
@@ -1225,6 +1248,7 @@ Stats::RenderTime Play(const PacketHeader& header, const u8* spans) {
         if (player != nullptr) {
             player->AfterLent(); // the views take the engine's flags; R is on the view again
         }
+        Headchii::GapCount::NoteCallEnd();
         const LentOp op = static_cast<LentOp>(header.op);
         if (timing) {
             const u64 end = Stats::Now();
@@ -1323,7 +1347,7 @@ void RenderMain(std::stop_token stop) {
     for (;;) {
         // EDEN_NX2_GPU_PROFILE: R's own zones (the draws it plays), on R's line every window
         // (HEADCHI_PROFILE_WINDOW_MS). Off: one load and a branch.
-        Nx2Profile::Report("GPU render thread");
+        Headchii::FrameZones::Report("GPU render thread");
         u64 sent = g.sent.load(std::memory_order_acquire);
         if (sent == g.read_at && !stop.stop_requested()) {
             const bool timing = Stats::Timing();
@@ -1527,6 +1551,23 @@ std::string StateText() {
             : "-",
         g.r_sleeping.load(std::memory_order_relaxed),
         locks.empty() ? std::string{"none registered"} : locks);
+}
+
+/// HEADCHI_STOP_LOG: the front's wait and the state above.
+std::string StopText() {
+    const auto& front = GpuSplit::Get().FrontWaitNow();
+    const u64 begin = front.begin_ns.load(std::memory_order_acquire);
+    const u32 site = front.site.load(std::memory_order_relaxed);
+    const u64 now = Common::Nx2Hitch::NowNs();
+    std::string text = "front not in a wait";
+    if (begin != 0) {
+        text = fmt::format("front waits in {} for {} on {} position since {:.0f} ms",
+                           site < drain_site_names.size() ? drain_site_names[site] : "?",
+                           front.target.load(std::memory_order_relaxed),
+                           front.on_engine.load(std::memory_order_relaxed) ? "E's" : "R's",
+                           static_cast<double>(now > begin ? now - begin : 0) / 1e6);
+    }
+    return fmt::format("{}, last report op {}; {}", text, GuestWriteOpMark(), StateText());
 }
 
 /// The hang watchdog (FRITCHII_ONEF=1): one wake a second. Two seconds without progress where
@@ -1883,6 +1924,7 @@ void Start(Core::System& system, Maxwell3D* bound_engine) {
         return;
     }
     g.system = &system;
+    Headchii::LateBind::Reset(); // HEADCHI_LATE_BIND: nothing of the last session is in flight
     if (!g.ring) {
         // + a header of slack: a pad header at the tail (Commit) may be longer than the tail.
         // Without it the header ran up to 72 bytes past the ring: a write fault on GPUBack when
@@ -1923,6 +1965,7 @@ void Start(Core::System& system, Maxwell3D* bound_engine) {
     }
     g.thread = std::jthread([](std::stop_token stop) { RenderMain(stop); });
     g.watchdog = std::jthread([](std::stop_token stop) { WatchMain(stop); });
+    Common::HeadchiStopLog::SetState(&StopText);
 }
 
 void ReportHangState() {
@@ -1945,6 +1988,7 @@ void Stop() {
     if (!g.thread.joinable()) {
         return;
     }
+    Common::HeadchiStopLog::SetState(nullptr);
     if (g.watchdog.joinable()) {
         g.watchdog.request_stop();
         g.watchdog.join();
@@ -2015,6 +2059,12 @@ void Lend(LentOp op, LentReason reason, void (*function)(void*), void* argument)
     // memory, finishes the slots first. After the guard: with the E split, E2 is drained (an E1
     // lend) or E1 is held (an E2 lend), so the thread here owns the par-draw state.
     Headchii::ParDraw::NoteOp(static_cast<u8>(op), true);
+    if (op == LentOp::Draw && Headchii::FillCore::Running()) [[unlikely]] { // HEADCHI_FILL_CORE
+        Headchii::FillCore::g_meter.NoteLentDraw();
+    }
+    // HEADCHI_LATE_BIND: GPUBack parks, nothing stays in flight.
+    Headchii::LateBind::Lent(op == LentOp::Draw || op == LentOp::Dispatch);
+    Headchii::BindSim::Touch(Headchii::BindSim::Site::Lend); // HEADCHI_BIND_SIM
     // FRITCHII_ESPLIT_COUNT: the whole lend (pack, park, R's run) is the "lend" class.
     const ESplit::LendScope esplit_lend;
     const StepLevel step = Step();
@@ -2146,6 +2196,12 @@ void PushOp(LentOp op, void (*function)(void*), const void* payload, u32 size,
     }
     // HEADCHI_PAR_DRAW: a posted op ends E's open batch.
     Headchii::ParDraw::NoteOp(static_cast<u8>(op), false);
+    // HEADCHI_LATE_BIND: what may write game memory (ParDraw's OpMayWrite); a posted dispatch is a
+    // unit of its own already.
+    if (op != LentOp::Draw && op != LentOp::Clear && op != LentOp::Dispatch &&
+        op != LentOp::Channel) {
+        Headchii::LateBind::Posted();
+    }
     // FRITCHII_ESPLIT_ASYNC_KINDS bit 3: a posted op from E1 queues. E1 packs the spans (its
     // registers at the op's place) and the payload; E2 commits the packet in ring order (R's
     // queue keeps E2 as its one producer), as an async draw's packet. No drain.

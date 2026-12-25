@@ -55,10 +55,19 @@
 #include "yuzu/configuration/shared_widget.h"
 #include "yuzu/fritchii/fritchii_ui.h"
 #include "yuzu/fritchii/max_resolution.h"
+#include "yuzu/util/memory_options.h"
+#include "yuzu/util/performance_profile.h"
 
 #ifdef HAS_RESHADE
 #include "yuzu/configuration/configure_post_processing.h"
 #endif
+
+// main.cpp: the performance profile setting as this launch started with it, and what wins over it.
+std::uint32_t Nx2ProfileChoiceAtStart();
+std::vector<MemoryOptions::Override> Nx2ProfileOverrides();
+// The same for the two settings that cost graphics memory, and what wins over one of them.
+MemoryOptions::Saved Nx2OptionsAtStart();
+std::vector<MemoryOptions::Override> Nx2OptionOverrides(MemoryOptions::Option option);
 
 ConfigureGraphics::ConfigureGraphics(
     const Core::System& system_, std::vector<VkDeviceInfo::Record>& records_,
@@ -469,6 +478,10 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
     for (auto widget : hold_api) {
         api_grid_layout->addWidget(widget);
     }
+    if (Settings::IsConfiguringGlobal()) {
+        SetupPerformanceProfile(*api_grid_layout);
+        SetupMemoryOptions(*api_grid_layout);
+    }
 
     SetupOcarinaUpscalerLabels();
     SetupOcarinaTextureRows(all_rows);
@@ -516,6 +529,152 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             }
         });
     }
+}
+
+// The line under a row that a switch set elsewhere wins over: which switch, and where it is set.
+static QString OverrideText(const MemoryOptions::Override& found) {
+    QString text;
+    switch (found.source) {
+    case PerformanceProfile::FromUserFile:
+        text = ConfigureGraphics::tr("%1 in your nx2_switches.txt wins over this setting.");
+        break;
+    case PerformanceProfile::FromExeFile:
+        text = ConfigureGraphics::tr(
+            "%1 in nx2_switches.txt next to Headchii wins over this setting.");
+        break;
+    case PerformanceProfile::FromProfilingMode:
+        text = ConfigureGraphics::tr("%1 from profiling mode wins over this setting.");
+        break;
+    default:
+        text = ConfigureGraphics::tr("%1 from the system's environment wins over this setting.");
+        break;
+    }
+    return text.arg(QString::fromStdString(found.name + '=' + found.value));
+}
+
+void ConfigureGraphics::SetupPerformanceProfile(QVBoxLayout& layout) {
+    using PerformanceProfile::Choice;
+    // A row like the setting rows: the name on the left, the choice on the right.
+    QWidget* const row = new QWidget(this);
+    QHBoxLayout* const row_layout = new QHBoxLayout(row);
+    row_layout->setContentsMargins(0, 0, 0, 0);
+    QLabel* const label = new QLabel(tr("Performance profile:"), row);
+    label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    QComboBox* const box = new QComboBox(row);
+    box->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    box->addItem(tr("Automatic"), static_cast<u32>(Choice::Automatic));
+    box->addItem(tr("16 GB or more"), static_cast<u32>(Choice::From16Gb));
+    box->addItem(tr("Under 16 GB"), static_cast<u32>(Choice::Under16Gb));
+    box->setCurrentIndex(box->findData(UISettings::values.performance_profile.GetValue()));
+    row_layout->addWidget(label, 1);
+    row_layout->addWidget(box, 1);
+    row->setToolTip(tr("Speed settings that suit your graphics card's memory.\nAutomatic picks "
+                       "them by the card that runs your games.\nA change needs a restart of "
+                       "Headchii."));
+    layout.addWidget(row);
+
+    for (const MemoryOptions::Override& found : Nx2ProfileOverrides()) {
+        QLabel* const wins = new QLabel(OverrideText(found), this);
+        wins->setWordWrap(true);
+        layout.addWidget(wins);
+    }
+
+    QLabel* const note = new QLabel(tr("Restart Headchii to use this profile."), this);
+    note->setWordWrap(true);
+    layout.addWidget(note);
+    const auto update_note = [box, note] {
+        note->setVisible(box->currentData().toUInt() != Nx2ProfileChoiceAtStart());
+    };
+    connect(box, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [update_note](int) { update_note(); });
+    update_note();
+
+    apply_funcs.push_back([box](bool) {
+        UISettings::values.performance_profile = box->currentData().toUInt();
+    });
+}
+
+void ConfigureGraphics::SetupMemoryOptions(QVBoxLayout& layout) {
+    using MemoryOptions::Keep;
+    using MemoryOptions::Option;
+    const auto add_note = [this, &layout](const QString& text) {
+        QLabel* const note = new QLabel(text, this);
+        note->setWordWrap(true);
+        layout.addWidget(note);
+        return note;
+    };
+    // Switches set elsewhere win over the row: say which ones and where. Returned: the notes that
+    // only hold while the row is on.
+    const auto add_overrides = [&add_note](Option option) {
+        std::vector<QLabel*> while_on;
+        for (const MemoryOptions::Override& found : Nx2OptionOverrides(option)) {
+            QLabel* const note = add_note(OverrideText(found));
+            if (found.goes_with) {
+                while_on.push_back(note);
+            }
+        }
+        return while_on;
+    };
+
+    QCheckBox* const textures = new QCheckBox(tr("Make textures ahead while loading"), this);
+    textures->setChecked(UISettings::values.textures_ahead.GetValue());
+    textures->setToolTip(tr("Loads nearby textures a little at a time before you see them, so the "
+                            "first turns after loading stutter less.\nA change needs a restart of "
+                            "Headchii."));
+    layout.addWidget(textures);
+    add_note(tr("Takes about 6 GB more graphics memory with uncompressed textures (14.1 instead of "
+                "8.2 GB at 1440p), less with compressed ones (not measured). For graphics cards "
+                "with more than 16 GB."));
+    const std::vector<QLabel*> textures_notes = add_overrides(Option::TexturesAhead);
+    QLabel* const textures_restart = add_note(tr("Restart Headchii to use this change."));
+
+    // A row like the profile's.
+    QWidget* const row = new QWidget(this);
+    QHBoxLayout* const row_layout = new QHBoxLayout(row);
+    row_layout->setContentsMargins(0, 0, 0, 0);
+    QLabel* const label = new QLabel(tr("Keep freed buffers:"), row);
+    label->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    QComboBox* const buffers = new QComboBox(row);
+    buffers->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    buffers->addItem(tr("Automatic"), static_cast<u32>(Keep::Automatic));
+    buffers->addItem(tr("On"), static_cast<u32>(Keep::On));
+    buffers->addItem(tr("Off"), static_cast<u32>(Keep::Off));
+    buffers->setCurrentIndex(
+        buffers->findData(UISettings::values.keep_freed_buffers.GetValue()));
+    row_layout->addWidget(label, 1);
+    row_layout->addWidget(buffers, 1);
+    row->setToolTip(tr("Scenery you turned away from stays on the graphics card for longer, so "
+                       "turning back stutters less.\nA change needs a restart of Headchii."));
+    layout.addWidget(row);
+#ifdef _WIN32
+    add_note(tr("Takes up to 1 GB more graphics memory while there is room. Automatic turns it on "
+                "for graphics cards with 16 GB or more."));
+#else
+    add_note(tr("Takes up to 1 GB more graphics memory while there is room. Automatic leaves it off "
+                "on this system."));
+#endif
+    add_overrides(Option::KeepBuffers);
+    QLabel* const buffers_restart = add_note(tr("Restart Headchii to use this change."));
+
+    const auto update_notes = [textures, textures_notes, textures_restart, buffers,
+                               buffers_restart] {
+        for (QLabel* const note : textures_notes) {
+            note->setVisible(textures->isChecked());
+        }
+        const MemoryOptions::Saved started = Nx2OptionsAtStart();
+        textures_restart->setVisible(textures->isChecked() != started.textures_ahead);
+        buffers_restart->setVisible(buffers->currentData().toUInt() !=
+                                    static_cast<u32>(started.keep_buffers));
+    };
+    connect(textures, &QCheckBox::toggled, this, [update_notes](bool) { update_notes(); });
+    connect(buffers, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [update_notes](int) { update_notes(); });
+    update_notes();
+
+    apply_funcs.push_back([textures, buffers](bool) {
+        UISettings::values.textures_ahead = textures->isChecked();
+        UISettings::values.keep_freed_buffers = buffers->currentData().toUInt();
+    });
 }
 
 const QString ConfigureGraphics::TranslateVSyncMode(VkPresentModeKHR mode,

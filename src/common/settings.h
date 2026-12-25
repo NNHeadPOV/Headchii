@@ -905,6 +905,21 @@ struct Values {
                                               Category::Controls};
     SwitchableSetting<bool> enable_accurate_vibrations{linkage, false, "enable_accurate_vibrations",
                                                        Category::Controls};
+    Setting<bool> enable_renhdrum{linkage, false, "enable_renhdrum", Category::Controls};
+    // Only tested on Windows so far; on Linux (PipeWire) the haptics play through the speaker
+    Setting<bool> enable_dualsense_haptics{linkage,
+#ifdef _WIN32
+                                           true,
+#else
+                                           false,
+#endif
+                                           "enable_dualsense_haptics", Category::Controls};
+    Setting<bool> rumble_frequency_mapping{linkage, false, "rumble_frequency_mapping",
+                                           Category::Controls};
+    // Percent of each side's light rumble also played on the trigger motors, where a controller
+    // has them; 0 is off
+    Setting<u8, true> trigger_rumble_strength{linkage, 0, 0, 100, "trigger_rumble_strength",
+                                              Category::Controls};
 
     SwitchableSetting<bool> motion_enabled{linkage, true, "motion_enabled", Category::Controls};
     Setting<std::string> udp_input_servers{linkage, "127.0.0.1:26760", "udp_input_servers",
@@ -1149,6 +1164,18 @@ bool CurrentProgramIsSwitch2();
 // for the running program (the configuration is left as is). The core clears it on load.
 AstcRecompression GetAstcRecompression();
 void SetAstcRecompressionOverride(std::optional<AstcRecompression> recompression);
+// HEADCHI_BC7: GetAstcRecompression gives BC3 for the BC7 entry unless the renderer
+// allowed BC7 for this session (the Vulkan texture cache does, when HEADCHI_BC7 is set and the
+// card can). AstcBc7Chosen: whether the entry is what the configuration holds.
+bool AstcBc7Chosen();
+void AllowAstcBc7(bool allowed);
+/// What GetAstcRecompression gives for a configured value. BC7 that cannot work this session
+/// becomes BC3, never Uncompressed: Uncompressed is four times the memory of BC3.
+[[nodiscard]] constexpr AstcRecompression EffectiveAstcRecompression(AstcRecompression configured,
+                                                                     bool bc7_allowed) noexcept {
+    return configured == AstcRecompression::Bc7 && !bc7_allowed ? AstcRecompression::Bc3
+                                                                : configured;
+}
 
 bool IsOpenGL();
 

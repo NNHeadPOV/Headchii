@@ -173,14 +173,16 @@ void NPad::ControllerUpdate(Kernel::KernelCore& kernel, Core::HID::ControllerTri
         switch (type) {
         case Core::HID::ControllerTriggerType::Connected:
         case Core::HID::ControllerTriggerType::Disconnected:
+            // Nothing changed for this program, but maybe for the next one (from Lichii #2931,
+            // commit 39f79e8c1, by way of Eden #4804).
             if (is_connected == controller.is_connected) {
-                return;
+                continue;
             }
             UpdateControllerAt(kernel, data->aruid, npad_type, npad_id, is_connected);
             break;
         case Core::HID::ControllerTriggerType::Battery: {
             if (!controller.device->IsConnected()) {
-                return;
+                continue;
             }
             if (auto* shared_memory = controller.shared_memory; shared_memory) {
                 const auto& battery_level = controller.device->GetBattery();
@@ -330,6 +332,8 @@ void NPad::InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core:
         shared_memory->system_properties.is_charging_joy_left.Assign(
             battery_level.left.is_charging);
         shared_memory->applet_footer_type = AppletFooterUiType::JoyLeftHorizontal;
+        // The place may still say Dual from a pair (from Lichii #2292, commit 00b28d5fc).
+        shared_memory->assignment_mode = NpadJoyAssignmentMode::Single;
         shared_memory->sixaxis_left_properties.is_newly_assigned.Assign(1);
         break;
     case Core::HID::NpadStyleIndex::JoyconRight:
@@ -345,6 +349,7 @@ void NPad::InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core:
         shared_memory->system_properties.is_charging_joy_right.Assign(
             battery_level.right.is_charging);
         shared_memory->applet_footer_type = AppletFooterUiType::JoyRightHorizontal;
+        shared_memory->assignment_mode = NpadJoyAssignmentMode::Single;
         shared_memory->sixaxis_right_properties.is_newly_assigned.Assign(1);
         break;
     case Core::HID::NpadStyleIndex::GameCube:

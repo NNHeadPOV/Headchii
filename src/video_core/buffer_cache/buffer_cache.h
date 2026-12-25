@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <deque>
@@ -24,10 +25,12 @@
 #include "common/cityhash.h"
 #include "common/fritchii_bind_skip.h"
 #include "common/fritchii_write_ring.h"
+#include "common/nx2_hitch.h"
 #include "common/nx2_uniform_keep_pages.h"
 #include "common/range_sets.inc"
 #include "shader_recompiler/frontend/ir/opcodes.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
+#include "video_core/buffer_cache/headchi_buffer_gc_retain.h"
 #include "video_core/buffer_cache/mem_read_log.h"
 #include "video_core/compute_skip_hook.h"
 #include "video_core/buffer_cache/multi_range_refresh.h"
@@ -37,6 +40,10 @@
 #include "video_core/back_read_audit.h"
 #include "video_core/buffer_churn_stats.h"
 #include "video_core/fritchii_fill_cuts.h"
+#include "video_core/headchi_copy_awake.h"
+#include "video_core/headchi_copy_share.h"
+#include "video_core/headchi_frame_zones.h"
+#include "video_core/headchi_read_copy_queue.h"
 #include "video_core/nx2_profile.h"
 
 /// HEADCHI_GEOM_SAME (boot, default 0): the geometry update's switched-off vertex streams. A
@@ -126,6 +133,10 @@ BufferCache<P>::BufferCache(Tegra::MaxwellDeviceMemoryManager& device_memory_, R
     // A new runtime has a new scheduler (its ticks restart) and a new stream buffer: whatever the
     // stream uniform reuse remembers refers to the old ones. Before the early return below.
     VideoCommon::ResetUniformStreamReuse<Runtime>();
+    HeadchiBufferGcRetain::Reset();
+    if (Headchii::CopyAwake::Threads() >= 2) {
+        (void)Headchii::CopyAwake::GetPool(); // its threads start here, not in a long frame
+    }
     // EXP86 (fable52_answer_gpuwritten 2.1): the page mirrors follow their range sets, and the
     // mutex's release closes the counter a hold opened. Before any other thread sees the cache.
     gpu_modified_ranges.Attach(&gpu_written_mirror.gpu_modified_pages, &gpu_written_mirror.seq);
@@ -175,19 +186,27 @@ BufferCache<P>::~BufferCache() {
 }
 
 template <class P>
-void BufferCache<P>::RunGarbageCollector(bool aggressive_gc) {
+void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, bool drop_kept) {
     PromoteAhead(); // FRITCHII_MEMSTAGE_MARKS_AHEAD: a reader of the real sets
-    const u64 ticks_to_destroy = aggressive_gc ? 60 : 120;
-    int num_iterations = aggressive_gc ? 64 : 32;
+    // HEADCHI_BUFFER_GC_RETAIN drops only what it kept: down to the limit without it, and by the
+    // ages without it.
+    const bool young = drop_kept && buffer_bytes >= 2 * HeadchiBufferGcRetain::UsualLimit;
+    const u64 ticks_to_destroy = aggressive_gc || young ? 60 : 120;
+    int num_iterations = drop_kept       ? HeadchiBufferGcRetain::Keeper::DropBuffers
+                         : aggressive_gc ? 64
+                                         : 32;
+    // A drop looks past the buffers that stay; otherwise they count as before.
+    int looks = drop_kept ? HeadchiBufferGcRetain::Keeper::DropLooks : num_iterations;
+    u64 left = drop_kept ? buffer_bytes : ~u64{0};
     // Their GPU-written data is downloaded first, all with one wait for the GPU: one wait per
     // buffer stalled the GPU thread every frame on title 1 (an 8 GB GPU near its budget, no
     // per-fence downloads keeping the buffers clean), ~2.5% of its time.
     boost::container::small_vector<BufferId, 64> evicted;
     lru_cache.ForEachItemBelow(frame_tick - ticks_to_destroy, [&](BufferId buffer_id) {
-        if (num_iterations == 0) {
+        if (looks == 0 || num_iterations == 0 || left <= HeadchiBufferGcRetain::UsualLimit) {
             return true;
         }
-        --num_iterations;
+        --looks;
         // Below the critical threshold, buffers holding GPU-written data stay: evicting one
         // means downloading it first. The thresholds compare the whole device's use (mostly
         // textures) with fixed headroom, so on an 8 GB GPU the collector ran every frame once a
@@ -196,7 +215,9 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc) {
         if (!aggressive_gc && gpu_modified_ranges.Intersects(buffer.CpuAddr(), buffer.SizeBytes())) {
             return false;
         }
+        --num_iterations;
         evicted.push_back(buffer_id);
+        left -= (std::min)(left, static_cast<u64>(buffer.SizeBytes()));
         return false;
     });
     if constexpr (USE_MEMORY_MAPS) {
@@ -206,7 +227,10 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc) {
             DownloadBufferMemory(slot_buffers[buffer_id]);
         }
     }
+    HeadchiBufferGcRetain::Counts& counts = HeadchiBufferGcRetain::g_counts;
+    counts.collected += evicted.size();
     for (const BufferId buffer_id : evicted) {
+        counts.collected_bytes += slot_buffers[buffer_id].SizeBytes();
         DeleteBuffer(buffer_id);
     }
 }
@@ -221,6 +245,9 @@ void BufferCache<P>::TickFrame() {
         return;
     }
     runtime.TickFrame(slot_buffers);
+    if (uniform_once.mode != Headchii::UniformOnce::Off) {
+        uniform_once.stats.Report(uniform_once.mode);
+    }
     if (!extent_probes.empty()) {
         CheckExtentProbes();
     }
@@ -312,6 +339,47 @@ void BufferCache<P>::TickFrame() {
                      fence_wait_timeouts.exchange(0, std::memory_order_relaxed));
         }
     }
+    if (Headchii::CopyShare::Counts& c = Headchii::CopyShare::g_counts;
+        frame_tick % 600 == 0 && c.uploads != 0) {
+        LOG_INFO(HW_GPU,
+                 "Large buffer uploads (HEADCHI_COPY_SHARE={}) last 600 frames: {} of 1 MiB or "
+                 "more, {} MiB read in {:.2f} ms; longest {:.2f} ms for {} MiB; {} divided, {} of "
+                 "them with help, {} had no free worker, {} failed to ask; workers asked {}, "
+                 "helped {}, read {} MiB; waited for them {} times, {:.2f} ms, longest {:.2f} ms, "
+                 "{} of 0.5 ms or more; {} helped without the caller's priority",
+                 Headchii::CopyShare::Threads(), c.uploads, c.bytes >> 20,
+                 static_cast<double>(c.ns) / 1e6, static_cast<double>(c.longest_ns) / 1e6,
+                 c.longest_bytes >> 20, c.cut, c.shared, c.none_free, c.failed, c.asked, c.helped,
+                 c.helper_bytes >> 20, c.waits, static_cast<double>(c.wait_ns) / 1e6,
+                 static_cast<double>(c.longest_wait_ns) / 1e6, c.long_waits, c.not_raised);
+        c = {};
+    }
+    if (Headchii::CopyAwake::Wanted() != 0) [[unlikely]] {
+        Headchii::CopyAwake::Counts& c = Headchii::CopyAwake::g_counts;
+        c.EndFrame();
+        if (frame_tick % 600 == 0) {
+            const auto ms = [](u64 ns) { return static_cast<double>(ns) / 1e6; };
+            const auto mib = [](u64 bytes) { return static_cast<double>(bytes) / (1 << 20); };
+            LOG_INFO(HW_GPU,
+                     "Buffer uploads (HEADCHI_COPY_AWAKE={}, {} threads) last 600 frames, as "
+                     "uploads/MiB/ms/divided: under 64 KiB {}/{:.1f}/{:.2f}/{}, to 256 KiB "
+                     "{}/{:.1f}/{:.2f}/{}, to 1 MiB {}/{:.1f}/{:.2f}/{}, to 4 MiB "
+                     "{}/{:.1f}/{:.2f}/{}, more {}/{:.1f}/{:.2f}/{}; the frame with the most time "
+                     "in them {}/{:.1f}/{:.2f}/{}; helpers read {:.1f} MiB, woken {} times; "
+                     "waited for them {} times, {:.2f} ms, longest {:.2f} ms, {} asleep",
+                     Headchii::CopyAwake::Wanted(), Headchii::CopyAwake::Threads(),
+                     c.sizes[0].uploads, mib(c.sizes[0].bytes), ms(c.sizes[0].ns),
+                     c.sizes[0].shared, c.sizes[1].uploads, mib(c.sizes[1].bytes),
+                     ms(c.sizes[1].ns), c.sizes[1].shared, c.sizes[2].uploads,
+                     mib(c.sizes[2].bytes), ms(c.sizes[2].ns), c.sizes[2].shared,
+                     c.sizes[3].uploads, mib(c.sizes[3].bytes), ms(c.sizes[3].ns),
+                     c.sizes[3].shared, c.sizes[4].uploads, mib(c.sizes[4].bytes),
+                     ms(c.sizes[4].ns), c.sizes[4].shared, c.worst.uploads, mib(c.worst.bytes),
+                     ms(c.worst.ns), c.worst.shared, mib(c.helper_bytes), c.wakes, c.waits,
+                     ms(c.wait_ns), ms(c.longest_wait_ns), c.sleeps);
+            c = {};
+        }
+    }
     if (DownloadReadStats::g_enabled && frame_tick % 600 == 0) [[unlikely]] {
         DownloadReadStats::Log();
     }
@@ -334,6 +402,20 @@ void BufferCache<P>::TickFrame() {
                     const auto queue = runtime.TakeSideQueueStats();
                     EarlyCompute::NoteQueueStats(queue.raised, queue.slow_waits, queue.not_queued,
                                                  queue.main_waits, queue.unsubmitted);
+                    if (Headchii::ReadCopyQueue::Mode() != 0) {
+                        LOG_INFO(HW_GPU,
+                                 "Copies for the game's reads (HEADCHI_READ_COPY_QUEUE={}) last "
+                                 "600 frames, the game's wait: {}",
+                                 Headchii::ReadCopyQueue::Mode(),
+                                 Headchii::ReadCopyQueue::g_waits.Take());
+                    }
+                    if (Headchii::ReadSideMake::On() || EarlyCompute::g_side_copy.Get() == 2) {
+                        LOG_INFO(HW_GPU,
+                                 "Copies from new buffers (HEADCHI_READ_SIDE_MAKE={}) last 600 "
+                                 "frames: {}",
+                                 Headchii::ReadSideMake::On() ? 1 : 0,
+                                 Headchii::ReadSideMake::g_counts.Take());
+                    }
                 }
             }
             ReadRunStats::Log(VideoCore::Nx2Debug::Experiment(112));
@@ -347,11 +429,72 @@ void BufferCache<P>::TickFrame() {
                  preflush_resets, preflush_reset_bytes >> 10, preflush_kept_bytes >> 10);
         preflush_resets = preflush_reset_bytes = preflush_kept_bytes = 0;
     }
-    if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
-        for (const auto& [address, size] : uploaded_buffer_ranges) {
-            device_memory.HintCold(address, size);
+    // HEADCHI_BUFFER_HINT (boot, default 0; headchi_buffer_hint.h): 0 = every large upload of
+    // the last 600 frames hinted cold here in one go, 1 = the planner (merged, uploaded once,
+    // a few MiB a frame), 2 = no buffer hint. Under the buffer cache's mutex, on the thread that
+    // ends the frame; HintCold only walks the pages here, its VirtualUnlock runs on a worker.
+    static const int buffer_hint_mode = [] {
+        const int mode = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_BUFFER_HINT");
+        if (mode == 1 || mode == 2) {
+            LOG_INFO(HW_GPU, "HEADCHI_BUFFER_HINT={}: {}", mode,
+                     mode == 1 ? "buffer cold hint planned (uploaded once, a few MiB a frame)"
+                               : "no buffer cold hint");
+            return mode;
         }
-        uploaded_buffer_ranges.clear();
+        return 0;
+    }();
+    if (buffer_hint_mode == 0) {
+        if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
+            const u64 long_frame_start =
+                Common::Nx2Hitch::LongFrame() ? Common::Nx2Hitch::NowNs() : 0;
+            u64 bytes = 0;
+            for (const auto& [address, size] : uploaded_buffer_ranges) {
+                device_memory.HintCold(address, size);
+                bytes += size;
+            }
+            if (long_frame_start != 0) {
+                Common::Nx2Hitch::AddCount(Common::Nx2Hitch::Cause::BufferHint,
+                                           Common::Nx2Hitch::NowNs() - long_frame_start,
+                                           uploaded_buffer_ranges.size());
+                Common::Nx2Hitch::g_counters
+                    .amount[static_cast<size_t>(Common::Nx2Hitch::Cause::BufferHint)]
+                    .fetch_add(bytes, std::memory_order_relaxed);
+            }
+            uploaded_buffer_ranges.clear();
+        }
+    } else if (buffer_hint_mode == 1) {
+        const u64 long_frame_start = Common::Nx2Hitch::LongFrame() ? Common::Nx2Hitch::NowNs() : 0;
+        if (frame_tick % 600 == 0) {
+            auto& s = headchi_hint.stats;
+            if (s.entries != 0 || s.hinted != 0) {
+                LOG_INFO(HW_GPU,
+                         "Buffer hint (HEADCHI_BUFFER_HINT=1) last 600 frames: {} uploads "
+                         "recorded in {} windows ({} with a full list: nothing planned), {} "
+                         "ranges after merging, {} uploaded once, {} of those left alone as "
+                         "hinted the window before, {} planned ({} dropped), {} hinted ({} MiB), "
+                         "{} skipped as uploaded again",
+                         s.entries, s.windows, s.windows_over, s.merged, s.once, s.returned,
+                         s.planned, s.plan_dropped, s.hinted, s.hinted_bytes >> 20,
+                         s.skipped_again);
+            }
+            s = {};
+            headchi_hint.CloseWindow(uploaded_buffer_ranges, headchi_hint_over);
+            headchi_hint_over = false;
+        }
+        u32 walked = 0;
+        const u64 bytes = headchi_hint.Step(
+            uploaded_buffer_ranges, headchi_hint_over, HeadchiBufferHint::BytesPerFrame,
+            [this, &walked](u64 address, u64 size) {
+                device_memory.HintCold(address, size);
+                ++walked;
+            });
+        if (long_frame_start != 0 && walked != 0) {
+            Common::Nx2Hitch::AddCount(Common::Nx2Hitch::Cause::BufferHint,
+                                       Common::Nx2Hitch::NowNs() - long_frame_start, walked);
+            Common::Nx2Hitch::g_counters
+                .amount[static_cast<size_t>(Common::Nx2Hitch::Cause::BufferHint)]
+                .fetch_add(bytes, std::memory_order_relaxed);
+        }
     }
     if (static u64 frames{}; ++frames % 600 == 0) {
         u64 total{};
@@ -400,8 +543,75 @@ void BufferCache<P>::TickFrame() {
         // downloading the GPU-written ones, ~5% of the GPU thread) that were recreated later.
         // Collect when the buffers themselves are large. At 1 GiB it held geometry of scenes
         // long gone: title 1's title screen grew to ~0.9 GB of buffers in ten minutes.
-        if (buffer_bytes >= 512_MiB) {
-            RunGarbageCollector(buffer_bytes >= 1_GiB);
+        // HEADCHI_BUFFER_GC_RETAIN raises both limits while the device has room.
+        const u64 retain = HeadchiBufferGcRetain::Bytes();
+        if (retain == 0) {
+            retain_room_mark = critical_memory; // only for the log line below
+        } else if (retain_budget_frames++ % HeadchiBufferGcRetain::BudgetFrames == 0 ||
+                   buffer_bytes > HeadchiBufferGcRetain::UsualLimit) {
+            // No budget from the driver (or a card that shares the PC's memory): nothing is kept.
+            retain_room_mark = 0;
+            retain_unseen_bytes = 0;
+            if constexpr (requires(u64 value) { runtime.MainHeapUsage(value, value); }) {
+                u64 driver_usage = 0;
+                u64 budget = 0;
+                if (runtime.MainHeapUsage(driver_usage, budget)) {
+                    // What the driver counts for this process beyond total_used_memory (unused
+                    // space in the allocators' blocks, kept blocks): in between two readings the
+                    // driver's figure is taken to grow as ours does.
+                    retain_unseen_bytes =
+                        driver_usage - (std::min)(driver_usage, total_used_memory);
+                    retain_room_mark = HeadchiBufferGcRetain::RoomMark(budget);
+                }
+            }
+        }
+        const u64 texture_room =
+            HeadchiBufferGcRetain::g_texture_room.load(std::memory_order_relaxed);
+        const auto turn = retain_keeper.Next(
+            retain, {.usage_known = runtime.CanReportMemoryUsage(),
+                     .used = total_used_memory + retain_unseen_bytes,
+                     .mark = retain_room_mark,
+                     .textures = texture_room},
+            buffer_bytes,
+            HeadchiBufferGcRetain::g_drop_asked.exchange(false, std::memory_order_relaxed));
+        const auto& limits = turn.limits;
+        if (turn.drop_began) {
+            LOG_INFO(HW_GPU,
+                     "HEADCHI_BUFFER_GC_RETAIN: no room any more, the kept buffers go first: they "
+                     "hold {} MiB; device memory in use {} MiB of {} MiB, textures {} MiB below "
+                     "their limit",
+                     buffer_bytes >> 20, (total_used_memory + retain_unseen_bytes) >> 20,
+                     retain_room_mark >> 20, texture_room >> 20);
+        }
+        HeadchiBufferGcRetain::Counts& counts = HeadchiBufferGcRetain::g_counts;
+        counts.no_room_frames += limits.no_room ? 1 : 0;
+        counts.most_bytes = (std::max)(counts.most_bytes, static_cast<u64>(buffer_bytes));
+        if (const auto now = std::chrono::steady_clock::now();
+            now - counts.since >= std::chrono::seconds{10}) {
+            LOG_INFO(HW_GPU,
+                     "Buffers in {:.1f} s (HEADCHI_BUFFER_GC_RETAIN={}): {} made ({} MiB), {} "
+                     "deleted by the collector ({} MiB); they hold {} MiB, at most {} MiB; collected "
+                     "from {} MiB on, {} frames without room for more; device memory in use {} "
+                     "MiB, critical {} MiB; the driver counts {} MiB more, textures {} MiB below theirs",
+                     std::chrono::duration<double>(now - counts.since).count(), retain >> 20,
+                     counts.made, counts.made_bytes >> 20, counts.collected,
+                     counts.collected_bytes >> 20, buffer_bytes >> 20, counts.most_bytes >> 20,
+                     limits.collect_from >> 20, counts.no_room_frames, total_used_memory >> 20,
+                     retain_room_mark >> 20, retain_unseen_bytes >> 20, texture_room >> 20);
+            counts = {};
+        }
+        const u64 bytes_before = buffer_bytes;
+        if (turn.drop) {
+            RunGarbageCollector(false, true);
+        } else if (buffer_bytes >= limits.collect_from) {
+            RunGarbageCollector(buffer_bytes >= limits.aggressive_from);
+        }
+        if (retain != 0) {
+            u64 stamp = 0;
+            if constexpr (!IS_OPENGL) {
+                stamp = runtime.CurrentTick();
+            }
+            retain_keeper.Done(turn, bytes_before, buffer_bytes, stamp);
         }
     } else if (total_used_memory >= minimum_memory) {
         RunGarbageCollector(total_used_memory >= critical_memory);
@@ -412,6 +622,16 @@ void BufferCache<P>::TickFrame() {
     if constexpr (IS_OPENGL) {
         delayed_destruction_ring.Tick([](u64) { return true; });
     } else {
+        // The same question for the same stamps, just before: never told freed sooner than it is.
+        static_assert(HeadchiBufferGcRetain::Keeper::RingFrames >= TICKS_TO_DESTROY);
+        if (const auto drop = retain_keeper.Freed(
+                [this](u64 stamp) { return runtime.DeletedBufferFree(stamp); })) {
+            LOG_INFO(HW_GPU,
+                     "HEADCHI_BUFFER_GC_RETAIN: the kept buffers went: {} KiB dropped, {} KiB of it "
+                     "freed after {} frames{}",
+                     drop->dropped >> 10, drop->freed >> 10, drop->frames,
+                     drop->gave_up ? ", not waited for the rest" : "");
+        }
         runtime.NoteHeldBuffers(delayed_destruction_ring.Tick(
             [this](u64 stamp) { return runtime.DeletedBufferFree(stamp); }));
     }
@@ -1087,8 +1307,26 @@ void BufferCache<P>::RecordReadDownload(std::span<const std::pair<DAddr, u64>> r
                 EarlyCompute::NoteSideDownload(EarlyCompute::SideWriter::NoMark);
             } else {
                 const auto ticks = runtime.ReadWriterTicks(stamp);
-                download.side_eligible = ticks.write < ticks.current;
-                download.side_tick = ticks.write;
+                Headchii::ReadSideMake::Moment& moment = download.side_moment;
+                moment = {.write = ticks.write,
+                          .made = 0,
+                          .known = ticks.known,
+                          .current = ticks.current};
+                // HEADCHI_READ_SIDE_MAKE: a new buffer's contents make no write mark.
+                const bool make = Headchii::ReadSideMake::On();
+                if (make || side_mode == 2) {
+                    u64 made = 0;
+                    for (const Copy& entry : copies) {
+                        made = (std::max)(made, slot_buffers[entry.buffer_id].MadeStamp());
+                    }
+                    const auto making = runtime.ReadWriterTicks(made);
+                    moment.made = making.write;
+                    moment.known = making.known;
+                    Headchii::ReadSideMake::g_counts.Asked(moment, make);
+                }
+                download.side_eligible = moment.Eligible(make);
+                download.side_tick = moment.WaitFor(make);
+                download.side_written = download.side_tick <= moment.known;
                 EarlyCompute::NoteSideDownload(download.side_eligible
                                                    ? EarlyCompute::SideWriter::Submitted
                                                    : EarlyCompute::SideWriter::Open);
@@ -1173,6 +1411,7 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
         u64 side_tick = 0;
         u64 side_value = 0;
         bool side_verify = false;
+        bool side_written = false;
         u64 download_id = 0;
         u32 downloads_over = 0;
         for (const ReadDownload& download : read_downloads) {
@@ -1185,6 +1424,7 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
                 side_tick = download.side_tick;
                 side_value = download.side_value;
                 side_verify = download.side_verify;
+                side_written = download.side_written;
                 download_id = download.id;
                 ++downloads_over;
             }
@@ -1210,6 +1450,9 @@ std::optional<u64> BufferCache<P>::FinishReadDownloads(DAddr device_addr, u64 si
                 lock.lock();
             }
             EarlyCompute::NoteSideLanded(waited);
+            if (Headchii::ReadCopyQueue::Mode() != 0) [[unlikely]] {
+                Headchii::ReadCopyQueue::g_waits.Note(waited, side_written);
+            }
             for (auto it = read_downloads.begin(); it != read_downloads.end(); ++it) {
                 if (it->id == download_id) {
                     LandReadDownload(*it);
@@ -1335,6 +1578,18 @@ void BufferCache<P>::LandReadDownload(ReadDownload& download) {
                     }
                 }
                 EarlyCompute::NoteSideVerify(download.copies.size(), differing, bytes);
+                const Headchii::ReadSideMake::Moment& moment = download.side_moment;
+                Headchii::ReadSideMake::g_counts.Compared(moment, differing != 0);
+                if (differing != 0) {
+                    LOG_ERROR(HW_GPU,
+                              "Differing read copy (HEADCHI_READ_SIDE_MAKE={}): {} of {} copies, "
+                              "write in submission {}, newest buffer made in {}, card finished {}, "
+                              "read in {}: {}",
+                              Headchii::ReadSideMake::On() ? 1 : 0, differing,
+                              download.copies.size(), moment.write, moment.made, moment.known,
+                              moment.current,
+                              moment.Late() ? "buffer made after the write" : "another cause");
+                }
                 async_buffers_death_ring.push_back(download.verify_staging);
                 download.side_verify = false;
             }
@@ -1915,6 +2170,7 @@ template <class P>
 void BufferCache<P>::UpdateGraphicsBuffers(bool is_indexed) {
     VideoCommon::MemoryStageLink::CheckBackCache("UpdateGraphicsBuffers");
     VideoCommon::OneFollower::EngineOwned("BufferCache::UpdateGraphicsBuffers");
+    bind_plan_stale = bind_plan == nullptr; // HEADCHI_BIND_PLAN
     ++native_bank_draw;
     // FRITCHII_FILL_UPDATE_KEEP (fable_b 25.2 cut f): read once a draw. Not with accurate GPU
     // fences (FindBuffer waits for a buffer's writes there, as EXP18's memos leave it).
@@ -2299,6 +2555,128 @@ bool BufferCache<P>::BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, 
                           channel_state->storage_buffers[stage][ssbo_index]);
     }
     return (channel_state->storage_buffers[stage][ssbo_index].buffer_id != NULL_BUFFER_ID);
+}
+
+template <class P>
+typename BufferCache<P>::PlannedStorage BufferCache<P>::WorkOutGraphicsStorageBuffer(
+    u32 stage, u32 index, u32 cbuf_index, u32 cbuf_offset, bool is_written,
+    u32 indirect_offset) const {
+    PlannedStorage planned{
+        .stage = stage,
+        .index = index,
+        .cbuf_index = cbuf_index,
+        .cbuf_offset = cbuf_offset,
+        .indirect_offset = indirect_offset,
+        .is_written = is_written,
+        .holder = 0,
+        .binding = NULL_BINDING,
+    };
+    // The reads of BindGraphicsStorageBuffer, in its order.
+    GPUVAddr ssbo_addr = Inputs().StageConstBuffer(stage, cbuf_index).address + cbuf_offset;
+    const bool indirect = indirect_offset != ~0U;
+    if (indirect) {
+        planned.holder = Inputs().ReadGameU64(ssbo_addr);
+        MemStageStats::Read(MemStageStats::Kind::StorageAddress, sizeof(u64));
+        MemReadLog::Value(MemReadLog::Kind::TableAddress, gpu_memory, ssbo_addr, planned.holder);
+        if (planned.holder == 0) {
+            return planned;
+        }
+        ssbo_addr = planned.holder + indirect_offset;
+    }
+    static const bool bare_pointers = [] {
+        const char* const value = std::getenv("EDEN_NX2_GRAPHICS_SSBO_BARE");
+        return value == nullptr || value[0] != '0';
+    }();
+    planned.binding =
+        StorageBufferBinding(ssbo_addr, cbuf_index, is_written,
+                             (bare_pointers && Inputs().NativeTuring()) || indirect, indirect);
+    return planned;
+}
+
+template <class P>
+void BufferCache<P>::WriteDownGraphicsStorageBuffer(const PlannedStorage& planned) {
+    const u32 stage = planned.stage;
+    const u64 bit = u64{1} << planned.index;
+    if constexpr (requires { runtime.ShouldLimitDynamicStorageBuffers(); }) {
+        if (runtime.ShouldLimitDynamicStorageBuffers() &&
+            (channel_state->enabled_storage_buffers[stage] & bit) == 0) {
+            const u32 max_bindings = runtime.GetMaxDynamicStorageBuffers();
+            if (channel_state->total_graphics_storage_buffers >= max_bindings) {
+                LOG_WARNING(HW_GPU,
+                            "Skipping graphics storage buffer {} due to driver limit {}",
+                            planned.index, max_bindings);
+                return;
+            }
+            ++channel_state->total_graphics_storage_buffers;
+        }
+    }
+    channel_state->enabled_storage_buffers[stage] |= bit;
+    channel_state->written_storage_buffers[stage] |= planned.is_written ? bit : 0;
+    channel_state->storage_buffers[stage][planned.index] = planned.binding;
+    if (planned.holder != 0) {
+        TraceTablePointer(false, stage, planned.index, planned.cbuf_index, planned.cbuf_offset,
+                          planned.indirect_offset, planned.holder, planned.binding);
+    }
+}
+
+template <class P>
+void BufferCache<P>::CheckPlannedStorageBuffer(const PlannedStorage& planned) const {
+    namespace BindPlan = Headchii::BindPlan;
+    const u32 stage = planned.stage;
+    if (((channel_state->enabled_storage_buffers[stage] >> planned.index) & 1) == 0) {
+        return; // over the driver's limit
+    }
+    const Binding& today = channel_state->storage_buffers[stage][planned.index];
+    const auto same = [&today](const Binding& binding) {
+        return binding.device_addr == today.device_addr && binding.gpu_addr == today.gpu_addr &&
+               binding.size == today.size;
+    };
+    const bool written =
+        ((channel_state->written_storage_buffers[stage] >> planned.index) & 1) != 0;
+    bool equal = same(planned.binding);
+    if (!equal && same(WorkOutGraphicsStorageBuffer(stage, planned.index, planned.cbuf_index,
+                                                    planned.cbuf_offset, planned.is_written,
+                                                    planned.indirect_offset)
+                           .binding)) {
+        // A third reading agrees with the second: a game thread wrote the pointer in between.
+        ++BindPlan::g_stats.written_between;
+        equal = true;
+    }
+    if (BindPlan::Compare(BindPlan::Storage, equal && written == planned.is_written))
+        [[unlikely]] {
+        LOG_ERROR(HW_GPU,
+                  "Bind plan: stage {} storage {} planned {:#x}+{:#x} (written {}), today's code "
+                  "gives {:#x}+{:#x} (written {})",
+                  stage, planned.index, planned.binding.device_addr, planned.binding.size,
+                  planned.is_written, today.device_addr, today.size, written);
+    }
+}
+
+template <class P>
+void BufferCache<P>::CheckPlannedUniformBuffers(
+    const Headchii::BindPlan::UniformRanges& planned) const {
+    static_assert(NUM_STAGES == Headchii::BindPlan::Stages &&
+                  NUM_GRAPHICS_UNIFORM_BUFFERS == Headchii::BindPlan::Uniforms);
+    for (u32 stage = 0; stage < NUM_STAGES; ++stage) {
+        ForEachEnabledBit(channel_state->enabled_uniform_buffer_masks[stage], [&](u32 index) {
+            const Binding& today = channel_state->uniform_buffers[stage][index];
+            Headchii::BindPlan::CompareRange(Headchii::BindPlan::Uniform, stage * 100 + index,
+                                             planned[stage][index],
+                                             {today.device_addr, today.size});
+        });
+    }
+}
+
+template <class P>
+Binding BufferCache<P>::PlannedBinding(const Headchii::BindPlan::Range& range) {
+    if (range == Headchii::BindPlan::Range{}) {
+        return NULL_BINDING;
+    }
+    return Binding{
+        .device_addr = range.device_addr,
+        .size = range.size,
+        .buffer_id = FindBuffer(range.device_addr, range.size, false),
+    };
 }
 
 template <class P>
@@ -4573,7 +4951,164 @@ void BufferCache<P>::BindHostDrawIndirectBuffers() {
 }
 
 template <class P>
+u32 BufferCache<P>::UniformOnceHolds() {
+    namespace Once = Headchii::UniformOnce;
+    namespace Debug = VideoCore::Nx2Debug;
+    auto& state = uniform_once;
+    // Before the values: a store after this makes the next stage ask again.
+    const u32 generation = Debug::g_switch_generation.load(std::memory_order_acquire);
+    if (!state.asked || state.generation != generation) [[unlikely]] {
+        state.asked = true;
+        state.generation = generation;
+        ++state.stats.resolves;
+        u32 held = 0;
+        const auto hold = [&held](Once::Hold reason, bool on) { held |= on ? reason : 0U; };
+        hold(Once::HoldReuse, !VideoCommon::UniformStreamReuseEnabled());
+        hold(Once::HoldInPlace, !VideoCommon::UniformInPlaceCompareEnabled());
+        hold(Once::HoldRange, Debug::Experiment(17) != 0);
+        hold(Once::HoldCountKeeps, Debug::Experiment(91) != 0);
+        hold(Once::HoldKeeps, Debug::Experiment(92) != 0);
+        hold(Once::HoldMisses, Debug::Experiment(115) != 0);
+        hold(Once::HoldUboKeep,
+             Debug::SwitchValue(Debug::g_onef_ubo_keep, "FRITCHII_ONEF_UBO_KEEP") != 0);
+        state.held = held;
+        state.max_bytes = VideoCommon::UniformStreamMaxBytes();
+        // FRITCHII_ONEF_UBO_KEEP remembers a range per slot, not the copy it belongs to: what it
+        // remembered before the loop bound other ranges must not count after it.
+        for (auto& memos : uniform_keep_memo) {
+            for (auto& memo : memos) {
+                memo.valid = false;
+            }
+        }
+    }
+    u32 held = state.held;
+    // These are not switches of that generation.
+    if (uniform_keeps.mode != 0) [[unlikely]] {
+        held |= Once::HoldKeeps;
+    }
+    if (bind_skip.mode != 0) [[unlikely]] {
+        held |= Once::HoldBindSkip;
+    }
+    if (Common::S4Count::On() || MemStageStats::Enabled() || Nx2Profile::Enabled() ||
+        Nx2Profile::Fine()) [[unlikely]] {
+        held |= Once::HoldCounting;
+    }
+    return held;
+}
+
+// HEADCHI_UNIFORM_ONCE: BindHostGraphicsUniformBuffers with everything that is the same for all of
+// a stage's binds asked once. Only the common bind is done here: a small buffer the card did not
+// write, compared in place with the slot's last copy (BindSmallUniformReusing's result, state and
+// descriptors). Every other bind goes to today's code, in its turn.
+template <class P>
+bool BufferCache<P>::BindHostGraphicsUniformBuffersOnce(size_t stage) {
+    if constexpr (!HAS_UNIFORM_ONCE) {
+        return false;
+    } else {
+        namespace Once = Headchii::UniformOnce;
+        using Ref = typename Runtime::StreamUniformRef;
+        using Reuse = VideoCommon::UniformStreamReuse<Ref>;
+        static_assert(NUM_STAGES == Reuse::NumStages &&
+                      NUM_GRAPHICS_UNIFORM_BUFFERS == Reuse::NumSlots &&
+                      NUM_GRAPHICS_UNIFORM_BUFFERS == Once::MaxBatch);
+        auto& stats = uniform_once.stats;
+        auto& state = *channel_state;
+        const u32 mask = state.enabled_uniform_buffer_masks[stage];
+        ++stats.stages;
+        if (mask == 0) {
+            ++stats.empty;
+            return true;
+        }
+        if (const u32 held = UniformOnceHolds(); held != 0) [[unlikely]] {
+            ++stats.held;
+            stats.held_by |= held;
+            stats.old += static_cast<u32>(std::popcount(mask));
+            return false;
+        }
+        const bool check = uniform_once.mode == Once::Check;
+        Reuse& reuse = VideoCommon::UniformStreamReuseState<Ref>();
+        const auto& bindings = state.uniform_buffers[stage];
+        const auto& sizes = (*state.uniform_buffer_sizes)[stage];
+        const u32 limit =
+            (std::min)(state.uniform_buffer_skip_cache_size, uniform_once.max_bytes);
+        const bool form = runtime.UniformEntryForm();
+        Once::Batch<Runtime> batch;
+        const auto flush = [&] {
+            if (batch.count == 0) {
+                return;
+            }
+            runtime.PushUniformEntries(batch.Entries());
+            if (check) [[unlikely]] {
+                stats.NoteBatch(Once::BatchRight(reuse, runtime, stage, batch), stage,
+                                batch.count);
+            }
+            // Without a binding index every uniform bind of a stage notes itself at 0.
+            state.fast_bound_uniform_buffers[stage] |= 1U;
+            state.uniform_buffer_binding_sizes[stage][0] = batch.last_size;
+            state.uniform_cache_shots[0] += batch.count;
+            stats.once += batch.count;
+            ++stats.batches;
+            batch.count = 0;
+        };
+        ForEachEnabledBit(mask, [&](u32 index) {
+            const Binding& binding = bindings[index];
+            const DAddr device_addr = binding.device_addr;
+            const u32 size = (std::min)(binding.size, sizes[index]);
+            // 0x10000: a native bank, whose pages are checked at every bind. A run-ahead frontier
+            // or a card write: guest memory may not hold this draw's bytes.
+            const u8* guest = nullptr;
+            if (size != 0 && size <= limit && sizes[index] != 0x10000 &&
+                binding.buffer_id != NULL_BUFFER_ID &&
+                VideoCommon::Runahead::g_frontier.load(std::memory_order_acquire) == 0 &&
+                !memory_tracker.IsRegionGpuModified(device_addr, size)) [[likely]] {
+                guest = device_memory.GetSpan(device_addr, size);
+            }
+            if (guest == nullptr) {
+                flush();
+                ++stats.old;
+                BindHostGraphicsUniformBuffer(stage, index, 0, true);
+                // A FRITCHII_ONEF_UBO_KEEP turned on since the stage began (UniformOnceHolds).
+                uniform_keep_memo[stage][index].valid = false;
+                return;
+            }
+            TouchBuffer(slot_buffers[binding.buffer_id], binding.buffer_id);
+            // The memory stage's list of what a fill read, always on at EDEN_NX2_EXP123=2 and 3.
+            MemReadLog::Bytes(MemReadLog::Kind::Uniform, device_memory, device_addr, size);
+            const auto bind = [&] {
+                Once::BindStream(reuse, runtime, stage, index, device_addr, size, guest,
+                                 [&](const Ref& ref) {
+                                     batch.Add(runtime.MakeUniformEntry(form, ref, size), index,
+                                               size);
+                                 });
+            };
+            if (!check) [[likely]] {
+                bind();
+                return;
+            }
+            // Never destroyed, as the state it looks at.
+            static auto* const checker = new Once::BindCheck<Reuse>();
+            const auto read = [&](u8* to) {
+                VideoCommon::BackReadAudit::Unaudited(
+                    [&] { device_memory.ReadBlockUnsafe(device_addr, to, size); });
+            };
+            checker->Before(runtime, read);
+            bind();
+            stats.NoteBind(checker->After(reuse, runtime, stage, index, size, read), stage, index,
+                           device_addr, size);
+        });
+        flush();
+        return true;
+    }
+}
+
+template <class P>
 void BufferCache<P>::BindHostGraphicsUniformBuffers(size_t stage) {
+    if constexpr (HAS_UNIFORM_ONCE) {
+        if (uniform_once.mode != Headchii::UniformOnce::Off &&
+            BindHostGraphicsUniformBuffersOnce(stage)) {
+            return;
+        }
+    }
     u32 dirty = ~0U;
     if constexpr (HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS) {
         dirty = std::exchange(channel_state->dirty_uniform_buffers[stage], 0);
@@ -4764,6 +5299,9 @@ void BufferCache<P>::BindHostGraphicsUniformBufferBody(size_t stage, u32 index,
                 snapshot.checked_begin <= begin && stop <= snapshot.checked_end) {
                 ++cost.pages_skipped;
                 continue;
+            }
+            if (!inserted) {
+                MemReadLog::Compared(page + begin, stop - begin); // HEADCHI_LATE_BIND
             }
             // EDEN_NX2_EXP26 & 2: an inline SSE2 compare instead of the ucrt memcmp.
             const bool same =
@@ -6318,6 +6856,7 @@ void BufferCache<P>::CheckNativeBankPagesTracked(DAddr device_addr, u32 size, in
                 ++slot_stats->compared[reason];
             }
         }
+        MemReadLog::Compared(page, Core::DEVICE_PAGESIZE); // HEADCHI_LATE_BIND
         // EDEN_NX2_EXP26 & 2: an inline SSE2 compare instead of the ucrt memcmp.
         if ((trims & 2) != 0
                 ? VideoCommon::Nx2BytesEqual(snapshot.words.data(), guest, Core::DEVICE_PAGESIZE)
@@ -7404,6 +7943,9 @@ void BufferCache<P>::UpdateIndexBuffer() {
     const u32 draw_size = (index_buffer_ref.count + index_buffer_ref.first) * u32(index_buffer_ref.FormatSizeInBytes());
     const u32 size = (std::min)(address_size, draw_size);
     const auto resolve = [&]() -> Binding {
+        if (bind_plan != nullptr && !bind_plan->check) [[unlikely]] {
+            return PlannedBinding(bind_plan->index); // HEADCHI_BIND_PLAN=1
+        }
         const std::optional<DAddr> device_addr =
             TranslateBind(BindAddrMemo(), gpu_addr_begin, index_addr_memo);
         if (size == 0 || !device_addr) {
@@ -7423,6 +7965,11 @@ void BufferCache<P>::UpdateIndexBuffer() {
         return;
     }
     channel_state->index_buffer = resolve();
+    if (bind_plan != nullptr && bind_plan->check) [[unlikely]] {
+        const Binding& today = channel_state->index_buffer;
+        Headchii::BindPlan::CompareRange(Headchii::BindPlan::Index, 0, bind_plan->index,
+                                         {today.device_addr, today.size});
+    }
 }
 
 template <class P>
@@ -7527,6 +8074,10 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index, const CacheInputs& inputs) {
     }
     const GPUVAddr gpu_addr_end = native ? gpu_addr_begin + native_size : limit.Address() + 1;
     const auto resolve = [&]() -> Binding {
+        if (bind_plan != nullptr && !bind_plan->check) [[unlikely]] {
+            static_assert(NUM_VERTEX_BUFFERS <= Headchii::BindPlan::Streams);
+            return PlannedBinding(bind_plan->vertex[index]); // HEADCHI_BIND_PLAN=1
+        }
         // FRITCHII_BIND_ADDR_MEMO: through the stream's memo, and a disabled stream is not
         // translated (it becomes NULL_BINDING below whatever the translation gives).
         const bool addr_memo = BindAddrMemo();
@@ -7556,6 +8107,11 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index, const CacheInputs& inputs) {
         update_keep != 0 ? KeepGeometryBinding(index, gpu_addr_begin, gpu_addr_end,
                                                static_cast<u32>(array.enable), resolve)
                          : resolve();
+    if (bind_plan != nullptr && bind_plan->check) [[unlikely]] {
+        Headchii::BindPlan::CompareRange(Headchii::BindPlan::Vertex, index,
+                                         bind_plan->vertex[index],
+                                         {binding.device_addr, binding.size});
+    }
     channel_state->vertex_buffers[index] = binding;
     UpdateVertexBufferSlot(index, binding);
 }
@@ -7625,8 +8181,19 @@ Binding BufferCache<P>::KeepGeometryBinding(u32 slot, GPUVAddr begin, u64 extent
 
 template <class P>
 void BufferCache<P>::UpdateDrawIndirect() {
-    const auto update = [this](GPUVAddr gpu_addr, size_t size, Binding& binding) {
+    using Headchii::BindPlan::Range;
+    const auto update = [this](GPUVAddr gpu_addr, size_t size, Binding& binding,
+                               const Range* planned) {
+        if (planned != nullptr && !bind_plan->check) [[unlikely]] {
+            binding = PlannedBinding(*planned); // HEADCHI_BIND_PLAN=1
+            return;
+        }
         const std::optional<DAddr> device_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+        if (planned != nullptr) [[unlikely]] {
+            Headchii::BindPlan::CompareRange(
+                Headchii::BindPlan::Indirect, 0, *planned,
+                device_addr ? Range{*device_addr, static_cast<u32>(size)} : Range{});
+        }
         if (!device_addr) {
             binding = NULL_BINDING;
             return;
@@ -7639,10 +8206,12 @@ void BufferCache<P>::UpdateDrawIndirect() {
     };
     const auto* const indirect = Inputs().DrawIndirect();
     if (indirect->include_count) {
-        update(indirect->count_start_address, sizeof(u32), channel_state->count_buffer_binding);
+        update(indirect->count_start_address, sizeof(u32), channel_state->count_buffer_binding,
+               bind_plan != nullptr ? &bind_plan->count : nullptr);
     }
     update(indirect->indirect_start_address, indirect->buffer_size,
-           channel_state->indirect_buffer_binding);
+           channel_state->indirect_buffer_binding,
+           bind_plan != nullptr ? &bind_plan->indirect : nullptr);
 }
 
 template <class P>
@@ -8806,6 +9375,7 @@ bool BufferCache<P>::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
 template <class P>
 BufferId BufferCache<P>::CreateBuffer(DAddr device_addr, u32 wanted_size,
                                       bool sparse_compatible) {
+    Headchii::FrameZones::PartScope zones_part{&Headchii::FrameZones::Parts::buffers};
     DAddr device_addr_end = Common::AlignUp(device_addr + wanted_size, CACHING_PAGESIZE);
     device_addr = Common::AlignDown(device_addr, CACHING_PAGESIZE);
     wanted_size = static_cast<u32>(device_addr_end - device_addr);
@@ -8817,6 +9387,9 @@ BufferId BufferCache<P>::CreateBuffer(DAddr device_addr, u32 wanted_size,
     auto& new_buffer = slot_buffers[new_buffer_id];
     const size_t size_bytes = new_buffer.SizeBytes();
     MemStageStats::BufferCreated(size_bytes);
+    zones_part.SetBytes(size_bytes);
+    ++HeadchiBufferGcRetain::g_counts.made;
+    HeadchiBufferGcRetain::g_counts.made_bytes += size_bytes;
     // EDEN_NX2_BUFFER_CHURN_STATS: why (Fable's design 8.3).
     if (VideoCommon::BufferChurnStats::Enabled()) [[unlikely]] {
         using VideoCommon::BufferChurnStats::Created;
@@ -8839,6 +9412,10 @@ BufferId BufferCache<P>::CreateBuffer(DAddr device_addr, u32 wanted_size,
         // The barrier a join copy ends with (CopyBuffer) also ordered the clear above before a
         // reordered upload in a later submission; keep it when every copy was skipped.
         runtime.PostCopyBarrier();
+    }
+    if constexpr (!IS_OPENGL) {
+        // HEADCHI_READ_SIDE_MAKE: after the clear and the joins, so none of them is newer.
+        new_buffer.SetMadeStamp(runtime.CurrentTick());
     }
     Register(new_buffer_id);
     TouchBuffer(new_buffer, new_buffer_id);
@@ -9243,6 +9820,8 @@ bool BufferCache<P>::SynchronizeGeometry(Buffer& buffer, DAddr device_addr, u32 
 template <class P>
 void BufferCache<P>::UploadMemory(Buffer& buffer, u64 total_size_bytes, u64 largest_copy,
                                   std::span<BufferCopy> copies) {
+    const Headchii::FrameZones::PartScope zones_part{&Headchii::FrameZones::Parts::uploads,
+                                                     total_size_bytes};
     MemStageStats::Uploaded(copies.size(), total_size_bytes);
     const Common::WriteRing::ReadSiteScope read_site{"buffer upload"};
     // FRITCHII_BANK_CENSUS: the pages these copies read from guest memory (the bank check's next
@@ -9255,10 +9834,26 @@ void BufferCache<P>::UploadMemory(Buffer& buffer, u64 total_size_bytes, u64 larg
             census_uploads->Mark(buffer.CpuAddr() + copy.dst_offset, copy.size);
         }
     }
+    // With FRITCHII_HITCH_SPLIT=1 or HEADCHI_LONG_FRAME_LOG: an upload that holds its thread for
+    // 2 ms or more gets a line. The Hitch line counts texture uploads, not these.
+    const u64 timed_from = Common::Nx2Hitch::SplitEnabled() || Common::Nx2Hitch::LongFrame()
+                               ? Common::Nx2Hitch::NowNs()
+                               : 0;
     if constexpr (USE_MEMORY_MAPS_FOR_UPLOADS) {
         MappedUploadMemory(buffer, total_size_bytes, copies);
     } else {
         ImmediateUploadMemory(buffer, largest_copy, copies);
+    }
+    if (timed_from != 0) [[unlikely]] {
+        const u64 took = Common::Nx2Hitch::NowNs() - timed_from;
+        if (took >= 2'000'000) {
+            std::array<char, 17> thread{};
+            std::memcpy(thread.data(), Common::WriteRing::t_thread.data(), 16);
+            const char* const context = Common::WriteRing::t_read_context;
+            LOG_INFO(HW_GPU, "Slow buffer upload: {:.1f} ms, {} KiB in {} copies ({}, {})",
+                     static_cast<double>(took) / 1e6, total_size_bytes >> 10, copies.size(),
+                     thread[0] != '\0' ? thread.data() : "?", context != nullptr ? context : "-");
+        }
     }
 }
 
@@ -9290,23 +9885,104 @@ void BufferCache<P>::ImmediateUploadMemory([[maybe_unused]] Buffer& buffer,
 }
 
 template <class P>
+bool BufferCache<P>::ShareUploadReads(Buffer& buffer, std::span<u8> staging,
+                                      std::span<const BufferCopy> copies, bool awake) {
+    const u32 threads = Headchii::CopyShare::Threads();
+    // FRITCHII_BACK_READ_AUDIT counts this thread's reads: it reads them all itself then.
+    if ((!awake && threads == 0) || BackReadAudit::ActiveHere()) {
+        return false;
+    }
+    const DAddr buffer_start = buffer.CpuAddr();
+    copy_share_scratched.clear();
+    u64 total = 0;
+    bool any_scratched = false;
+    for (const BufferCopy& copy : copies) {
+        if (copy.src_offset != total) {
+            return false; // not one after the other in the staging memory
+        }
+        total += copy.size;
+        const DAddr device_addr = buffer_start + copy.dst_offset;
+        // Both only on this thread, which may wait here or owns what they look at.
+        VideoCommon::OneFollower::BeforeEngineRead(device_addr, copy.size);
+        const bool scratched = native_bank_flagged_on &&
+                               NativeBankAnySnapshot(device_addr, device_addr + copy.size);
+        copy_share_scratched.push_back(scratched);
+        any_scratched |= scratched;
+    }
+    if (total > staging.size()) {
+        return false;
+    }
+    if (any_scratched) {
+        native_bank_refresh_scratch.resize_destructive(total);
+    }
+    const auto read = [&memory = device_memory, buffer_start, copies, staging = staging.data(),
+                       scratched = copy_share_scratched.data(),
+                       scratch = native_bank_refresh_scratch.data()](u64 offset,
+                                                                     u64 size) noexcept {
+        // The last copy that begins at or before `offset`.
+        size_t i = static_cast<size_t>(
+            std::ranges::upper_bound(copies, offset, {}, &BufferCopy::src_offset) -
+            copies.begin() - 1);
+        for (; size != 0; ++i) {
+            const u64 into = offset - copies[i].src_offset;
+            const u64 bytes = (std::min)(size, static_cast<u64>(copies[i].size) - into);
+            const DAddr device_addr = buffer_start + copies[i].dst_offset + into;
+            // As in MappedUploadMemory: never read back from the staging memory.
+            if (scratched[i]) {
+                memory.ReadBlockUnsafe(device_addr, scratch + offset, bytes);
+                std::memcpy(staging + offset, scratch + offset, bytes);
+            } else {
+                memory.ReadBlockUnsafe(device_addr, staging + offset, bytes);
+            }
+            offset += bytes;
+            size -= bytes;
+        }
+    };
+    if (awake) {
+        return Headchii::CopyAwake::GetPool().Share(total, read, Headchii::CopyAwake::g_counts);
+    }
+    return Headchii::CopyShare::Share(total, threads, read, Headchii::CopyShare::g_counts);
+}
+
+template <class P>
 void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
                                         [[maybe_unused]] u64 total_size_bytes,
                                         [[maybe_unused]] std::span<BufferCopy> copies) {
     if constexpr (USE_MEMORY_MAPS) {
+        namespace CopyAwake = Headchii::CopyAwake;
+        const u64 counted_from = CopyAwake::Wanted() != 0 ? CopyAwake::NowNs() : 0;
         auto upload_staging = runtime.UploadStagingBuffer(total_size_bytes);
         const std::span<u8> staging_pointer = upload_staging.mapped_span;
-        for (BufferCopy& copy : copies) {
+        const bool large = total_size_bytes >= Headchii::CopyShare::MinBytes;
+        const u64 large_from = large ? Common::Nx2Hitch::NowNs() : 0;
+        const u32 awake = CopyAwake::Threads();
+        const bool hot = awake >= 2 && total_size_bytes >= CopyAwake::MinBytes &&
+                         CopyAwake::g_burst.Note(total_size_bytes, counted_from);
+        const CopyAwake::Way way = CopyAwake::WayFor(
+            total_size_bytes, Headchii::CopyShare::Threads(), awake, hot);
+        const bool already_read =
+            way != CopyAwake::Way::Alone &&
+            ShareUploadReads(buffer, staging_pointer, copies, way == CopyAwake::Way::Awake);
+        for (size_t index = 0; index < copies.size(); ++index) {
+            BufferCopy& copy = copies[index];
             u8* const src_pointer = staging_pointer.data() + copy.src_offset;
             const DAddr device_addr = buffer.CpuAddr() + copy.dst_offset;
-            VideoCommon::OneFollower::BeforeEngineRead(device_addr, copy.size);
+            if (!already_read) {
+                VideoCommon::OneFollower::BeforeEngineRead(device_addr, copy.size);
+            }
             // FRITCHII_BANK_FLAGGED: the bank snapshots of these bytes become what the host
             // buffer gets (guest memory may hold newer bytes already). Never read back from the
             // staging memory: it is write-combined, uncached for the CPU (reading it back cost
             // 60% of the back thread at 2,500 pages a second). A copy over a snapshotted page
             // reads guest memory once into cached scratch, which fills staging and snapshots.
-            if (native_bank_flagged_on &&
-                NativeBankAnySnapshot(device_addr, device_addr + copy.size)) [[unlikely]] {
+            if (already_read) {
+                if (copy_share_scratched[index]) {
+                    RefreshNativeBankSnapshots(device_addr, copy.size,
+                                               native_bank_refresh_scratch.data() +
+                                                   copy.src_offset);
+                }
+            } else if (native_bank_flagged_on &&
+                       NativeBankAnySnapshot(device_addr, device_addr + copy.size)) [[unlikely]] {
                 native_bank_refresh_scratch.resize_destructive(copy.size);
                 u8* const scratch = native_bank_refresh_scratch.data();
                 device_memory.ReadBlockUnsafe(device_addr, scratch, copy.size);
@@ -9327,14 +10003,33 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
             }
             // Large uploads are mostly geometry the host GPU now has its own copy of: TickFrame
             // marks their guest memory cold (see TextureCache::RefreshContents).
+            // HEADCHI_BUFFER_HINT: 2 records nothing; 1 stops at MaxEntries and says so (the
+            // window then plans nothing, as its repeats can't be told).
             if (copy.size >= 256_KiB) {
-                uploaded_buffer_ranges.emplace_back(device_addr, copy.size);
+                static const int hint_mode = VideoCore::Nx2Debug::EnvSwitch("HEADCHI_BUFFER_HINT");
+                if (hint_mode != 1 && hint_mode != 2) {
+                    uploaded_buffer_ranges.emplace_back(device_addr, copy.size);
+                } else if (hint_mode == 1) {
+                    if (uploaded_buffer_ranges.size() < HeadchiBufferHint::MaxEntries) {
+                        uploaded_buffer_ranges.emplace_back(device_addr, copy.size);
+                    } else {
+                        headchi_hint_over = true;
+                    }
+                }
             }
             // Apply the staging offset
             copy.src_offset += upload_staging.offset;
         }
+        if (large) {
+            Headchii::CopyShare::g_counts.Note(total_size_bytes,
+                                               Common::Nx2Hitch::NowNs() - large_from);
+        }
         const bool can_reorder = runtime.CanReorderUpload(buffer, copies);
         runtime.CopyBuffer(buffer, upload_staging.buffer, copies, true, can_reorder);
+        if (counted_from != 0) [[unlikely]] {
+            CopyAwake::g_counts.Note(total_size_bytes, CopyAwake::NowNs() - counted_from,
+                                     already_read);
+        }
     }
 }
 

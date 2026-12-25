@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/logging.h"
 #include "common/assert.h"
 #include "input_common/input_engine.h"
@@ -256,6 +257,42 @@ void InputEngine::ResetAnalogState() {
     }
 }
 
+void InputEngine::ResetControllerInput(const PadIdentifier& identifier) {
+    {
+        std::scoped_lock lock{mutex};
+        auto& controller = controller_list.at(identifier);
+        for (auto& [index, value] : controller.buttons) {
+            value = false;
+        }
+        for (auto& [index, value] : controller.hat_buttons) {
+            value = 0;
+        }
+        for (auto& [index, value] : controller.axes) {
+            value = 0.0f;
+        }
+        for (auto& [index, value] : controller.motions) {
+            value = {};
+        }
+    }
+
+    std::scoped_lock lock{mutex_callback};
+    for (const auto& [key, poller] : callback_list) {
+        if (poller.identifier != identifier || !poller.callback.on_change) {
+            continue;
+        }
+        switch (poller.type) {
+        case EngineInputType::Analog:
+        case EngineInputType::Button:
+        case EngineInputType::HatButton:
+        case EngineInputType::Motion:
+            poller.callback.on_change();
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 void InputEngine::TriggerOnButtonChange(const PadIdentifier& identifier, int button, bool value) {
     std::scoped_lock lock{mutex_callback};
     for (const auto& poller_pair : callback_list) {
@@ -466,6 +503,14 @@ int InputEngine::SetCallback(InputIdentifier input_identifier) {
     ++last_callback_key;
     callback_list.insert_or_assign(last_callback_key, std::move(input_identifier));
     return last_callback_key;
+}
+
+bool InputEngine::IsButtonBound(const PadIdentifier& identifier, int button) const {
+    std::scoped_lock lock{mutex_callback};
+    return std::ranges::any_of(callback_list, [&](const auto& entry) {
+        return entry.second.type == EngineInputType::Button && entry.second.index == button &&
+               entry.second.identifier == identifier;
+    });
 }
 
 void InputEngine::SetMappingCallback(MappingCallback callback) {

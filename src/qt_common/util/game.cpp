@@ -151,8 +151,9 @@ bool MakeShortcutIcoPath(const u64 program_id, const std::string_view game_file_
     }
 
     // Create icon file path
-    out_icon_path /= (program_id == 0 ? fmt::format("eden-{}.{}", game_file_name, ico_extension)
-                                      : fmt::format("eden-{:016X}.{}", program_id, ico_extension));
+    out_icon_path /= Common::FS::ToU8String(
+        program_id == 0 ? fmt::format("eden-{}.{}", game_file_name, ico_extension)
+                        : fmt::format("eden-{:016X}.{}", program_id, ico_extension));
     return true;
 }
 
@@ -172,7 +173,8 @@ void OpenNANDFolder() {
 void OpenSaveFolder() {
     const auto path =
         Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) / "user/save/0000000000000000";
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(path.string())));
+    QDesktopServices::openUrl(
+        QUrl::fromLocalFile(QString::fromStdString(Common::FS::PathToUTF8String(path))));
 }
 
 void OpenSDMCFolder() {
@@ -409,12 +411,13 @@ void CreateShortcut(const std::string& game_path, const u64 program_id,
     std::filesystem::path command = GetEdenCommand();
 
     // Shortcut path
-    std::filesystem::path shortcut_path = GetShortcutPath(target);
+    const std::string shortcut_dir = GetShortcutPath(target);
+    const std::filesystem::path shortcut_path{Common::FS::ToU8String(shortcut_dir)};
 
-    if (!std::filesystem::exists(shortcut_path)) {
-        CreateShortcutMessagesGUI(ShortcutMessages::Failed,
-                                  QString::fromStdString(shortcut_path.generic_string()));
-        LOG_ERROR(Frontend, "Invalid shortcut target {}", shortcut_path.generic_string());
+    std::error_code shortcut_ec;
+    if (!std::filesystem::exists(shortcut_path, shortcut_ec)) {
+        CreateShortcutMessagesGUI(ShortcutMessages::Failed, QString::fromStdString(shortcut_dir));
+        LOG_ERROR(Frontend, "Invalid shortcut target {}", shortcut_dir);
         return;
     }
 
@@ -467,7 +470,7 @@ void CreateShortcut(const std::string& game_path, const u64 program_id,
         QtCommon::Frontend::Critical(
             tr("Create Icon"),
             tr("Cannot create icon file. Path \"%1\" does not exist and cannot be created.")
-                .arg(QString::fromStdString(out_icon_path.string())));
+                .arg(QString::fromStdString(Common::FS::PathToUTF8String(out_icon_path))));
     }
 
 #if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
@@ -573,7 +576,7 @@ bool SaveIconToFile(const std::filesystem::path& icon_path, const QImage& image)
         .id_count = static_cast<WORD>(scale_sizes.size()),
     };
 
-    Common::FS::IOFile icon_file(icon_path.string(), Common::FS::FileAccessMode::Write,
+    Common::FS::IOFile icon_file(icon_path, Common::FS::FileAccessMode::Write,
                                  Common::FS::FileType::BinaryFile);
     if (!icon_file.IsOpen()) {
         return false;

@@ -11,6 +11,7 @@
 #include "common/param_package.h"
 #include "common/polyfill_thread.h"
 #include "common/settings_input.h"
+#include "common/shutdown_watch.h"
 #include "common/thread.h"
 #include "input_common/drivers/gc_adapter.h"
 
@@ -392,10 +393,17 @@ bool GCAdapter::DeviceConnected(std::size_t port) const {
 }
 
 void GCAdapter::Reset() {
-    adapter_scan_thread = {};
-    adapter_input_thread = {};
+    {
+        const Common::ShutdownWatch::WaitScope wait{"GameCube adapter: ScanGCAdapter thread to end"};
+        adapter_scan_thread = {};
+    }
+    {
+        const Common::ShutdownWatch::WaitScope wait{"GameCube adapter: GCAdapter thread to end"};
+        adapter_input_thread = {};
+    }
     usb_adapter_handle = nullptr;
     pads = {};
+    const Common::ShutdownWatch::WaitScope wait{"GameCube adapter: libusb_exit (its I/O thread)"};
     libusb_ctx = nullptr;
 }
 

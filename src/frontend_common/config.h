@@ -234,6 +234,8 @@ protected:
     std::unique_ptr<CSimpleIniA> config;
     std::string config_loc;
     const bool global;
+    /// The file was there and could not be opened: the values are defaults, never saved over it.
+    bool unreadable{};
 
 private:
     void WritePreparedSetting(const std::string& key, const std::string& adjusted_value,

@@ -42,6 +42,7 @@
 #include "video_core/pending_maps.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_timestamp.h"
+#include "video_core/headchi_read_name.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
@@ -70,6 +71,11 @@ struct GPU::Impl {
 
     ~Impl() {
         NotifyShutdown();
+        // Headchii (from Lichii #3980): a queued memory release can be the last owner of a heap
+        // mapping, which unmaps through the renderer. Not in NotifyShutdown: guest threads still
+        // run then and may hold the cache locks an unmap takes, and services queue more commands
+        // until they close.
+        gpu_thread.DropQueuedCommands();
         // Rasterizer teardown flushes commands and invalidates the bound engine's dirty flags.
         // Keep channels, their scheduler references, and the graphics context alive until then.
         renderer.reset();
@@ -519,7 +525,10 @@ struct GPU::Impl {
         const u64 run_pages = ReadRunStats::t_run_pages;
         const ReadRunStats::ReadBytes read_bytes =
             ReadRunStats::g_enabled ? ReadRunStats::t_read_bytes : ReadRunStats::ReadBytes{};
-        const u64 run_start = ReadRunStats::g_enabled ? VideoCore::AsyncReadback::Now() : 0;
+        namespace ReadName = Headchii::ReadName;
+        const u64 run_start = ReadRunStats::g_enabled || ReadName::On()
+                                  ? VideoCore::AsyncReadback::Now()
+                                  : 0;
         // EDEN_NX2_EXP72: everything this read lacks is in a fence download already submitted:
         // wait for it to land instead of a new copy behind all the work recorded since.
         if (raster_area.fence_download != 0 &&
@@ -532,7 +541,16 @@ struct GPU::Impl {
                                        read_bytes);
                 NoteReadWriter(ReadRunStats::Kind::FenceDownload, wait_ns);
             }
+            if (ReadName::On()) [[unlikely]] {
+                NameRead(addr, size, raster_area, ReadName::Way::FenceCopy, run_start, 0, 0);
+            }
             return raster_area;
+        }
+        u64 failed_fence_ns = 0;
+        if (raster_area.fence_download != 0 && ReadName::On()) [[unlikely]] {
+            // The wait above ran out: a part of its own, and nothing of it is the new copy's.
+            failed_fence_ns = VideoCore::AsyncReadback::Now() - run_start;
+            ReadName::ForgetCut(ReadRunStats::t_writer_answer);
         }
         raster_area.preemtive = true;
         // A guest CPU read of GPU-written memory (reactive flushing): count them, they decide
@@ -550,6 +568,7 @@ struct GPU::Impl {
         // earlier read's downloads cover (in_flight) only waits; with the switch off it flushes
         // as before, which lands or downloads those bytes again.
         const bool async = VideoCore::Nx2Debug::Experiment(49) != 0;
+        u64 to_flushed_ns = 0;
         if (!async || !raster_area.in_flight) {
             const u64 fence = RequestSyncOperation([this, raster_area, area_size, async]() {
                 // Its own zone: it runs in whatever zone TickWork runs in (a draw's, mostly).
@@ -569,8 +588,8 @@ struct GPU::Impl {
             });
             gpu_thread.TickGPU(is_async);
             WaitForSyncOperation(fence);
-            AsyncReadback::Add(AsyncReadback::g_counters.to_flushed_ns,
-                               AsyncReadback::Now() - request);
+            to_flushed_ns = AsyncReadback::Now() - request;
+            AsyncReadback::Add(AsyncReadback::g_counters.to_flushed_ns, to_flushed_ns);
         }
         AsyncReadback::Read kind = AsyncReadback::Read::Sync;
         if (async) {
@@ -592,7 +611,58 @@ struct GPU::Impl {
                                    read_bytes);
             NoteReadWriter(read_kind, wait_ns);
         }
+        if (ReadName::On()) [[unlikely]] {
+            NameRead(addr, size, raster_area,
+                     kind == AsyncReadback::Read::InFlight ? ReadName::Way::OnItsWay
+                                                           : ReadName::Way::NewCopy,
+                     run_start, failed_fence_ns, to_flushed_ns);
+        }
         return raster_area;
+    }
+
+    /// HEADCHI_READ_NAME: logs the read that just ended if it waited long enough.
+    void NameRead(DAddr addr, u64 size, const VideoCore::RasterizerDownloadArea& area,
+                  Headchii::ReadName::Way way, u64 start, u64 fence_ns, u64 recorded_ns) {
+        namespace ReadName = Headchii::ReadName;
+        namespace ReadRunStats = VideoCommon::ReadRunStats;
+        const u64 now = VideoCore::AsyncReadback::Now();
+        if (now - start < ReadName::LeastNs()) {
+            return;
+        }
+        const ReadName::Gate::Answer gate = ReadName::g_gate.Ask(now);
+        if (gate.skipped != 0) {
+            LOG_INFO(HW_GPU, "Long read (HEADCHI_READ_NAME): {} more were not logged before this",
+                     gate.skipped);
+        }
+        if (!gate.log) {
+            return;
+        }
+        ReadName::Read read{
+            .thread = Common::Nx2Hitch::t_thread_name.data(),
+            .address = addr,
+            .size = size,
+            .area_begin = area.start_address,
+            .area_end = area.end_address,
+            .way = way,
+            .total_ns = now - start,
+            .fence_ns = fence_ns,
+            .recorded_ns = recorded_ns,
+        };
+        if (ReadRunStats::g_enabled) {
+            const ReadRunStats::WriterAnswer& answer = ReadRunStats::t_writer_answer;
+            const ReadRunStats::WriteMark& mark = answer.found ? answer.mark : answer.area_mark;
+            read.writers_on = true;
+            read.writer_found = answer.found || answer.area_found;
+            read.page_only = !answer.found;
+            read.writer = ReadRunStats::WriterKindName(mark.writer.kind);
+            read.program = mark.writer.program;
+            read.binding = mark.writer.binding;
+            read.age_ns = answer.read_ns > mark.time_ns ? answer.read_ns - mark.time_ns : 0;
+            read.cut = answer.cut;
+            read.until_written_ns = answer.writer_wait_ns;
+            read.after_written_ns = answer.rest_wait_ns;
+        }
+        LOG_INFO(HW_GPU, "Long read (HEADCHI_READ_NAME): {}", ReadName::Text(read));
     }
 
     /// FRITCHII_READ_RUNS: the read's writer, as GetFlushArea found it, and whether the read's

@@ -55,6 +55,8 @@ inline constexpr u64 AutoBudgetBytes = u64{7680} << 20;
 inline std::atomic<int> g_detected{-1};
 /// The main heap's budget at boot (EDEN_NX2_VRAM_LIMIT_MIB and FRITCHII_VRAM_SIM_OTHERS applied).
 inline std::atomic<u64> g_boot_budget{0};
+/// The main heap's size (EDEN_NX2_VRAM_LIMIT_MIB applied): the card's memory, not what is free.
+inline std::atomic<u64> g_main_heap{0};
 /// The resolution scale (up factor x 100) RefuseScale turned down to 1x, 0 if none.
 inline std::atomic<u32> g_refused_scale_percent{0};
 
@@ -91,6 +93,7 @@ inline void Decide(u64 heap_size, u64 budget, bool integrated) {
                        (heap_size < AutoHeapBytes || (budget != 0 && budget < AutoBudgetBytes));
     const int before = g_detected.exchange(is_small ? 1 : 0, std::memory_order_relaxed);
     g_boot_budget.store(budget, std::memory_order_relaxed);
+    g_main_heap.store(heap_size, std::memory_order_relaxed);
     if (before == (is_small ? 1 : 0)) {
         return;
     }

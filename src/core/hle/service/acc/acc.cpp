@@ -52,6 +52,16 @@ static void SanitizeJPEGImageSize(std::vector<u8>& image) {
     const auto plain_image =
         stbi_load_from_memory(image.data(), static_cast<int>(image.size()), &original_width,
                               &original_height, &color_channels, STBI_rgb);
+    if (plain_image == nullptr) {
+        // An empty or damaged file: without a picture there is no size to read either.
+        // (After GoatTech-42, zortos293/Lichii#3074)
+        LOG_WARNING(Service_ACC, "The user provided image can't be read: {}. Falling back to "
+                                 "built-in backup...",
+                    stbi_failure_reason());
+        image.assign(Core::Constants::ACCOUNT_BACKUP_JPEG.begin(),
+                     Core::Constants::ACCOUNT_BACKUP_JPEG.end());
+        return;
+    }
 
     // Resize image to match 256*256
     if (original_width != profile_dimensions || original_height != profile_dimensions) {
@@ -66,6 +76,7 @@ static void SanitizeJPEGImageSize(std::vector<u8>& image) {
             LOG_ERROR(Service_ACC, "Failed to resize the user provided image.");
         }
     }
+    stbi_image_free(plain_image);
 
     image.resize((std::min)(image.size(), max_jpeg_image_size));
 }

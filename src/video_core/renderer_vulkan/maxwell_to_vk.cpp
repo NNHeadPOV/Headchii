@@ -260,6 +260,10 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
         case Settings::AstcRecompression::Bc3:
             tuple.format = is_srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
             break;
+        case Settings::AstcRecompression::Bc7:
+            // HEADCHI_BC7. Pictures that stay RGBA8 get their format from the texture cache.
+            tuple.format = is_srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+            break;
         }
     }
     if (!device.IsOptimalBcnSupported() && VideoCore::Surface::IsPixelFormatBCn(pixel_format)) {

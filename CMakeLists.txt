@@ -176,6 +176,19 @@ if (CXX_CLANG_CL)
             $<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>
         )
     endif()
+
+    # LLVM 21 to 23 turn a string length loop in a catch block into a call without the funclet it
+    # belongs to. WinEHPrepare then drops the call and the rest of the block, so handling the
+    # exception crashes. LLVM 24 fixes it and has no such options. ThinLTO runs the pass again when
+    # it links. (zortos293/Lichii#3864)
+    if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 21 AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 24)
+        foreach (option IN ITEMS -disable-loop-idiom-strlen -disable-loop-idiom-wcslen)
+            add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-mllvm ${option}>")
+            if (CMAKE_LINKER MATCHES "lld-link")
+                add_link_options(/mllvm:${option})
+            endif()
+        endforeach()
+    endif()
 endif()
 
 # Disable Warnings as Errors for MSVC
@@ -233,6 +246,21 @@ option(YUZU_USE_BUNDLED_SIRIT "Download bundled sirit" ${BUNDLED_SIRIT_DEFAULT})
 
 # FreeBSD 15+ has libusb, versions below should disable it
 cmake_dependent_option(ENABLE_LIBUSB "Enable the use of LibUSB" ON "WIN32 OR LINUX OR FREEBSD OR APPLE" OFF)
+if (ARCHITECTURE_x86_64 AND (LINUX OR MSVC) AND NOT CMAKE_CROSSCOMPILING AND NOT ANDROID)
+    find_program(RENHDRUM_RUSTC rustc)
+    find_program(RENHDRUM_CARGO cargo)
+    if (RENHDRUM_RUSTC AND RENHDRUM_CARGO)
+        execute_process(COMMAND "${RENHDRUM_RUSTC}" -vV OUTPUT_VARIABLE rustc_info ERROR_QUIET)
+        if (rustc_info MATCHES "release: ([0-9.]+)" AND CMAKE_MATCH_1 VERSION_GREATER_EQUAL 1.87)
+            if ((MSVC AND rustc_info MATCHES "host: x86_64-pc-windows-msvc") OR
+                (LINUX AND rustc_info MATCHES "host: x86_64-unknown-linux-gnu"))
+                set(RENHDRUM_SUPPORTED ON)
+            endif()
+        endif()
+    endif()
+endif()
+cmake_dependent_option(ENABLE_RENHDRUM "Build RenHDrum controller output from source" ON
+                       "RENHDRUM_SUPPORTED" OFF)
 
 cmake_dependent_option(ENABLE_OPENGL "Enable OpenGL" ON "NOT (WIN32 AND ARCHITECTURE_arm64) AND NOT APPLE AND NOT ANDROID" OFF)
 mark_as_advanced(FORCE ENABLE_OPENGL)

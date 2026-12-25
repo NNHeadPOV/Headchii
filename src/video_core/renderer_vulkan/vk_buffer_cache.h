@@ -74,6 +74,16 @@ public:
         return last_usage_tick;
     }
 
+    /// HEADCHI_READ_SIDE_MAKE: the clock's stamp when the last command that filled the new buffer
+    /// was recorded (BufferCache::CreateBuffer: the clear, the copies of the buffers it replaces).
+    [[nodiscard]] u64 MadeStamp() const noexcept {
+        return made_stamp;
+    }
+
+    void SetMadeStamp(u64 stamp) noexcept {
+        made_stamp = stamp;
+    }
+
     [[nodiscard]] std::span<const u8> Mapped() const noexcept {
         return buffer.IsHostCoherent() ? buffer.Mapped() : std::span<const u8>{};
     }
@@ -99,6 +109,7 @@ private:
     VideoCommon::UsageTracker tracker;
     VkDeviceAddress device_address{};
     u64 last_usage_tick{};
+    u64 made_stamp{};
     bool is_null{};
     bool sparse_compatible{};
 };
@@ -256,6 +267,10 @@ public:
 
     u64 GetDeviceMemoryUsage() const;
 
+    /// What the driver counts for this process in the card's main heap, and its budget for it.
+    /// False when it reports none, and for graphics that share the PC's memory.
+    bool MainHeapUsage(u64& usage, u64& budget) const;
+
     bool CanReportMemoryUsage() const;
 
     u32 GetUniformBufferAlignment() const;
@@ -346,6 +361,56 @@ public:
     void RebindStreamUniform(const StreamUniformRef& ref, u32 size) {
         mem_stage.PushDescriptor(UpdateDescriptorQueue::MakeBufferEntry(
             DescriptorForm(), ref.buffer, ref.device_address, ref.offset, size));
+    }
+
+    // HEADCHI_UNIFORM_ONCE (video_core/headchi_uniform_once.h): BindMappedUniformBuffer and
+    // RebindStreamUniform in parts, so that a stage's descriptors are added together.
+
+    using UniformEntry = DescriptorUpdateEntry;
+
+    [[nodiscard]] std::span<u8> AllocateStreamUniform(u32 size) {
+        const StagingBufferRef ref = staging_pool.Request(
+            size, MemoryUsage::Upload, false,
+            VideoCommon::BufferChurnStats::StagingCaller::UniformStream);
+        last_stream_uniform = StreamUniformRef{
+            .buffer = ref.buffer,
+            .device_address = ref.device_address,
+            .offset = static_cast<u32>(ref.offset),
+        };
+        return ref.mapped_span;
+    }
+
+    /// The same for every bind of a draw.
+    [[nodiscard]] bool UniformEntryForm() const noexcept {
+        return DescriptorForm();
+    }
+
+    [[nodiscard]] static UniformEntry MakeUniformEntry(bool form, const StreamUniformRef& ref,
+                                                       u32 size) {
+        return UpdateDescriptorQueue::MakeBufferEntry(form, ref.buffer, ref.device_address,
+                                                      ref.offset, size);
+    }
+
+    void PushUniformEntries(std::span<const UniformEntry> entries) {
+        mem_stage.PushDescriptors(entries);
+    }
+
+    /// For the check, as the two below.
+    [[nodiscard]] std::span<const UniformEntry> NewestUniformEntries(u32 count) const noexcept {
+        return mem_stage.NewestDescriptors(count);
+    }
+
+    [[nodiscard]] static bool SameUniformEntry(bool form, const UniformEntry& a,
+                                               const UniformEntry& b) noexcept {
+        return form ? a.address.address == b.address.address &&
+                          a.address.range == b.address.range &&
+                          a.address.format == b.address.format
+                    : a.buffer.buffer == b.buffer.buffer && a.buffer.offset == b.buffer.offset &&
+                          a.buffer.range == b.buffer.range;
+    }
+
+    [[nodiscard]] const u8* UniformCardBytes(const StreamUniformRef& ref, u32 size) const noexcept {
+        return staging_pool.UploadBytes(ref.buffer, ref.offset, size);
     }
 
     [[nodiscard]] VkDeviceSize SparseAlignmentFor(bool sparse_compatible) const noexcept {
@@ -477,6 +542,9 @@ private:
     bool limit_dynamic_storage_buffers = false;
     u32 max_dynamic_storage_buffers = (std::numeric_limits<u32>::max)();
 };
+
+// Else HEADCHI_UNIFORM_ONCE would silently do nothing.
+static_assert(Headchii::UniformOnce::OnceRuntime<BufferCacheRuntime>);
 
 struct BufferCacheParams {
     using Runtime = Vulkan::BufferCacheRuntime;

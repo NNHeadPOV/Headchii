@@ -62,6 +62,7 @@ struct Counts {
     u64 asked{};        ///< workers that took the work, begun in time or not
     u64 helped{};       ///< of `asked`: wrote at least one piece
     u64 helper_bytes{}; ///< of `bytes`: written by workers
+    u64 held{};         ///< frames that left entries for the next one (HEADCHI_LAND_ONE_BIG)
 };
 
 /// Writes one 2D block-linear level as SwizzleTexture does, in pieces of whole rows of blocks,

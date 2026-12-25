@@ -34,6 +34,7 @@
 #include "common/div_ceil.h"
 #include "common/dkb_frame_trace.h"
 #include "common/game_presets.h"
+#include "common/headchi_fast_close.h"
 #include "common/scope_exit.h"
 #include "common/display_hdr.h"
 #include "common/settings.h"
@@ -70,6 +71,7 @@
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/nx2_video_decoder.h"
 #include "video_core/nx2.h"
+#include "video_core/texture_cache/land_touch.h"
 #include "video_core/textures/decoders.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
@@ -408,6 +410,10 @@ public:
                 [this](u64 gpu_address, u64 size, const u8* data) {
                     BackSparseWrite(gpu_address, size, data);
                 });
+            if (VideoCommon::LandTouch::TouchesGame(VideoCommon::LandTouch::Mode())) {
+                VideoCommon::LandTouch::SetBackAhead(
+                    [this](u64 gpu_address, u64 size) { return BackAhead(gpu_address, size); });
+            }
             if (ReserveBlocks() != 0) {
                 m_reserve_thread = system.Kernel().RunOnHostCoreThread(
                     "nx2:GpuBacking", [this] { FillReserve(); });
@@ -417,6 +423,7 @@ public:
 
     ~INx2GpuSession() override {
         // Waits for a backing the GPU thread may be doing.
+        VideoCommon::LandTouch::SetBackAhead({});
         Tegra::Nx2SetSparseBacking({});
         m_reserve_stop.request_stop();
         if (m_reserve_thread.joinable()) {
@@ -1164,20 +1171,7 @@ private:
                                     start);
                     }
                 } else {
-                    const u64 block_address = start + block * SparseBlockSize;
-                    const u64 address = backing->address;
-                    it->second.blocks[block] = BlockBacked;
-                    RegisterGpuOnlyBacking(block_address, std::move(*backing), true);
-                    Nvidia::Devices::Nx2GpuMemoryRegistry::Get().BackSparse(block_address, address,
-                                                                            block_size);
-                    Tegra::Nx2SparseBlockWritten(start, block);
-                    m_sparse_backed_bytes += block_size;
-                    if (++m_sparse_blocks == 1 || (m_sparse_blocks % 64) == 0) {
-                        LOG_INFO(Service, "nx2:gpu {} sparse blocks backed ({} MiB); {} MiB of GPU-only "
-                                          "memory in use, peak {} MiB",
-                                 m_sparse_blocks, m_sparse_backed_bytes >> 20, m_gpu_only_bytes >> 20,
-                                 m_gpu_only_peak >> 20);
-                    }
+                    GiveBlock(start, it->second, block, block_size, std::move(*backing));
                 }
             }
             m_region_cv.notify_all();
@@ -1346,6 +1340,63 @@ private:
         Tegra::Nx2SparseTilesMapped(start, gpu_address - start, size, true);
         registry.MapSparseTile(gpu_address, cpu_address, size);
         MarkTiles(*region, gpu_address - start, size, true);
+    }
+
+    // Puts `backing` behind a block of the region at `start`. Needs m_region_mutex.
+    void GiveBlock(u64 start, SparseRegion& region, u64 block, u64 block_size,
+                   MappedBacking&& backing) {
+        const u64 block_address = start + block * SparseBlockSize;
+        const u64 address = backing.address;
+        region.blocks[block] = BlockBacked;
+        RegisterGpuOnlyBacking(block_address, std::move(backing), true);
+        Nvidia::Devices::Nx2GpuMemoryRegistry::Get().BackSparse(block_address, address, block_size);
+        Tegra::Nx2SparseBlockWritten(start, block);
+        m_sparse_backed_bytes += block_size;
+        if (++m_sparse_blocks == 1 || (m_sparse_blocks % 64) == 0) {
+            LOG_INFO(Service, "nx2:gpu {} sparse blocks backed ({} MiB); {} MiB of GPU-only "
+                              "memory in use, peak {} MiB",
+                     m_sparse_blocks, m_sparse_backed_bytes >> 20, m_gpu_only_bytes >> 20,
+                     m_gpu_only_peak >> 20);
+        }
+    }
+
+    // HEADCHI_LAND_TOUCH (video_core/texture_cache/land_touch.h), on the thread and under the locks
+    // of the BackSparseWrite that follows a frame or so later: [gpu_address, +size) will be written
+    // whole. In a GPU-only region that write gives every block it touches memory, also for zeros,
+    // so the blocks get the same memory now. Only from the reserve: what is not ready is left to
+    // the write, and this thread never waits for the kernel here. Sparse regions are left alone:
+    // there the write may leave blocks out (zeros over unwritten ones, the game's own tiles).
+    VideoCommon::LandTouch::Backed BackAhead(u64 gpu_address, u64 size) {
+        VideoCommon::LandTouch::Backed out{};
+        // BackSparseWrite's caller holds the first for all of its work: no block is pending here.
+        std::scoped_lock backing_lock{Tegra::g_nx2_sparse_backing_mutex};
+        std::scoped_lock lk{m_region_mutex};
+        auto it = m_sparse_regions.upper_bound(gpu_address);
+        if (size == 0 || it == m_sparse_regions.begin()) {
+            return out;
+        }
+        --it;
+        auto& [start, region] = *it;
+        if (!region.gpu_only || region.tiles || size > region.size ||
+            gpu_address - start > region.size - size) {
+            return out;
+        }
+        const u64 last = (gpu_address + size - 1 - start) / SparseBlockSize;
+        for (u64 block = (gpu_address - start) / SparseBlockSize; block <= last; ++block) {
+            if (region.blocks[block] != BlockEmpty) {
+                continue;
+            }
+            const u64 block_size =
+                (std::min)(SparseBlockSize, region.size - block * SparseBlockSize);
+            auto backing = TakeReserveBlock(block_size);
+            if (!backing) {
+                ++out.left;
+                continue;
+            }
+            GiveBlock(start, region, block, block_size, std::move(*backing));
+            ++out.given;
+        }
+        return out;
     }
 
     // Start of the region 214 made without the sparse flag that holds the range (by its flags,
@@ -1562,11 +1613,16 @@ private:
     /// table locks. Port of zortos293/Lichii #1413 (after godpow/Eglantine #503); there a GPU
     /// thread holding the texture cache lock waited for the page table lock, whose holder needed
     /// a core blocked on that cache lock (Mario Kart World hung loading a race).
+    /// While HEADCHI_LAND_TOUCH touches the game's pages the default is LandTouch::ReserveBlocks.
     static size_t ReserveBlocks() {
         static const size_t blocks = [] {
             const char* value = std::getenv("FRITCHII_SPARSE_RESERVE");
-            return value == nullptr ? size_t{4}
-                                    : static_cast<size_t>((std::clamp)(std::atoi(value), 0, 64));
+            if (value == nullptr) {
+                return VideoCommon::LandTouch::TouchesGame(VideoCommon::LandTouch::Mode())
+                           ? VideoCommon::LandTouch::ReserveBlocks
+                           : size_t{4};
+            }
+            return static_cast<size_t>((std::clamp)(std::atoi(value), 0, 64));
         }();
         return blocks;
     }
@@ -1731,13 +1787,10 @@ private:
     std::jthread m_cold_hint_thread{[this](std::stop_token stop) {
         Common::SetCurrentThreadName("nx2:ColdHint");
         Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
-        while (!stop.stop_requested()) {
-            for (int i = 0; i < 30 && !stop.stop_requested(); ++i) {
-                std::this_thread::sleep_for(std::chrono::seconds{1});
-            }
-            if (!stop.stop_requested()) {
-                HintColdBacking();
-            }
+        // A close joins this thread. Without HEADCHI_FAST_CLOSE that waits for the rest of a
+        // one-second sleep: 0.5 s on average, in all 156 closes measured.
+        while (Common::FastClose::WaitSeconds(stop, 30, Common::FastClose::Enabled())) {
+            HintColdBacking();
         }
     }};
 };

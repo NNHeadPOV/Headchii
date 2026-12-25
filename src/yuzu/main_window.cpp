@@ -100,6 +100,7 @@
 #include <QInputDialog>
 #include <QMimeData>
 #include <QPalette>
+#include <QProcess>
 #include <QProgressDialog>
 #include <QBoxLayout>
 #include <QDialog>
@@ -146,6 +147,7 @@ static FileSys::VirtualFile VfsDirectoryCreateFileWrapper(const FileSys::Virtual
 
 // Frontend //
 #include "frontend_common/play_time_manager.h"
+#include "frontend_common/save_move.h"
 
 #ifdef ENABLE_UPDATE_CHECKER
 #include "frontend_common/update_checker.h"
@@ -349,6 +351,11 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 
 // main.cpp: the test switches this launch runs with, grouped by where each came from.
 std::string Nx2SwitchSummary();
+// main.cpp: settles an automatic performance profile (and "Keep freed buffers") with the card the
+// first game runs on, and what the log says about the profile and the memory options.
+void Nx2SettleProfile(std::string_view card, bool separate, std::uint64_t memory);
+std::vector<std::string> Nx2ProfileReport();
+std::vector<std::string> Nx2OptionReport();
 
 #ifdef _WIN32
 // The Windows power plan and power mode (Settings > Power: Best power efficiency, Balanced, Best
@@ -431,8 +438,10 @@ static std::string WindowsPowerText() {
 constexpr int default_mouse_hide_timeout = 2500;
 constexpr int default_input_update_timeout = 1;
 constexpr int EmuThreadStopTimeoutMs = 10'000;
-// A teardown that keeps making progress (Common::ShutdownProgress) is waited for this long at
-// most before its thread is terminated.
+// A teardown is waited for this long after its last progress (Common::ShutdownProgress), and this
+// long in all, before the app gives up on its thread. Some steps (the device, the guest memory)
+// report nothing and took longer than one timeout after a long session.
+constexpr qint64 EmuThreadStallTimeoutMs = 60'000;
 constexpr qint64 MaxEmuThreadShutdownMs = 180'000;
 
 constexpr size_t CopyBufferSize = 1_MiB;
@@ -485,6 +494,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     QtCommon::Init(this);
 
     Common::FS::CreateEdenPaths();
+    // Before the settings are read: another window must not change the save folder after that.
+    FrontendCommon::RunningMark::OfHeadchii();
     this->config = std::make_unique<QtConfig>();
     MigrateFriztiSettings(FriztiStart::AskFirst);
     // New mods start disabled: saved at once (from the GUI thread), so a crash keeps it.
@@ -725,8 +736,7 @@ Settings::Frizti::Record LoadFriztiRecord() {
 
 void SaveFriztiRecord(const Settings::Frizti::Record& record) {
     const std::string text = Settings::Frizti::SerializeRecord(record);
-    if (Common::FS::WriteStringToFile(FriztiRecordPath(), Common::FS::FileType::TextFile, text) !=
-        text.size()) {
+    if (!Common::FS::ReplaceFileContents(FriztiRecordPath(), text)) {
         LOG_WARNING(Frontend, "Could not write {}",
                     Common::FS::PathToUTF8String(FriztiRecordPath()));
     }
@@ -1314,6 +1324,9 @@ void MainWindow::SoftwareKeyboardExit() {
     software_keyboard->ExitKeyboard();
 
     software_keyboard = nullptr;
+    if (render_window) {
+        render_window->setFocus();
+    }
 }
 
 void MainWindow::WebBrowserOpenWebPage(const std::string& main_url,
@@ -1500,6 +1513,8 @@ void MainWindow::InitializeWidgets() {
     message_label->setFrameStyle(QFrame::NoFrame);
     message_label->setContentsMargins(4, 0, 4, 0);
     message_label->setAlignment(Qt::AlignLeft);
+    // It only fills the row, so it takes no room from the texts.
+    message_label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusBar()->addPermanentWidget(message_label, 1);
 
     shader_warm_label = new QLabel();
@@ -1548,6 +1563,7 @@ void MainWindow::InitializeWidgets() {
     tas_label = new QLabel();
     tas_label->setObjectName(QStringLiteral("TASlabel"));
     tas_label->setFocusPolicy(Qt::NoFocus);
+    tas_label->hide(); // without a text it still took room
     statusBar()->insertPermanentWidget(0, tas_label);
 
     volume_popup = new QWidget(this);
@@ -1899,19 +1915,31 @@ void MainWindow::InitializeHotkeys() {
     connect_shortcut(QStringLiteral("Audio Volume Up"), &MainWindow::OnIncreaseVolume);
 
     connect_shortcut(QStringLiteral("Toggle Framerate Limit"), [this] {
+        if (!emulation_running) {
+            return;
+        }
         // Ocarina of Time: its high refresh rate mode instead (unlocked, its logic ran fast).
         if (!ToggleOotHighRefresh()) {
+            RememberSpeedLimitBeforeHotkey();
             Settings::ToggleStandardMode();
         }
         SetFPSSuffix();
     });
 
     connect_shortcut(QStringLiteral("Toggle Turbo Speed"), [this] {
+        if (!emulation_running) {
+            return;
+        }
+        RememberSpeedLimitBeforeHotkey();
         Settings::ToggleTurboMode();
         SetFPSSuffix();
     });
 
     connect_shortcut(QStringLiteral("Toggle Slow Speed"), [this] {
+        if (!emulation_running) {
+            return;
+        }
+        RememberSpeedLimitBeforeHotkey();
         Settings::ToggleSlowMode();
         SetFPSSuffix();
     });
@@ -2507,6 +2535,9 @@ bool MainWindow::SelectAndSetCurrentUser(
 
 void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletParameters params,
                           StartGameType type) {
+    if (shutdown_game_in_progress) {
+        return;
+    }
 #ifdef LICHII_NX_TOOLS
     if (nx_metadata_write_in_progress) {
         QMessageBox::information(this, tr("NX Archive"),
@@ -2595,7 +2626,15 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                                                       Settings::values.vulkan_device_name.GetValue());
         Settings::SetOcarinaCardRunsDlss(card < vk_device_records.size() &&
                                          VkDeviceInfo::RunsDlss(vk_device_records[card]));
+        // The performance profile goes by the same card. Nothing of the game is loaded yet.
+        if (card < vk_device_records.size()) {
+            const VkDeviceInfo::Record& record = vk_device_records[card];
+            Nx2SettleProfile(record.device_name,
+                             record.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+                             record.local_memory);
+        }
     }
+    Nx2SettleProfile({}, false, 0); // still open: no card is known
 
     if (title_id == Settings::MarioKartWorldProgramId && !asked_recommended_mkw_settings) {
         asked_recommended_mkw_settings = true;
@@ -2617,6 +2656,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         Settings::UpdateGPUAccuracy();
         LOG_INFO(Config, "Applied recommended MKW settings after per-game configuration");
     }
+    speed_limit_before_hotkeys.reset();
     Settings::LogSettings();
 
     if (UISettings::values.select_user_on_boot && !user_flag_cmd_line) {
@@ -2679,6 +2719,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     // Create and start the emulation thread
     QtCommon::emu_thread = std::make_unique<EmuThread>();
+    // Before the thread starts: a signal sent before this would be lost.
+    connect(QtCommon::emu_thread.get(), &EmuThread::LoadProgress, loading_screen,
+            &LoadingScreen::OnLoadProgress, Qt::QueuedConnection);
     emit EmulationStarting();
     QtCommon::emu_thread->start();
 
@@ -2702,9 +2745,6 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     connect(render_window, &GRenderWindow::Closed, this, &MainWindow::OnStopGame);
     connect(render_window, &GRenderWindow::MouseActivity, this, &MainWindow::OnMouseActivity);
-
-    connect(QtCommon::emu_thread.get(), &EmuThread::LoadProgress, loading_screen,
-            &LoadingScreen::OnLoadProgress, Qt::QueuedConnection);
 
     connect(
         QtCommon::emu_thread.get(), &EmuThread::ShaderCacheReloadStarted, this,
@@ -2773,6 +2813,12 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     } else {
         LOG_INFO(Frontend, "Test switches: none set");
     }
+    for (const std::string& line : Nx2ProfileReport()) {
+        LOG_INFO(Frontend, "Performance profile: {}", line);
+    }
+    for (const std::string& line : Nx2OptionReport()) {
+        LOG_INFO(Frontend, "Settings option: {}", line);
+    }
     if (ProfilingMode::Active()) {
         const std::string& applied = ProfilingMode::Applied();
         LOG_INFO(Frontend, "Profiling mode ON: {}",
@@ -2791,7 +2837,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     emulation_running = true;
     if (ui->action_Fullscreen->isChecked()) {
         ShowFullscreen();
-    } else {
+    } else if (!(ui->action_Single_Window_Mode->isChecked() ? isMaximized()
+                                                            : render_window->isMaximized())) {
         if (Settings::IsDockedMode()) {
             ResetWindowSize1080();
         } else {
@@ -2805,6 +2852,29 @@ void MainWindow::BootGameFromList(const QString& filename, StartGameType with_co
     BootGame(filename, ApplicationAppletParameters(), with_config);
 }
 
+void MainWindow::RememberSpeedLimitBeforeHotkey() {
+    if (!speed_limit_before_hotkeys) {
+        speed_limit_before_hotkeys = SessionSpeedLimit{
+            .value = Settings::values.use_speed_limit.GetValue(),
+            .using_global = Settings::values.use_speed_limit.UsingGlobal(),
+        };
+    }
+}
+
+void MainWindow::UndoSessionSpeedChanges() {
+    // Only what the hotkeys changed is put back, in the scope (global or per-game) it was changed
+    // in: forcing the limit on here saved "Limit Speed Percent" as checked after every game,
+    // whatever the user had chosen.
+    // A configuration applied in a dialog that is still open replaces the hotkeys' change too.
+    if (speed_limit_before_hotkeys && !UISettings::values.configuration_applied &&
+        Settings::values.use_speed_limit.UsingGlobal() ==
+            speed_limit_before_hotkeys->using_global) {
+        Settings::values.use_speed_limit.SetValue(speed_limit_before_hotkeys->value);
+    }
+    speed_limit_before_hotkeys.reset();
+    Settings::values.current_speed_mode = Settings::SpeedMode::Standard;
+}
+
 bool MainWindow::OnShutdownBegin() {
     if (!emulation_running) {
         return false;
@@ -2814,15 +2884,15 @@ bool MainWindow::OnShutdownBegin() {
         shader_warm_run_dialog->close();
     }
 
-    if (ui->action_Fullscreen->isChecked()) {
+    // Closing Headchii itself (e.g. Alt+F4) leaves from fullscreen; only Stop returns to the list
+    // (from Lichii #2641, commit 235c3c303).
+    if (ui->action_Fullscreen->isChecked() && !close_pending) {
         HideFullscreen();
     }
 
     AllowOSSleep();
 
-    // Disable unlimited frame rate and turbo/slow modes
-    Settings::values.use_speed_limit.SetValue(true);
-    Settings::values.current_speed_mode = Settings::SpeedMode::Standard;
+    UndoSessionSpeedChanges();
 
     if (QtCommon::system->IsShuttingDown()) {
         status_bar_update_timer.stop();
@@ -2884,6 +2954,7 @@ void MainWindow::OnEmulationStopTimeExpired() {
         QtCommon::emu_thread->ForceStop();
         Common::ShutdownWatch::Step("frontend: emulation thread force-stopped, waiting for it");
         emu_force_stop_clock.start();
+        emu_progress_clock.start();
         shutdown_progress_seen = Common::ShutdownProgress();
         emu_terminate_timer.setSingleShot(true);
         emu_terminate_timer.start(EmuThreadStopTimeoutMs);
@@ -2893,17 +2964,21 @@ void MainWindow::OnEmulationStopTimeExpired() {
 }
 
 bool MainWindow::EmulationShutdownProgressing() {
+    if (!emu_force_stop_clock.isValid()) {
+        return false;
+    }
     const u64 progress = Common::ShutdownProgress();
-    const bool moved = progress != shutdown_progress_seen;
-    shutdown_progress_seen = progress;
-    return moved && emu_force_stop_clock.isValid() &&
+    if (progress != shutdown_progress_seen) {
+        shutdown_progress_seen = progress;
+        emu_progress_clock.start();
+    }
+    return emu_progress_clock.elapsed() < EmuThreadStallTimeoutMs &&
            emu_force_stop_clock.elapsed() < MaxEmuThreadShutdownMs;
 }
 
 void MainWindow::OnEmulationStopTimeout() {
-    // Terminating the thread mid-teardown can leave a lock it holds (the heap's, the driver's)
-    // taken for good, which froze the whole app. While the teardown still moves (pipeline caches
-    // written, pipelines destroyed), it gets another timeout.
+    // While the teardown still moves (pipeline caches written, pipelines destroyed) or has not
+    // stood still for long, it gets another timeout.
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning() &&
         EmulationShutdownProgressing()) {
         LOG_INFO(Frontend, "Emulation thread still shutting down after {} ms, waiting",
@@ -2911,17 +2986,30 @@ void MainWindow::OnEmulationStopTimeout() {
         emu_terminate_timer.start(EmuThreadStopTimeoutMs);
         return;
     }
-    TerminateEmulationThread();
+    AbandonEmulationThread();
     OnEmulationStopped();
 }
 
-void MainWindow::TerminateEmulationThread() {
-    if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
-        LOG_ERROR(Frontend, "Emulation thread failed to stop, terminating it");
-        Common::ShutdownWatch::Step("frontend: terminating the emulation thread");
-        QtCommon::emu_thread->terminate();
-        QtCommon::emu_thread->wait();
+void MainWindow::AbandonEmulationThread() {
+    if (!QtCommon::emu_thread || !QtCommon::emu_thread->isRunning()) {
+        return;
     }
+    // Fritchii #57: terminating the thread mid-teardown left a lock it held (the heap's, the
+    // driver's) taken for good and froze the whole app on "Closing software...". The process ends
+    // instead. The settings were written at boot, the pipeline caches early in the teardown.
+    // First the net: the steps after it can wait for a lock the stuck thread holds.
+    Common::ShutdownWatch::EndProcessAfter(std::chrono::seconds{10});
+    Common::ShutdownWatch::Step("frontend: giving up on the emulation thread");
+    LOG_CRITICAL(Frontend,
+                 "Emulation thread failed to stop ({} ms, {} ms since its last progress), ending "
+                 "the process{}",
+                 emu_force_stop_clock.elapsed(), emu_progress_clock.elapsed(),
+                 close_pending ? "" : " and starting Headchii again");
+    play_time_manager->Stop(); // writes the play time
+    if (!close_pending) {
+        ProfilingMode::StartAgain();
+    }
+    Common::ShutdownWatch::EndProcessNow();
 }
 
 void MainWindow::OnEmulationStopped() {
@@ -2931,6 +3019,7 @@ void MainWindow::OnEmulationStopped() {
     if (QtCommon::emu_thread && QtCommon::emu_thread->isRunning()) {
         return;
     }
+    UndoSessionSpeedChanges();
     shutdown_timer.stop();
     emu_terminate_timer.stop();
     Common::ShutdownWatch::Step("frontend: emulation thread ended, joining it");
@@ -2967,6 +3056,7 @@ void MainWindow::OnEmulationStopped() {
     }
     game_list->SetFilterFocus();
     tas_label->clear();
+    tas_label->hide();
     input_subsystem->GetTas()->Stop();
     OnTasStateChanged();
     render_window->FinalizeCamera();
@@ -3040,9 +3130,15 @@ void MainWindow::OnEmulationStopped() {
 }
 
 void MainWindow::ShutdownGame() {
-    if (!emulation_running) {
+    // The wait below runs events, a second exit message of the game among them: without the
+    // guard each one started another stop inside this one (from Lichii #2502, commit e7893bead).
+    if (!emulation_running || shutdown_game_in_progress) {
         return;
     }
+    shutdown_game_in_progress = true;
+    SCOPE_EXIT {
+        shutdown_game_in_progress = false;
+    };
 
     // TODO: make this common as well (frontend_common?)
     play_time_manager->Stop();
@@ -3063,7 +3159,7 @@ void MainWindow::ShutdownGame() {
         } while (QtCommon::emu_thread && QtCommon::emu_thread->isRunning() &&
                  EmulationShutdownProgressing());
     }
-    TerminateEmulationThread();
+    AbandonEmulationThread();
     OnEmulationStopped();
 }
 
@@ -3558,45 +3654,50 @@ void MainWindow::OnGameListOpenPerGameProperties(const std::string& file) {
 }
 
 void MainWindow::OnLinkToRyujinx(const u64& program_id) {
-    namespace fs = std::filesystem;
+    if (emulation_running) {
+        QMessageBox::warning(this, tr("Stop emulation before linking saves"),
+                             tr("Close the running game before changing Ryujinx save links."));
+        return;
+    }
 
-    fs::path ryu_dir;
+    const auto profile = GetProfileID();
+    if (!profile) {
+        return;
+    }
 
-    // find an existing Ryujinx linked path in config.ini; if it exists, use it as a "hint"
-    // If it's not defined in config.ini, use default
-    const fs::path existing_path =
+    auto ryujinx_root =
         UISettings::values.ryujinx_link_paths
             .value(program_id, QDir(Common::FS::GetLegacyPath(Common::FS::RyujinxDir)))
             .filesystemAbsolutePath();
 
-    // this function also prompts the user to manually specify a portable location
-    ryu_dir = QtCommon::FS::GetRyujinxSavePath(existing_path, program_id);
-
-    if (ryu_dir.empty())
+    const auto save = QtCommon::FS::ChooseRyujinxSave(ryujinx_root, program_id, profile->AsU128());
+    if (!save) {
         return;
+    }
 
-    const std::string user_id = GetProfileIDString();
-    if (user_id.empty())
-        return;
+    const bool device = save->type == Common::FS::RyujinxSaveType::Device;
+    const auto type = device ? FileSys::SaveDataType::Device : FileSys::SaveDataType::Account;
+    const auto user = device ? u128{} : profile->AsU128();
+    const auto save_root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    const auto vfs_root = QtCommon::vfs->OpenDirectory(Common::FS::PathToUTF8String(save_root),
+                                                       FileSys::OpenMode::Read);
+    const auto headchii_dir = Common::FS::ConcatPathSafe(
+        save_root, FileSys::SaveDataFactory::GetFullPath(
+                       {}, vfs_root, FileSys::SaveDataSpaceId::User, type, program_id, user, 0));
 
-    const std::string hex_program = fmt::format("{:016X}", program_id);
-
-    const fs::path eden_dir = FrontendCommon::DataManager::GetDataDir(
-                                  FrontendCommon::DataManager::DataDir::Saves, user_id) /
-                              hex_program;
-
-    // CheckUnlink basically just checks to see if one or both are linked, and prompts the user to
-    // unlink if this is the case.
-    // If it returns false, neither dir is linked so it's fine to continue
-    if (!QtCommon::FS::CheckUnlink(eden_dir, ryu_dir)) {
-        RyujinxDialog dialog(eden_dir, ryu_dir, this);
-        if (dialog.exec() == QDialog::Accepted) {
-            UISettings::values.ryujinx_link_paths.insert(
-                program_id,
-                QString::fromStdString(Common::FS::GetRyuPathFromSavePath(ryu_dir).string()));
+    if (const auto unlinked = QtCommon::FS::CheckUnlink(headchii_dir, save->path)) {
+        if (!*unlinked) {
+            return;
         }
-    } else {
         UISettings::values.ryujinx_link_paths.remove(program_id);
+    } else {
+        RyujinxDialog dialog(headchii_dir, save->path,
+                             QString::fromStdString(fmt::format("{:016x}", save->save_id)), this);
+        if (dialog.exec() != QDialog::Accepted) {
+            return;
+        }
+        UISettings::values.ryujinx_link_paths.insert(
+            program_id, QString::fromStdU16String(ryujinx_root.u16string()));
     }
 
     config->SaveAllValues();
@@ -3692,17 +3793,21 @@ void MainWindow::OnMenuInstallToNAND() {
     QStringList new_files{};         // Newly installed files that do not yet exist in the NAND
     QStringList overwritten_files{}; // Files that overwrote those existing in the NAND
     QStringList failed_files{};      // Files that failed to install due to errors
+    QStringList partial_files{};     // Files of which only some titles were installed
     bool detected_base_install{};    // Whether a base game was attempted to be installed
 
     ui->action_Install_File_NAND->setEnabled(false);
 
     install_progress = new QProgressDialog(QString{}, tr("Cancel"), 0, total_size, this);
     install_progress->setWindowFlags(windowFlags() & ~Qt::WindowMaximizeButtonHint);
-    install_progress->setAttribute(Qt::WA_DeleteOnClose, true);
     install_progress->setFixedWidth(installDialog.GetMinimumWidth() + 40);
     install_progress->show();
 
     for (const QString& file : files) {
+        // An install removes the installed version of its title before it copies anything.
+        if (install_progress->wasCanceled()) {
+            break;
+        }
         install_progress->setWindowTitle(tr("%n file(s) remaining", "", remaining));
         install_progress->setLabelText(
             tr("Installing file \"%1\"...").arg(QFileInfo(file).fileName()));
@@ -3753,12 +3858,19 @@ void MainWindow::OnMenuInstallToNAND() {
             failed_files.append(QFileInfo(file).fileName());
             detected_base_install = true;
             break;
+        case ContentManager::InstallResult::PartialFailure:
+            partial_files.append(QFileInfo(file).fileName());
+            break;
         }
 
         --remaining;
     }
 
+    // Not WA_DeleteOnClose: closing the window cancels the install, which reads it until it ends.
+    // Progress still queued from the worker is delivered before the deletion.
+    // (zortos293/Lichii#3859, commit d848c7f79)
     install_progress->close();
+    install_progress->deleteLater();
 
     if (detected_base_install) {
         QMessageBox::warning(
@@ -3773,6 +3885,9 @@ void MainWindow::OnMenuInstallToNAND() {
         (overwritten_files.isEmpty()
              ? QString{}
              : tr("%n file(s) were overwritten\n", "", overwritten_files.size())) +
+        (partial_files.isEmpty()
+             ? QString{}
+             : tr("%n file(s) were installed only in part\n", "", partial_files.size())) +
         (failed_files.isEmpty() ? QString{}
                                 : tr("%n file(s) failed to install\n", "", failed_files.size()));
 
@@ -3894,6 +4009,10 @@ void MainWindow::OnPauseContinueGame() {
 }
 
 void MainWindow::OnStopGame() {
+    if (!emulation_running || shutdown_game_in_progress || shutdown_dialog) {
+        return;
+    }
+
     if (ConfirmShutdownGame()) {
         play_time_manager->Stop();
         if (OnShutdownBegin()) {
@@ -3945,6 +4064,12 @@ void MainWindow::OnLoadComplete() {
 }
 
 void MainWindow::OnExecuteProgram(std::size_t program_index) {
+    if (!emulation_running || shutdown_game_in_progress || shutdown_dialog) {
+        LOG_WARNING(Frontend, "Dropping ExecuteProgram of index {}: no active session",
+                    program_index);
+        return;
+    }
+
     const u64 previous_program_id = QtCommon::system->GetApplicationProcessProgramID();
 
     const auto current_path =
@@ -3973,6 +4098,10 @@ void MainWindow::OnExecuteProgram(std::size_t program_index) {
 }
 
 void MainWindow::OnExit() {
+    // The stop is already on its way: the dialog closes when it is done.
+    if (shutdown_dialog) {
+        return;
+    }
     ShutdownGame();
 }
 
@@ -4175,6 +4304,18 @@ void MainWindow::ResetWindowSize(u32 width, u32 height) {
     const auto aspect_ratio = Layout::EmulationAspectRatio(Settings::values.aspect_ratio.GetValue(),
                                                            float(height) / width);
     const bool single_window = ui->action_Single_Window_Mode->isChecked();
+    // Resizing a maximized window leaves it marked as maximized at the new size, stuck in a corner
+    // (from Lichii #484, commit 7e4ebeab0).
+    if (single_window && isMaximized()) {
+        showNormal();
+    } else if (!single_window && render_window->isMaximized()) {
+        // A stopped game hides the render window; showNormal() would show it again.
+        if (render_window->isHidden()) {
+            render_window->setWindowState(render_window->windowState() & ~Qt::WindowMaximized);
+        } else {
+            render_window->showNormal();
+        }
+    }
     const bool show_status_bar = ui->action_Show_Status_Bar->isChecked();
     const auto status_bar_height = (single_window && show_status_bar) ? statusBar()->height() : 0;
     const auto menu_bar_height = single_window ? menuBar()->height() : 0;
@@ -4301,26 +4442,37 @@ void MainWindow::OnConfigure() {
             &MainWindow::OnGameListRefresh);
 
     const auto result = configure_dialog.exec();
+    if (result != QDialog::Accepted && UISettings::values.reset_to_defaults &&
+        FritchiiUi::Enabled() &&
+        FritchiiUi::BackupSettings(FritchiiUi::PendingSettingsRestore()).isEmpty()) {
+        // A reset or a restore replaces the current settings: never without their copy.
+        UISettings::values.reset_to_defaults = false;
+        FritchiiUi::PendingSettingsRestore().clear();
+        QMessageBox::warning(this, tr("Settings"),
+                             tr("Your current settings could not be saved first, so nothing was "
+                                "changed. Is the disk full?"));
+    }
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied &&
         !UISettings::values.reset_to_defaults) {
         // Runs if the user hit Cancel or closed the window, and did not ever press the Apply button
         // or `Reset to Defaults` button
+        configure_dialog.RestoreInputConfiguration();
         return;
-    } else if (result == QDialog::Accepted) {
+    }
+    // Applied settings (OK, Apply or Reset to Defaults) replace the speed limit the hotkeys changed.
+    speed_limit_before_hotkeys.reset();
+    if (result == QDialog::Accepted) {
         // Only apply new changes if user hit Okay
         // This is here to avoid applying changes if the user hit Apply, made some changes, then hit
         // Cancel
         configure_dialog.ApplyConfiguration();
     } else if (UISettings::values.reset_to_defaults) {
-        // Fritchii: the current settings are saved first (Settings > General > Restore Settings),
+        // Fritchii: the current settings were saved above (Settings > General > Restore Settings),
         // a restore puts a saved set back, and a reset ends on Fritchii's own settings with the
         // controls kept (2026-11-09).
         const bool fritchii = FritchiiUi::Enabled();
         const QString restore = std::exchange(FritchiiUi::PendingSettingsRestore(), QString{});
         const auto old_players = Settings::values.players.GetValue(true);
-        if (fritchii) {
-            FritchiiUi::BackupSettings();
-        }
         LOG_INFO(Frontend, "{}", restore.isEmpty() ? "Resetting all settings to defaults"
                                                    : "Restoring saved settings");
         if (!Common::FS::RemoveFile(config->GetConfigFilePath())) {
@@ -4401,6 +4553,12 @@ void MainWindow::OnConfigure() {
     UISettings::values.configuration_applied = false;
 
     config->SaveAllValues();
+
+    if (result != QDialog::Accepted) {
+        // Cancel after Apply or a reset: what was applied stays, the controller changes made after
+        // it go. After the save, which selects the players it wrote.
+        configure_dialog.RestoreInputConfiguration();
+    }
 
     if ((UISettings::values.hide_mouse || Settings::values.mouse_panning) && emulation_running) {
         render_window->installEventFilter(render_window);
@@ -4623,7 +4781,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied) {
         Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
         return;
-    } else if (result == QDialog::Accepted) {
+    }
+    speed_limit_before_hotkeys.reset();
+    if (result == QDialog::Accepted) {
         dialog.ApplyConfiguration();
     }
 
@@ -4778,7 +4938,10 @@ void MainWindow::SetUpProfilingMode() {
         box.addButton(tr("Later"), QMessageBox::RejectRole);
         box.setDefaultButton(restart);
         box.exec();
-        if (box.clickedButton() == restart) {
+        // Asked here, not by close(): that asks later, and the restart needs the answer now.
+        if (box.clickedButton() == restart &&
+            (close_pending || !NeedsCloseQuestion() || AskToClose())) {
+            close_pending = true;
             ProfilingMode::RestartFritchii(*this, [this] { return close_pending || !isVisible(); });
         }
     });
@@ -5800,10 +5963,11 @@ void MainWindow::UpdateStatusBar() {
         return;
     }
 
-    if (Settings::values.tas_enable)
-        tas_label->setText(GetTasStateDescription());
-    else
-        tas_label->clear();
+    const QString tas_text =
+        Settings::values.tas_enable.GetValue() ? GetTasStateDescription() : QString{};
+    tas_label->setText(tas_text);
+    tas_label->setToolTip(tas_text);
+    tas_label->setVisible(!tas_text.isEmpty());
 
     auto results = QtCommon::system->GetAndResetPerfStats();
     auto& shader_notify = QtCommon::system->GPU().ShaderNotify();
@@ -5946,6 +6110,56 @@ void MainWindow::UpdateStatusBar() {
     game_fps_label->setVisible(true);
     emu_frametime_label->setVisible(true);
     firmware_label->setVisible(false);
+    FitStatusBar();
+}
+
+void MainWindow::FitStatusBar() {
+    // When the row is too long for the window, Qt cuts its widest texts in the middle of a letter.
+    // Qt makes a new row whenever a widget is added, so it is looked up each time.
+    QBoxLayout* row = nullptr;
+    for (QBoxLayout* const candidate : statusBar()->findChildren<QBoxLayout*>()) {
+        if (candidate->indexOf(game_fps_label) >= 0) {
+            row = candidate;
+        }
+    }
+    const int room = row != nullptr ? row->geometry().width() : 0;
+    if (room <= 0) {
+        return;
+    }
+
+    constexpr int Spacing = 6; // QStatusBar's own
+    constexpr int Margin = 4;
+    // The theme's padding (it counts as a frame) still parts the texts without the spacing.
+    const int tight_spacing = game_fps_label->frameWidth() > 0 ? 0 : Spacing;
+    const auto missing = [&](bool tight) {
+        const int margin = tight ? 0 : Margin;
+        const int indent = tight ? 0 : -1;
+        for (QLabel* const label :
+             {shader_warm_label, shader_building_label, res_scale_label, emu_speed_label,
+              game_fps_label, dlss_status_label, emu_frametime_label}) {
+            label->setContentsMargins(margin, 0, margin, 0);
+            label->setIndent(indent);
+        }
+        tas_label->setIndent(indent);
+        row->setSpacing(tight ? tight_spacing : Spacing);
+        row->invalidate();
+        return row->minimumSize().width() - room;
+    };
+    // Back to the wide spacing only with some room to spare, so that a changing number does not
+    // move the row back and forth.
+    constexpr int Spare = 16;
+    int over = missing(false);
+    status_bar_tight = over > (status_bar_tight ? -Spare : 0);
+    if (status_bar_tight) {
+        over = missing(true);
+    }
+    // Still too long: only the TAS text gives way (the whole of it is in its tooltip).
+    if (over > 0 && !tas_label->isHidden()) {
+        const QFontMetrics metrics = tas_label->fontMetrics();
+        const QString text = tas_label->text();
+        tas_label->setText(metrics.elidedText(
+            text, Qt::ElideRight, (std::max)(metrics.horizontalAdvance(text) - over, 0)));
+    }
 }
 
 void MainWindow::UpdateGPUAccuracyButton() {
@@ -6350,17 +6564,34 @@ bool MainWindow::SelectRomFSDumpTarget(const FileSys::ContentProvider& installed
     return true;
 }
 
-bool MainWindow::ConfirmClose() {
+bool MainWindow::NeedsCloseQuestion() const {
     if (QtCommon::emu_thread == nullptr ||
         UISettings::values.confirm_before_stopping.GetValue() == ConfirmStop::Ask_Never)
-        return true;
+        return false;
 
-    if (!QtCommon::system->GetExitLocked() &&
-        UISettings::values.confirm_before_stopping.GetValue() == ConfirmStop::Ask_Based_On_Game)
-        return true;
+    return QtCommon::system->GetExitLocked() ||
+           UISettings::values.confirm_before_stopping.GetValue() != ConfirmStop::Ask_Based_On_Game;
+}
 
+bool MainWindow::AskToClose() {
     const auto text = tr("Are you sure you want to close Headchii?");
     return question(this, tr("Headchii"), text);
+}
+
+bool MainWindow::ConfirmClose() {
+    if (!NeedsCloseQuestion())
+        return true;
+
+    close_question.Start(
+        [this] {
+            // The end of the game can come before the question.
+            return close_pending || QtCommon::emu_thread == nullptr || AskToClose();
+        },
+        [this] {
+            close_pending = true;
+            close();
+        });
+    return false;
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {

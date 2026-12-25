@@ -6,6 +6,7 @@
 #include <common/fs/fs_paths.h>
 
 #include "common/fs/fs.h"
+#include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 
 #include "common/logging.h"
@@ -65,7 +66,9 @@ FirmwareManager::InstallKeys(std::string location, std::string extension) {
 
     bool prod_keys_found = false;
 
-    const std::filesystem::path prod_key_path = location;
+    // The location is UTF-8: read as the system's code page, a folder with other letters in its
+    // name was not found.
+    const std::filesystem::path prod_key_path{Common::FS::ToU8String(location)};
     const std::filesystem::path key_source_path = prod_key_path.parent_path();
 
     if (!Common::FS::IsDir(key_source_path)) {
@@ -93,13 +96,23 @@ FirmwareManager::InstallKeys(std::string location, std::string extension) {
 
     for (const auto &key_file : source_key_files) {
         std::filesystem::path destination_key_file = keys_dir / key_file.filename();
+        // Picking the keys already installed (a file inside the keys folder) names the same file
+        // twice: copy_file then fails with "File exists" even with overwrite_existing, and its
+        // throwing overload aborted the emulator. The file is already where it belongs
+        // (from Lichii #891, commit 1b57b32b8).
+        std::error_code error;
+        if (std::filesystem::equivalent(key_file, destination_key_file, error)) {
+            continue;
+        }
         if (!std::filesystem::copy_file(key_file,
                                         destination_key_file,
-                                        std::filesystem::copy_options::overwrite_existing)) {
+                                        std::filesystem::copy_options::overwrite_existing,
+                                        error)) {
             LOG_ERROR(Frontend,
-                      "Failed to copy file {} to {}",
-                      key_file.string(),
-                      destination_key_file.string());
+                      "Failed to copy file {} to {}: {}",
+                      Common::FS::PathToUTF8String(key_file),
+                      Common::FS::PathToUTF8String(destination_key_file),
+                      error.message());
             return ErrorFailedCopy;
         }
     }

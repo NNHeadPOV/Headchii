@@ -114,6 +114,11 @@ constexpr u64 FRAME_HISTORY_GUARD = 32;
 [[nodiscard]] nlohmann::json ReadFrameHistory(u64 first_present, u64 last_present, u64 now,
                                             u64 end_ns, double refresh_hz);
 
+/// Answers a frame_history request: {first_present?, last_present?, refresh_hz?, session?}. The
+/// result also names the game session its presents belong to; throws std::runtime_error when the
+/// request names another one.
+[[nodiscard]] nlohmann::json ReadFrameHistory(const nlohmann::json& params);
+
 /// Where each step ends: start plus the frames of the steps up to and including it.
 [[nodiscard]] std::vector<u64> InputStepEnds(std::span<const InputStep> steps, u64 start);
 

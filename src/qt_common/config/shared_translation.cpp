@@ -141,7 +141,10 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Off keeps standard dynamic range. Auto follows Use HDR on the current Windows "
               "display. On requests HDR whenever the Vulkan surface supports it.\n"
               "The game sees HDR only after an HDR swapchain is active. HDR output uses its own "
-              "scaling and color conversion. Screenshots are saved in SDR."));
+              "scaling and color conversion. Screenshots are saved in SDR.") +
+               QStringLiteral("\n") +
+               tr("Ocarina of Time: in HDR, DLSS keeps the bright highlights. The picture is 1440p "
+                  "in HDR, also when a higher output resolution is chosen."));
     INSERT(Settings, hdr_swapchain, tr("HDR format:"),
            tr("Prefer 10-bit HDR10 or 16-bit floating-point scRGB. Try scRGB if you see color "
               "banding. Headchii tries the other HDR format before falling back to SDR."));
@@ -252,7 +255,8 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Most GPUs lack support for ASTC textures and must decompress to an"
               "intermediate format: RGBA8.\n"
               "BC1/BC3: The intermediate format will be recompressed to BC1 or BC3 format,\n"
-              " saving VRAM but degrading image quality."));
+              " saving VRAM but degrading image quality.\n"
+              "BC7 (High quality): better picture than BC3, about 1 GB more graphics memory."));
     INSERT(Settings, frame_pacing_mode, tr("Frame Pacing Mode (Vulkan only)"),
            tr("Controls how the emulator manages frame pacing to reduce stuttering and make the "
               "frame rate smoother and more consistent."));
@@ -515,6 +519,7 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(AstcRecompression, Uncompressed, tr("Uncompressed (Best quality)")),
              PAIR(AstcRecompression, Bc1, tr("BC1 (Low quality)")),
              PAIR(AstcRecompression, Bc3, tr("BC3 (Medium quality)")),
+             PAIR(AstcRecompression, Bc7, tr("BC7 (High quality)")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::FramePacingMode>::Index(),
                           {

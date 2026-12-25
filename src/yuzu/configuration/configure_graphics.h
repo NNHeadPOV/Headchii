@@ -71,6 +71,12 @@ private:
     void RetranslateUI();
 
     void Setup(const ConfigurationShared::Builder& builder);
+    /// Global settings only: the "Performance profile" row under the graphics card, and the line
+    /// under it once a restart is needed.
+    void SetupPerformanceProfile(QVBoxLayout& layout);
+    /// Global settings only: the two speed settings under it that cost graphics memory, each with
+    /// what it takes and, when so, that a switch wins over it or that a restart is needed.
+    void SetupMemoryOptions(QVBoxLayout& layout);
 
     void PopulateVSyncModeSelection(bool use_setting);
     void UpdateVsyncSetting() const;

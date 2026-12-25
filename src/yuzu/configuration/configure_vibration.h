@@ -6,6 +6,8 @@
 #include <memory>
 #include <QDialog>
 
+#include "yuzu/configuration/vibration_strengths.h"
+
 class QGroupBox;
 class QSpinBox;
 
@@ -36,6 +38,12 @@ private:
     std::unique_ptr<Ui::ConfigureVibration> ui;
 
     static constexpr std::size_t NUM_PLAYERS = 8;
+
+    using VibrationRows = std::array<ConfigurationShared::VibrationChoice, NUM_PLAYERS>;
+    /// What the players' rows show now...
+    VibrationRows CurrentVibration() const;
+    /// ...and what they showed when the dialog opened.
+    VibrationRows shown_vibration{};
 
     /// Groupboxes encapsulating the vibration strength spinbox.
     std::array<QGroupBox*, NUM_PLAYERS> vibration_groupboxes;

@@ -101,6 +101,18 @@ public:
     virtual bool TryAppendOutputBlock(SinkBuffer& buffer, std::span<s16> samples);
 
     /**
+     * Get the number of blocks the renderer or sysmix may queue: 4 or 3, and more only while the
+     * device keeps asking for more than 10 ms at once.
+     */
+    u32 PlaybackQueueLimit() const;
+
+    /**
+     * Get the number of blocks sysmix hands over in one tick: 1, and as many as fit into the queue
+     * only while the device keeps asking for more than 10 ms at once.
+     */
+    u32 RefillBlocks() const;
+
+    /**
      * Check if the stream is paused.
      *
      * @return True if paused, otherwise false.
@@ -267,6 +279,13 @@ protected:
      */
     void SignalPause();
 
+    /**
+     * Called on the renderer's thread, with the stream's release lock held, as it starts to wait
+     * for queue space with no limit: until whatever plays the stream frees some, the stream is
+     * paused, or the renderer is stopped. For tests that need a renderer parked there.
+     */
+    virtual void WaitingForSpace() {}
+
 protected:
     /// Core system
     Core::System& system;
@@ -283,8 +302,15 @@ protected:
     std::string name{};
 
 private:
+    void RecordRequest(std::size_t num_frames);
+
+    /// Blocks the renderer's timed wait may add on top of its limit
+    static constexpr u32 RenderExtraBlocks = 4;
+    /// Samples the ring buffer holds, across all channels
+    static constexpr std::size_t SampleRingCapacity = 0x10000;
+
     /// Ring buffer of the samples waiting to be played or consumed
-    Common::RingBuffer<s16, 0x10000> samples_buffer;
+    Common::RingBuffer<s16, SampleRingCapacity> samples_buffer;
     bool input_preview{};
     std::atomic<float> input_preview_gain{1.0f};
     std::atomic<u32> input_peak{};
@@ -297,8 +323,19 @@ private:
     /// EDEN_NX2_AUDIO_LEVEL meter state.
     s32 level_peak{};
     u64 level_frames{};
+    u64 level_missing_frames{};
+    u32 level_short_callbacks{};
+    u32 level_callbacks{};
     /// Number of buffers waiting to be played
     std::atomic<u32> queued_buffers{};
+    /// Frames the device keeps asking for at once, or 0 for a normal device (up to 10 ms)
+    std::atomic<u32> large_request_frames{};
+    /// The device's last requests and the largest repeated ones, used by its callback only
+    std::array<u32, 16> recent_requests{};
+    u32 recent_request_index{};
+    u32 request_window_max{};
+    u32 request_previous_max{};
+    u32 request_window_callbacks{};
     /// The ring size for audio out buffers (usually 4, rarely 2 or 8)
     u32 max_queue_size{};
     /// Locks access to sample count tracking info

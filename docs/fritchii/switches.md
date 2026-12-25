@@ -6854,6 +6854,21 @@ thunderbolt) and --link, --link-load, --link-us, --hog, --hog-mode, --bar, --lin
 Not reproduced by any of these: the latency of a real slow link for fetches the renderer can't see,
 how a given driver places its memory, and an eGPU's present path when the display is on the host.
 
+### HEADCHI_IMAGE_WAITS
+
+TEST, off by default (port of zortos293/Lichii #3783 by danieljesus). Boot (read once at
+TextureCacheRuntime start), Vulkan only. Controls only `TextureCacheRuntime::CopyImage`'s barrier
+masks so its card-time cost can be measured on one binary (CopyImage can run dozens to hundreds of
+times per frame); the other 10 barrier fixes in the port stay unconditional.
+- 0 (default): CopyImage keeps its older barrier masks exactly as before (`LATE_FRAGMENT_TESTS |
+  COMPUTE_SHADER | COLOR_ATTACHMENT_OUTPUT | TRANSFER`, copy source return `dstAccessMask = 0`).
+- 1: CopyImage uses the ported masks — makes the copy source's `TRANSFER_SRC_OPTIMAL -> GENERAL`
+  transition visible, adds `FRAGMENT_SHADER` on every copy and `EARLY_FRAGMENT_TESTS` on depth
+  copies (omitting `VERTEX_SHADER`), and splits attachment stages/accesses by aspect so color
+  copies do not wait on depth tests.
+
+Log once at start: `HEADCHI_IMAGE_WAITS=N: CopyImage barriers ...`.
+
 ## Numbered experiments (EDEN_NX2_EXPn)
 
 Numbered experiment switches EDEN_NX2_EXP0 .. EDEN_NX2_EXP79, live through the debug server:
