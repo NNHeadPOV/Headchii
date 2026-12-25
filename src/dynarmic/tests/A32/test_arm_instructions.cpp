@@ -108,6 +108,57 @@ TEST_CASE("arm: Unintended modification in SetCFlag", "[arm][A32]") {
     REQUIRE(jit.Cpsr() == 0x200001d0);
 }
 
+TEST_CASE("arm: ADCS of a large constant with a carry known to be set", "[arm][A32]") {
+    struct Case {
+        u32 operand;
+        u32 result;
+        u32 cpsr;
+    };
+    for (const Case& test : {Case{0x00000000, 0x80000001, 0x800001d0},
+                             Case{0x7fffffff, 0x00000000, 0x600001d0},
+                             Case{0x80000000, 0x00000001, 0x300001d0},
+                             Case{0xffffffff, 0x80000000, 0xa00001d0}}) {
+        ArmTestEnv test_env;
+        A32::Jit jit{GetUserConfig(&test_env)};
+        test_env.code_mem = {
+            0xe3b02102,  // movs r2, #0x80000000
+            0xe2b10102,  // adcs r0, r1, #0x80000000
+            0xeafffffe,  // b +#0
+        };
+        jit.Regs()[1] = test.operand;
+        jit.SetCpsr(0x000001d0);  // User-mode
+
+        test_env.ticks_left = 3;
+        CheckedRun([&]() { jit.Run(); });
+
+        CHECK(jit.Regs()[0] == test.result);
+        CHECK(jit.Cpsr() == test.cpsr);
+    }
+}
+
+TEST_CASE("arm: ADC of a large constant with a carry known to be set", "[arm][A32]") {
+    ArmTestEnv test_env;
+    A32::Jit jit{GetUserConfig(&test_env)};
+    test_env.code_mem = {
+        0xe3e02000,  // mvn r2, #0 (r2 becomes the constant 0xffffffff in the adc below)
+        0xe3b03102,  // movs r3, #0x80000000
+        0xe0a10002,  // adc r0, r1, r2
+        0xe2a14102,  // adc r4, r1, #0x80000000
+        0xe2a15106,  // adc r5, r1, #0x80000001
+        0xeafffffe,  // b +#0
+    };
+    jit.Regs()[1] = 0x12345678;
+    jit.SetCpsr(0x000001d0);  // User-mode
+
+    test_env.ticks_left = 6;
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.Regs()[0] == 0x12345678);
+    REQUIRE(jit.Regs()[4] == 0x92345679);
+    REQUIRE(jit.Regs()[5] == 0x9234567a);
+    REQUIRE(jit.Cpsr() == 0xa00001d0);
+}
+
 TEST_CASE("arm: shsax (Edge-case)", "[arm][A32]") {
     // This was a randomized test-case that was failing.
     //

@@ -84,6 +84,28 @@ TEST_CASE("thumb: revsh r4, r3", "[thumb]") {
     REQUIRE(jit.Cpsr() == 0x00000030);  // Thumb, User-mode
 }
 
+TEST_CASE("thumb: adc.w r0, r1, #0xffffffff with a carry known to be set", "[thumb]") {
+    ThumbTestEnv test_env;
+    Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
+    test_env.code_mem = {
+        0xF05F, 0x4200,  // movs.w r2, #0x80000000
+        0xF141, 0x30FF,  // adc.w r0, r1, #0xffffffff
+        0xE7FE,          // b +#0
+    };
+
+    jit.Regs()[1] = 0x12345678;
+    jit.Regs()[15] = 0;       // PC = 0
+    jit.SetCpsr(0x000001F0);  // Thumb, User-mode
+
+    test_env.ticks_left = 3;
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.Regs()[0] == 0x12345678);
+    REQUIRE(jit.Regs()[2] == 0x80000000);
+    REQUIRE(jit.Regs()[15] == 8);
+    REQUIRE(jit.Cpsr() == 0xA00001F0);  // N, C flags, Thumb, User-mode
+}
+
 TEST_CASE("thumb: ldr r3, [r3, #28]", "[thumb]") {
     ThumbTestEnv test_env;
     Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};

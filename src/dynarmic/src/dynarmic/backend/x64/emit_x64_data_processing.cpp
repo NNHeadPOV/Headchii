@@ -1039,13 +1039,12 @@ static void EmitAdd(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, size_t 
         const u64 op_arg = args[1].GetImmediateU64();
         if (carry_in.IsImmediate()) {
             if (carry_in.GetImmediateU1()) {
-                // In range for a valid LEA materialisation
-                auto const in_range = s32(op_arg) >= -0x7ffffffe && s32(op_arg) <= 0x7ffffffe;
-                if (in_range && (carry_inst || nzcv_inst || overflow_inst)) {
+                if (carry_inst || nzcv_inst || overflow_inst) {
                     code.stc();
                     code.adc(result, op_arg);
                 } else {
-                    code.lea(result, code.ptr[result + op_arg + 1]);
+                    // LEA sets no flags. Its displacement is a signed 32-bit value.
+                    code.lea(result, code.ptr[result + s32(u32(op_arg) + 1)]);
                 }
             } else {
                 code.add(result, op_arg);
