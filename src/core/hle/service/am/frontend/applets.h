@@ -5,9 +5,14 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <queue>
+#include <span>
+#include <type_traits>
 
+#include "common/nx2_activity.h"
 #include "common/swap.h"
 #include "core/hle/service/am/applet.h"
 #include "core/frontend/applets/net_connect.h"
@@ -47,6 +52,17 @@ class IStorage;
 
 namespace Frontend {
 
+/// Reads an argument from what the game stored, starting at offset. The game picks the size of the
+/// storage: what it left out reads as the argument's default, and what it added is not read.
+template <typename T>
+void ReadArgument(T& argument, std::span<const u8> data, std::size_t offset = 0) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    argument = T{};
+    if (offset < data.size()) {
+        std::memcpy(&argument, data.data() + offset, (std::min)(data.size() - offset, sizeof(T)));
+    }
+}
+
 class FrontendApplet {
 public:
     explicit FrontendApplet(Core::System& system_, std::shared_ptr<Applet> applet_,
@@ -62,6 +78,14 @@ public:
 
     LibraryAppletMode GetLibraryAppletMode() const {
         return applet_mode;
+    }
+
+    /// Until Exit, the game may show nothing new while the applet waits for the player. It goes on
+    /// beside the other modes, such as an inline keyboard, which can also stay hidden for long.
+    void HoldPicture() {
+        if (applet_mode == LibraryAppletMode::AllForeground) {
+            picture_hold.Begin();
+        }
     }
 
     bool IsInitialized() const {
@@ -81,6 +105,7 @@ protected:
     std::weak_ptr<Applet> applet{};
     LibraryAppletMode applet_mode{};
     bool initialized{false};
+    Common::Nx2Activity::PictureHold picture_hold;
 };
 
 struct FrontendAppletSet {

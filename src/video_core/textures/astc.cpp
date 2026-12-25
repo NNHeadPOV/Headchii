@@ -3111,6 +3111,19 @@ void DecompressTile(const u8* blocks, size_t block_pitch, u32 width, u32 height,
 
 void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, uint32_t depth,
                 uint32_t block_width, uint32_t block_height, std::span<uint8_t> output) {
+    // The block grid and both buffers come from guest texture descriptors. The workers below
+    // subspan the input per block and the output per row, so check them before queueing.
+    if (block_width == 0 || block_height == 0 || block_width > 12 || block_height > 12) {
+        return;
+    }
+    {
+        const u64 block_count = u64{Common::DivideUp(height, block_height)} *
+                                Common::DivideUp(width, block_width) * depth;
+        const u64 output_needed = u64{width} * height * depth * 4;
+        if (block_count * 16 > data.size() || output_needed > output.size()) {
+            return;
+        }
+    }
     const u32 rows = Common::DivideUp(height, block_height);
     const size_t block_pitch = size_t{Common::DivideUp(width, block_width)} * 16;
     const size_t output_pitch = size_t{width} * 4;

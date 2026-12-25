@@ -115,6 +115,13 @@ constexpr bool IsZetaFormat(PixelFormat pixel_format) {
     return pixel_format >= PixelFormat::MaxColorFormat && pixel_format < PixelFormat::MaxDepthStencilFormat;
 }
 
+static VkFormatFeatureFlags TexelBufferFeatures(const Device& device, bool storage) {
+    // Without maintenance5 a view has every usage of its buffer, storage included.
+    const bool needs_storage = storage || !device.IsKhrMaintenance5Supported();
+    return VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
+           (needs_storage ? VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT : 0);
+}
+
 FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with_srgb, PixelFormat pixel_format) {
     u32 const usage_attachable = 1 << 0;
     u32 const usage_storage = 1 << 1;
@@ -282,13 +289,13 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
     } else if (!device.IsOptimalEtc2Supported() && VideoCore::Surface::IsPixelFormatETC2(pixel_format)) {
         // Transcode on hardware that doesn't support ETC2 natively
         if (pixel_format == PixelFormat::EAC_R11_SNORM) {
-            tuple.format = VK_FORMAT_R8_SNORM;
+            tuple.format = VK_FORMAT_R16_SNORM;
         } else if (pixel_format == PixelFormat::EAC_R11_UNORM) {
-            tuple.format = VK_FORMAT_R8_UNORM;
+            tuple.format = VK_FORMAT_R16_UNORM;
         } else if (pixel_format == PixelFormat::EAC_R11G11_SNORM) {
-            tuple.format = VK_FORMAT_R8G8_SNORM;
+            tuple.format = VK_FORMAT_R16G16_SNORM;
         } else if (pixel_format == PixelFormat::EAC_R11G11_UNORM) {
-            tuple.format = VK_FORMAT_R8G8_UNORM;
+            tuple.format = VK_FORMAT_R16G16_UNORM;
         } else {
             tuple.format = is_srgb ? VK_FORMAT_A8B8G8R8_SRGB_PACK32 : VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         }
@@ -298,8 +305,7 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
     VkFormatFeatureFlags usage{};
     switch (format_type) {
     case FormatType::Buffer:
-        usage =
-            VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+        usage = TexelBufferFeatures(device, storage);
         break;
     case FormatType::Linear:
     case FormatType::Optimal:
@@ -315,6 +321,13 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
         break;
     }
     return {device.GetSupportedFormat(tuple.format, usage, format_type), attachable, storage};
+}
+
+TexelBufferFormatInfo TexelBufferFormat(const Device& device, PixelFormat pixel_format,
+                                        bool is_image) {
+    const auto info = SurfaceFormat(device, FormatType::Buffer, false, pixel_format);
+    const VkFormatFeatureFlags features = TexelBufferFeatures(device, is_image || info.storage);
+    return {device.GetSupportedFormat(info.format, features, FormatType::Buffer), features};
 }
 
 VkShaderStageFlagBits ShaderStage(Shader::Stage stage) {

@@ -3,15 +3,18 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <mutex>
 #include <ranges>
 
 #include "common/assert.h"
 #include "core/core.h"
 #include "core/hle/kernel/global_scheduler_context.h"
+#include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
+#include "core/hle/kernel/thread_startup_policy.h"
 
 namespace Kernel {
 
@@ -52,6 +55,31 @@ void GlobalSchedulerContext::PreemptThreads(KernelCore& kernel) noexcept {
     ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
     for (u32 core_id = 0; core_id < per_core.size(); core_id++)
         KScheduler::RotateScheduledQueue(kernel, core_id, per_core[core_id]);
+
+    if (m_starved_worker_slices_until != 0) {
+        const s64 now = kernel.HardwareTimer().GetTick();
+        if (now >= m_starved_worker_slices_until) {
+            m_starved_worker_slices_until = 0;
+            return;
+        }
+        for (u32 core_id = 0; core_id < per_core.size(); core_id++) {
+            if (SliceStarvedWorker<KSchedulerPriorityQueue, KThread>(
+                    m_priority_queue, static_cast<s32>(core_id), now) != nullptr) {
+                m_starved_worker_slices_until = now + StarvedWorkerSliceNanoseconds;
+                m_scheduler_update_needed = true;
+            }
+        }
+    }
+}
+
+void GlobalSchedulerContext::AddStarvedWorker(KernelCore& kernel, KThread* creator,
+                                              KThread* worker) noexcept {
+    ASSERT(this->IsLocked());
+    const s64 deadline = kernel.HardwareTimer().GetTick() + StarvedWorkerSliceNanoseconds;
+    worker->SetStarvedWorkerOf(creator->GetThreadId(), deadline);
+    m_starved_worker_slices_until = (std::max)(m_starved_worker_slices_until, deadline);
+    LOG_INFO(Kernel, "Starved-worker slices: t{} may run ahead of its creator t{}",
+             worker->GetThreadId(), creator->GetThreadId());
 }
 
 /// @brief Returns true if the global scheduler lock is acquired

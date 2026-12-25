@@ -16,6 +16,7 @@
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/renderer_vulkan/quad_index_table.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
 
@@ -394,6 +395,15 @@ Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat 
     if (TexelView found = views.Find(offset, size, static_cast<u32>(format), stamp)) {
         return found;
     }
+    const VkBufferUsageFlags2CreateInfoKHR sampled_usage{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR,
+        .pNext = nullptr,
+        .usage = VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT_KHR,
+    };
+    const bool sampled_only =
+        device->IsKhrMaintenance5Supported() &&
+        !device->IsFormatSupported(format, VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT,
+                                   FormatType::Buffer);
     VkResult result = VK_SUCCESS;
     // A failed creation sweeps as well and retries once. Once the driver's view table is full, this
     // is the only place the views the GPU has finished get dropped; without it the failure latches
@@ -402,7 +412,7 @@ Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat 
         try {
             auto view = device->GetLogical().CreateBufferView({
                 .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-                .pNext = nullptr,
+                .pNext = sampled_only ? &sampled_usage : nullptr,
                 .flags = 0,
                 .buffer = *buffer,
                 .format = format,
@@ -466,8 +476,8 @@ public:
         num_indices = (std::max)(num_indices_, num_indices + num_indices / 2);
         index_type = IndexTypeFromNumElements(device, num_indices);
 
-        const u32 num_quads = GetQuadsNum(num_indices);
-        const u32 num_triangle_indices = num_quads * 6;
+        const u32 num_quads = QuadCount(num_indices, IsStrip());
+        const size_t num_triangle_indices = size_t{num_quads} * 6;
         const u32 num_first_offset_copies = 4;
         const size_t bytes_per_index = BytesPerIndex(index_type);
         const size_t size_bytes = num_triangle_indices * bytes_per_index * num_first_offset_copies;
@@ -514,14 +524,13 @@ public:
 
     void BindBuffer(u32 first) {
         const VkIndexType index_type_ = index_type;
-        const size_t sub_first_offset = static_cast<size_t>(first % 4) * GetQuadsNum(num_indices);
         const size_t offset =
-            (sub_first_offset + GetQuadsNum(first)) * 6ULL * BytesPerIndex(index_type);
+            QuadTableStart(num_indices, first, IsStrip()) * 6ULL * BytesPerIndex(index_type);
         arena.BindIndex(*buffer, offset, index_type_, false);
     }
 
 protected:
-    virtual u32 GetQuadsNum(u32 num_indices) const = 0;
+    virtual bool IsStrip() const = 0;
 
     virtual void MakeAndUpdateIndices(u8* staging_data, size_t quad_size, u32 quad, u32 first) = 0;
 
@@ -548,8 +557,8 @@ public:
     ~QuadArrayIndexBuffer() = default;
 
 private:
-    u32 GetQuadsNum(u32 num_indices_) const override {
-        return num_indices_ / 4;
+    bool IsStrip() const override {
+        return false;
     }
 
     template <typename T>
@@ -589,8 +598,8 @@ public:
     ~QuadStripIndexBuffer() = default;
 
 private:
-    u32 GetQuadsNum(u32 num_indices_) const override {
-        return num_indices_ >= 4 ? (num_indices_ - 2) / 2 : 0;
+    bool IsStrip() const override {
+        return true;
     }
 
     template <typename T>
@@ -742,8 +751,8 @@ StagingBufferRef BufferCacheRuntime::DownloadStagingBuffer(size_t size, bool def
     return staging_pool.Request(size, MemoryUsage::Download, deferred);
 }
 
-void BufferCacheRuntime::BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
-                                           VideoCore::Surface::PixelFormat format) {
+void BufferCacheRuntime::BindTexelBuffer(Buffer& buffer, u32 offset, u32 size,
+                                         VideoCore::Surface::PixelFormat format, bool is_image) {
     const bool is_null = buffer.IsNull();
     if (is_null && device.HasNullDescriptor()) {
         guest_descriptor_queue->AddTexelBuffer(VK_NULL_HANDLE, 0, 0, 0, VK_FORMAT_R8_UNORM);
@@ -752,10 +761,7 @@ void BufferCacheRuntime::BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
     if (format == VideoCore::Surface::PixelFormat::Invalid) {
         format = VideoCore::Surface::PixelFormat::R8_UNORM;
     }
-    const auto host_format =
-        MaxwellToVK::SurfaceFormat(device, FormatType::Buffer, false, format).format;
-    constexpr VkFormatFeatureFlags features =
-        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    const auto [host_format, features] = MaxwellToVK::TexelBufferFormat(device, format, is_image);
     const u32 block_size = vkuFormatTexelBlockSize(host_format);
     const u32 texels_per_block = vkuFormatTexelsPerBlock(host_format);
     const auto alignment = device.GetTexelBufferOffsetAlignment(
@@ -1057,11 +1063,6 @@ bool BufferCacheRuntime::RetireBufferIfSparseSource(Buffer& buffer) {
 
 bool BufferCacheRuntime::IsFree(u64 tick) {
     return scheduler.IsFree(tick);
-}
-
-void BufferCacheRuntime::Wait(u64 tick) {
-    const BufferArena::ImmediateScope immediate{arena};
-    scheduler.Wait(tick);
 }
 
 void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
@@ -1406,17 +1407,20 @@ void BufferCacheRuntime::BindHostUint8IndexBuffer(std::span<const u8> indices) {
 }
 
 void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count) {
-    if (count == 0) {
+    const std::optional<u32> vertices =
+        QuadTableVertices(first, count, topology == PrimitiveTopology::QuadStrip);
+    if (!vertices) {
+        // Nothing to draw (see MakeDrawParams), and the table could be empty
         ReserveNullBuffer();
         arena.BindIndex(*null_buffer, 0, VK_INDEX_TYPE_UINT32, false);
         return;
     }
 
     if (topology == PrimitiveTopology::Quads) {
-        quad_array_index_buffer->UpdateBuffer(first + count);
+        quad_array_index_buffer->UpdateBuffer(*vertices);
         quad_array_index_buffer->BindBuffer(first);
     } else if (topology == PrimitiveTopology::QuadStrip) {
-        quad_strip_index_buffer->UpdateBuffer(first + count);
+        quad_strip_index_buffer->UpdateBuffer(*vertices);
         quad_strip_index_buffer->BindBuffer(first);
     }
 }

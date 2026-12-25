@@ -26,14 +26,14 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 04005B902517C000 | Kirby Air Riders Global Test Ride |
 | 040057C02159A000 | Nintendo Switch 2 Welcome Tour |
 | 040004F027560000 | Orbitals Global Friends Pass |
-| 0400380020056000 | Raiders |
+| 0400380020056000 | Splatoon Raiders |
 | 0400D1D02399A000 | The Duskbloods network test |
 | 0400486024DEC000 | The Legend of Zelda: Ocarina of Time |
 | 0400245021D2C000 | Yoshi and the Mysterious Book |
 | 0400DDB020648000 | Cyberpunk 2077: Ultimate Edition |
 | 04009570209F8000 | Hogwarts Legacy |
 | 0100606026F12000 | Final Fantasy Resonance |
-| 0100B8A026F14000 | Final Fantasy Resonance (1.0.1) |
+| 0100B8A026F14000 | Final Fantasy Resonance (Asian release) |
 | 010038B015560000 | Final Fantasy Tactics - The Ivalice Chronicles (Switch 1) |
 | 01007E301AA90000 | Professor Layton and the New World of Steam (Switch 1) |
 | 0100EA80032EA000 | New Super Mario Bros. U Deluxe (Switch 1) |
@@ -43,7 +43,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 0100152000022000 | Mario Kart 8 Deluxe (Switch 1) |
 | 0400152000022000 | Mario Kart 8 Deluxe - Nintendo Switch 2 Edition |
 | 040032B023CA4000 | Orbitals |
-| 0400921025B32000 | Sonic Frontiers (Switch 2 Edition) |
+| 0400921025B32000 | Sonic Frontiers Definitive Edition |
 | 04003F40232DE000 | Hyrule Warriors: Age of Imprisonment |
 | 010015100B514000 | Super Mario Bros. Wonder (Switch 1) |
 | 040015100B514001 | Super Mario Bros. Wonder - Nintendo Switch 2 Edition + Meetup in Bellabel Park |
@@ -60,6 +60,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01002DA013484000 | The Legend of Zelda: Skyward Sword HD (Switch 1) |
 | 01003EC027CC8000 | Deep Rock Galactic: Survivor (Switch 1) |
 | 01006F8002326000 | Animal Crossing: New Horizons (Switch 1) |
+| 04006F8002326000 | Animal Crossing: New Horizons - Nintendo Switch 2 Edition |
 | 01001F5010DFA000 | Pokémon Legends: Arceus (Switch 1) |
 | 01006A800016E000 | Super Smash Bros. Ultimate (Switch 1) |
 | 01003BC0000A0000 | Splatoon 2 (US) |
@@ -67,6 +68,11 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01003C700009C000 | Splatoon 2 (JP) |
 | 0100C2500FC20000 | Splatoon 3 (all regions) |
 | 01005D2011EA8000 | Kingdom Hearts: Melody of Memory (Switch 1) |
+| 010090C022978000 | Kingdom Hearts HD 1.5+2.5 ReMIX (Switch 1) |
+| 01000CA004DCA000 | Human: Fall Flat (Switch 1) |
+| 0100BDE00862A000 | Mario Tennis Aces (Switch 1) |
+| 010099C022B96000 | Super Mario Galaxy (Switch 1) |
+| 0100FD8022DAA000 | Super Mario Galaxy 2 (Switch 1) |
 | 0100F43008C44000 | Pokémon Legends Z-A |
 | 0400FF500E34A001 | Xenoblade Chronicles: Definitive Edition - Nintendo Switch 2 Edition |
 | 0400E95004038001 | Xenoblade Chronicles 2 - Nintendo Switch 2 Edition |
@@ -76,6 +82,33 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 040091C0232EE000 | Persona 3 Reload |
 | 040023502410A000 | Cronos: The New Dawn |
 | 0400FD8022DAA000 | Super Mario Galaxy 2 |
+| 0400FED0215A4000 | Star Wars Outlaws |
+| 0400101024F7A000 | Resident Evil 7 biohazard Gold Edition |
+| 0100ECD018EBE000 | Paper Mario: The Thousand-Year Door (Switch 1) |
+| 0100C3601518C000 | Sid Meier's Civilization VII (Switch 1) |
+| 0100DCA0064A6000 | Luigi's Mansion 3 (Switch 1) |
+| 04009B802881A000 | Mewgenics |
+| 040012F028BC2000 | The Witcher 3: Wild Hunt - Remastered |
+| 0100B3F000BE2000 | Pokkén Tournament DX (Switch 1) |
+| 0100B76027538000 | Unicorn Academy: Island of Magic (Switch 1) |
+| 0100DC70174E0000 | Paradigm Paradox (Switch 1) |
+| 0100F5E0177AC000 | Doraemon Story of Seasons: Friends of the Great Kingdom (Switch 1) |
+| 04008BE0262BC000 | Final Fantasy VII Rebirth |
+| 0400F5802371E000 | ELDEN RING Tarnished Edition |
+| 0400CA902660C000 | Devil May Cry 5 |
+| 0400A58024718000 | Resident Evil Requiem |
+| 04008C6024BB4000 | The Elder Scrolls V: Skyrim Anniversary Edition |
+| 0400341027E14000 | Stellar Blade Complete Edition |
+| 0400C76024710000 | PRAGMATA |
+| 04000470212CE000 | Kunitsu-Gami: Path of the Goddess |
+| 040094B02455C000 | MOUSE: P.I. For Hire |
+| 0100000000010000 | Super Mario Odyssey (Switch 1) |
+| 010049900F546000 | Super Mario 3D All-Stars (Switch 1) |
+| 010049900F546002 | Super Mario Sunshine in Super Mario 3D All-Stars (Switch 1) |
+| 0100A00019DE0000 | Hades II |
+| 0100000000001000 | HOME Menu |
+| 0100000000001009 | Mii editor applet |
+| 01008EC006BE2000 | Art of Balance (Switch 1) |
 
 Add ids here when a report identifies a new game.
 
@@ -99,7 +132,7 @@ $PY -I C:/lx/src/tools/nx2/debug_mcp.py --server 127.0.0.1:6545 --call '{"method
 $PY -I C:/lx/src/tools/nx2/debug_mcp.py --server 127.0.0.1:6545 --call '{"method":"screenshot"}' --out C:/Users/Zortos/.capy/work/lichii-debug/shot.png
 ```
 
-Methods: `status`, `frame_times` (`seconds`, `refresh_hz`), `screenshot`, `log_tail` (`after`, `contains`), `log_filter`, `capture_frame` (a frame dump, taken now; `sampled`, `index`), `capture_image`, `capture_bundle` (the Report a Bug zip, see `docs/nx2/bug-bundle.md`), `reject_shaders` (`EDEN_NX2_REJECT_HASH` at runtime; `"reject": false` restores), `trace_record` (a GPU trace; `seconds`, `presents`, `path`), `trace_stop`, `trace_status`, `render_follower` (`on`: post draws to GPURender or not, live), `host_timing` (`stats`), `sample` (host thread profiler, Windows only), `read_memory`, `search_memory` and `read_gpu_memory` (read only), `input` and `input_sequence` (buttons and sticks; only when the owner has put the controller down), `speed_limit` (`on`; `--call` only). Without `--call` the script is a stdio MCP server. See `docs/nx2/debug-mcp.md` for parameters.
+Methods: `status`, `frame_times` (`seconds`, `refresh_hz`), `frame_history` (the exact time of each present; `first_present`, `last_present`, `session`), `screenshot`, `log_tail` (`after`, `contains`), `log_filter`, `capture_frame` (a frame dump, taken now; `sampled`, `index`), `capture_image`, `capture_bundle` (the Report a Bug zip, see `docs/nx2/bug-bundle.md`), `reject_shaders` (`EDEN_NX2_REJECT_HASH` at runtime; `"reject": false` restores), `trace_record` (a GPU trace; `seconds`, `presents`, `path`), `trace_stop`, `trace_status`, `render_follower` (`on`: post draws to GPURender or not, live), `host_timing` (`stats`), `sample` (host thread profiler, Windows only), `read_memory`, `search_memory` and `read_gpu_memory` (read only), `input`, `input_sequence` and `input_replay` (buttons and sticks, by frames or, for `input_replay`, by seconds; only when the owner has put the controller down), `speed_limit` (`on`; `--call` only). Without `--call` the script is a stdio MCP server. See `docs/nx2/debug-mcp.md` for parameters.
 
 - Try a live experiment (screenshot, `reject_shaders` A/B, `capture_frame`, `log_tail`) before asking the owner for a new build or shortcut.
 - Use full 16-hex-digit hashes; shorter ones are refused.

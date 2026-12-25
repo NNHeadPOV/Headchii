@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstring>
 #include <latch>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -32,6 +33,7 @@
 #include "video_core/nx2_perf.h"
 #include "video_core/surface.h"
 #include "video_core/texture_cache/decode_bc.h"
+#include "video_core/texture_cache/decode_etc.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/host_mip_limits.h"
@@ -66,6 +68,7 @@ using VideoCore::Surface::DefaultBlockHeight;
 using VideoCore::Surface::DefaultBlockWidth;
 using VideoCore::Surface::IsCopyCompatible;
 using VideoCore::Surface::IsPixelFormatASTC;
+using VideoCore::Surface::IsPixelFormatETC2;
 using VideoCore::Surface::IsViewCompatible;
 using VideoCore::Surface::PixelFormatFromDepthFormat;
 using VideoCore::Surface::PixelFormatFromRenderTargetFormat;
@@ -446,6 +449,9 @@ template <u32 GOB_EXTENT>
         layers = 1;
     } else {
         layers = (std::max)(info.resources.layers, resources.layers + base->layer);
+        if (base->level != 0 && new_info.layer_stride == 0 && layers > 1) {
+            return std::nullopt;
+        }
     }
     return OverlapResult{
         .gpu_addr = overlap.gpu_addr,
@@ -676,6 +682,19 @@ u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
     }
     return NumBlocksPerLayer(info, TILE_SIZE) * info.resources.layers *
            ConvertedBytesPerBlock(info.format);
+}
+
+bool ConvertedSizeFits(const ImageInfo& info) noexcept {
+    if (info.type == ImageType::Buffer || IsPixelFormatASTC(info.format)) {
+        return true;
+    }
+    u64 texels = 0;
+    for (s32 level = 0; level < info.resources.levels; ++level) {
+        const Extent3D size = AdjustMipSize(info.size, level);
+        texels += u64{size.width} * size.height * size.depth;
+    }
+    return texels * info.resources.layers * ConvertedBytesPerBlock(info.format) <=
+           (std::numeric_limits<u32>::max)();
 }
 
 u32 CalculateLayerStride(const ImageInfo& info) noexcept {
@@ -1950,8 +1969,11 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
         ASSERT(copy.image_offset == Offset3D{});
         ASSERT(copy.image_subresource.base_layer == 0);
         ASSERT(copy.image_extent == mip_size);
-        ASSERT(copy.buffer_row_length == Common::AlignUp(mip_size.width, tile_size.width));
-        ASSERT(copy.buffer_image_height == Common::AlignUp(mip_size.height, tile_size.height));
+        const bool etc = IsPixelFormatETC2(info.format);
+        if (!etc || info.type != ImageType::Linear) {
+            ASSERT(copy.buffer_row_length == Common::AlignUp(mip_size.width, tile_size.width));
+            ASSERT(copy.buffer_image_height == Common::AlignUp(mip_size.height, tile_size.height));
+        }
 
         const auto input_offset = input.subspan(copy.buffer_offset);
         copy.buffer_offset = output_offset;
@@ -1998,6 +2020,9 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
             copy.buffer_size =
                 (aligned_plane_dim * copy.image_extent.depth * copy.image_subresource.num_layers) /
                 bpp_div;
+            output_offset += static_cast<u32>(copy.buffer_size);
+        } else if (etc) {
+            DecompressEtc2(input_offset, output.subspan(output_offset), copy, info.format);
             output_offset += static_cast<u32>(copy.buffer_size);
         } else {
             DecompressBCn(input_offset, output.subspan(output_offset), copy, info.format);
@@ -2571,7 +2596,7 @@ bool IsDmaImageCopyValid(VideoCore::Surface::PixelFormat format, Extent3D level_
             return false;
         }
     }
-    const u64 origin_x_bytes = operand_bpp * image_operand.params.origin.x.Value();
+    const u64 origin_x_bytes = operand_bpp * image_operand.OriginX();
     const u64 width_bytes = operand_bpp * copy_info.length_x;
     const u64 buffer_size = u64{buffer_operand.pitch} * buffer_operand.height;
     if (width_bytes == 0 || copy_info.length_y == 0 || buffer_size == 0 ||
@@ -2581,7 +2606,7 @@ bool IsDmaImageCopyValid(VideoCore::Surface::PixelFormat format, Extent3D level_
         return false;
     }
     const u64 right = origin_x_bytes / bpp + width_bytes / bpp;
-    const u64 bottom = u64{image_operand.params.origin.y.Value()} + copy_info.length_y;
+    const u64 bottom = u64{image_operand.OriginY()} + copy_info.length_y;
     return right <= level_size.width && bottom <= level_size.height &&
            bottom <= image_operand.params.height;
 }
@@ -2595,8 +2620,8 @@ BufferImageCopy MakeDmaBufferImageCopy(VideoCore::Surface::PixelFormat format, u
     const auto convert = [old_bpp = u64{image_operand.bytes_per_pixel}, bpp](u32 value) {
         return static_cast<u32>((old_bpp * value) / bpp);
     };
-    const u32 base_x = convert(image_operand.params.origin.x.Value());
-    const u32 base_y = image_operand.params.origin.y.Value();
+    const u32 base_x = convert(image_operand.OriginX());
+    const u32 base_y = image_operand.OriginY();
     const u32 length_x = convert(copy_info.length_x);
     const u32 length_y = copy_info.length_y;
 
