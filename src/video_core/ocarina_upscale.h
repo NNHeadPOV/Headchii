@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <optional>
 #include <string_view>
 
 #include "common/common_types.h"
+#include "common/settings_enums.h"
 
 namespace VideoCommon {
 
@@ -105,6 +107,42 @@ constexpr float OcarinaFsrLodBias(OcarinaUpscaleBackend backend) {
 /// upscaler failed this session (the game's own pass runs again).
 constexpr bool KeepOcarinaFsrLodBias(bool docked, bool upscaler_failed, bool gpu_written) {
     return docked && !upscaler_failed && !gpu_written;
+}
+
+struct OcarinaDlssSizes {
+    u32 render_width;
+    u32 render_height;
+    u32 output_width;
+    u32 output_height;
+    constexpr bool operator==(const OcarinaDlssSizes&) const = default;
+};
+
+/// The sizes Ocarina's first 3D scene gives DLSS, for evaluating it once before the game runs.
+/// Nothing where DLSS doesn't take the scene. A wrong guess (the game's dynamic resolution, a
+/// changed setting) only costs the time: DLSS then sets itself up again for the real sizes.
+/// scale: the DLSS render scale the game started with. native: DLSS keeps the render size.
+constexpr std::optional<OcarinaDlssSizes> OcarinaFirstDlssSizes(
+    bool docked, bool max_resolution, std::optional<Settings::NvidiaDlssQuality> scale,
+    bool native) {
+    using Quality = Settings::NvidiaDlssQuality;
+    const auto sizes = [native](u32 width, u32 height, u32 output_width, u32 output_height) {
+        return native ? OcarinaDlssSizes{width, height, width, height}
+                      : OcarinaDlssSizes{width, height, output_width, output_height};
+    };
+    if (!docked) {
+        // Handheld with Max Resolution renders at the target's size, which only FSR takes.
+        return max_resolution ? std::nullopt : std::optional{sizes(1440, 810, 1920, 1080)};
+    }
+    if (scale == Quality::Balanced) {
+        return sizes(2276, 1280, 3840, 2160);
+    }
+    if (scale == Quality::Performance) {
+        return sizes(1920, 1080, 3840, 2160);
+    }
+    if (scale == Quality::UltraPerformance) {
+        return sizes(1280, 720, 3840, 2160);
+    }
+    return max_resolution ? sizes(2560, 1440, 3840, 2160) : sizes(1920, 1080, 2560, 1440);
 }
 
 } // namespace VideoCommon

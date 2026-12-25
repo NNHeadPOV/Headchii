@@ -381,6 +381,11 @@ public:
     virtual void LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                                    const DiskResourceLoadCallback& callback) {}
 
+    /// Runs what the first 3D scene would otherwise wait for: the driver compiling the upscaler's
+    /// model. Only before the GPU thread and the guest start, when the calling thread has the
+    /// renderer to itself.
+    virtual void WarmUpscaler(u64 title_id) {}
+
     virtual void InitializeChannel(Tegra::Control::ChannelState& channel) {}
 
     virtual void BindChannel(Tegra::Control::ChannelState& channel) {}

@@ -62,8 +62,10 @@ public:
     };
 
     /// Throws vk::Exception when Streamline has no DLSS for this device.
+    /// ahead: for WarmOcarinaDlss, not the game's: another Streamline viewport, and its evaluation
+    /// does not count in Status().
     explicit StreamlineDlssUpscaler(const Device& device, Scheduler& scheduler,
-                                    MemoryAllocator& memory_allocator);
+                                    MemoryAllocator& memory_allocator, bool ahead = false);
     ~StreamlineDlssUpscaler();
 
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
@@ -97,6 +99,7 @@ private:
     const Device& device;
     Scheduler& scheduler;
     MemoryAllocator& memory_allocator;
+    const bool ahead;    ///< Not the game's (see the constructor)
     void* set_options{}; ///< slDLSSSetOptions
     void* get_state{};   ///< slDLSSGetState
     void* get_optimal_settings{};
@@ -114,5 +117,12 @@ private:
     std::atomic<bool> failed{};
     std::atomic<bool> vram_warned{};
 };
+
+/// Evaluates DLSS once on blank images at the sizes Ocarina's first 3D scene uses, and frees
+/// everything again. The first evaluation on a PC makes the driver compile the DLSS model, for
+/// seconds: here the loading screen shows it, later the game would stand still. Only before the
+/// GPU thread and the guest start: the scheduler and Streamline then have no other user.
+/// EDEN_NX2_DLSS_WARM=0 leaves it to the first scene.
+void WarmOcarinaDlss(const Device& device, Scheduler& scheduler, MemoryAllocator& memory_allocator);
 
 } // namespace Vulkan

@@ -50,6 +50,10 @@ void EmuThread::run() {
 
     NoteLoadStage(VideoCore::LoadCallbackStage::Prepare, 0, 0);
     emit LoadProgress(VideoCore::LoadCallbackStage::Prepare, 0, 0);
+    if (!stop_token.stop_requested()) {
+        QtCommon::system->Renderer().ReadRasterizer()->WarmUpscaler(
+            QtCommon::system->GetApplicationProcessProgramID());
+    }
     if (Settings::values.use_disk_shader_cache.GetValue()) {
         QtCommon::system->Renderer().ReadRasterizer()->LoadDiskResources(
             QtCommon::system->GetApplicationProcessProgramID(), stop_token,

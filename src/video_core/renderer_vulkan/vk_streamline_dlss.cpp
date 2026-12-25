@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -16,6 +18,7 @@
 #include "common/settings.h"
 #include "video_core/dlss_evaluation.h"
 #include "video_core/dlss_mode.h"
+#include "video_core/ocarina_upscale.h"
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
@@ -360,8 +363,8 @@ sl::Resource Resource(VkImage image, VkImageView view, VkFormat format, VkImageL
 } // Anonymous namespace
 
 StreamlineDlssUpscaler::StreamlineDlssUpscaler(const Device& device_, Scheduler& scheduler_,
-                                               MemoryAllocator& memory_allocator_)
-    : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_} {
+                                               MemoryAllocator& memory_allocator_, bool ahead_)
+    : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_}, ahead{ahead_} {
     if (!Streamline::IsDlssAvailable()) {
         throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
     }
@@ -409,7 +412,7 @@ StreamlineDlssUpscaler::~StreamlineDlssUpscaler() {
     // released, and a submit would touch their state. Nothing more gets recorded by then.
     void(device.GetLogical().WaitIdle());
     if (Streamline::IsDlssAvailable()) {
-        Streamline::GetApi().free_resources(sl::kFeatureDLSS, sl::ViewportHandle{0u});
+        Streamline::GetApi().free_resources(sl::kFeatureDLSS, sl::ViewportHandle{ahead ? 1u : 0u});
     }
 }
 
@@ -565,7 +568,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                       frame_gen, frame_gen_inputs, output_image_handle = *output_image,
                       output_view_handle = *output_view](vk::CommandBuffer cmdbuf) {
         const Streamline::Api& api = Streamline::GetApi();
-        const sl::ViewportHandle viewport{0u};
+        const sl::ViewportHandle viewport{ahead ? 1u : 0u};
         // The caller draws the output this frame even when DLSS writes nothing to it: clear it
         // then, rather than show undefined contents (FSR 3.1 takes over from the next frame).
         const auto clear_output = [&] {
@@ -702,9 +705,10 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 validated.mode = ModeFor(*selection.mode);
                 evaluated_mode = *selection.mode;
                 LOG_INFO(Render_Vulkan,
-                         "NVIDIA DLSS (Streamline): {}x{} -> {}x{}, mode {}, preset {}, {}",
-                         in.render_size.width, in.render_size.height, in.upscale_size.width,
-                         in.upscale_size.height, Settings::CanonicalizeEnum(*selection.mode),
+                         "NVIDIA DLSS (Streamline){}: {}x{} -> {}x{}, mode {}, preset {}, {}",
+                         ahead ? " ahead of the game" : "", in.render_size.width,
+                         in.render_size.height, in.upscale_size.width, in.upscale_size.height,
+                         Settings::CanonicalizeEnum(*selection.mode),
                          static_cast<int>(validated.dlaaPreset),
                          validated.colorBuffersHDR == sl::eTrue ? "HDR" : "LDR");
                 const auto set = reinterpret_cast<PFun_slDLSSSetOptions*>(set_options);
@@ -728,8 +732,17 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                 return api_result == sl::Result::eOk;
             },
             [&] {
+                const auto start = std::chrono::steady_clock::now();
                 api_result = api.evaluate_feature(sl::kFeatureDLSS, *frame, inputs, std::size(inputs),
                                                   reinterpret_cast<sl::CommandBuffer*>(*cmdbuf));
+                if (options_changed) {
+                    // The first evaluation after a driver update compiles the model.
+                    LOG_INFO(Render_Vulkan, "NVIDIA DLSS (Streamline){}: evaluation took {} ms",
+                             ahead ? " ahead of the game" : "",
+                             std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - start)
+                                 .count());
+                }
                 if (api_result == sl::Result::eWarnOutOfVRAM && !vram_warned.exchange(true)) {
                     LOG_WARNING(Render_Vulkan, "NVIDIA DLSS: Streamline reports the VRAM budget is "
                                                "used up; DLSS stays on");
@@ -749,11 +762,15 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
             });
         if (result != VideoCommon::DlssEvaluationResult::Succeeded && !failed.exchange(true)) {
             LOG_ERROR(Render_Vulkan,
-                      "NVIDIA DLSS recording failed at stage {} (Streamline result {}); disabling DLSS",
-                      static_cast<int>(result), static_cast<int>(api_result));
+                      "NVIDIA DLSS recording failed at stage {} (Streamline result {}); {}",
+                      static_cast<int>(result), static_cast<int>(api_result),
+                      ahead ? "ahead of the game, which tries it again" : "disabling DLSS");
         }
         if (result != VideoCommon::DlssEvaluationResult::Succeeded) {
             clear_output();
+            return;
+        }
+        if (ahead) {
             return;
         }
         last_evaluation.store(static_cast<u32>(evaluated_mode) |
@@ -785,6 +802,134 @@ VideoCore::DlssStatus StreamlineDlssUpscaler::Status() {
         .requested = static_cast<Settings::NvidiaDlssQuality>((last >> 8) & 0xff),
         .preset = static_cast<Settings::NvidiaDlssPreset>((last >> 16) & 0xff),
     };
+}
+
+void WarmOcarinaDlss(const Device& device, Scheduler& scheduler,
+                     MemoryAllocator& memory_allocator) {
+    // Frame generation shares frame tokens and constants between DLSS and the presenter: the first
+    // scene sets DLSS up there.
+    if (EnvInt("EDEN_NX2_DLSS_WARM", 1) == 0 || !Streamline::IsDlssAvailable() ||
+        Streamline::FrameGenSession()) {
+        return;
+    }
+    const auto& disabled = Settings::values.disabled_addons;
+    const auto addons = disabled.find(0x0400486024DEC000ULL);
+    const bool max_resolution =
+        addons == disabled.end() ||
+        std::ranges::find(addons->second, "Max Resolution (built-in)") == addons->second.end();
+    const auto sizes = VideoCommon::OcarinaFirstDlssSizes(
+        Settings::IsDockedMode(), max_resolution, Settings::AppliedOcarinaRenderScale(),
+        Settings::GetNvidiaDlssRuntimeSettings().quality == Settings::NvidiaDlssQuality::Native);
+    if (!sizes) {
+        return;
+    }
+    const VkExtent2D render{sizes->render_width, sizes->render_height};
+
+    // Colour, depth and motion as OcarinaUpscaler hands them over.
+    struct Input {
+        VkFormat format;
+        VkImageAspectFlags aspect;
+        VkImageUsageFlags usage;
+    };
+    static constexpr std::array INPUTS{
+        Input{VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 0},
+        Input{VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT,
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+        Input{VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, 0},
+    };
+    std::array<vk::Image, INPUTS.size()> images;
+    std::array<vk::ImageView, INPUTS.size()> views;
+    std::array<StreamlineDlssUpscaler::Image, INPUTS.size()> inputs{};
+    std::optional<StreamlineDlssUpscaler> upscaler;
+    // Destroyed first, on every way out: what was recorded leaves the GPU before anything above
+    // goes. A failed wait (a lost device) ends the process, as it does in a game.
+    struct Drain {
+        Scheduler& scheduler;
+        ~Drain() {
+            scheduler.Finish();
+            scheduler.WaitWorker();
+        }
+    } drain{scheduler};
+    try {
+        upscaler.emplace(device, scheduler, memory_allocator, true);
+        for (size_t i = 0; i < INPUTS.size(); ++i) {
+            const VkImageSubresourceRange range{
+                .aspectMask = INPUTS[i].aspect,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            };
+            images[i] = memory_allocator.CreateImage(VkImageCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .imageType = VK_IMAGE_TYPE_2D,
+                .format = INPUTS[i].format,
+                .extent = {render.width, render.height, 1},
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = VK_SAMPLE_COUNT_1_BIT,
+                .tiling = VK_IMAGE_TILING_OPTIMAL,
+                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         INPUTS[i].usage,
+                .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                .queueFamilyIndexCount = 0,
+                .pQueueFamilyIndices = nullptr,
+                .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            });
+            views[i] = device.GetLogical().CreateImageView(VkImageViewCreateInfo{
+                .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                .pNext = nullptr,
+                .flags = 0,
+                .image = *images[i],
+                .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                .format = INPUTS[i].format,
+                .components{},
+                .subresourceRange = range,
+            });
+            inputs[i] = {*views[i], *images[i], INPUTS[i].format, range, INPUTS[i].aspect};
+        }
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.Record([inputs](vk::CommandBuffer cmdbuf) {
+            const auto all = [&inputs](VkAccessFlags src, VkAccessFlags dst, VkImageLayout from,
+                                       VkImageLayout to) {
+                return std::array{Barrier(inputs[0], src, dst, from, to),
+                                  Barrier(inputs[1], src, dst, from, to),
+                                  Barrier(inputs[2], src, dst, from, to)};
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, {}, {},
+                                   all(0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+            cmdbuf.ClearColorImage(inputs[0].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   VkClearColorValue{}, inputs[0].range);
+            cmdbuf.ClearDepthStencilImage(inputs[1].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                          VkClearDepthStencilValue{1.0f, 0}, inputs[1].range);
+            cmdbuf.ClearColorImage(inputs[2].image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   VkClearColorValue{}, inputs[2].range);
+            // Upscale() takes its inputs in GENERAL.
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {},
+                                   all(VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       VK_IMAGE_LAYOUT_GENERAL));
+        });
+        void(upscaler->Upscale({
+            .color = inputs[0],
+            .depth = inputs[1],
+            .motion_vectors = inputs[2],
+            .render_size = render,
+            .upscale_size = {sizes->output_width, sizes->output_height},
+            .jitter = {0.0f, 0.0f},
+            .motion_vector_scale = {1.0f, 1.0f},
+            .reset = true,
+            .depth_inverted = false,
+            .hdr = false,
+        }));
+    } catch (const std::exception& error) {
+        LOG_WARNING(Render_Vulkan, "NVIDIA DLSS ahead of the game: {}", error.what());
+    }
 }
 
 } // namespace Vulkan

@@ -171,3 +171,27 @@ TEST_CASE("OoT upscale passes to a 16:9 target take the same scenes as before",
         CHECK(different == 0);
     }
 }
+
+TEST_CASE("OoT DLSS is evaluated ahead at the first scene's sizes", "[video_core][ocarina]") {
+    using VideoCommon::OcarinaFirstDlssSizes;
+    using Sizes = VideoCommon::OcarinaDlssSizes;
+    using Quality = Settings::NvidiaDlssQuality;
+    // Docked with Max Resolution, and each DLSS render scale in its place.
+    CHECK(OcarinaFirstDlssSizes(true, true, {}, false) == Sizes{2560, 1440, 3840, 2160});
+    CHECK(OcarinaFirstDlssSizes(true, true, Quality::Balanced, false) ==
+          Sizes{2276, 1280, 3840, 2160});
+    CHECK(OcarinaFirstDlssSizes(true, true, Quality::Performance, false) ==
+          Sizes{1920, 1080, 3840, 2160});
+    CHECK(OcarinaFirstDlssSizes(true, true, Quality::UltraPerformance, false) ==
+          Sizes{1280, 720, 3840, 2160});
+    // Native quality keeps the render size.
+    CHECK(OcarinaFirstDlssSizes(true, true, {}, true) == Sizes{2560, 1440, 2560, 1440});
+    CHECK(OcarinaFirstDlssSizes(true, false, {}, true) == Sizes{1920, 1080, 1920, 1080});
+    CHECK(OcarinaFirstDlssSizes(false, false, {}, true) == Sizes{1440, 810, 1440, 810});
+    // The game's own sizes.
+    CHECK(OcarinaFirstDlssSizes(true, false, {}, false) == Sizes{1920, 1080, 2560, 1440});
+    CHECK(OcarinaFirstDlssSizes(false, false, {}, false) == Sizes{1440, 810, 1920, 1080});
+    // Handheld with Max Resolution: DLSS doesn't take the full-size pass.
+    CHECK_FALSE(OcarinaFirstDlssSizes(false, true, {}, false));
+    CHECK_FALSE(OcarinaFirstDlssSizes(false, true, {}, true));
+}

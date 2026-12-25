@@ -6988,6 +6988,15 @@ void RasterizerVulkan::LoadDiskResources(u64 title_id, std::stop_token stop_load
     pipeline_cache.LoadDiskResources(title_id, stop_loading, callback);
 }
 
+void RasterizerVulkan::WarmUpscaler([[maybe_unused]] u64 title_id) {
+#ifdef EGLANTINE_STREAMLINE
+    if (title_id == 0x0400486024DEC000ULL &&
+        ResolveOcarinaUpscaler(device) == VideoCommon::OcarinaUpscaleBackend::Dlss) {
+        WarmOcarinaDlss(device, scheduler, memory_allocator);
+    }
+#endif
+}
+
 void RasterizerVulkan::FlushWork(bool ends_pass) {
 #ifdef __ANDROID__
     static constexpr bool android = true;
