@@ -109,39 +109,17 @@ void BufferCache<P>::RunGarbageCollector(bool aggressive_gc, u64 idle_frames) {
 
 template <class P>
 void BufferCache<P>::CollectCleanBuffers(u64 idle_frames, size_t max_evicted,
-                                         size_t max_looked_at, bool requeue_written) {
+                                         size_t max_looked_at) {
     const StutterTrace::SiteScope site{StutterTrace::Site::BufferCollect};
     boost::container::small_vector<BufferId, 64> evicted;
-    boost::container::small_vector<BufferId, 64> written;
     size_t looked_at = 0;
-    bool stopped_looking = false;
-    lru_cache.ForEachItemBelow(frame_tick - idle_frames, [&](BufferId buffer_id) {
-        if (evicted.size() == max_evicted) {
-            return true;
-        }
-        if (looked_at == max_looked_at) {
-            stopped_looking = true;
-            return true;
-        }
-        ++looked_at;
+    lru_cache.ScanBelow(frame_tick - idle_frames, [&](BufferId buffer_id) {
         const Buffer& buffer = slot_buffers[buffer_id];
-        if (gpu_modified_ranges.Intersects(buffer.CpuAddr(), buffer.SizeBytes())) {
-            if (requeue_written) {
-                written.push_back(buffer_id);
-            }
-        } else {
+        if (!gpu_modified_ranges.Intersects(buffer.CpuAddr(), buffer.SizeBytes())) {
             evicted.push_back(buffer_id);
         }
-        return false;
+        return ++looked_at >= max_looked_at || evicted.size() >= max_evicted;
     });
-    if (stopped_looking && requeue_written) {
-        // Clean-only release hit the look cap behind GPU-written buffers: move them to the
-        // back so the next pass reaches clean ones behind them. Skipped when aggressive
-        // collection can run right after, so old written buffers stay eligible.
-        for (const BufferId buffer_id : written) {
-            TouchBuffer(slot_buffers[buffer_id], buffer_id);
-        }
-    }
     EvictBuffers(evicted);
 }
 
@@ -299,7 +277,7 @@ void BufferCache<P>::TickFrame() {
             if (release) {
                 // Shed kept clean buffers first; preserve written ages when aggressive
                 // collection can run on this tick.
-                CollectCleanBuffers(60, 256, 1024, buffer_bytes < limits.aggressive_from);
+                CollectCleanBuffers(60, 256, 1024);
             }
             if (buffer_bytes >= limits.aggressive_from) {
                 RunGarbageCollector(true);
@@ -339,11 +317,17 @@ bool BufferCache<P>::NeedsFullFrameTick() const noexcept {
     if (!channel_state) {
         return false;
     }
-    if (buffer_bytes >= buffer_keep.Limits().aggressive_from || frame_tick % 600 == 0) {
+    // Raising eviction limits must not slow retirement of resources on the light-tick path.
+    if (buffer_bytes >= (u64{1} << 30) || frame_tick % 600 == 0) {
         return true;
     }
     if constexpr (requires { runtime.MemoryShortages(); }) {
         if (buffer_keep.NeedsUpdate(runtime.MemoryShortages(), textures_hint)) {
+            return true;
+        }
+    }
+    if constexpr (requires { runtime.GetDeviceMemoryBudget(); }) {
+        if (buffer_keep.Raised() && buffer_keep.BudgetFell(runtime.GetDeviceMemoryBudget())) {
             return true;
         }
     }

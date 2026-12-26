@@ -669,6 +669,10 @@ struct BufferCacheTestAccess {
     static u64 BufferBytes(C& cache) {
         return cache.buffer_bytes;
     }
+    template <class C>
+    static void CollectAggressively(C& cache) {
+        cache.RunGarbageCollector(true);
+    }
     static u64 CachingPageSize() {
         return Cache::CACHING_PAGESIZE;
     }
@@ -4259,7 +4263,7 @@ TEST_CASE("Clean-only release advances past more than 1024 GPU-written buffers",
     REQUIRE(Access::BufferBytes(*f.cache) == Each * (WrittenCount + CleanCount));
 
     ++f.runtime.shortages;
-    // Tick 1 moves the first 1,024 written buffers back; tick 2 skips the remaining 8 and evicts
+    // Tick 1 scans the first 1,024 written buffers; tick 2 skips the remaining 8 and evicts
     // all 8 clean tail buffers without downloading any written buffer.
     f.Tick(2);
     CHECK(Access::BufferBytes(*f.cache) == Each * WrittenCount);
@@ -4267,6 +4271,12 @@ TEST_CASE("Clean-only release advances past more than 1024 GPU-written buffers",
         CHECK(f.Written(index));
         CHECK(std::ranges::all_of(f.GuestBytes(index), [](u8 byte) { return byte == 0; }));
     }
+    // A later aggressive scan must still see the oldest written buffers at their real ages.
+    Access::CollectAggressively(*f.cache);
+    CHECK(Access::BufferBytes(*f.cache) == Each * (WrittenCount - 64));
+    CHECK_FALSE(f.Written(0));
+    CHECK(std::ranges::all_of(f.GuestBytes(0), [](u8 byte) { return byte == 0x5a; }));
+    CHECK(f.Written(64));
 }
 
 TEST_CASE("What the GPU wrote is never lost when the room ends", "[buffer_ports][buffer_keep]") {
@@ -4295,16 +4305,20 @@ TEST_CASE("What the GPU wrote is never lost when the room ends", "[buffer_ports]
 
 TEST_CASE("Kept buffers ask for the full frame work only when they must go",
           "[buffer_ports][buffer_keep]") {
-    RoomFixture f{1200 * RoomFixture::MiB};
+    RoomFixture f{768 * RoomFixture::MiB};
     f.Write(0, 0x5a);
     f.hint = RoomFixture::NoRoom;
     f.Tick(1);
-    CHECK(f.cache->NeedsFullFrameTick());
+    CHECK_FALSE(f.cache->NeedsFullFrameTick());
     f.hint = VideoCommon::BufferKeep::PackHint(u64{15} << 30, 8832 * RoomFixture::MiB);
     f.Tick(1);
     CHECK_FALSE(f.cache->NeedsFullFrameTick());
     SECTION("Memory ran short") {
         ++f.runtime.shortages;
+        CHECK(f.cache->NeedsFullFrameTick());
+    }
+    SECTION("The live budget falls before the texture cache publishes a new hint") {
+        f.runtime.budget = u64{12} << 30;
         CHECK(f.cache->NeedsFullFrameTick());
     }
     SECTION("The texture cache cleared its threshold") {
@@ -4335,7 +4349,7 @@ TEST_CASE("Releasing kept buffers keeps full ticks until the delayed destruction
         RoomFixture f{1200 * RoomFixture::MiB};
         f.Tick(300);
         REQUIRE(f.Mib() == 1200);
-        REQUIRE_FALSE(f.cache->NeedsFullFrameTick());
+        REQUIRE(f.cache->NeedsFullFrameTick());
         ++f.runtime.shortages;
         f.Tick(1);
         REQUIRE(f.Mib() == 0);

@@ -80,6 +80,26 @@ public:
         }
     }
 
+    /// Continue a bounded scan without changing eviction order. A completed scan starts over
+    /// next time. The callback returns true once it has processed the last item for this batch.
+    template <typename Func>
+    void ScanBelow(TickType tick, Func&& func) {
+        if (!scan_next) {
+            scan_next = first_item;
+        }
+        while (scan_next) {
+            Item* item = scan_next;
+            if (static_cast<s64>(tick) - static_cast<s64>(item->tick) < 0) {
+                scan_next = nullptr;
+                return;
+            }
+            scan_next = item->next;
+            if (func(item->obj)) {
+                return;
+            }
+        }
+    }
+
 private:
     size_t Build() {
         if (free_items.empty()) {
@@ -112,6 +132,9 @@ private:
     }
 
     void Detach(Item& item) {
+        if (scan_next == &item) {
+            scan_next = item.next;
+        }
         if (item.prev) {
             item.prev->next = item.next;
         }
@@ -136,6 +159,7 @@ private:
     std::deque<size_t> free_items;
     Item* first_item{};
     Item* last_item{};
+    Item* scan_next{};
 };
 
 } // namespace Common

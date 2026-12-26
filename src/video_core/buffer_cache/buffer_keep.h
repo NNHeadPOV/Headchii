@@ -121,6 +121,7 @@ public:
     /// Returns whether the limits changed.
     bool Update(u64 frame, const BufferMemory& memory) noexcept {
         seen_hint = memory.hint;
+        seen_budget_bytes = memory.budget;
         if (!HasRoom(memory)) {
             return End(frame);
         }
@@ -152,6 +153,14 @@ public:
         return pub_budget - pub_expected > seen_budget - seen_expected;
     }
 
+    [[nodiscard]] bool Raised() const noexcept {
+        return room;
+    }
+
+    [[nodiscard]] bool BudgetFell(u64 budget) const noexcept {
+        return budget < seen_budget_bytes;
+    }
+
     [[nodiscard]] bool Releases(u64 frame) const noexcept {
         return frame < release_until;
     }
@@ -176,6 +185,7 @@ private:
     u64 release_until{};
     u64 seen_shortages{};
     u64 seen_hint{NoRoom};
+    u64 seen_budget_bytes{};
     bool room{};
 };
 

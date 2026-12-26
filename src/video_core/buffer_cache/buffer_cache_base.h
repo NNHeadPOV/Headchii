@@ -1069,11 +1069,8 @@ private:
     /// Unless aggressive_gc, buffers holding GPU-written data stay.
     void RunGarbageCollector(bool aggressive_gc, u64 idle_frames = 0);
 
-    /// Deletes up to max_evicted clean buffers unused for idle_frames frames, among the
-    /// max_looked_at longest unused. Only moves blocking GPU-written buffers back when
-    /// requeue_written is true (clean-only release).
-    void CollectCleanBuffers(u64 idle_frames, size_t max_evicted, size_t max_looked_at,
-                             bool requeue_written);
+    /// Resume the bounded clean scan without touching the ages of skipped GPU-written buffers.
+    void CollectCleanBuffers(u64 idle_frames, size_t max_evicted, size_t max_looked_at);
 
     /// Deletes buffers, after their GPU-written data went to guest memory.
     void EvictBuffers(std::span<const BufferId> evicted);
