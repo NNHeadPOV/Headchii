@@ -10,6 +10,7 @@
 #include <QWidget>
 
 class QLineEdit;
+class Config;
 
 namespace FrontendCommon {
 class RunningMark;
@@ -23,7 +24,7 @@ class ConfigureFilesystem : public QWidget {
     Q_OBJECT
 
 public:
-    explicit ConfigureFilesystem(QWidget* parent = nullptr);
+    explicit ConfigureFilesystem(Config& config, QWidget* parent = nullptr);
     ~ConfigureFilesystem() override;
 
     void ApplyConfiguration();
@@ -53,6 +54,7 @@ private:
     void ResetMetadata();
     void UpdateEnabledControls();
 
+    Config& config;
     std::unique_ptr<Ui::ConfigureFilesystem> ui;
     // The settings dialog outlives MainWindow's SaveAllValues, including Apply then Cancel.
     std::unique_ptr<FrontendCommon::RunningMark> migration;

@@ -16,6 +16,7 @@
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "frontend_common/config.h"
 #include "frontend_common/save_move.h"
 #include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/uisettings.h"
@@ -25,8 +26,8 @@
 #include "ui_configure_filesystem.h"
 #include "lichii/configuration/configure_filesystem.h"
 
-ConfigureFilesystem::ConfigureFilesystem(QWidget* parent)
-    : QWidget(parent), ui(std::make_unique<Ui::ConfigureFilesystem>()) {
+ConfigureFilesystem::ConfigureFilesystem(Config& config_, QWidget* parent)
+    : QWidget(parent), config(config_), ui(std::make_unique<Ui::ConfigureFilesystem>()) {
     ui->setupUi(this);
     SetConfiguration();
 
@@ -264,9 +265,8 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
                              why + QStringLiteral("\n\n") +
                                  tr("The save data directory was not changed."));
     };
-    const auto set = [](const fs::path& path) {
-        Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir, path);
-        return Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir) == path;
+    const auto set = [this](const fs::path& path) {
+        return config.CommitSaveDirectory(path);
     };
     const auto game_runs = [] { return QtCommon::system->IsPoweredOn(); };
     const auto other_runs = [] { return RunningMark::OfLichii().OtherRuns(); };
@@ -294,7 +294,9 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
         if (!busy.isEmpty()) {
             stay(tr("Save Data Directory"), busy);
         } else if (!set(to)) {
-            stay(tr("Save Data Directory"), tr("This folder cannot be used:\n%1").arg(text(to)));
+            stay(tr("Save Data Directory"),
+                 tr("Could not save the new directory setting. Check the folder and settings "
+                    "file permissions.\n%1").arg(text(to)));
         } else {
             migration = std::move(pending);
         }
@@ -403,7 +405,9 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
         if (!in_use.isEmpty()) {
             stay(tr("Migration Failed"), in_use);
         } else if (!made.empty()) {
-            stay(tr("Migration Failed"), tr("This folder cannot be used:\n%1").arg(text(made)));
+            stay(tr("Migration Failed"),
+                 tr("The copy was verified, but the directory setting could not be saved. "
+                    "The copy remains here:\n%1").arg(text(made)));
         } else if (!cancelled) {
             stay(tr("Migration Failed"),
                  tr("Failed to copy the save data.") + QStringLiteral("\n\n") +
@@ -412,8 +416,8 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
         return;
     }
 
-    // Told when the settings window is gone: the settings file is written before that. Until then a
-    // crash would bring the old location back, and it must not have been deleted.
+    // The path is already committed. Wait for the settings window to close before
+    // showing the notice, in case the user changes the directory again with Apply.
     QWidget* const main_window = window()->parentWidget();
     connect(
         this, &QObject::destroyed, main_window,

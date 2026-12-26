@@ -387,6 +387,87 @@ TEST_CASE("Only an empty folder is removed", "[frontend_common][save_move]") {
     CHECK_FALSE(fs::exists(folder));
 }
 
+#ifndef _WIN32
+TEST_CASE("A staged and published save tree stays private", "[frontend_common][save_move]") {
+    for (const bool combine : {false, true}) {
+        const SaveDirs dirs;
+        if (combine) {
+            dirs.FillTarget();
+        }
+        bool seen = false;
+        const auto private_root = [](const fs::path& path) {
+            return (fs::status(path).permissions() & (fs::perms::group_all |
+                    fs::perms::others_all)) == fs::perms::none;
+        };
+        const auto inspect = [&](SaveStep) {
+            const auto parent = combine ? dirs.to : FrontendCommon::SaveFolder(dirs.to).parent_path();
+            for (const auto& entry : fs::directory_iterator{parent}) {
+                if (entry.path().filename().string().starts_with(".lichii-copy-")) {
+                    seen = true;
+                    CHECK(private_root(entry.path()));
+                }
+            }
+            return true;
+        };
+        std::string error;
+        if (combine) {
+            const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, inspect, error);
+            REQUIRE(!both.empty());
+            CHECK(private_root(both));
+        } else {
+            REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, inspect, error));
+            CHECK(private_root(FrontendCommon::SaveFolder(dirs.to)));
+        }
+        CHECK(seen);
+    }
+}
+#endif
+
+#ifdef _WIN32
+// Run this case only as a peer of the test below. Its working directory supplies
+// isolated names so the test never takes the actual application's marks.
+TEST_CASE("Check save move marks in a second process", "[.save_move_peer]") {
+    const auto name = fs::current_path().filename().string();
+    REQUIRE(name.starts_with("lichii-save-move-"));
+    FrontendCommon::RunningMark peer{name};
+    REQUIRE(peer.Registered());
+    CHECK(peer.OtherRuns());
+    CHECK(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
+}
+
+TEST_CASE("A second process sees a save migration until commit", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto name = dirs.root.filename().string();
+    FrontendCommon::RunningMark running{name};
+    REQUIRE(running.Registered());
+    CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
+    {
+        FrontendCommon::RunningMark migration{name + "-move"};
+        REQUIRE(migration.Registered());
+        std::wstring exe(32768, L'\0');
+        const DWORD len = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        REQUIRE(len > 0);
+        REQUIRE(len < exe.size());
+        exe.resize(len);
+        std::wstring command = L"\"" + exe + L"\" \"Check save move marks in a second process\"";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION process{};
+        REQUIRE(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW, nullptr, dirs.root.c_str(), &startup, &process));
+        CloseHandle(process.hThread);
+        const auto wait = WaitForSingleObject(process.hProcess, 15000);
+        DWORD code = 1;
+        const auto read = GetExitCodeProcess(process.hProcess, &code);
+        CloseHandle(process.hProcess);
+        REQUIRE(wait == WAIT_OBJECT_0);
+        REQUIRE(read);
+        REQUIRE(code == 0);
+    }
+    CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
+}
+#endif
+
 TEST_CASE("Another Lichii that runs is noticed", "[frontend_common][save_move]") {
 #ifdef _WIN32
     // Windows counts the marks, not the processes: two in one are the same to it.

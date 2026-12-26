@@ -374,7 +374,7 @@ ConfigureDialog::ConfigureDialog(QWidget* parent, HotkeyRegistry& registry_,
           [this] { return std::make_unique<ConfigureAudio>(system, nullptr, *builder, this); }},
       cpu_tab{[this] { return std::make_unique<ConfigureCpu>(system, nullptr, *builder, this); }},
       debug_tab_tab{[this] { return std::make_unique<ConfigureDebugTab>(system, this); }},
-      filesystem_tab{[this] { return std::make_unique<ConfigureFilesystem>(this); }},
+      filesystem_tab{[this] { return std::make_unique<ConfigureFilesystem>(config, this); }},
       general_tab{std::make_unique<ConfigureGeneral>(system_, nullptr, *builder, this)},
       graphics_advanced_tab{[this] {
           auto tab = std::make_unique<ConfigureGraphicsAdvanced>(system, nullptr, *builder, this);

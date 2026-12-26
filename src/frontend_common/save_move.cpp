@@ -30,6 +30,7 @@
 #else
 #include <cerrno>
 #include <cstdio>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -220,7 +221,14 @@ fs::path MakeCopyFolder(const fs::path& parent, std::string& error) {
     std::random_device random;
     fs::path folder = parent / fmt::format(".lichii-copy-{:08x}{:08x}", random(), random());
     std::error_code ec;
+#ifdef _WIN32
     if (!fs::create_directory(folder, ec)) {
+#else
+    // Restrict traversal from the moment the staging directory exists. Copy and Combine
+    // both publish this root by rename, so the restriction survives the move too.
+    if (::mkdir(folder.c_str(), 0700) != 0) {
+        ec = std::error_code(errno, std::generic_category());
+#endif
         Fail(error, "Could not make the folder", folder, ec);
         return {};
     }
@@ -332,9 +340,9 @@ bool RunningMark::Registered() const {
 #endif
 }
 
-bool RunningMark::MigrationPending() {
+bool RunningMark::MigrationPending([[maybe_unused]] std::string_view name_) {
 #ifdef _WIN32
-    const auto migration = fs::path{fmt::format("Local\\{}-running", MigrationName)}.wstring();
+    const auto migration = fs::path{fmt::format("Local\\{}-running", name_)}.wstring();
     const HANDLE pending = OpenMutexW(SYNCHRONIZE, FALSE, migration.c_str());
     if (!pending) {
         return GetLastError() != ERROR_FILE_NOT_FOUND;

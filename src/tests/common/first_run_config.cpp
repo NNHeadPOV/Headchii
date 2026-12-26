@@ -101,6 +101,41 @@ public:
     const std::filesystem::path path;
 };
 
+TEST_CASE("A committed save directory survives reopening the global config", "[config]") {
+    using namespace Common::FS;
+    const ConfigDirectory directory;
+    const auto original = GetEdenPath(EdenPath::SaveDir);
+    SCOPE_EXIT {
+        Tests::RestoreEdenPath(EdenPath::SaveDir, original);
+    };
+    const auto saves = directory.path / u8"saves-\u30bc\u30eb\u30c0";
+    REQUIRE(std::filesystem::create_directory(saves));
+    {
+        FileConfig config{std::string{"qt-config"}};
+        REQUIRE(config.CommitSaveDirectory(saves));
+        CHECK(GetEdenPath(EdenPath::SaveDir) == saves);
+    }
+    SetEdenPath(EdenPath::SaveDir, directory.path);
+    FileConfig reopened{std::string{"qt-config"}};
+    CHECK(GetEdenPath(EdenPath::SaveDir) == saves);
+}
+
+TEST_CASE("A failed save location write leaves the live path alone", "[config]") {
+    using namespace Common::FS;
+    const ConfigDirectory directory;
+    const auto original = GetEdenPath(EdenPath::SaveDir);
+    SCOPE_EXIT {
+        Tests::RestoreEdenPath(EdenPath::SaveDir, original);
+    };
+    FileConfig config{std::string{"qt-config"}};
+    const auto old = GetEdenPath(EdenPath::SaveDir);
+    const auto ini = directory.path / "qt-config.ini";
+    std::filesystem::remove(ini);
+    REQUIRE(std::filesystem::create_directory(ini));
+    CHECK_FALSE(config.CommitSaveDirectory(directory.path));
+    CHECK(GetEdenPath(EdenPath::SaveDir) == old);
+}
+
 void CheckFreshProfile() {
     const auto& values = Settings::values;
     CHECK(values.cpu_backend.GetValue() == Settings::CpuBackend::Dynarmic);
