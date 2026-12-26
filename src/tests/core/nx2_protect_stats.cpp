@@ -106,7 +106,12 @@ TEST_CASE("Protect stats count cache, uncache and a repeated cache", "[core]") {
 
     Stats::ResetForTest();
     Stats::SetEnabledForTest(false);
+    memory.RasterizerMarkRegionCached(base, page_size * 2, true);
     memory.RasterizerMarkRegionCached(base, page_size * 2, false);
+    REQUIRE(sum(&Stats::RoleCounts::protect_calls) == 0);
+    REQUIRE(sum(&Stats::RoleCounts::protect_pages) == 0);
+    REQUIRE(sum(&Stats::RoleCounts::host_protect_calls) == 0);
+    REQUIRE(sum(&Stats::RoleCounts::no_host_protect) == 0);
     REQUIRE(sum(&Stats::RoleCounts::unprotect_calls) == 0);
     REQUIRE(sum(&Stats::RoleCounts::host_unprotect_calls) == 0);
     REQUIRE(sum(&Stats::RoleCounts::unprotect_pages) == 0);
@@ -127,6 +132,18 @@ TEST_CASE("Protect stats count cache, uncache and a repeated cache", "[core]") {
     REQUIRE(sum(&Stats::RoleCounts::unprotect_pages) == 2);
     REQUIRE(sum(&Stats::RoleCounts::host_protect_calls) == 2 + expected_repeat_host_delta);
     REQUIRE(sum(&Stats::RoleCounts::no_host_protect) == 1 - expected_repeat_host_delta);
+
+    const auto self_role = Stats::CurrentRole(&system.Kernel());
+    REQUIRE(self_role == Stats::Role::Other);
+    const auto& self = Stats::Get().by_role[static_cast<std::size_t>(self_role)];
+    REQUIRE(self.protect_calls.load(std::memory_order_relaxed) == 3);
+    REQUIRE(self.protect_pages.load(std::memory_order_relaxed) == 6);
+    REQUIRE(self.unprotect_calls.load(std::memory_order_relaxed) == 1);
+    REQUIRE(self.unprotect_pages.load(std::memory_order_relaxed) == 2);
+    REQUIRE(self.host_protect_calls.load(std::memory_order_relaxed) ==
+            2 + expected_repeat_host_delta);
+    REQUIRE(self.no_host_protect.load(std::memory_order_relaxed) == 1 - expected_repeat_host_delta);
+    REQUIRE(self.host_unprotect_calls.load(std::memory_order_relaxed) == 1);
 
     // A thread of its own: the GPU thread mark cannot be taken back and ends with it.
     std::thread{[&] {
