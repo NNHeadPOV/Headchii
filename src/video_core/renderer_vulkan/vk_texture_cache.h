@@ -771,7 +771,7 @@ struct ImagePoolKey {
 class Image : public VideoCommon::ImageBase {
 public:
     explicit Image(TextureCacheRuntime&, const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr,
-                   VAddr cpu_addr);
+                   VAddr cpu_addr, u64 preparation_limit = 0);
     explicit Image(const VideoCommon::NullImageParams&);
 
     ~Image();

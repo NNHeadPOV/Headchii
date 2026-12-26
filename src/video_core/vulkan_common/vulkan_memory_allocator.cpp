@@ -272,9 +272,10 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci, bool dedicat
     return image;
 }
 
-vk::Image MemoryAllocator::TryCreateImage(const VkImageCreateInfo &ci, bool dedicated) const {
+vk::Image MemoryAllocator::TryCreateImage(const VkImageCreateInfo &ci, bool dedicated,
+                                           u64 preparation_limit) const {
     vk::Image image;
-    const VkResult result = AllocateImage(ci, dedicated, true, image);
+    const VkResult result = AllocateImage(ci, dedicated, true, image, preparation_limit);
     if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
         vk::Check(result);
     }
@@ -319,7 +320,7 @@ LargeImageAdmission MakeLargeImageAdmission(const Device& device, u64 texels, u6
 } // Anonymous namespace
 
 VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
-                                        vk::Image &image) const {
+                                        vk::Image &image, u64 preparation_limit) const {
     const VmaAllocationCreateInfo alloc_ci = {
             // Best fit: images freed by the thousand leave holes in the blocks, which new ones
             // should fill before VMA takes another block.
@@ -328,7 +329,8 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
                      (dedicated ? VmaAllocationCreateFlags{VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT}
                                : VmaAllocationCreateFlags{0}),
             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-            .requiredFlags = 0,
+            .requiredFlags = preparation_limit ? VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT}
+                                               : VkMemoryPropertyFlags{},
             .preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             .memoryTypeBits = 0,
             .pool = VK_NULL_HANDLE,
@@ -341,7 +343,7 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
     VmaAllocationInfo alloc_info{};
     const u64 texels = u64{ci.extent.width} * ci.extent.height * ci.extent.depth * ci.arrayLayers;
     u64 bytes = 0;
-    if (texels > MaxBackedImageTexels) {
+    if (preparation_limit || texels > MaxBackedImageTexels) {
         // Its memory size decides: an image the driver won't create is too large to back.
         const auto& dld = device.GetDispatchLoader();
         VkImage probe{};
@@ -350,6 +352,9 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
             bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
             dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
         }
+    }
+    if (preparation_limit && bytes > preparation_limit) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     // Only an image over the limit needs the device's limits and the heap's spare memory, and
     // reading the budget costs two driver queries per allocation.
@@ -393,6 +398,12 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
     }
     VkResult result = huge ? VK_ERROR_OUT_OF_DEVICE_MEMORY
                            : vmaCreateImage(allocator, &ci, &image_ci, &handle, &allocation, &alloc_info);
+    // Speculation must not evict demand images, relax the heap budget or count a
+    // refused allocation as a draw failure.
+    if (preparation_limit && result != VK_SUCCESS) {
+        // No compatible device-local memory type is also an ordinary refusal here.
+        return result == VK_ERROR_FEATURE_NOT_PRESENT ? VK_ERROR_OUT_OF_DEVICE_MEMORY : result;
+    }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !huge) {
         std::function<bool()> reclaim;
         {

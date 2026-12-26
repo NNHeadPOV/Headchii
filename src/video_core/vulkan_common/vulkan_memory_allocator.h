@@ -119,7 +119,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         vk::Image CreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
         /// Returns a backed image, or a null image when memory is unavailable.
-        vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
+        vk::Image TryCreateImage(const VkImageCreateInfo &ci, bool dedicated = false,
+                                 u64 preparation_limit = 0) const;
 
         /// A sparse resident image with nothing bound (reads return zero, writes are dropped), or
         /// a null image when the device can't make one.
@@ -201,7 +202,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// CreateImage's fallbacks; the image is left null when the result is an error.
         /// may_fail: the caller handles out-of-memory errors and only accepts backed images.
         VkResult AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
-                               vk::Image &image) const;
+                               vk::Image &image, u64 preparation_limit = 0) const;
 
         /// CreateBuffer's fallbacks; the buffer is left null when the result is an error.
         /// min_alignment over 1 aligns the allocation and skips the separate buffer pool.

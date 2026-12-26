@@ -1236,6 +1236,7 @@ private:
     struct {
         TextureAhead::Table table;
         std::vector<TextureAhead::Prepared> images;
+        u64 allocation_limit{}; ///< Nonzero only while creating a speculative view
         u64 held{};         ///< Device memory of `images`
         u64 limit{};        ///< What they may hold now; 0 = make none
         u64 budget{};       ///< The driver's, read now and then

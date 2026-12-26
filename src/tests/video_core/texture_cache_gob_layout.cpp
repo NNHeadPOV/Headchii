@@ -516,6 +516,7 @@ struct AheadPolicy : Policy {
         u32 failed_images{};
         u32 memory_pressure_events{};
         u64 alloc_extra_bytes{};
+        u64 last_limit{};
         u64 spilled_bytes{};
         u64 GetDeviceLocalMemory() const {
             return u64{16} << 30;
@@ -544,9 +545,14 @@ struct AheadPolicy : Policy {
     };
     struct Image : TestImage {
         Image(Runtime& runtime_, const VideoCommon::ImageInfo& image_info, GPUVAddr gpu_address,
-              DAddr cpu_address)
+              DAddr cpu_address, u64 preparation_limit = 0)
             : TestImage{runtime_, image_info, gpu_address, cpu_address},
               alloc_extra{runtime_.alloc_extra_bytes} {
+            runtime_.last_limit = preparation_limit;
+            if (preparation_limit && guest_size_bytes + alloc_extra > preparation_limit) {
+                out_of_memory = true;
+                return;
+            }
             if (runtime_.fail_next_image) {
                 runtime_.fail_next_image = false;
                 ++runtime_.failed_images;
@@ -5608,12 +5614,18 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
             }
         };
         scan();
+        CHECK(f.runtime.last_limit == allocation - 1);
+        CHECK(ahead.limit == allocation - 1);
+        CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_images == 0);
+        CHECK(ahead.allocation_limit == 0);
         CHECK(ahead.images.empty());
         CHECK(ahead.held == 0);
         CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
         ahead.table = {};
         ahead.limit = allocation;
         scan();
+        CHECK(f.runtime.last_limit == allocation);
         REQUIRE(ahead.images.size() == 1);
         CHECK(ahead.held == allocation);
         Access::TickTexturesAhead(*f.cache, false, 0);
@@ -5737,21 +5749,16 @@ TEST_CASE("Textures ahead yield before GC on OOM, spill, and pressure and are no
         CHECK(ahead.images.empty());
         CHECK(ahead.held == 0);
         CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
-        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 1);
-
-        // Once prepared images are already gone, a second OOM runs aggressive GC and evicts the active texture.
-        f.runtime.failed_images = 2;
-        f.cache->TickFrame();
         CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 0);
     }
 
-    SECTION("A speculative purge leaves the spill retry available after GPU retirement") {
+    SECTION("Queued retirement does not suppress a qualifying spill collection") {
         f.runtime.can_report_memory_usage = true;
         f.runtime.spilled_bytes = u64{128} << 20;
         f.cache->TickFrame();
         CHECK(ahead.held == 0);
         CHECK(Access::GpuRetirementBytes(*f.cache) > 0);
-        CHECK(Access::SpillCollects(*f.cache) == 0);
+        CHECK(Access::SpillCollects(*f.cache) == 1);
 
         f.runtime.completed_tick = f.runtime.current_tick;
         f.runtime.spilled_bytes = u64{128} << 20;

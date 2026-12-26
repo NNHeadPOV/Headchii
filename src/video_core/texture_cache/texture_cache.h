@@ -2351,12 +2351,11 @@ void TextureCache<P>::TickFrame() {
         pressure_event |= events != seen_pressure_events;
         seen_pressure_events = events;
     }
-    // Reclaim speculative prepared textures before forcing active game textures out of the cache.
-    const u64 ahead_held_before = ahead.held;
+    // Deleting a prepared image only queues it for retirement. Demand failures and
+    // sustained spills still need their normal collection in this frame.
     TickTexturesAhead(out_of_memory || spill_collect || pressure_event);
-    const bool freed_ahead = ahead.held < ahead_held_before;
-    const bool collect_oom = out_of_memory && !freed_ahead;
-    const bool collect_spill = spill_collect && !freed_ahead;
+    const bool collect_oom = out_of_memory;
+    const bool collect_spill = spill_collect;
     if (collect_spill) {
         spill_last_collect = frame_tick;
         ++spill_forced_collects;
@@ -2728,11 +2727,6 @@ void TextureCache<P>::PrepareTexturesAhead() {
         ahead.due = false;
         return;
     }
-    if (!ahead.table.Follow(gpu_memory->GetID(), table.current_gpu_addr, table.current_limit,
-                            frame)) {
-        return; // the table being followed may be bound later in this frame
-    }
-    ahead.due = false;
     const auto start = std::chrono::steady_clock::now();
     const auto spent = [&start] {
         return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2742,12 +2736,20 @@ void TextureCache<P>::PrepareTexturesAhead() {
     SCOPE_EXIT {
         ahead.counts.longest_ns = (std::max)(ahead.counts.longest_ns, spent());
     };
+    if (!ahead.table.Follow(gpu_memory->GetID(), table.current_gpu_addr, table.current_limit,
+                            frame)) {
+        return; // the table being followed may be bound later in this frame
+    }
+    ahead.due = false;
+    if (spent() >= TextureAhead::FrameNanoseconds) {
+        return;
+    }
     const size_t images_before = ahead.images.size();
     const bool making = !ahead.busy && ahead.held < ahead.limit;
     // One caught half written changes again, and has to settle first.
     std::array<TICEntry, TextureAhead::ReadEntries> headers;
     u32 left = (std::min)(TextureAhead::ScanEntries, ahead.table.Size());
-    while (left != 0) {
+    while (left != 0 && spent() < TextureAhead::FrameNanoseconds) {
         const u32 begin = ahead.table.Cursor();
         const u32 count =
             (std::min)({TextureAhead::ReadEntries, left, ahead.table.Size() - begin});
@@ -2776,6 +2778,10 @@ void TextureCache<P>::PrepareTexturesAhead() {
                 ahead.short_of_room |= ahead.limit != 0 && ahead.held >= ahead.limit &&
                                        ahead.table.IsBeside(index, frame);
                 continue;
+            }
+            if (spent() >= TextureAhead::FrameNanoseconds) {
+                ahead.table.MoveTo(index);
+                return;
             }
             const bool tried =
                 MakeTextureAhead(index, hash, header, ahead.images.size() == images_before);
@@ -2856,7 +2862,13 @@ bool TextureCache<P>::MakeTextureAhead(u32 index, u64 hash, const TICEntry& head
     // the first draw still reads it as changed, and finds this view.
     const auto [pair, is_new] = channel_state->image_views.try_emplace(header);
     bool retry = false;
-    const ImageViewId view_id = CreateImageView(header, retry);
+    const ImageViewId view_id = [&] {
+        ahead.allocation_limit = ahead.limit - ahead.held;
+        SCOPE_EXIT {
+            ahead.allocation_limit = 0;
+        };
+        return CreateImageView(header, retry);
+    }();
     pair->second = view_id;
     const bool alloc_failed = failed_images() != failed_before;
     const ImageId image_id =
@@ -2877,6 +2889,7 @@ bool TextureCache<P>::MakeTextureAhead(u32 index, u64 hash, const TICEntry& head
             trace_delete_reason = "made ahead";
             DeleteImage(image_id);
         }
+        // A texture too large for the remaining allowance does not preclude smaller ones.
         if (alloc_failed || unbacked) {
             ahead.paused_until = frame_tick + TextureAhead::PauseFrames;
             ahead.limit = 0;
@@ -7281,13 +7294,22 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             }
         }
     }
-    const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+    const ImageId new_image_id = [&] {
+        if constexpr (requires { Image(runtime, new_info, gpu_addr, cpu_addr, ahead.allocation_limit); }) {
+            return slot_images.insert(runtime, new_info, gpu_addr, cpu_addr, ahead.allocation_limit);
+        } else {
+            return slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+        }
+    }();
     slot_images[new_image_id].load_tick = modification_tick;
     if constexpr (requires(const Image& image) { image.OutOfMemory(); }) {
         if (slot_images[new_image_id].OutOfMemory()) {
             // Left out of the cache: lookups see no image (a null view) and make it again once
             // the collector has freed memory.
             slot_images.erase(new_image_id);
+            if (ahead.allocation_limit != 0) {
+                return ImageId{};
+            }
             static u32 logged{};
             if (logged++ < 32) {
                 LOG_ERROR(HW_GPU, "No memory for the {}x{}x{} image at {:#x} (format {}); skipping it",

@@ -676,7 +676,8 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
                                   std::optional<VkFormat> format_override = {},
                                   bool unbacked = false, bool aliased = false,
                                   bool may_fail = false, ImagePoolKey* pool_key = nullptr,
-                                  bool* taken = nullptr, bool may_take = true) {
+                                  bool* taken = nullptr, bool may_take = true,
+                                  u64 preparation_limit = 0) {
     if (taken != nullptr) {
         // Each make says whether its own image came from the pool.
         *taken = false;
@@ -725,6 +726,9 @@ using ImagePool = VideoCommon::ImagePool<vk::Image, ImagePoolKey>;
         VideoCore::Surface::GetFormatType(info.format) ==
             VideoCore::Surface::SurfaceType::ColorTexture) {
         image_ci.pNext = &compression_control;
+    }
+    if (preparation_limit != 0) {
+        return unbacked ? vk::Image{} : allocator.TryCreateImage(image_ci, false, preparation_limit);
     }
     if (unbacked) {
         if (vk::Image image = allocator.CreateUnbackedImage(image_ci, aliased)) {
@@ -4258,7 +4262,7 @@ void TextureCacheRuntime::TickFrame() {
 }
 
 Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu_addr_,
-             VAddr cpu_addr_)
+             VAddr cpu_addr_, u64 preparation_limit)
     : VideoCommon::ImageBase(info_, gpu_addr_, cpu_addr_), scheduler{&runtime_.scheduler},
       runtime{&runtime_},
       aspect_mask(ImageAspectMask(info.format)) {
@@ -4280,10 +4284,10 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
         // that the pool declines and counts it when it is destroyed.
         return MakeImage(device, runtime_.memory_allocator, host, view_formats, format_override,
                          sparse, aliased, true, &pool_key, &recycled,
-                         ImagePool::KeepsGuestSize(guest_size_bytes));
+                         ImagePool::KeepsGuestSize(guest_size_bytes), preparation_limit);
     };
     const ImageInfo host = TrimmedHostInfo(device, info, host_level_offset);
-    if (!layered && !sparse_tiles && !unwritten) {
+    if (!preparation_limit && !layered && !sparse_tiles && !unwritten) {
         original_image = runtime_.AcquireDepthImage(host);
         if (!format_override && runtime_.TransientImageReuseEnabled()) {
             original_reuse_key = MakeTransientImageReuseKey(device, host, view_formats);
@@ -4312,7 +4316,7 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
             original_image = make(host);
         }
     }
-    if (OutOfMemory() && CanCompactLayers(device, info, gpu_addr_)) {
+    if (!preparation_limit && OutOfMemory() && CanCompactLayers(device, info, gpu_addr_)) {
         const u32 host_levels = HostMipCount(info);
         const u32 first_level =
             CompactFirstMip(info.size.width, info.size.height, host_levels, info.resources.layers,
