@@ -6,7 +6,13 @@
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include <QTest>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -167,6 +173,12 @@ private slots:
         const QString bounded = folder + QStringLiteral("/.lichii-export.123456.part");
         QVERIFY(WriteFile(bounded, "interrupted export with a short name"));
         QVERIFY(WriteFile(bounded + suffix, "Lichii zip staging v2\nbackup.zip"));
+        const QString other = folder + QStringLiteral("/.lichii-export.AB1234.part");
+        QVERIFY(WriteFile(other, "unfinished second archive"));
+        QVERIFY(WriteFile(other + suffix, "Lichii zip staging v2\nother.zip"));
+        const QString legacy = folder + QStringLiteral("/other.zip.QRSTUV.part");
+        QVERIFY(WriteFile(legacy, "older export"));
+        QVERIFY(WriteFile(legacy + suffix, "Lichii zip staging v1\n"));
         QVERIFY(WriteFile(archive + suffix, "user metadata"));
         for (int pass = 0; pass < 2; ++pass) {
             QVERIFY(QtCommon::Compress::compressDir(
@@ -183,6 +195,127 @@ private slots:
         }
         QCOMPARE(ReadFile(leftover), QByteArray("an unfinished export"));
         QCOMPARE(ReadFile(unrelated), QByteArray("a user file"));
+    }
+
+    void LeavesAnActiveExportToAnotherDestinationOut() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString first = directory.filePath(QStringLiteral("first.zip"));
+        const QString second = directory.filePath(QStringLiteral("second.zip"));
+        QVERIFY(WriteFile(directory.filePath(QStringLiteral("a")), "save"));
+        bool exported = false;
+        const QtCommon::Compress::Options options;
+        QVERIFY(!QtCommon::Compress::compressDir(
+            first, directory.path(), options, [&](std::size_t, std::size_t) {
+                exported = QtCommon::Compress::compressDir(
+                    second, directory.path(), options,
+                    [](std::size_t, std::size_t) { return true; });
+                return false;
+            }));
+        QVERIFY(exported);
+        QuaZip zip(second);
+        QVERIFY(zip.open(QuaZip::mdUnzip));
+        QCOMPARE(zip.getFileNameList(), QStringList{QStringLiteral("a")});
+    }
+
+    void ForeignMarkerCannotHideAFileOrTransferOwnership() {
+#ifdef _WIN32
+        QSKIP("POSIX ownership check");
+#else
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString archive = directory.filePath(QStringLiteral("backup.zip"));
+        const QString name = QStringLiteral(".lichii-export.AB1234.part");
+        const QString part = directory.filePath(name);
+        const QString marker = part + QStringLiteral(".lichii-staging");
+        QVERIFY(WriteFile(part, "user data"));
+        QVERIFY(WriteFile(marker, "Lichii zip staging v2\nbackup.zip"));
+        const uid_t other = ::geteuid() == 0 ? 1 : 0;
+        if (::chown(QFile::encodeName(marker).constData(), other, static_cast<gid_t>(-1)) != 0) {
+            QSKIP("Changing a file's owner requires privileges");
+        }
+        const auto run = [](std::size_t, std::size_t) { return true; };
+        QVERIFY(QtCommon::Compress::compressDir(archive, directory.path(),
+                                                QtCommon::Compress::Options(), run));
+        QuaZip zip(archive);
+        QVERIFY(zip.open(QuaZip::mdUnzip));
+        QVERIFY(zip.getFileNameList().contains(name));
+        zip.close();
+        const QByteArray old = ReadFile(archive);
+        QVERIFY(::chown(QFile::encodeName(archive).constData(), other, static_cast<gid_t>(-1)) == 0);
+        QVERIFY(!QtCommon::Compress::compressDir(archive, directory.path(),
+                                                 QtCommon::Compress::Options(), run));
+        QCOMPARE(ReadFile(archive), old);
+#endif
+    }
+
+    void ReplacementStartsWithPrivateAccess() {
+#ifdef _WIN32
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString archive = directory.filePath(QStringLiteral("backup.zip"));
+        QVERIFY(WriteFile(archive, "old"));
+        bool restricted = false;
+        QVERIFY(!QtCommon::Compress::compressDir(
+            archive, directory.path(), QtCommon::Compress::Options(),
+            [&](std::size_t, std::size_t) {
+                const auto parts = QDir(directory.path()).entryInfoList(
+                    {QStringLiteral("*.part")}, QDir::Hidden | QDir::Files);
+                if (parts.size() != 1) {
+                    return false;
+                }
+                auto path = QDir::toNativeSeparators(parts.front().absoluteFilePath())
+                                .toStdWString();
+                PSECURITY_DESCRIPTOR descriptor = nullptr;
+                PACL acl = nullptr;
+                SECURITY_DESCRIPTOR_CONTROL control = 0;
+                DWORD revision = 0;
+                void* entry = nullptr;
+                restricted = GetNamedSecurityInfoW(path.data(), SE_FILE_OBJECT,
+                                                   DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                                   &acl, nullptr, &descriptor) == ERROR_SUCCESS &&
+                             GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+                             (control & SE_DACL_PROTECTED) && acl && acl->AceCount == 1 &&
+                             GetAce(acl, 0, &entry) &&
+                             IsWellKnownSid(&static_cast<ACCESS_ALLOWED_ACE*>(entry)->SidStart,
+                                            WinCreatorOwnerRightsSid);
+                LocalFree(descriptor);
+                return false;
+            }));
+        QVERIFY(restricted);
+        QCOMPARE(ReadFile(archive), QByteArray("old"));
+#else
+        QSKIP("Windows DACL check");
+#endif
+    }
+
+    void KeepsTheWinnerOfTwoExports() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString folder = directory.filePath(QStringLiteral("save"));
+        const QString archive = directory.filePath(QStringLiteral("backup.zip"));
+        QVERIFY(QDir().mkpath(folder));
+        QVERIFY(WriteFile(folder + QStringLiteral("/a"), "winner"));
+        for (const bool replace : {false, true}) {
+            if (replace) {
+                QVERIFY(WriteFile(archive, "old"));
+            }
+            bool published = false;
+            const QtCommon::Compress::Options options;
+            QVERIFY(!QtCommon::Compress::compressDir(
+                archive, directory.path(), options, [&](std::size_t, std::size_t) {
+                    if (!published) {
+                        published = QtCommon::Compress::compressDir(
+                            archive, folder, options,
+                            [](std::size_t, std::size_t) { return true; });
+                    }
+                    return published;
+                }));
+            QVERIFY(published);
+            QuaZip zip(archive);
+            QVERIFY(zip.open(QuaZip::mdUnzip));
+            QCOMPARE(zip.getFileNameList(), QStringList{QStringLiteral("a")});
+        }
     }
 
     void FollowsALinkedArchive() {
