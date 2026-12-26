@@ -35,6 +35,10 @@
 #include <unistd.h>
 #endif
 
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
@@ -80,7 +84,16 @@ static bool SameFolder(const QString& path, const QString& other) {
 // Give each staging file its own exclusive marker. Two interrupted exports must not
 // overwrite each other's record, or any existing file beside the archive.
 static const QString MarkerSuffix = QStringLiteral(".lichii-staging");
-static const QByteArray MarkerContents = QByteArrayLiteral("Lichii zip staging v1\n");
+static const QString StagingBase = QStringLiteral(".lichii-export");
+static const QByteArray LegacyMarker = QByteArrayLiteral("Lichii zip staging v1\n");
+
+static QByteArray MarkerContents(const QFileInfo& dest) {
+    QString name = dest.fileName();
+#ifdef _WIN32
+    name = name.toCaseFolded();
+#endif
+    return QByteArrayLiteral("Lichii zip staging v2\n") + name.toUtf8();
+}
 
 static bool IsExportStagingFile(const QString& path, const QString& destAbs) {
     if (destAbs.isEmpty()) {
@@ -97,16 +110,24 @@ static bool IsExportStagingFile(const QString& path, const QString& destAbs) {
 #else
     constexpr auto comparison = Qt::CaseSensitive;
 #endif
-    if (name.size() != dest.fileName().size() + 12 ||
-        !name.startsWith(dest.fileName() + QLatin1Char('.'), comparison) ||
-        !name.endsWith(QStringLiteral(".part")) ||
+    const auto matches = [&](const QString& base) {
+        return name.size() == base.size() + 12 &&
+               name.startsWith(base + QLatin1Char('.'), comparison);
+    };
+    const bool bounded = matches(StagingBase);
+    const bool legacy = matches(dest.fileName());
+    if ((!bounded && !legacy) || !name.endsWith(QStringLiteral(".part")) ||
         !SameFolder(file.absolutePath(), dest.absolutePath())) {
         return false;
     }
     QFile marker(file.absoluteDir().filePath(name + MarkerSuffix));
     const QFileInfo info(marker);
-    return info.isFile() && !info.isSymLink() && marker.open(QIODevice::ReadOnly) &&
-           marker.read(MarkerContents.size() + 1) == MarkerContents;
+    if (!info.isFile() || info.isSymLink() || !marker.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray expected = MarkerContents(dest);
+    const QByteArray contents = marker.read(expected.size() + 1);
+    return (legacy && contents == LegacyMarker) || (bounded && contents == expected);
 }
 
 static void RestoreStagingWrite(const std::filesystem::path& stagingPath) {
@@ -115,7 +136,7 @@ static void RestoreStagingWrite(const std::filesystem::path& stagingPath) {
                                  std::filesystem::perm_options::add, perm_ec);
 }
 
-static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath,
+static bool CreateNewStagingFile(const QString& base, QString& partialPath,
                                  std::filesystem::perms& created) {
     static constexpr char Alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -124,7 +145,7 @@ static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath,
         for (int i = 0; i < 6; ++i) {
             mid[i] = QLatin1Char(Alphabet[QRandomGenerator::global()->bounded(62)]);
         }
-        const QString path = destAbs + QLatin1Char('.') + mid + QStringLiteral(".part");
+        const QString path = base + QLatin1Char('.') + mid + QStringLiteral(".part");
         QFile file(path);
         if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
             // umask 0222 would otherwise leave a 0444 file that WriteZip cannot reopen.
@@ -132,7 +153,9 @@ static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath,
             const std::filesystem::path native{path.toStdU16String()};
             created = std::filesystem::status(native, ec).permissions();
 #ifndef _WIN32
-            if (!ec) {
+            constexpr auto required = std::filesystem::perms::owner_read |
+                                      std::filesystem::perms::owner_write;
+            if (!ec && (created & required) != required) {
                 std::filesystem::permissions(native, std::filesystem::perms::owner_read |
                                                          std::filesystem::perms::owner_write,
                                              std::filesystem::perm_options::add, ec);
@@ -149,13 +172,102 @@ static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath,
     return false;
 }
 
-static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& from,
-                               [[maybe_unused]] const std::filesystem::path& to) {
+// Require the same file-level write access as a direct export, without truncating the
+// old archive. Hold its identity across callbacks and check again just before publication.
+struct ArchiveTarget {
+    ArchiveTarget() = default;
+    ArchiveTarget(const ArchiveTarget&) = delete;
+    ArchiveTarget& operator=(const ArchiveTarget&) = delete;
+
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    BY_HANDLE_FILE_INFORMATION identity{};
+    FILE_BASIC_INFO basic{};
+
+    void Close() {
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    ~ArchiveTarget() {
+        Close();
+    }
+
+    bool Open(const std::filesystem::path& path) {
+        handle = CreateFileW(path.c_str(), FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle, &identity) ||
+            !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
+            (basic.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))) {
+            return false;
+        }
+        if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            FILE_ATTRIBUTE_TAG_INFO tag{};
+            return GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag)) &&
+                   !IsReparseTagNameSurrogate(tag.ReparseTag);
+        }
+        return true;
+    }
+
+    bool Matches(const ArchiveTarget& other) const {
+        return identity.dwVolumeSerialNumber == other.identity.dwVolumeSerialNumber &&
+               identity.nFileIndexHigh == other.identity.nFileIndexHigh &&
+               identity.nFileIndexLow == other.identity.nFileIndexLow &&
+               identity.nFileSizeHigh == other.identity.nFileSizeHigh &&
+               identity.nFileSizeLow == other.identity.nFileSizeLow &&
+               CompareFileTime(&identity.ftLastWriteTime, &other.identity.ftLastWriteTime) == 0 &&
+               basic.ChangeTime.QuadPart == other.basic.ChangeTime.QuadPart;
+    }
+#else
+    int handle = -1;
+    struct stat identity {};
+
+    void Close() {
+        if (handle >= 0) {
+            ::close(handle);
+            handle = -1;
+        }
+    }
+
+    ~ArchiveTarget() {
+        Close();
+    }
+
+    bool Open(const std::filesystem::path& path) {
+        handle = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        return handle >= 0 && ::fstat(handle, &identity) == 0 && S_ISREG(identity.st_mode);
+    }
+
+    bool Matches(const ArchiveTarget& other) const {
+        const auto& now = other.identity;
+        return identity.st_dev == now.st_dev && identity.st_ino == now.st_ino &&
+               identity.st_mode == now.st_mode && identity.st_uid == now.st_uid &&
+               identity.st_gid == now.st_gid && identity.st_ctime == now.st_ctime &&
+#ifdef __APPLE__
+               identity.st_ctimespec.tv_nsec == now.st_ctimespec.tv_nsec;
+#else
+               identity.st_ctim.tv_nsec == now.st_ctim.tv_nsec;
+#endif
+    }
+#endif
+
+    bool Unchanged(const std::filesystem::path& path) const {
+        ArchiveTarget current;
+        return current.Open(path) && Matches(current);
+    }
+};
+
+static bool CopyExistingAccess([[maybe_unused]] const ArchiveTarget& from,
+                               [[maybe_unused]] const std::filesystem::path& to,
+                               [[maybe_unused]] bool& mode_from_acl) {
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     PACL dacl = nullptr;
-    if (GetNamedSecurityInfoW(from.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
-                              nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+    if (GetSecurityInfo(from.handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                        &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
         return false;
     }
     SECURITY_DESCRIPTOR_CONTROL control = 0;
@@ -171,7 +283,7 @@ static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& fro
     LocalFree(descriptor);
     return set == ERROR_SUCCESS;
 #elif defined(__APPLE__)
-    acl_t acl = acl_get_file(from.c_str(), ACL_TYPE_EXTENDED);
+    acl_t acl = acl_get_fd_np(from.handle, ACL_TYPE_EXTENDED);
     if (!acl) {
         if (errno != ENOENT && errno != ENOTSUP && errno != EOPNOTSUPP) {
             return false;
@@ -190,7 +302,7 @@ static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& fro
     acl_free(acl);
     return copied;
 #elif defined(__linux__)
-    const ssize_t size = getxattr(from.c_str(), "system.posix_acl_access", nullptr, 0);
+    const ssize_t size = fgetxattr(from.handle, "system.posix_acl_access", nullptr, 0);
     if (size < 0) {
         if (errno != ENODATA && errno != ENOTSUP && errno != EOPNOTSUPP) {
             return false;
@@ -199,7 +311,7 @@ static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& fro
                errno == ENOTSUP || errno == EOPNOTSUPP;
     }
     std::vector<char> acl(static_cast<std::size_t>(size));
-    if (getxattr(from.c_str(), "system.posix_acl_access", acl.data(), acl.size()) != size) {
+    if (fgetxattr(from.handle, "system.posix_acl_access", acl.data(), acl.size()) != size) {
         return false;
     }
     return setxattr(to.c_str(), "system.posix_acl_access", acl.data(), acl.size(), 0) == 0;
@@ -207,21 +319,31 @@ static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& fro
     // The native file systems use mode bits.
     return true;
 #elif defined(__FreeBSD__) || defined(__NetBSD__)
-#if defined(__FreeBSD__) && defined(_PC_ACL_NFS4)
-    if (pathconf(from.c_str(), _PC_ACL_NFS4) > 0) {
-        // Setting mode bits after a non-trivial NFSv4 list can change its rules.
-        acl_t nfs = acl_get_file(from.c_str(), ACL_TYPE_NFS4);
+#if defined(ACL_TYPE_NFS4)
+    const auto copy_nfs4 = [&] {
+        // Install the NFSv4 list last. chmod after this can rewrite named grants and denials.
+        acl_t nfs = acl_get_fd_np(from.handle, ACL_TYPE_NFS4);
         if (!nfs) {
             return false;
         }
-        int trivial = 0;
-        const bool safe = acl_is_trivial_np(nfs, &trivial) == 0 && trivial != 0;
+        const bool copied = acl_set_file(to.c_str(), ACL_TYPE_NFS4, nfs) == 0;
         acl_free(nfs);
-        return safe;
+        mode_from_acl = copied;
+        return copied;
+    };
+#if defined(_PC_ACL_NFS4)
+    if (fpathconf(from.handle, _PC_ACL_NFS4) > 0) {
+        return copy_nfs4();
     }
 #endif
-    acl_t acl = acl_get_file(from.c_str(), ACL_TYPE_ACCESS);
+#endif
+    acl_t acl = acl_get_fd_np(from.handle, ACL_TYPE_ACCESS);
     if (!acl) {
+#if defined(ACL_TYPE_NFS4)
+        if (errno == EINVAL) {
+            return copy_nfs4();
+        }
+#endif
         return errno == ENOTSUP || errno == EOPNOTSUPP;
     }
     const bool copied = acl_set_file(to.c_str(), ACL_TYPE_ACCESS, acl) == 0;
@@ -338,16 +460,30 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     // while it is written. A new archive is created as a normal file, so the system applies
     // the umask and any folder default access list.
     QString partialPath;
-    if (QFileInfo::exists(destAbs)) {
+    const QFileInfo destination(destAbs);
+    const fs::path destPath{destAbs.toStdU16String()};
+    const auto initial = fs::symlink_status(destPath, ec);
+    const bool replacing = fs::is_regular_file(initial);
+    ArchiveTarget original;
+    if (replacing ? !original.Open(destPath) : initial.type() != fs::file_type::not_found) {
+        return false;
+    }
+    const QString stagingBase = destination.absoluteDir().filePath(StagingBase);
+    if (replacing) {
         // QTemporaryFile::close() keeps the native handle open on Windows, and that handle
         // does not share deletion. Destroy the owner before the replacement rename.
-        QTemporaryFile partial(destAbs + QStringLiteral(".XXXXXX.part"));
+        QTemporaryFile partial(stagingBase + QStringLiteral(".XXXXXX.part"));
         if (!partial.open()) {
             return false;
         }
+#ifndef _WIN32
+        if (::fchmod(partial.handle(), S_IRUSR | S_IWUSR) != 0) {
+            return false;
+        }
+#endif
         partialPath = QFileInfo(partial.fileName()).absoluteFilePath();
         partial.setAutoRemove(false);
-    } else if (!CreateNewStagingFile(destAbs, partialPath, created)) {
+    } else if (!CreateNewStagingFile(stagingBase, partialPath, created)) {
         return false;
     }
     struct RemovePartial {
@@ -367,7 +503,13 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
             return false;
         }
         remove_partial.marked = true;
-        if (marker.write(MarkerContents) != MarkerContents.size() || !marker.flush()) {
+#ifndef _WIN32
+        if (::fchmod(marker.handle(), S_IRUSR | S_IWUSR) != 0) {
+            return false;
+        }
+#endif
+        const QByteArray contents = MarkerContents(destination);
+        if (marker.write(contents) != contents.size() || !marker.flush()) {
             return false;
         }
     }
@@ -377,36 +519,44 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     }
 
     const std::filesystem::path stagingPath{partialPath.toStdU16String()};
-    const std::filesystem::path destPath{destAbs.toStdU16String()};
-    const auto status = std::filesystem::status(destPath, ec);
-    if (!ec && std::filesystem::exists(status)) {
+    if (replacing) {
+        if (!original.Unchanged(destPath)) {
+            return false;
+        }
         bool copy_access = true;
-#ifndef _WIN32
-        auto permissions = status.permissions();
-        struct stat target_stat {};
-        if (stat(destPath.c_str(), &target_stat) != 0 ||
-            chown(stagingPath.c_str(), static_cast<uid_t>(-1), target_stat.st_gid) != 0) {
+        bool mode_from_acl = false;
+#ifdef _WIN32
+        const auto permissions = initial.permissions();
+#else
+        auto permissions = static_cast<fs::perms>(original.identity.st_mode & 0777);
+        if (chown(stagingPath.c_str(), static_cast<uid_t>(-1), original.identity.st_gid) != 0) {
             permissions &= std::filesystem::perms::owner_all;
             copy_access = false;
         }
-#else
-        const auto permissions = status.permissions();
 #endif
         // Copy the access list while the staging file is still owner-only, so a group reader
         // cannot open it in the gap before the list is installed.
-        if (copy_access && !CopyExistingAccess(destPath, stagingPath)) {
+        if (copy_access && !CopyExistingAccess(original, stagingPath, mode_from_acl)) {
             RestoreStagingWrite(stagingPath);
             return false;
         }
-        std::filesystem::permissions(stagingPath, permissions, ec);
-        if (ec) {
+        if (!mode_from_acl) {
+            fs::permissions(stagingPath, permissions, ec);
+        }
+        if (ec || !original.Unchanged(destPath)) {
             RestoreStagingWrite(stagingPath);
             return false;
         }
-    } else if (status.type() == fs::file_type::not_found && created != fs::perms::unknown) {
-        fs::permissions(stagingPath, created, ec);
-        if (ec) {
-            return false;
+        // Do not keep our own handle open across the replacement.
+        original.Close();
+    } else if (created != fs::perms::unknown &&
+               fs::symlink_status(destPath, ec).type() == fs::file_type::not_found) {
+        constexpr auto required = fs::perms::owner_read | fs::perms::owner_write;
+        if ((created & required) != required) {
+            fs::permissions(stagingPath, created, ec);
+            if (ec) {
+                return false;
+            }
         }
     } else {
         return false;
