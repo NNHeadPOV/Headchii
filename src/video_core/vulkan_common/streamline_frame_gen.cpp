@@ -27,9 +27,6 @@
 namespace Vulkan::Streamline {
 namespace {
 
-// Frames in a row with or without DLSS-G inputs before DLSS-G turns on or off.
-constexpr u32 FRAMES_TO_TURN_ON = 3;
-constexpr u32 FRAMES_TO_TURN_OFF = 3;
 // After DLSS-G reported a failure, how long it stays off before it is tried again.
 constexpr u32 RETRY_FRAMES = 600;
 constexpr auto REPORT_INTERVAL = std::chrono::seconds{5};
@@ -272,13 +269,7 @@ void UpdateMode(PresentState& state, const FrameGenPresent& present) {
         }
         return;
     }
-    if (present.frame.inputs) {
-        ++state.with_inputs;
-        state.without_inputs = 0;
-    } else {
-        ++state.without_inputs;
-        state.with_inputs = 0;
-    }
+    CountFrameGenPresent(present.frame.inputs, state.with_inputs, state.without_inputs);
     if (state.on) {
         if (state.without_inputs >= FRAMES_TO_TURN_OFF) {
             if (SetMode(state, false, present)) {
@@ -291,7 +282,7 @@ void UpdateMode(PresentState& state, const FrameGenPresent& present) {
         }
         return;
     }
-    if (state.with_inputs >= FRAMES_TO_TURN_ON && state.retry_in == 0 &&
+    if (FrameGenMayTurnOn(state.with_inputs) && state.retry_in == 0 &&
         !SetMode(state, true, present)) {
         state.retry_in = RETRY_FRAMES;
     }

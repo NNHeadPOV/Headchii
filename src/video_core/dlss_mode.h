@@ -45,6 +45,25 @@ constexpr Quality Preferred(Extent render, Extent output) {
     return Quality::UltraPerformance;
 }
 
+/// What a DLSS evaluation runs with. A change of any of these starts DLSS's history anew.
+struct Options {
+    Extent render;
+    Extent output;
+    bool hdr;
+    Quality quality;
+    Settings::NvidiaDlssPreset preset;
+};
+
+/// Whether an evaluation with `next` keeps the history of the one before, which ran with `last`
+/// (nothing: there was none).
+constexpr bool KeepsHistory(const std::optional<Options>& last, const Options& next) {
+    return last && last->render.width == next.render.width &&
+           last->render.height == next.render.height &&
+           last->output.width == next.output.width &&
+           last->output.height == next.output.height && last->hdr == next.hdr &&
+           last->quality == next.quality && last->preset == next.preset;
+}
+
 struct Selection {
     std::optional<Quality> mode;
     std::optional<Range> requested_range;

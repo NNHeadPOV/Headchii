@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+// ocarina_dlss_effects.comp for DLSS, with the direction kept. Compares the scene before and after
+// the draws that follow the fog and writes one of three levels per pixel: 1 = a colour channel
+// got brighter (a glow or particle), 0.5 = only darker (the dark picture edge while targeting),
+// 0 = neither. It sees that a pixel changed, not which draw changed it.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D before_effects;
+layout(binding = 1) uniform sampler2D after_effects;
+layout(binding = 2, r8) uniform writeonly image2D effects;
+
+// The middle of the smoothstep(0.02, 0.08) in ocarina_dlss_effects.comp.
+const float CHANGE = 0.05;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(effects)))) {
+        return;
+    }
+    vec3 before = sqrt(max(texelFetch(before_effects, pixel, 0).rgb, vec3(0.0)));
+    vec3 after = sqrt(max(texelFetch(after_effects, pixel, 0).rgb, vec3(0.0)));
+    vec3 change = after - before;
+    float brighter = max(change.r, max(change.g, change.b));
+    float darker = -min(change.r, min(change.g, change.b));
+    float level = brighter > CHANGE ? 1.0 : darker > CHANGE ? 0.5 : 0.0;
+    imageStore(effects, pixel, vec4(level));
+}

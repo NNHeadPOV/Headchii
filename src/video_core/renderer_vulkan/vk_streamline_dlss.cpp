@@ -483,10 +483,13 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                                 in.render_size.height != render_extent.height ||
                                 in.upscale_size.width != upscale_extent.width ||
                                 in.upscale_size.height != upscale_extent.height;
-    const auto settings = Settings::GetNvidiaDlssRuntimeSettings();
-    const bool options_changed = extent_changed || in.hdr != hdr_input ||
-                                 quality_mode != settings.quality ||
-                                 model_preset != settings.preset;
+    const Settings::NvidiaDlssRuntimeSettings settings =
+        in.mode ? Settings::NvidiaDlssRuntimeSettings{in.mode->quality, in.mode->preset}
+                : Settings::GetNvidiaDlssRuntimeSettings();
+    const bool options_changed =
+        OptionsChanged({{in.render_size.width, in.render_size.height},
+                        {in.upscale_size.width, in.upscale_size.height},
+                        in.hdr, settings.quality, settings.preset});
     const bool reset = in.reset || options_changed;
     if (options_changed && !extent_changed) {
         scheduler.Finish();
@@ -550,7 +553,9 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     const bool frame_gen = Streamline::FrameGenSession();
     bool frame_gen_inputs = false;
     if (frame_gen) {
-        frame_gen_inputs = in.camera && SetCamera(constants, *in.camera);
+        // The camera goes into the constants either way.
+        const bool camera = in.camera && SetCamera(constants, *in.camera);
+        frame_gen_inputs = Streamline::FrameGenTakesInputs(camera, in.motion_cut);
     }
     const u32 index = frame_gen ? Streamline::FrameGenIndex() : frame_index++;
     const bool set_constants = !frame_gen || Streamline::ClaimFrameConstants(index, constants);

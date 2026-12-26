@@ -32,6 +32,38 @@ struct FrameGenFrame {
 /// Moves on to the next guest frame and begins it.
 void FrameGenNextFrame();
 
+/// Frames in a row with or without DLSS-G inputs before DLSS-G turns on or off.
+inline constexpr u32 FRAMES_TO_TURN_ON = 3;
+inline constexpr u32 FRAMES_TO_TURN_OFF = 3;
+
+/// Whether DLSS-G is given a frame's depth and motion tags: the upscaler had the camera, and
+/// the motion is the scene's. Motion that points outside the picture in places, for DLSS alone,
+/// would move those pixels in a generated frame, so such a frame counts as one without inputs
+/// (FrameGenFrame::inputs) and its tags are withheld.
+[[nodiscard]] constexpr bool FrameGenTakesInputs(bool camera, bool motion_cut) {
+    return camera && !motion_cut;
+}
+
+/// The present thread's counts of frames in a row with and without DLSS-G inputs, taken before
+/// each present. They count the frames' input flags, not completed presents or accepted tags.
+constexpr void CountFrameGenPresent(bool inputs, u32& with_inputs, u32& without_inputs) {
+    if (inputs) {
+        ++with_inputs;
+        without_inputs = 0;
+    } else {
+        ++without_inputs;
+        with_inputs = 0;
+    }
+}
+
+/// From off, DLSS-G may be asked to turn on at this present: the last FRAMES_TO_TURN_ON frames
+/// in a row had inputs, so none of them had its motion cut. The request still waits out a retry
+/// pause and can fail. Once on, DLSS-G stays on through fewer than FRAMES_TO_TURN_OFF frames
+/// without inputs.
+[[nodiscard]] constexpr bool FrameGenMayTurnOn(u32 with_inputs) {
+    return with_inputs >= FRAMES_TO_TURN_ON;
+}
+
 struct FrameGenPresent {
     FrameGenFrame frame;
     VkRect2D guest_rect;         ///< Where the guest image is in the frame

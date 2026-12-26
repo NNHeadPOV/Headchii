@@ -22,6 +22,8 @@
 #include "video_core/host_shaders/ocarina_dlss_bias_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_effects_base_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_effects_comp_spv.h"
+#include "video_core/host_shaders/ocarina_dlss_glow_mark_comp_spv.h"
+#include "video_core/host_shaders/ocarina_dlss_glow_motion_comp_spv.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/renderer_vulkan/vk_streamline_dlss.h"
@@ -34,6 +36,7 @@
 #include "video_core/renderer_vulkan/vk_ocarina_camera_motion.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_update_descriptor.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 
@@ -540,7 +543,8 @@ private:
     bool logged{};
 };
 
-/// Reads Inputs images with texelFetch and writes one storage image of the same size.
+/// Reads Inputs images with texelFetch and writes one storage image. An input can be larger than
+/// the output (a padded scene): only its top left corner of the output's size is read.
 template <u32 Inputs>
 class OcarinaEffectsPass final : public ComputePass {
     static constexpr auto bindings = [] {
@@ -569,9 +573,20 @@ public:
                        std::span<const u32> code)
         : ComputePass(device_, scheduler, pool, bindings, templates, bank, push, code) {}
 
-    void Record(Scheduler& scheduler, const void* descriptors, VkImage output, VkExtent2D extent,
-                u32 control = 0) {
-        scheduler.Record([this, descriptors, output, extent, control](vk::CommandBuffer cmd) {
+    /// The descriptor set for the next Record, taken on the thread that records. Only for a pass
+    /// made with a descriptor pool of its own (OcarinaEffectsPasses::own_pool), which no other
+    /// thread allocates from. Can throw as the allocator makes more sets; after that it is never
+    /// asked again, because it has grown its list of ticks without the sets for them.
+    [[nodiscard]] VkDescriptorSet CommitSet() {
+        return descriptor_allocator.Commit();
+    }
+
+    /// own_set: what CommitSet gave just before, or null to take one from the shared allocator
+    /// on the scheduler's thread, as FSR's passes always did.
+    void Record(Scheduler& scheduler, VkDescriptorSet own_set, const void* descriptors,
+                VkImage output, VkExtent2D extent, u32 control = 0) {
+        scheduler.Record([this, own_set, descriptors, output, extent,
+                          control](vk::CommandBuffer cmd) {
             const VkMemoryBarrier inputs{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                 .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -585,7 +600,8 @@ public:
                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                                     VK_PIPELINE_STAGE_TRANSFER_BIT,
                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, inputs, {}, prepare);
-            const VkDescriptorSet set = descriptor_allocator.Commit();
+            // With an own set nothing is allocated here.
+            const VkDescriptorSet set = own_set ? own_set : descriptor_allocator.Commit();
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
@@ -668,9 +684,12 @@ struct OcarinaFrameSlot {
 };
 
 /// The scene before its glows and particles, the pixels they changed in the last two frames and
-/// the FSR bias mask made from those.
+/// what the upscaler gets from those (output): the bias mask for FSR (BIAS_FORMAT), and for DLSS
+/// the motion that leaves the picture at the glows (MOTION_FORMAT). Lichii's DLSS evaluation
+/// passes no separate bias mask.
 struct OcarinaEffects {
-    OcarinaEffects(const Device& device, MemoryAllocator& allocator, VkExtent2D extent_)
+    OcarinaEffects(const Device& device, MemoryAllocator& allocator, VkExtent2D extent_,
+                   VkFormat output_format)
         : extent{extent_},
           base{CreateOcarinaImage(allocator, extent, LIVE_COLOR_FORMAT, USAGE)},
           base_view{CreateOcarinaView(device, *base, LIVE_COLOR_FORMAT)},
@@ -678,8 +697,8 @@ struct OcarinaEffects {
                 CreateOcarinaImage(allocator, extent, EFFECTS_FORMAT, USAGE)},
           mark_views{CreateOcarinaView(device, *marks[0], EFFECTS_FORMAT),
                      CreateOcarinaView(device, *marks[1], EFFECTS_FORMAT)},
-          bias{CreateOcarinaImage(allocator, extent, BIAS_FORMAT, USAGE)},
-          bias_view{CreateOcarinaView(device, *bias, BIAS_FORMAT)} {}
+          output{CreateOcarinaImage(allocator, extent, output_format, USAGE)},
+          output_view{CreateOcarinaView(device, *output, output_format)} {}
 
     static constexpr VkImageUsageFlags USAGE =
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -689,12 +708,55 @@ struct OcarinaEffects {
     vk::ImageView base_view;
     std::array<vk::Image, 2> marks;
     std::array<vk::ImageView, 2> mark_views;
-    vk::Image bias;
-    vk::ImageView bias_view;
-    std::optional<u64> base_frame;
-    std::optional<u64> marked_frame;
-    std::optional<u64> previous_marked_frame;
+    vk::Image output;
+    vk::ImageView output_view;
+    VideoCommon::OcarinaEffectsMarks frames;
 };
+
+/// The three passes over those images. They are made together, so that a failure to make one
+/// leaves none behind.
+struct OcarinaEffectsPasses {
+    OcarinaEffectsPasses(const Device& device, Scheduler& scheduler, DescriptorPool& shared_pool,
+                         bool dlss)
+        : own_pool{dlss ? std::make_unique<DescriptorPool>(device, scheduler) : nullptr},
+          base{device, scheduler, own_pool ? *own_pool : shared_pool,
+               OCARINA_DLSS_EFFECTS_BASE_COMP_SPV},
+          mark{device, scheduler, own_pool ? *own_pool : shared_pool,
+               dlss ? std::span<const u32>(OCARINA_DLSS_GLOW_MARK_COMP_SPV)
+                    : std::span<const u32>(OCARINA_DLSS_EFFECTS_COMP_SPV)},
+          output{device, scheduler, own_pool ? *own_pool : shared_pool,
+                 dlss ? std::span<const u32>(OCARINA_DLSS_GLOW_MOTION_COMP_SPV)
+                      : std::span<const u32>(OCARINA_DLSS_BIAS_COMP_SPV)} {}
+
+    /// DLSS's three passes take their descriptor sets from a pool of their own. The shared pool
+    /// makes sets on the scheduler's thread, at a pass's first use and whenever it runs out,
+    /// where a failure has nowhere to go. From this one they are taken on the thread that
+    /// records (OcarinaEffectsPass::CommitSet), where a failure only turns the repair off. FSR's
+    /// passes keep the shared pool. Declared first: the passes' allocators point into it.
+    std::unique_ptr<DescriptorPool> own_pool;
+    OcarinaEffectsPass<1> base;
+    OcarinaEffectsPass<2> mark;
+    OcarinaEffectsPass<3> output;
+};
+
+#ifdef EGLANTINE_STREAMLINE
+/// OcarinaDlssGlowWanted for a preset: at the fog draw the one read then, in Record the one the
+/// frame is evaluated with.
+bool DlssGlowWanted(Settings::NvidiaDlssPreset preset, bool failed) {
+    static const bool allowed = [] {
+        const char* const value = std::getenv("EDEN_NX2_DLSS_GLOW");
+        return VideoCommon::OcarinaDlssGlowAllowed(value ? std::string_view{value}
+                                                         : std::string_view{});
+    }();
+    // FrameGenActive(), not FrameGenSession(): a session also exists with frame generation
+    // off, when DLSS-G was the type chosen at the game's start. Frames evaluated before it
+    // turns true can be presented after it: the upscaler is told of each frame whether its
+    // motion was cut (Inputs::motion_cut) and withholds that frame's depth and motion tags
+    // from DLSS-G.
+    return VideoCommon::OcarinaDlssGlowWanted(allowed, preset == Settings::NvidiaDlssPreset::M,
+                                              Streamline::FrameGenActive(), failed);
+}
+#endif
 
 } // namespace
 
@@ -749,6 +811,14 @@ struct OcarinaUpscaler::Impl {
         return fsr4 && !fsr4->Failed();
     }
 
+    bool UsesDlss() const {
+#ifdef EGLANTINE_STREAMLINE
+        return dlss != nullptr;
+#else
+        return false;
+#endif
+    }
+
     bool Failed() const {
 #ifdef EGLANTINE_STREAMLINE
         return dlss ? dlss->Failed() : !fsr;
@@ -785,9 +855,43 @@ struct OcarinaUpscaler::Impl {
     vk::Sampler linear_sampler;
     std::optional<u64> composited_frame;
     std::unique_ptr<OcarinaEffects> effects;
-    std::unique_ptr<OcarinaEffectsPass<1>> effects_base_pass;
-    std::unique_ptr<OcarinaEffectsPass<2>> effects_mark_pass;
-    std::unique_ptr<OcarinaEffectsPass<3>> effects_bias_pass;
+    std::unique_ptr<OcarinaEffectsPasses> effects_passes;
+    /// Making the effects' passes, images or descriptor sets failed: the upscaler goes on
+    /// without them. The passes and images stay, because queued work can still read them.
+    bool effects_failed{};
+
+    /// Turns the effects off for the session after an error from making their parts.
+    void FailEffects(VkResult result) {
+        if (result == VK_ERROR_DEVICE_LOST) {
+            device.ReportLoss();
+        }
+        effects_failed = true;
+        if (effects) {
+            // Nothing saved or marked counts any more: Record hands the upscaler the scene's own
+            // motion and no mask, as before the effects were marked.
+            effects->frames = {};
+        }
+        LOG_WARNING(Render_Vulkan, "Ocarina {} unavailable for this session: {}",
+                    UsesDlss() ? "DLSS glow repair" : "FSR effects mask", string_VkResult(result));
+    }
+
+    /// The descriptor set for the effects pass that is recorded next, or nothing: the pass is
+    /// then left out whole and the effects are off (FailEffects). DLSS's passes get it here, on
+    /// the thread that records, so that the allocator's errors are caught; a failed allocator
+    /// is never asked again. FSR's give a null handle and take theirs when the pass runs.
+    template <u32 Inputs>
+    [[nodiscard]] std::optional<VkDescriptorSet> EffectsSet(OcarinaEffectsPass<Inputs>& pass) {
+        if (!effects_passes->own_pool) {
+            return VkDescriptorSet{};
+        }
+        VkDescriptorSet set{};
+        const VkResult result = TryOcarinaSetup([&] { set = pass.CommitSet(); });
+        if (result != VK_SUCCESS) {
+            FailEffects(result);
+            return std::nullopt;
+        }
+        return set;
+    }
 
     VkSampler LinearSampler() {
         if (!linear_sampler) {
@@ -862,37 +966,63 @@ void OcarinaUpscaler::Composite4k(VkImageView native_composite, u64 frame) {
     state.composited_frame = frame;
 }
 
-void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {
+bool OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {
     auto& state = *impl;
-    if (!state.effects_base_pass) {
-        state.effects_base_pass = std::make_unique<OcarinaEffectsPass<1>>(
-            state.device, state.scheduler, state.pool, OCARINA_DLSS_EFFECTS_BASE_COMP_SPV);
-        state.effects_mark_pass = std::make_unique<OcarinaEffectsPass<2>>(
-            state.device, state.scheduler, state.pool, OCARINA_DLSS_EFFECTS_COMP_SPV);
-        state.effects_bias_pass = std::make_unique<OcarinaEffectsPass<3>>(
-            state.device, state.scheduler, state.pool, OCARINA_DLSS_BIAS_COMP_SPV);
+    if (state.effects_failed) {
+        return false;
     }
-    if (!state.effects || state.effects->extent.width != extent.width ||
-        state.effects->extent.height != extent.height) {
+    const bool dlss = state.UsesDlss();
+    // The passes and images are made before anything is recorded. This runs in a guest draw,
+    // outside every handler for the upscaler's errors: a failure here must not leave the draw.
+    VkResult result = VK_SUCCESS;
+    if (!state.effects_passes) {
+        result = TryMakeOcarinaParts(state.effects_passes, state.device, state.scheduler,
+                                     state.pool, dlss);
+    }
+    if (result == VK_SUCCESS && (!state.effects || state.effects->extent.width != extent.width ||
+                                 state.effects->extent.height != extent.height)) {
         if (state.effects) {
-            state.scheduler.Finish(); // the old images may still be in use
+            // The old images may still be in use. They go before the new ones are made, so
+            // that the two sets never take memory together.
+            state.scheduler.Finish();
+            state.effects.reset();
         }
-        state.effects = std::make_unique<OcarinaEffects>(state.device, state.allocator, extent);
+        result = TryMakeOcarinaParts(state.effects, state.device, state.allocator, extent,
+                                     dlss ? MOTION_FORMAT : BIAS_FORMAT);
+    }
+    if (result != VK_SUCCESS) {
+        state.FailEffects(result);
+        return false;
     }
     auto& effects = *state.effects;
     state.scheduler.RequestOutsideRenderPassOperationContext();
     state.queue.Acquire(state.scheduler, 2);
     state.queue.AddSampledImage(scene, state.PointSampler());
     state.queue.AddImage(*effects.base_view);
-    state.effects_base_pass->Record(state.scheduler, state.queue.UpdateData(), *effects.base,
-                                    extent);
+    // Without a set the pass is not recorded at all, and the frame stays unmarked.
+    const auto set = state.EffectsSet(state.effects_passes->base);
+    if (set) {
+        state.effects_passes->base.Record(state.scheduler, *set, state.queue.UpdateData(),
+                                          *effects.base, extent);
+    }
     state.scheduler.InvalidateState();
-    effects.base_frame = frame;
+    if (!set) {
+        return false;
+    }
+    // For DLSS a second save in a frame drops the frame's earlier mark. FSR keeps it, as before.
+    effects.frames.Save(frame, dlss);
+    return true;
+}
+
+void OcarinaUpscaler::DropEffectsBase(u64 frame) {
+    if (impl->effects) {
+        impl->effects->frames.Drop(frame);
+    }
 }
 
 void OcarinaUpscaler::MarkEffects(VkImageView scene, u64 frame) {
     auto& state = *impl;
-    if (!state.effects || state.effects->base_frame != frame) {
+    if (state.effects_failed || !state.effects || !state.effects->frames.CanMark(frame)) {
         return;
     }
     auto& effects = *state.effects;
@@ -902,11 +1032,17 @@ void OcarinaUpscaler::MarkEffects(VkImageView scene, u64 frame) {
     state.queue.AddSampledImage(*effects.base_view, sampler);
     state.queue.AddSampledImage(scene, sampler);
     state.queue.AddImage(*effects.mark_views[frame % 2]);
-    state.effects_mark_pass->Record(state.scheduler, state.queue.UpdateData(),
-                                    *effects.marks[frame % 2], effects.extent);
+    // Without a set the pass is not recorded at all, the frame stays unmarked and Record leaves
+    // the motion as it is.
+    const auto set = state.EffectsSet(state.effects_passes->mark);
+    if (set) {
+        state.effects_passes->mark.Record(state.scheduler, *set, state.queue.UpdateData(),
+                                          *effects.marks[frame % 2], effects.extent);
+    }
     state.scheduler.InvalidateState();
-    effects.previous_marked_frame = effects.marked_frame;
-    effects.marked_frame = frame;
+    if (set) {
+        effects.frames.Mark(frame);
+    }
 }
 
 VkImage OcarinaUpscaler::CompositedImage() const {
@@ -921,7 +1057,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
                             VkExtent2D output_extent, VkExtent2D target_extent,
                             const Matrix& current, const Matrix& previous,
                             const OcarinaActorMesh& mesh, VkImage depth_image, u64 frame,
-                            std::array<f32, 2> jitter, [[maybe_unused]] VkExtent2D depth_extent) {
+                            std::array<f32, 2> jitter, [[maybe_unused]] VkExtent2D depth_extent,
+                            [[maybe_unused]] const Settings::NvidiaDlssRuntimeSettings* dlss_settings) {
     auto& state = *impl;
     if (state.last_frame == frame || state.Failed()) {
         return false;
@@ -983,32 +1120,69 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     state.queue.AddImage(*resources.color_view);
     state.color_pass.Record(state.scheduler, state.queue.UpdateData(), *resources.color, extent);
 
+    // What the effects passes make of this frame's marks: FSR's bias mask, or for DLSS the motion
+    // that leaves the picture at the glows.
     VkImageView bias_view{};
     VkImage bias_image{};
-    if (state.effects && state.effects->marked_frame == frame &&
-        state.effects->extent.width == extent.width &&
-        state.effects->extent.height == extent.height) {
+    // FSR takes its mask whenever the frame is marked and reads the frame before's marks as it
+    // always did. For DLSS this is the choice for the evaluation, made with the quality and
+    // preset it runs with (the preset can change after the fog draw that marked the frame), and
+    // the marks of the frame before count only if that frame's were handed to DLSS and DLSS
+    // keeps the picture it made of it.
+    bool use_effects = true;
+    bool history_kept = true;
+#ifdef EGLANTINE_STREAMLINE
+    StreamlineDlssUpscaler::Inputs::Mode dlss_mode{};
+    if (state.dlss) {
+        const auto settings =
+            dlss_settings ? *dlss_settings : Settings::GetNvidiaDlssRuntimeSettings();
+        dlss_mode = {settings.quality, settings.preset};
+        use_effects = DlssGlowWanted(dlss_mode.preset, false);
+        // The input is not HDR: the .hdr handed to Upscale below.
+        history_kept = !reset && state.effects && state.effects->frames.ConsumedBefore(frame) &&
+                       !state.dlss->OptionsChanged({{extent.width, extent.height},
+                                                    {output_extent.width, output_extent.height},
+                                                    false, dlss_mode.quality, dlss_mode.preset});
+    }
+#endif
+    const bool effects_size_matches = state.effects &&
+                                      state.effects->extent.width == extent.width &&
+                                      state.effects->extent.height == extent.height;
+    if (VideoCommon::OcarinaEffectsConsumed(use_effects, state.effects_failed,
+                                            state.effects && state.effects->frames.Marked(frame),
+                                            effects_size_matches)) {
         auto& effects = *state.effects;
-        const bool has_previous = effects.previous_marked_frame == frame - 1;
+        const bool has_previous = effects.frames.HasPrevious(frame, history_kept);
         state.queue.Acquire(state.scheduler, 4);
         state.queue.AddSampledImage(*effects.mark_views[frame % 2], sampler);
         const u64 previous_mark = has_previous ? frame - 1 : frame;
         state.queue.AddSampledImage(*effects.mark_views[previous_mark % 2], sampler);
         state.queue.AddSampledImage(*resources.motion_view, sampler);
-        state.queue.AddImage(*effects.bias_view);
-        state.effects_bias_pass->Record(state.scheduler, state.queue.UpdateData(), *effects.bias,
-                                        extent, has_previous ? 1 : 0);
-        bias_view = *effects.bias_view;
-        bias_image = *effects.bias;
+        state.queue.AddImage(*effects.output_view);
+        // Without a set the pass is not recorded at all: the upscaler then gets the scene's
+        // motion, never an image this frame did not write.
+        if (const auto set = state.EffectsSet(state.effects_passes->output)) {
+            state.effects_passes->output.Record(state.scheduler, *set, state.queue.UpdateData(),
+                                                *effects.output, extent, has_previous ? 1 : 0);
+            bias_view = *effects.output_view;
+            bias_image = *effects.output;
+            effects.frames.Consume(frame);
+        }
     }
 
 #ifdef EGLANTINE_STREAMLINE
+    // With the glow motion made for this frame, that image and the flag that withholds the
+    // frame's depth and motion tags from DLSS-G; else the scene's motion.
+    const auto dlss_motion = VideoCommon::SelectOcarinaDlssMotion(
+        bias_view != VK_NULL_HANDLE, bias_view, bias_image, *resources.motion_view,
+        *resources.motion);
     if (state.dlss && !state.dlss->Upscale({
             .color = {*resources.color_view, *resources.color, LIVE_COLOR_FORMAT, COLOR_RANGE,
                       VK_IMAGE_ASPECT_COLOR_BIT},
             .depth = {depth, depth_image, VK_FORMAT_D32_SFLOAT, DEPTH_RANGE, VK_IMAGE_ASPECT_DEPTH_BIT},
-            .motion_vectors = {*resources.motion_view, *resources.motion, MOTION_FORMAT,
-                               COLOR_RANGE, VK_IMAGE_ASPECT_COLOR_BIT},
+            .motion_vectors = {dlss_motion.view, dlss_motion.image, MOTION_FORMAT, COLOR_RANGE,
+                               VK_IMAGE_ASPECT_COLOR_BIT},
+            .motion_cut = dlss_motion.cut,
             .render_size = extent,
             .upscale_size = output_extent,
             .jitter = jitter,
@@ -1018,9 +1192,18 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             .hdr = false,
             .depth_size = depth_extent,
             .camera = StreamlineDlssUpscaler::Inputs::Camera{current, *transform},
+            .mode = dlss_mode,
         })) {
         state.scheduler.InvalidateState();
         return false;
+    }
+    if (state.dlss) {
+        // Queued, not evaluated: the evaluation runs later on the scheduler's thread.
+        static const bool trace = std::getenv("EDEN_NX2_DLSS_CONTRACT_TRACE") != nullptr;
+        if (trace) {
+            LOG_INFO(Render_Vulkan, "Ocarina DLSS queued frame={} glow motion={}", frame,
+                     dlss_motion.cut);
+        }
     }
 #endif
     bool used_fsr4 = false;
@@ -1128,6 +1311,14 @@ VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device) 
         return VideoCommon::OcarinaUpscaleBackend::Native;
     }
     return backend;
+}
+
+bool OcarinaDlssGlow([[maybe_unused]] bool failed) {
+#ifdef EGLANTINE_STREAMLINE
+    return DlssGlowWanted(Settings::GetNvidiaDlssRuntimeSettings().preset, failed);
+#else
+    return false;
+#endif
 }
 
 } // namespace Vulkan

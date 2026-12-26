@@ -12,6 +12,7 @@
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
+#include "video_core/dlss_mode.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCore {
@@ -38,6 +39,9 @@ public:
         Image color;          ///< Jittered colour at the render size.
         Image depth;          ///< Device depth (reversed) at the render size.
         Image motion_vectors; ///< Motion to the previous frame at the render size.
+        /// The motion points outside the picture in places, for DLSS alone (Ocarina's glows).
+        /// The depth and motion tags of such a frame are withheld from DLSS Frame Generation.
+        bool motion_cut = false;
         VkExtent2D render_size;
         VkExtent2D upscale_size;
         /// This frame's sample offset in render pixels, as the game hands its own DLSS.
@@ -59,6 +63,13 @@ public:
             std::array<f32, 16> clip_to_previous_clip;
         };
         std::optional<Camera> camera;
+        /// The quality and preset to evaluate with, from a caller that chose the frame's inputs
+        /// by them, so that one reading serves the evaluation. Nothing: the current ones.
+        struct Mode {
+            Settings::NvidiaDlssQuality quality;
+            Settings::NvidiaDlssPreset preset;
+        };
+        std::optional<Mode> mode;
     };
 
     /// Throws vk::Exception when Streamline has no DLSS for this device.
@@ -69,6 +80,20 @@ public:
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
     /// layout). Returns false when DLSS can't run, so the caller can fall back to FSR 3.1.
     bool Upscale(const Inputs& inputs);
+
+    /// Whether an evaluation with these options starts DLSS's history anew: none ran yet, or a
+    /// size, the HDR input, the quality or the preset differs from the last one's. Upscale
+    /// applies the same test; a caller asks it before it makes inputs that count on the
+    /// history. On the thread that calls Upscale.
+    [[nodiscard]] bool OptionsChanged(const VideoCommon::DlssMode::Options& next) const noexcept {
+        using VideoCommon::DlssMode::Options;
+        const auto last = output_image
+                              ? std::optional{Options{{render_extent.width, render_extent.height},
+                                                      {upscale_extent.width, upscale_extent.height},
+                                                      hdr_input, quality_mode, model_preset}}
+                              : std::nullopt;
+        return !VideoCommon::DlssMode::KeepsHistory(last, next);
+    }
 
     [[nodiscard]] bool Failed() const noexcept {
         return failed.load();

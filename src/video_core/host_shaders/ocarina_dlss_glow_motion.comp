@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+// The motion DLSS gets, pointing outside the picture where ocarina_dlss_glow_mark.comp marked a
+// glow. The game's glows write no depth and have no motion of their own, so the scene's motion
+// would have DLSS look them up in its last picture, where they were not. Motion that leaves the
+// picture is meant to keep it from reusing that picture there. The glow's colour is not changed.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D current_effects;
+layout(binding = 1) uniform sampler2D previous_effects;
+layout(binding = 2) uniform sampler2D motion;
+layout(binding = 3, rg16f) uniform writeonly image2D glow_motion;
+layout(push_constant) uniform Controls { uint has_previous; } controls;
+
+// Between the three levels of ocarina_dlss_glow_mark.comp as R8 holds them: 0, 128 / 255 and 1.
+const float GLOW = 0.75;   // above the darkening's level, so only a glow
+const float CHANGED = 0.25; // more than nothing, less than the step from one level to the next
+
+float Nearby(sampler2D effects, ivec2 center) {
+    ivec2 last = textureSize(effects, 0) - 1;
+    float value = 0.0;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            value = max(value, texelFetch(effects, clamp(center + ivec2(x, y), ivec2(0), last), 0).r);
+        }
+    }
+    return value;
+}
+
+// VideoCommon::OcarinaDlssGlowMotionX (ocarina_upscale.h) holds the same rule for the unit tests.
+float OutsideX(int x, int width) {
+    uint size = uint(width);
+    int top = findMSB(size);
+    int drop = max(top - 10, 0);
+    bool left = x < width / 2;
+    if (((size >> drop) << drop) == size) {
+        // A 16-bit float holds this width exactly. One picture width to the farther side: outside
+        // the last picture and still within Streamline's [-1, 1] motion range.
+        return left ? float(width) : -float(width);
+    }
+    // The width would be rounded: 2049 to 2048, which is inside the picture from column 0, and
+    // 2051 to 2052, which is out of range. The largest power of two in it is more than half the
+    // width and is held exactly, so to the nearer side it leaves the picture too.
+    float reach = float(1u << uint(top));
+    return left ? -reach : reach;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 extent = imageSize(glow_motion);
+    if (any(greaterThanEqual(pixel, extent))) {
+        return;
+    }
+    vec2 pixels = texelFetch(motion, pixel, 0).rg;
+    float now = Nearby(current_effects, pixel);
+    float before = 0.0;
+    if (controls.has_previous != 0) {
+        before = Nearby(previous_effects, ivec2(floor(vec2(pixel) + 0.5 + pixels)));
+    }
+    // A glow is cut wherever it is or just was. When the previous marks are available, a steady
+    // darkening is the same in both pictures and keeps its history, and one that came or went is
+    // cut. Without them every darkening counts as one that came.
+    if (max(now, before) > GLOW || abs(now - before) > CHANGED) {
+        pixels = vec2(OutsideX(pixel.x, extent.x), 0.0);
+    }
+    imageStore(glow_motion, pixel, vec4(pixels, 0.0, 0.0));
+}

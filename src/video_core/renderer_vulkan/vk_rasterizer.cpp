@@ -1721,6 +1721,19 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     }
 }
 
+namespace {
+
+/// The view the Ocarina effects passes sample the scene through, or none: they take a
+/// single-sample 2D image, and making its view can fail (ImageView::CreateLazyView).
+VkImageView OcarinaEffectsSceneView(const ImageView& scene) {
+    if (!scene.BackingImage() || scene.Samples() != VK_SAMPLE_COUNT_1_BIT) {
+        return VK_NULL_HANDLE;
+    }
+    return scene.Handle(Shader::TextureType::Color2D);
+}
+
+} // Anonymous namespace
+
 void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
     constexpr u64 final_vertex = 0x16aff33d999f993fULL;
     constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
@@ -1737,33 +1750,62 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
         }
     }
     // The game draws Navi's glow, fireflies and dust right after the fog. They write no depth and
-    // move on their own, so FSR must not take them from its history. DLSS doesn't use the mask.
+    // move on their own, so FSR must not take them from its history, nor DLSS with preset M.
+    // The preset is read again when the frame is evaluated: here it only saves the work.
     constexpr u64 fog_fragment = 0x3ddfb1d7a854c849ULL;
     if (hashes[5] == fog_fragment && oot_live_dlss && OcarinaTemporalEnabled() &&
-        oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr &&
+        (oot_backend == VideoCommon::OcarinaUpscaleBackend::Fsr ||
+         (oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss &&
+          OcarinaDlssGlow(oot_live_dlss->EvaluationFailed()))) &&
         oot_camera_sample_frame == render_trace_frame && !frame_dump.Capturing()) {
+        const bool dlss = oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss;
         const auto scene_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
         if (scene_id) {
             const auto& scene = texture_cache.GetImageView(scene_id);
             if (scene.format == VideoCore::Surface::PixelFormat::B10G11R11_FLOAT &&
-                scene.size.width == oot_motion.extent.width &&
-                scene.size.height == oot_motion.extent.height && !scene.IsRescaled() &&
-                scene.range == VideoCommon::SubresourceRange{}) {
-                oot_effects_view = scene_id;
-                oot_effects_generation = texture_cache.ImageViewGeneration(scene_id);
-                oot_effects_address = scene.gpu_addr;
-                oot_effects_frame = render_trace_frame;
-                oot_live_dlss->SaveEffectsBase(scene.Handle(Shader::TextureType::Color2D),
-                                               oot_motion.extent, render_trace_frame);
+                VideoCommon::OcarinaEffectsSceneFits(dlss, scene.size.width, scene.size.height,
+                                                     oot_motion.extent.width,
+                                                     oot_motion.extent.height) &&
+                oot_motion.SceneSized(scene.size.width, scene.size.height) &&
+                !scene.IsRescaled() && scene.range == VideoCommon::SubresourceRange{}) {
+                // The four fields below arm the mark, so they are set only once the scene is
+                // saved: with no view to sample, or no memory for the passes and images, the
+                // frame goes on unmarked.
+                const VkImageView view = OcarinaEffectsSceneView(scene);
+                if (view && oot_live_dlss->SaveEffectsBase(view, oot_motion.extent,
+                                                           render_trace_frame)) {
+                    oot_effects_view = scene_id;
+                    oot_effects_generation = texture_cache.ImageViewGeneration(scene_id);
+                    oot_effects_address = scene.gpu_addr;
+                    oot_effects_frame = render_trace_frame;
+                } else {
+                    // This scene replaces one saved earlier in the frame, with nothing.
+                    oot_live_dlss->DropEffectsBase(render_trace_frame);
+                    if (oot_effects_frame == render_trace_frame) {
+                        oot_effects_frame.reset();
+                    }
+                }
             }
         }
     }
 }
 
 void RasterizerVulkan::MarkOcarinaEffectsIfAlive() {
-    if (const auto* scene =
-            texture_cache.GetImageViewIfCurrent(oot_effects_view, oot_effects_generation)) {
-        oot_live_dlss->MarkEffects(scene->Handle(Shader::TextureType::Color2D), render_trace_frame);
+    const auto* const scene =
+        texture_cache.GetImageViewIfCurrent(oot_effects_view, oot_effects_generation);
+    // Checked again: the view the fog draw saw can have been made anew since.
+    const VkImageView view = scene ? OcarinaEffectsSceneView(*scene) : VK_NULL_HANDLE;
+    if (view) {
+        oot_live_dlss->MarkEffects(view, render_trace_frame);
+    } else if (scene) {
+        oot_live_dlss->DropEffectsBase(render_trace_frame);
+        if (oot_effects_stale_warnings < 8) {
+            ++oot_effects_stale_warnings;
+            LOG_WARNING(Render_Vulkan,
+                        "OoT effects mark skipped: no view to sample the scene at {:#x} ({} so "
+                        "far)",
+                        oot_effects_address, oot_effects_stale_warnings);
+        }
     } else if (oot_effects_stale_warnings < 8) {
         ++oot_effects_stale_warnings;
         LOG_WARNING(Render_Vulkan,
@@ -6230,9 +6272,6 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         !OcarinaTemporalEnabled()) {
         return false;
     }
-    const bool native_resolution =
-        oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss &&
-        Settings::GetNvidiaDlssRuntimeSettings().quality == Settings::NvidiaDlssQuality::Native;
     const auto read_tic = [this](u32 index) -> std::optional<Tegra::Texture::TICEntry> {
         const auto& table = kepler_compute->regs.tic;
         using Entry = Tegra::Texture::TICEntry;
@@ -6264,6 +6303,14 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         }
         return false;
     }
+    // One reading of the DLSS quality and preset for this evaluation: its sizes here, the choice
+    // of motion and DLSS's options in Record. The fog draw reads the preset on its own, earlier.
+    std::optional<Settings::NvidiaDlssRuntimeSettings> dlss_settings;
+    if (oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss) {
+        dlss_settings = Settings::GetNvidiaDlssRuntimeSettings();
+    }
+    const bool native_resolution =
+        dlss_settings && dlss_settings->quality == Settings::NvidiaDlssQuality::Native;
     // Logs why the game's own upscale draws, when the reason changes and every 120th repeat. A
     // reason it keeps declining parks the upscaler for a while, so a scene it cannot take is not
     // walked on every frame; the park ends early enough to notice a scene that does suit it.
@@ -6394,7 +6441,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
                                                    extent, output_extent, target_extent, oot_motion.current,
                                                    oot_motion.previous, mesh, depth.ImageHandle(),
                                                    render_trace_frame, jitter,
-                                                   {depth.size.width, depth.size.height});
+                                                   {depth.size.width, depth.size.height},
+                                                   dlss_settings ? &*dlss_settings : nullptr);
         if (!recorded) {
             return fail("temporal upscaler declined the frame");
         }

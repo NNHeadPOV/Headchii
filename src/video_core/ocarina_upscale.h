@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string_view>
 
 #include "common/common_types.h"
@@ -92,6 +93,143 @@ constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dls
     }
     return fsr_enabled || render_scaled ? OcarinaUpscaleBackend::Fsr
                                         : OcarinaUpscaleBackend::Native;
+}
+
+/// EDEN_NX2_DLSS_GLOW: exactly "0" turns the glow repair below off. Not set (empty here) and any
+/// other value leave it to the preset.
+constexpr bool OcarinaDlssGlowAllowed(std::string_view value) {
+    return value != "0";
+}
+
+/// Whether DLSS is handed motion that points outside the picture where the game's glows and
+/// particles changed it, which is meant to keep it from reusing its last picture there. Square
+/// blocks in them were observed with preset M, so only with that preset. allowed:
+/// OcarinaDlssGlowAllowed. frame_gen: DLSS Frame Generation is requested in an available session
+/// (Streamline::FrameGenActive); it would move pixels by the same motion, so never then. failed:
+/// the upscaler failed and records no more frames.
+constexpr bool OcarinaDlssGlowWanted(bool allowed, bool preset_m, bool frame_gen, bool failed) {
+    return allowed && preset_m && !frame_gen && !failed;
+}
+
+/// Whether the scene the fog was drawn into can be marked for an upscaler that works at
+/// width x height: a scene of exactly that size, and for DLSS also the target the game pads (DLSS
+/// Balanced draws 2276x1280 into 2288x1280; under 16 pixels per dimension, as the camera accepts
+/// it). The marks keep the upscaler's size and read the scene's top left corner.
+constexpr bool OcarinaEffectsSceneFits(bool dlss, u32 scene_width, u32 scene_height, u32 width,
+                                       u32 height) {
+    if (scene_width == width && scene_height == height) {
+        return true;
+    }
+    return dlss && width >= 640 && height >= 360 && scene_width >= width &&
+           scene_height >= height && scene_width - width < 16 && scene_height - height < 16;
+}
+
+/// The horizontal motion, in render pixels, that ocarina_dlss_glow_motion.comp writes for a cut
+/// pixel in column x (the shader holds the same rule): it must point outside the last picture and
+/// stay within Streamline's [-1, 1] range after the 16-bit float image stored it. A width that
+/// such a float holds exactly (11 significant bits: every width to 2048, even ones to 4096) goes
+/// one picture width to the farther side. Any other width would be rounded, 2049 to 2048 (inside
+/// the picture from column 0) and 2051 to 2052 (out of range), so it goes the largest power of two
+/// in the width, which is more than half of it, to the nearer side.
+constexpr f32 OcarinaDlssGlowMotionX(u32 width, u32 x) {
+    u32 top = 0; // the highest set bit, GLSL's findMSB
+    while ((width >> top) > 1) {
+        ++top;
+    }
+    const u32 drop = top > 10 ? top - 10 : 0;
+    const bool left = x < width / 2;
+    if (((width >> drop) << drop) == width) {
+        return left ? static_cast<f32>(width) : -static_cast<f32>(width);
+    }
+    const f32 reach = static_cast<f32>(u32{1} << top);
+    return left ? -reach : reach;
+}
+
+/// Which frames' effects (the game's glows and particles) are saved and marked, for the passes of
+/// vk_ocarina_camera_motion.cpp. A new set of images starts from a new one of these.
+struct OcarinaEffectsMarks {
+    std::optional<u64> base_frame;
+    std::optional<u64> marked_frame;
+    std::optional<u64> previous_marked_frame;
+    std::optional<u64> consumed_frame;
+
+    /// The scene before the effects was saved. drop_mark: a mark already made in this frame
+    /// belongs to an earlier save, so it counts for nothing until this save's scene is marked.
+    constexpr void Save(u64 frame, bool drop_mark) {
+        if (drop_mark && marked_frame == frame) {
+            marked_frame.reset();
+        }
+        base_frame = frame;
+    }
+
+    /// Whether the frame's effects can be marked: only against a scene saved in the same frame.
+    [[nodiscard]] constexpr bool CanMark(u64 frame) const {
+        return base_frame == frame;
+    }
+
+    constexpr void Mark(u64 frame) {
+        previous_marked_frame = marked_frame;
+        marked_frame = frame;
+    }
+
+    /// The frame's scene could not be saved after all: nothing of it is marked or will be.
+    constexpr void Drop(u64 frame) {
+        if (base_frame == frame) {
+            base_frame.reset();
+        }
+        if (marked_frame == frame) {
+            marked_frame.reset();
+        }
+    }
+
+    [[nodiscard]] constexpr bool Marked(u64 frame) const {
+        return marked_frame == frame;
+    }
+
+    /// The frame's marks were handed to the upscaler: Record made its image from them.
+    constexpr void Consume(u64 frame) {
+        consumed_frame = frame;
+    }
+
+    /// Whether the frame before's marks were handed to the upscaler. A frame can be marked and
+    /// still go without them (another preset at its evaluation, frame generation requested).
+    [[nodiscard]] constexpr bool ConsumedBefore(u64 frame) const {
+        return frame != 0 && consumed_frame == frame - 1;
+    }
+
+    /// Whether the frame before was marked too, so that its marks say where an effect just was.
+    /// history_kept: for DLSS, the frame before's marks were handed to it (ConsumedBefore) and it
+    /// keeps the picture it made of that frame (false for the first frame, after a frame it
+    /// declined, a camera cut or a change of its sizes or options). FSR reads its mask without
+    /// this and passes true.
+    [[nodiscard]] constexpr bool HasPrevious(u64 frame, bool history_kept) const {
+        return history_kept && frame != 0 && previous_marked_frame == frame - 1;
+    }
+};
+
+/// Whether Record makes the upscaler's image from a frame's marks: the upscaler wants it (always
+/// for FSR, OcarinaDlssGlowWanted for DLSS at the evaluation), the effects did not fail, the frame
+/// is marked and the marks have the frame's size.
+constexpr bool OcarinaEffectsConsumed(bool wanted, bool failed, bool marked, bool same_size) {
+    return wanted && !failed && marked && same_size;
+}
+
+/// The motion DLSS is handed for a frame, and whether it is the cut one.
+template <typename View, typename Image>
+struct OcarinaDlssMotion {
+    View view;
+    Image image;
+    bool cut; ///< StreamlineDlssUpscaler::Inputs::motion_cut
+};
+
+/// With the glow motion made for the frame, that view and image together with the flag that
+/// withholds the frame's depth and motion tags from DLSS Frame Generation; else the scene's.
+template <typename View, typename Image>
+constexpr OcarinaDlssMotion<View, Image> SelectOcarinaDlssMotion(bool glow_made, View glow_view,
+                                                                 Image glow_image, View scene_view,
+                                                                 Image scene_image) {
+    return glow_made ? OcarinaDlssMotion<View, Image>{glow_view, glow_image, true}
+                     : OcarinaDlssMotion<View, Image>{scene_view, scene_image, false};
 }
 
 /// Texture LOD bias added to Ocarina's mipmapped samplers while FSR upscales. AMD recommends
