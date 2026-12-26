@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <queue>
 #include <string_view>
 #include <vector>
 
@@ -166,4 +171,70 @@ TEST_CASE("Pass boundaries do not change the legacy or Android schedules",
             REQUIRE(with_boundary == baseline);
         }
     }
+}
+
+TEST_CASE("A Vulkan submission is published only after the worker owns the chunk",
+          "[video_core][submission_policy][submission_handoff]") {
+    struct Chunk {
+        u32 commands{};
+        u64 submit{};
+    };
+    struct Queue {
+        std::queue<std::unique_ptr<Chunk>> work;
+        bool fail{};
+
+        std::unique_ptr<Chunk>& emplace() {
+            if (fail) {
+                throw std::bad_alloc{};
+            }
+            return work.emplace();
+        }
+    } queue;
+    std::mutex mutex;
+    std::atomic<u64> current{7};
+    auto recording = std::make_unique<Chunk>();
+    recording->commands = 3;
+    const auto* original = recording.get();
+    bool fail_acquire = false;
+    bool waiting = true;
+    unsigned submissions = 0;
+    const auto dispatch = [&] {
+        return Vulkan::SubmissionPolicy::HandOff(
+            recording, queue, mutex, waiting,
+            [&] {
+                if (fail_acquire) {
+                    throw std::bad_alloc{};
+                }
+                return std::make_unique<Chunk>();
+            },
+            [&](Chunk& chunk) noexcept {
+                chunk.submit = current.fetch_add(1, std::memory_order_release);
+                ++submissions;
+            });
+    };
+
+    SECTION("Replacement allocation fails") {
+        fail_acquire = true;
+    }
+    SECTION("Queue allocation fails") {
+        queue.fail = true;
+    }
+    REQUIRE_THROWS_AS(dispatch(), std::bad_alloc);
+    REQUIRE(recording.get() == original);
+    REQUIRE(recording->commands == 3);
+    REQUIRE(recording->submit == 0);
+    REQUIRE(queue.work.empty());
+    REQUIRE(current.load(std::memory_order_acquire) == 7);
+    REQUIRE(submissions == 0);
+
+    fail_acquire = queue.fail = false;
+    REQUIRE(dispatch());
+    REQUIRE(queue.work.size() == 1);
+    REQUIRE(queue.work.front().get() == original);
+    REQUIRE(queue.work.front()->commands == 3);
+    REQUIRE(queue.work.front()->submit == 7);
+    REQUIRE(current.load(std::memory_order_acquire) == 8);
+    REQUIRE(submissions == 1);
+    REQUIRE(recording->commands == 0);
+    REQUIRE(recording->submit == 0);
 }

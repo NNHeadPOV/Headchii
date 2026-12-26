@@ -25,6 +25,10 @@ constexpr u64 RetryFrames = 60;
 
 /// The smallest arena worth a try: the draws that don't fit in it are cut off.
 constexpr u64 MinArenaSize = 16ULL << 20;
+
+/// An arena no draw used for this long is freed. Less would free and allocate in turns for a scene
+/// that needs it every few seconds.
+constexpr u64 IdleFrames = 300;
 } // Anonymous namespace
 
 MeshBuffers::MeshBuffers(const Device& device_, MemoryAllocator& memory_allocator_,
@@ -32,42 +36,55 @@ MeshBuffers::MeshBuffers(const Device& device_, MemoryAllocator& memory_allocato
     : device{device_}, memory_allocator{memory_allocator_}, scheduler{scheduler_},
       staging_pool{staging_pool_} {}
 
+void MeshBuffers::TickFrame(u64 frame) {
+    ReadDemand(frame);
+    if (frame >= shrink_frame) {
+        const u64 size{(std::max)(ArenaSizeFor(peak_demand), DefaultArenaSize)};
+        if (size < arena_size) {
+            LOG_INFO(Render_Vulkan, "Mesh emulation: no submission needed more than {} MiB of "
+                                    "output in {} frames, arenas shrink to {} MiB",
+                     peak_demand >> 20, shrink_frames, size >> 20);
+            arena_size = size;
+            shrink_frames *= 2;
+        }
+        peak_demand = 0;
+        shrink_frame = frame + shrink_frames;
+    }
+    std::erase_if(arenas, [&](const MeshArena& arena) {
+        return arena.counted && frame - arena.frame >= IdleFrames;
+    });
+}
+
 const MeshArena* MeshBuffers::AcquireArena(u64 frame) {
     const u64 tick{scheduler.CurrentTick()};
-    if (current_arena < arenas.size() && arenas[current_arena].tick == tick) {
+    if (const auto it{std::ranges::find(arenas, tick, &MeshArena::tick)}; it != arenas.end()) {
+        current_arena = static_cast<size_t>(std::distance(arenas.begin(), it));
         arena_used = true;
-        return &arenas[current_arena];
+        return &*it;
     }
-    // A finished submission's counter holds the words its draws asked for, including those
-    // that did not fit: grow later arenas to hold them.
-    const u64 max_size{MeshFallbackBufferLimit(device.GetMaxStorageBufferRange())};
-    arena_size = (std::min)(arena_size, max_size);
-    const bool may_allocate{frame >= arena_retry_frame};
-    for (MeshArena& arena : arenas) {
-        if (arena.counted || !scheduler.IsFree(arena.tick)) {
-            continue;
+    auto& semaphore{scheduler.GetMasterSemaphore()};
+    semaphore.Refresh();
+    auto it{FindIdleArena(frame)};
+    // A GPU this far behind has work left while the oldest submission is waited for.
+    const auto too_many = [&] {
+        u64 memory{arena_size};
+        for (const MeshArena& arena : arenas) {
+            memory += arena.size;
         }
-        arena.counted = true;
-        arena.counter.Invalidate();
-        u32 words;
-        std::memcpy(&words, arena.counter.Mapped().data(), sizeof(words));
-        const u64 needed{u64{words} * 4};
-        if (may_allocate && needed > arena.size && arena_size < max_size) {
-            arena_size = (std::min)(std::bit_ceil(needed + needed / 4), max_size);
-            LOG_INFO(Render_Vulkan, "Mesh emulation: a submission needed {} MiB of output, arenas "
-                                    "grow to {} MiB",
-                     needed >> 20, arena_size >> 20);
-        }
+        return arenas.size() >= 2 && memory > device.GetDeviceLocalMemory() / 6;
+    };
+    while (it == arenas.end() && too_many()) {
+        semaphore.Wait(std::ranges::min_element(arenas, {}, &MeshArena::tick)->tick);
+        it = FindIdleArena(frame);
     }
-    if (may_allocate) {
-        std::erase_if(arenas, [&](const MeshArena& arena) {
-            return arena.counted && arena.size < arena_size;
-        });
-    }
-    auto it{std::ranges::find_if(arenas, [](const MeshArena& arena) { return arena.counted; })};
-    if (it == arenas.end() && may_allocate) {
+    if (it == arenas.end() && frame >= arena_retry_frame) {
         if (TryCreateArena(arena_size)) {
             it = std::prev(arenas.end());
+            if (arenas.size() > most_arenas) {
+                most_arenas = arenas.size();
+                LOG_INFO(Render_Vulkan, "Mesh emulation: {} arenas of up to {} MiB in use",
+                         most_arenas, arena_size >> 20);
+            }
         } else {
             arena_retry_frame = frame + RetryFrames;
             RecoverArena();
@@ -80,7 +97,7 @@ const MeshArena* MeshBuffers::AcquireArena(u64 frame) {
         }
         // No memory for another one: wait for the one the GPU is done with first.
         it = std::ranges::min_element(arenas, {}, &MeshArena::tick);
-        scheduler.GetMasterSemaphore().Wait(it->tick);
+        semaphore.Wait(it->tick);
         arena_size = it->size;
     }
     // The GPU is done with this arena, and this submission's commands have not been sent yet.
@@ -88,10 +105,53 @@ const MeshArena* MeshBuffers::AcquireArena(u64 frame) {
     std::memcpy(it->counter.Mapped().data(), &zero, sizeof(zero));
     it->counter.Flush();
     it->tick = tick;
+    it->frame = frame;
     it->counted = false;
     current_arena = static_cast<size_t>(std::distance(arenas.begin(), it));
     arena_used = true;
     return &*it;
+}
+
+u64 MeshBuffers::ArenaSizeFor(u64 needed) const {
+    return (std::min)(std::bit_ceil(needed + needed / 4),
+                      MeshFallbackBufferLimit(device.GetMaxStorageBufferRange()));
+}
+
+void MeshBuffers::ReadDemand(u64 frame) {
+    for (MeshArena& arena : arenas) {
+        if (arena.counted || !scheduler.IsFree(arena.tick)) {
+            continue;
+        }
+        arena.counted = true;
+        arena.counter.Invalidate();
+        u32 words;
+        std::memcpy(&words, arena.counter.Mapped().data(), sizeof(words));
+        // A finished submission's counter holds the words its draws asked for, including those
+        // that did not fit: grow later arenas to hold them.
+        const u64 needed{u64{words} * 4};
+        peak_demand = (std::max)(peak_demand, needed);
+        const u64 size{ArenaSizeFor(needed)};
+        if (frame >= arena_retry_frame && needed > arena_size && size > arena_size) {
+            arena_size = size;
+            LOG_INFO(Render_Vulkan, "Mesh emulation: a submission needed {} MiB of output, arenas "
+                                    "grow to {} MiB",
+                     needed >> 20, arena_size >> 20);
+        }
+        if (size >= arena_size) {
+            peak_demand = 0;
+            shrink_frame = frame + shrink_frames;
+        }
+    }
+}
+
+std::vector<MeshArena>::iterator MeshBuffers::FindIdleArena(u64 frame) {
+    ReadDemand(frame);
+    if (frame >= arena_retry_frame) {
+        std::erase_if(arenas, [&](const MeshArena& arena) {
+            return arena.counted && arena.size != arena_size;
+        });
+    }
+    return std::ranges::find_if(arenas, &MeshArena::counted);
 }
 
 bool MeshBuffers::TryCreateArena(u64 size) {

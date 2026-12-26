@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -31,6 +33,8 @@ std::atomic<bool> lost_device{};
 std::atomic<u32> refusals{};
 PFN_vkGetDeviceProcAddr get_device_proc_addr{};
 PFN_vkCreateBuffer create_buffer{};
+PFN_vkDestroyBuffer destroy_buffer{};
+std::map<VkBuffer, u64> arenas;
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice device, const VkBufferCreateInfo* info,
                                             const VkAllocationCallbacks* callbacks,
@@ -42,7 +46,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice device, const VkBufferCreat
         ++refusals;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    return create_buffer(device, info, callbacks, buffer);
+    const VkResult result = create_buffer(device, info, callbacks, buffer);
+    if (result == VK_SUCCESS && info->usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT &&
+        info->size >= MiB) {
+        arenas.emplace(*buffer, info->size);
+    }
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer,
+                                         const VkAllocationCallbacks* callbacks) {
+    arenas.erase(buffer);
+    destroy_buffer(device, buffer, callbacks);
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, const char* name) {
@@ -50,6 +65,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetDeviceProcAddr(VkDevice device, cons
     if (std::strcmp(name, "vkCreateBuffer") == 0) {
         create_buffer = reinterpret_cast<PFN_vkCreateBuffer>(function);
         return reinterpret_cast<PFN_vkVoidFunction>(&CreateBuffer);
+    }
+    if (std::strcmp(name, "vkDestroyBuffer") == 0) {
+        destroy_buffer = reinterpret_cast<PFN_vkDestroyBuffer>(function);
+        return reinterpret_cast<PFN_vkVoidFunction>(&DestroyBuffer);
     }
     return function;
 }
@@ -91,6 +110,7 @@ struct Harness {
                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, {}, {}, {});
         });
         scheduler->Flush();
+        scheduler->WaitWorker();
     }
 
     /// Acquires an arena for one draw and submits it. The size of the arena, or 0 without one.
@@ -100,6 +120,19 @@ struct Harness {
         mesh->Release();
         scheduler->Finish();
         return size;
+    }
+
+    /// A frame whose submissions with a draw are all unfinished at once.
+    void Frame(u64 frame, size_t submissions) {
+        mesh->TickFrame(frame);
+        for (size_t i = 0; i < submissions; ++i) {
+            const Vulkan::MeshArena* const arena = mesh->AcquireArena(frame);
+            REQUIRE(arena);
+            mesh->Release();
+            SubmitHeld();
+        }
+        LetGpuRun();
+        scheduler->Finish();
     }
 
     VideoCore::Tests::VulkanTestDevice test;
@@ -288,4 +321,120 @@ TEST_CASE("Mesh buffers: a lost device is not taken for a lack of memory",
     Harness h;
     lost_device = true;
     CHECK_THROWS_AS(h.mesh->AcquireArena(0), Vulkan::vk::Exception);
+}
+
+TEST_CASE("Mesh buffers: an arena the GPU is done with is used before another is made",
+          "[video_core][mesh_buffers]") {
+    Harness h;
+    const Vulkan::MeshArena* arena = h.mesh->AcquireArena(0);
+    REQUIRE(arena);
+    const VkBuffer buffer = *arena->buffer;
+    h.mesh->Release();
+    h.scheduler->Flush();
+    h.scheduler->WaitWorker();
+    REQUIRE(h.device->GetLogical().WaitIdle() == VK_SUCCESS);
+
+    arena = h.mesh->AcquireArena(0);
+    REQUIRE(arena);
+    CHECK(*arena->buffer == buffer);
+    CHECK(arenas.size() == 1);
+    h.mesh->Release();
+}
+
+TEST_CASE("Mesh buffers: idle arenas are freed after a while", "[video_core][mesh_buffers]") {
+    Harness h;
+    h.Frame(0, 2);
+    REQUIRE(arenas.size() == 2);
+    for (u64 frame = 1; frame < 300; ++frame) {
+        h.Frame(frame, 1);
+    }
+    CHECK(arenas.size() == 2);
+    h.Frame(300, 1);
+    CHECK(arenas.size() == 1);
+    for (u64 frame = 301; frame <= 600; ++frame) {
+        h.mesh->TickFrame(frame);
+    }
+    CHECK(arenas.empty());
+}
+
+TEST_CASE("Mesh buffers: arenas needed every few frames are kept", "[video_core][mesh_buffers]") {
+    Harness h;
+    h.Frame(0, 2);
+    const std::map<VkBuffer, u64> first = arenas;
+    REQUIRE(first.size() == 2);
+    for (u64 frame = 1; frame <= 1200; ++frame) {
+        h.Frame(frame, frame % 200 == 0 ? 2 : 1);
+        REQUIRE(arenas == first);
+    }
+}
+
+TEST_CASE("Mesh buffers: the arena size shrinks once no submission needs it",
+          "[video_core][mesh_buffers]") {
+    Harness h;
+    const auto draw = [&h](u64 frame, u64 demand) {
+        h.mesh->TickFrame(frame);
+        const Vulkan::MeshArena* const arena = h.mesh->AcquireArena(frame);
+        REQUIRE(arena);
+        SetDemand(*arena, demand);
+        const u64 size = arena->size;
+        h.mesh->Release();
+        h.scheduler->Finish();
+        return size;
+    };
+    CHECK(draw(0, 65 * MiB) == 64 * MiB);
+    for (u64 frame = 1; frame <= 600; ++frame) {
+        REQUIRE(draw(frame, frame == 500 ? 65 * MiB : 4 * MiB) == 128 * MiB);
+    }
+    for (u64 frame = 601; frame <= 1100; ++frame) {
+        REQUIRE(draw(frame, 4 * MiB) == 128 * MiB);
+    }
+    CHECK(draw(1101, 4 * MiB) == 64 * MiB);
+    CHECK(arenas.size() == 1);
+
+    // Needed again after all: kept twice as long.
+    CHECK(draw(1102, 65 * MiB) == 64 * MiB);
+    for (u64 frame = 1103; frame < 2303; ++frame) {
+        REQUIRE(draw(frame, 4 * MiB) == 128 * MiB);
+    }
+    CHECK(draw(2303, 65 * MiB) == 64 * MiB);
+
+    // Also without a draw in all that time.
+    CHECK(draw(2304, 4 * MiB) == 128 * MiB);
+    for (u64 frame = 2305; frame <= 2304 + 2400; ++frame) {
+        h.mesh->TickFrame(frame);
+    }
+    CHECK(arenas.empty());
+    CHECK(draw(4705, 4 * MiB) == 64 * MiB);
+}
+
+TEST_CASE("Mesh buffers: with much of the memory in arenas the oldest is waited for",
+          "[video_core][mesh_buffers]") {
+    Harness h;
+    const size_t limit =
+        std::max<size_t>(h.device->GetDeviceLocalMemory() / 6 / (64 * MiB), 2);
+    VkBuffer oldest{};
+    u64 oldest_tick{};
+    for (size_t i = 0; i < limit; ++i) {
+        const Vulkan::MeshArena* const arena = h.mesh->AcquireArena(0);
+        REQUIRE(arena);
+        SetDemand(*arena, 4 * MiB);
+        if (i == 0) {
+            oldest = *arena->buffer;
+            oldest_tick = arena->tick;
+        }
+        h.mesh->Release();
+        h.SubmitHeld();
+    }
+    REQUIRE(arenas.size() == limit);
+    std::jthread gpu{[&h] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        h.LetGpuRun();
+    }};
+    const Vulkan::MeshArena* const arena = h.mesh->AcquireArena(0);
+    REQUIRE(arena);
+    CHECK(h.scheduler->IsFree(oldest_tick));
+    CHECK(*arena->buffer == oldest);
+    CHECK(Demand(*arena) == 0);
+    CHECK(arenas.size() == limit);
+    h.mesh->Release();
 }

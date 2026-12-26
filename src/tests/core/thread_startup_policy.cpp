@@ -101,11 +101,8 @@ struct FakeThread {
     u64 GetThreadId() const {
         return id;
     }
-    void ExtendStarvedWorker(s64 deadline) {
-        starved_deadline = deadline;
-    }
-    bool IsStarvedWorkerOf(u64 creator_id, s64 now) const {
-        return now < starved_deadline && starved_creator == creator_id;
+    bool IsStarvedWorkerOf(u64 creator_id) const {
+        return starved_creator == creator_id;
     }
 
     u64 id;
@@ -115,19 +112,16 @@ struct FakeThread {
     KAffinityMask affinity;
     std::array<QueueEntry, Core::Hardware::NUM_CPU_CORES> entries{};
     u64 starved_creator{};
-    s64 starved_deadline{};
 };
 
 using FakeQueue = KPriorityQueue<FakeThread, Core::Hardware::NUM_CPU_CORES,
                                  Svc::LowestThreadPriority, Svc::HighestThreadPriority>;
 
-constexpr s64 Tick = 10'000'000;
-
 // The #3207 state: Main (priority 44, core 0) polls without entering the kernel, a vibration thread
 // and the save worker it started wait behind it at the same priority, pinned to core 0, and core 1
 // is idle. Each preemption interrupt may slice; then core 0 runs its front thread, and every
 // thread but Main runs until it blocks. Returns the tick the worker ran, or nullopt.
-std::optional<int> RunUntilWorker(bool gated, s64 deadline, int ticks) {
+std::optional<int> RunUntilWorker(bool gated, int ticks) {
     FakeThread main{88, 44, 0b1, true};
     FakeThread vibration{97, 44, 0b1, false};
     FakeThread worker{134, 44, 0b1, false};
@@ -137,14 +131,13 @@ std::optional<int> RunUntilWorker(bool gated, s64 deadline, int ticks) {
     queue.PushBack(&worker);
     if (gated) {
         worker.starved_creator = main.GetThreadId();
-        worker.starved_deadline = deadline;
     }
     for (int tick = 0; tick < ticks; ++tick) {
         // Core 1 has no thread of its own and only takes threads its affinity allows.
         REQUIRE(queue.GetScheduledFront(1) == nullptr);
         REQUIRE(queue.GetSuggestedFront(1) == nullptr);
 
-        SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0, tick * Tick);
+        SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0);
         while (FakeThread* running = queue.GetScheduledFront(0)) {
             if (running->spins) {
                 break;
@@ -182,18 +175,14 @@ TEST_CASE("Sword/Shield 1.3.2 save workers get starved-worker slices", "[thread_
 TEST_CASE("A same-priority worker pinned behind a spinning creator starves without slices",
           "[thread_startup]") {
     // One minute of preemption interrupts: the worker never runs, as on Horizon.
-    CHECK_FALSE(RunUntilWorker(false, 0, 6000).has_value());
+    CHECK_FALSE(RunUntilWorker(false, 6000).has_value());
 }
 
 TEST_CASE("Starved-worker slices run the worker at the next preemption interrupt",
           "[thread_startup]") {
-    const auto ran = RunUntilWorker(true, StarvedWorkerSliceNanoseconds, 6000);
+    const auto ran = RunUntilWorker(true, 6000);
     REQUIRE(ran.has_value());
     CHECK(*ran == 0);
-}
-
-TEST_CASE("Starved-worker slices end at their deadline", "[thread_startup]") {
-    CHECK_FALSE(RunUntilWorker(true, 0, 6000).has_value());
 }
 
 TEST_CASE("Starved-worker slices last as long as the worker keeps needing them",
@@ -201,27 +190,25 @@ TEST_CASE("Starved-worker slices last as long as the worker keeps needing them",
     FakeThread main{88, 44, 0b1, true};
     FakeThread worker{134, 44, 0b1, false};
     worker.starved_creator = main.GetThreadId();
-    worker.starved_deadline = StarvedWorkerSliceNanoseconds;
     FakeQueue queue;
     queue.PushBack(&main);
     // A minute-long save: the worker blocks after each slice and is ready again by the next tick.
     int slices = 0;
     for (int tick = 0; tick < 6000; ++tick) {
         queue.PushBack(&worker);
-        SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0, tick * Tick);
+        SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0);
         slices += queue.GetScheduledFront(0) == &worker;
         queue.Remove(&worker);
     }
     CHECK(slices == 6000);
 }
 
-TEST_CASE("Starved-worker slices renew every worker that waits", "[thread_startup]") {
+TEST_CASE("Starved-worker slices serve every worker that waits", "[thread_startup]") {
     FakeThread main{88, 44, 0b1, true};
     FakeThread vibration{97, 44, 0b1, false};
     FakeThread worker{134, 44, 0b1, false};
     for (FakeThread* thread : {&vibration, &worker}) {
         thread->starved_creator = main.GetThreadId();
-        thread->starved_deadline = StarvedWorkerSliceNanoseconds;
     }
     FakeQueue queue;
     queue.PushBack(&main);
@@ -229,12 +216,12 @@ TEST_CASE("Starved-worker slices renew every worker that waits", "[thread_startu
     for (int tick = 0; tick < 1000; ++tick) {
         queue.PushBack(&vibration);
         queue.PushBack(&worker);
-        REQUIRE(SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0, tick * Tick) == &main);
+        REQUIRE(SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0) == &main);
         queue.Remove(&vibration);
         queue.Remove(&worker);
     }
     queue.PushBack(&worker);
-    CHECK(SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0, 1000 * Tick) == &main);
+    CHECK(SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0) == &main);
     CHECK(queue.GetScheduledFront(0) == &worker);
 }
 
@@ -242,10 +229,9 @@ TEST_CASE("Starved-worker slices only move the worker's own creator", "[thread_s
     FakeThread other{90, 44, 0b1, true};
     FakeThread worker{134, 44, 0b1, false};
     worker.starved_creator = 88;
-    worker.starved_deadline = StarvedWorkerSliceNanoseconds;
     FakeQueue queue;
     queue.PushBack(&other);
     queue.PushBack(&worker);
-    CHECK(SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0, 0) == nullptr);
+    CHECK(SliceStarvedWorker<FakeQueue, FakeThread>(queue, 0) == nullptr);
     CHECK(queue.GetScheduledFront(0) == &other);
 }

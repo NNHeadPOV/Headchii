@@ -636,8 +636,13 @@ TEST_CASE("ASTC transcode drops a queued job without a finish", "[astc_transcode
     while (!weak.expired() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    // A helper that still runs writes to the output.
-    REQUIRE(weak.expired());
+    // Preserve the timeout result, but finish any writes before the assertion can free
+    // the output buffer borrowed by the helpers.
+    const auto timed_out = weak.lock();
+    if (timed_out) {
+        timed_out->Finish();
+    }
+    REQUIRE_FALSE(timed_out);
 }
 
 TEST_CASE("ASTC transcode hands out the input buffer of a finished job", "[astc_transcode]") {

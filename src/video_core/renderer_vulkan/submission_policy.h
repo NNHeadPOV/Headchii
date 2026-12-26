@@ -3,12 +3,30 @@
 #pragma once
 
 #include <charconv>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #include "common/common_types.h"
 
 namespace Vulkan::SubmissionPolicy {
+
+// Neither allocation may consume the recording or publish its tick. Finalize only
+// after the queue owns the chunk, while the worker is still excluded.
+template <typename Chunk, typename Queue, typename Acquire, typename Finalize>
+bool HandOff(std::unique_ptr<Chunk>& recording, Queue& queue, std::mutex& mutex,
+             const bool& worker_waiting, Acquire acquire, Finalize finalize) {
+    static_assert(std::is_nothrow_invocable_v<Finalize&, Chunk&>);
+    auto next = acquire();
+    std::scoped_lock lock{mutex};
+    auto& queued = queue.emplace();
+    queued = std::exchange(recording, std::move(next));
+    finalize(*queued);
+    return worker_waiting;
+}
 
 inline constexpr u32 DefaultNativeBudget = 128;
 

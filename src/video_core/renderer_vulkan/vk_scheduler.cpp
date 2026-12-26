@@ -28,6 +28,7 @@
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2_profile.h"
+#include "video_core/renderer_vulkan/submission_policy.h"
 #include "video_core/renderer_vulkan/upload_batch.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -457,6 +458,18 @@ void Scheduler::Hoist(HoistedCommand&& command) {
     hoist_slot->push_back(std::move(command));
 }
 
+template <typename Finalize>
+void Scheduler::QueueChunk(Finalize finalize) {
+    const bool wake = SubmissionPolicy::HandOff(
+        chunk, work_queue, queue_mutex, worker_waiting, [this] { return AcquireNewChunk(); },
+        finalize);
+    ++recording_chunk;
+    // A busy worker checks the queue again before sleeping.
+    if (wake) {
+        work_cv.notify_one();
+    }
+}
+
 void Scheduler::DispatchWork() {
     JoinRecorders();
     // The worker runs the slot's commands from here on.
@@ -469,22 +482,7 @@ void Scheduler::DispatchWork() {
         FlushUploads();
     }
     if (chunk && !chunk->Empty()) {
-        // Taken first: without the memory for it, or to queue this one, this one stays the
-        // recording chunk.
-        std::unique_ptr<CommandChunk> next_chunk = AcquireNewChunk();
-        // Waking the worker is a system call (~2% of the GPU thread at one dispatch per 8
-        // draws): skip it while the worker is still busy, it pops the queue before waiting.
-        bool wake;
-        {
-            std::scoped_lock ql{queue_mutex};
-            work_queue.push(std::move(chunk));
-            wake = worker_waiting;
-        }
-        chunk = std::move(next_chunk);
-        ++recording_chunk;
-        if (wake) {
-            work_cv.notify_one();
-        }
+        QueueChunk([](CommandChunk&) noexcept {});
     }
 }
 
@@ -1428,8 +1426,8 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
     EndPendingOperations();
     InvalidateState();
 
-    const u64 signal_value = master_semaphore->NextTick();
-    Record([signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
+    const u64 signal_value = CurrentTick();
+    auto submit = [signal_semaphore, wait_semaphore, signal_value, this](vk::CommandBuffer cmdbuf) {
         VkCommandBuffer upload_handle = VK_NULL_HANDLE;
         if (upload_cmdbuf_active) {
             if (upload_cmdbuf_has_writes) {
@@ -1508,9 +1506,22 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             }
             trace_frame_end = 0;
         }
+    };
+
+    // A failed handoff leaves ordinary commands available for a retry, including from
+    // the idle hook. Do not append a terminal command that a retry could duplicate.
+    flush_pending = true;
+    PrepareRecord(std::source_location::current());
+    if (!chunk->CanRecord<decltype(submit)>()) {
+        DispatchWork();
+    }
+    hoist_slot.reset();
+    QueueChunk([&](CommandChunk& queued) noexcept {
+        const bool recorded = queued.Record(submit);
+        ASSERT(recorded);
+        queued.MarkSubmit();
+        (void)master_semaphore->NextTick();
     });
-    chunk->MarkSubmit();
-    DispatchWork();
     return signal_value;
 }
 

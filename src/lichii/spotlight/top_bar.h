@@ -55,6 +55,8 @@ private:
 
     QPointer<WindowButton> hovered_maximize;
     bool geometry_sync_pending = false;
+    /// While WS_CAPTION is off the window for a title or icon change.
+    bool caption_hidden = false;
 };
 #else
 inline constexpr bool NativeMainWindowFrame = false;

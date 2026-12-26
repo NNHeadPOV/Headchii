@@ -381,17 +381,12 @@ public:
     void RecordStartupThread(KernelCore& kernel, KThread* thread);
     void WaitForStartupThreads(KernelCore& kernel);
 
-    void SetStarvedWorkerOf(u64 creator_id, s64 deadline) {
+    void SetStarvedWorkerOf(u64 creator_id) {
         m_starved_worker_creator_id = creator_id;
-        m_starved_worker_deadline = deadline;
     }
 
-    void ExtendStarvedWorker(s64 deadline) {
-        m_starved_worker_deadline = deadline;
-    }
-
-    bool IsStarvedWorkerOf(u64 creator_id, s64 now) const {
-        return now < m_starved_worker_deadline && m_starved_worker_creator_id == creator_id;
+    bool IsStarvedWorkerOf(u64 creator_id) const {
+        return m_starved_worker_creator_id == creator_id;
     }
 
     s64 GetYieldScheduleCount() const {
@@ -933,7 +928,6 @@ private:
     s64 m_last_scheduled_tick{};
     std::vector<KThread*> m_pending_started_threads;
     u64 m_starved_worker_creator_id{};
-    s64 m_starved_worker_deadline{};
     std::atomic<bool> m_entered_kernel{false};
     std::atomic<Nx2ThreadStats::Counters*> m_nx2_stats{};
     std::array<QueueEntry, Core::Hardware::NUM_CPU_CORES> m_per_core_priority_queue_entry{};

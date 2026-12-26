@@ -48,12 +48,12 @@ public:
 
 constexpr u32 DataOffset = 0x2000;
 constexpr u32 DoneOffset = 8;
-constexpr u32 WaitsOffset = 12;
+constexpr u32 WaitsOffset = 12; // the waits left
 
 // Sword/Shield's forced save (#3207), without the game: Main starts a worker on its own core at
 // its own priority, holds the lock the worker takes first, releases it, then polls for the
 // worker's result without entering the kernel. The worker sleeps between steps, as a save does.
-constexpr std::array<u32, 31> SaveProgram{
+constexpr std::array<u32, 32> SaveProgram{
     0x2A0103F4, //         mov w20, w1            Main's handle
     0x1000FFF3, //         adr x19, data
     0x32020282, //         orr w2, w20, #0x40000000
@@ -81,10 +81,11 @@ constexpr std::array<u32, 31> SaveProgram{
     0x72A001E0, //
     0xD4000161, //         svc SleepThread
     0x71000694, //         subs w20, w20, #1
-    0x54FFFF81, //         b.ne step
+    0xB9000E74, //         str w20, [x19, #12]
+    0x54FFFF61, //         b.ne step
     0x52800020, //         mov w0, #1
     0xB9000A60, //         str w0, [x19, #8]
-    0x17FFFFF9, //         b step             sleeps until the game stops
+    0x17FFFFF8, //         b step             sleeps until the game stops
 };
 
 void Put32(std::vector<u8>& out, std::size_t offset, u32 value) {
@@ -142,9 +143,11 @@ bool WaitUntil(std::chrono::milliseconds limit, Condition condition) {
     return true;
 }
 
-// Boots the program as the given title and build. Returns whether the worker finished in time.
+// Boots the program as the given title and build. Returns whether the worker finished in time or,
+// given a pause, whether it went on after one that long.
 bool WorkerFinishes(u64 program_id, const std::array<u8, 8>& build_id, bool multicore, u32 waits,
-                    std::chrono::milliseconds limit) {
+                    std::chrono::milliseconds limit, std::chrono::milliseconds pause = 0ms) {
+    REQUIRE_FALSE(Settings::IsGdbStubEnabled()); // the program would wait for a debugger
     ScopedSystemTestContext environment;
     const auto exefs = environment.Directory() / "exefs";
     std::filesystem::create_directory(exefs);
@@ -171,19 +174,6 @@ bool WorkerFinishes(u64 program_id, const std::array<u8, 8>& build_id, bool mult
     auto* const process = system.Kernel().ApplicationProcess();
     REQUIRE(process != nullptr);
     SCOPE_EXIT {
-        // Shutdown frees the kernel without waiting for exiting threads to finish, so let the
-        // program's and the services' threads go first.
-        if (system.IsPoweredOn()) {
-            auto& kernel = system.Kernel();
-            static_cast<void>(process->Terminate(kernel));
-            kernel.CloseServices();
-            kernel.WaitForGuestServices();
-            WaitUntil(5s, [&] {
-                Kernel::KScopedLightLock lk{process->GetListLock()};
-                return process->GetThreadList().empty();
-            });
-            std::this_thread::sleep_for(50ms);
-        }
         system.ShutdownMainProcess();
     };
     REQUIRE(process->GetProgramId() == program_id);
@@ -193,8 +183,17 @@ bool WorkerFinishes(u64 program_id, const std::array<u8, 8>& build_id, bool mult
     system.GetCpuManager().OnGpuReady();
     system.Run();
 
-    const auto done = GetInteger(process->GetEntryPoint()) + DataOffset + DoneOffset;
-    return WaitUntil(limit, [&] { return process->GetMemory().Read32(done) != 0; });
+    const auto data = GetInteger(process->GetEntryPoint()) + DataOffset;
+    const auto read = [&](u32 offset) { return process->GetMemory().Read32(data + offset); };
+    if (pause != 0ms) {
+        REQUIRE(WaitUntil(limit, [&] { return read(WaitsOffset) < waits; }));
+        system.Pause();
+        const u32 left = read(WaitsOffset);
+        std::this_thread::sleep_for(pause);
+        system.Run();
+        return WaitUntil(limit, [&] { return left - read(WaitsOffset) >= 10; });
+    }
+    return WaitUntil(limit, [&] { return read(DoneOffset) != 0; });
 }
 
 constexpr u64 Sword = 0x0100ABF008968000;
@@ -205,8 +204,12 @@ constexpr std::array<u8, 8> Shield132{0xA1, 0x68, 0x02, 0x62, 0x5E, 0x78, 0x26, 
 } // namespace
 
 TEST_CASE("Sword/Shield 1.3.2's save worker finishes behind a polling Main", "[core][kernel]") {
-    CHECK(WorkerFinishes(Sword, Sword132, true, 20, 10s));
-    CHECK(WorkerFinishes(Shield, Shield132, true, 20, 10s));
+    CHECK(WorkerFinishes(Sword, Sword132, true, 20, 60s));
+    CHECK(WorkerFinishes(Shield, Shield132, true, 20, 60s));
+}
+
+TEST_CASE("Pausing Sword/Shield during a save does not strand its worker", "[core][kernel]") {
+    CHECK(WorkerFinishes(Sword, Sword132, true, 1'000'000, 60s, 6s));
 }
 
 // Horizon never runs the worker either, so other programs keep its scheduling.

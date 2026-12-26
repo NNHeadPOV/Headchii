@@ -27,13 +27,16 @@
 #include "common/dkb_frame_trace.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
-#include "common/settings.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
 #include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+
+namespace Settings {
+bool SpeedLimitEnabled();
+}
 
 namespace VideoCommon {
 template <typename Trait>
@@ -424,19 +427,7 @@ public:
     template <typename T>
         requires std::is_invocable_v<T, vk::CommandBuffer>
     void Record(T&& c, std::source_location location = std::source_location::current()) {
-        JoinRecorders();
-        if (VideoCommon::GpuSplit::check_owner) {
-            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
-            BufferArena::CheckRecord("Scheduler::Record", location);
-        }
-        if (uploads_pending) {
-            // Pending uploads precede every other recorded command, including upload-buffer work.
-            FlushUploads(location);
-        }
-        ++record_serial;
-        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
-            RecordSiteMarker(location);
-        }
+        PrepareRecord(location);
         if (chunk->Record(c)) {
             return;
         }
@@ -594,6 +585,25 @@ private:
     u64 submitted_serial{}; ///< record_serial at the last Flush or Finish
     u64 recording_chunk{};
 
+    template <typename Finalize>
+    void QueueChunk(Finalize finalize);
+
+    void PrepareRecord(std::source_location location) {
+        JoinRecorders();
+        if (VideoCommon::GpuSplit::check_owner) {
+            VideoCommon::GpuSplit::CheckOwner("Scheduler::Record");
+            BufferArena::CheckRecord("Scheduler::Record", location);
+        }
+        if (uploads_pending) {
+            // Pending uploads precede every other recorded command, including upload-buffer work.
+            FlushUploads(location);
+        }
+        ++record_serial;
+        if (Common::DkbFrameTrace::GpuSitesEnabled()) {
+            RecordSiteMarker(location);
+        }
+    }
+
     class Command {
     public:
         virtual ~Command() = default;
@@ -634,14 +644,20 @@ private:
         void ExecuteAll(vk::CommandBuffer cmdbuf);
 
         template <typename T>
-        bool Record(T& command) {
+        bool CanRecord() const noexcept {
             using FuncType = TypedCommand<T>;
             static_assert(sizeof(FuncType) < sizeof(data), "Lambda is too large");
+            return Common::AlignUp(command_offset, alignof(FuncType)) <=
+                   sizeof(data) - sizeof(FuncType);
+        }
 
-            command_offset = Common::AlignUp(command_offset, alignof(FuncType));
-            if (command_offset > sizeof(data) - sizeof(FuncType)) {
+        template <typename T>
+        bool Record(T& command) {
+            using FuncType = TypedCommand<T>;
+            if (!CanRecord<T>()) {
                 return false;
             }
+            command_offset = Common::AlignUp(command_offset, alignof(FuncType));
             Command* const current_last = last;
             last = new (data.data() + command_offset) FuncType(std::move(command));
 

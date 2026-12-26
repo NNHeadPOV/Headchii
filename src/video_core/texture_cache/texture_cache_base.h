@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -147,16 +148,6 @@ struct SampledTextureMemo {
     bool via_header_index{}; ///< The sampler binding the handles were split with
     bool valid{};
     u32 misses{}; ///< Draws in a row that did not find the memo good
-};
-
-struct AsyncDecodeContext {
-    ImageId image_id;
-    Common::ScratchBuffer<u8> decoded_data;
-    boost::container::small_vector<BufferImageCopy, 16> copies;
-    std::mutex mutex;
-    std::atomic_bool complete;
-    bool failed{}; ///< No host memory for the result: nothing to upload.
-    bool cancelled{}; ///< The image was deleted meanwhile: drop the result (GPU thread only).
 };
 
 using TextureCacheGPUMap = ::Common::unordered_map<u64, std::vector<ImageId>, Common::IdentityHash<u64>>;
@@ -676,6 +667,10 @@ public:
                                  GPUVAddr address = 0, size_t size = 0,
                                  std::optional<bool> stencil_low_override = std::nullopt);
 
+    /// Logs, at most every ten seconds, that a multisampled image had no device memory for the
+    /// image it is copied through, so that `operation` left it as it was.
+    void NoteRefusedHelper(std::string_view operation, const ImageBase& image);
+
     /// Return true when a CPU region is modified from the GPU
     [[nodiscard]] bool IsRegionGpuModified(DAddr addr, size_t size);
 
@@ -770,8 +765,15 @@ private:
     [[nodiscard]] bool TryUnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t size,
                                          bool can_download);
     void LandPendingDownloads(WritebackRanges::TickedRanges& landed);
+    /// Images without memory for their helper image, and those written after them, stay marked as
+    /// GPU modified for a later read.
     void DownloadImages(std::span<ImageId> images,
                         std::span<const WritebackRanges::TickedRange> landed);
+    /// Records the image's download. False when it is multisampled and the image it is copied
+    /// through has no memory; nothing was recorded or changed then.
+    template <typename Map>
+    [[nodiscard]] bool DownloadUnlessRefused(Image& image, Map& map,
+                                             std::span<const BufferImageCopy> copies);
 
     void RefreshContents(Image& image, ImageId image_id);
     void NoteHostOutOfMemory(std::string_view operation, const ImageBase& image);
@@ -984,10 +986,32 @@ private:
     u64 ImageAllocationBytes(const Image& image) const;
 
     void QueueAsyncDecode(Image& image, ImageId image_id);
+    struct AsyncDecodeContext {
+        ImageId image_id;
+        u64 modification_tick{}; ///< GPU contents when the guest bytes were captured.
+        std::condition_variable ready;
+        Runtime* runtime{};
+        std::optional<AsyncBuffer> staging;
+        std::span<u8> decoded_data;
+        boost::container::small_vector<BufferImageCopy, 16> copies;
+        std::mutex mutex;
+        std::atomic_bool complete{};
+        bool failed{}; ///< No host memory for the result: nothing to upload.
+        bool cancelled{}; ///< The image was deleted meanwhile: drop the result (GPU thread only).
+
+        ~AsyncDecodeContext() {
+            // Destruction follows worker completion (or the worker join on shutdown).
+            // Release after recording the upload so the pool stamps the consuming tick.
+            if (staging) {
+                runtime->FreeDeferredStagingBuffer(*staging);
+            }
+        }
+    };
+
     void ScheduleAsyncDecode(AsyncDecodeContext* decode, size_t out_size,
                              const boost::container::small_vector<BufferImageCopy, 16>& copies,
                              const ImageInfo& info, std::vector<u8> input);
-    void TickAsyncDecode();
+    void TickAsyncDecode(ImageId before_write = {});
 
     void QueueAsyncUnswizzle(Image& image, ImageId image_id);
     void TickAsyncUnswizzle();
@@ -1038,6 +1062,9 @@ private:
         bool downscaleable{};
         ImageViewId view_id{};
     };
+    /// Programs CreateImageView has logged as asking for the Switch 1 GOB order without being listed.
+    ::Common::unordered_set<u64> logged_unlisted_gob_programs;
+
     static constexpr size_t RenderTargetViewCacheSize = 32;
     std::array<RenderTargetViewCacheEntry, RenderTargetViewCacheSize> rt_view_cache{};
 
@@ -1109,6 +1136,10 @@ private:
     [[nodiscard]] static bool OverlapWritebacksEnabled();
     u64 join_writeback_reuses{};
     void WriteBackBadOverlaps(ImageId new_image_id);
+    /// The components the bound pixel shader outputs, four bits per color output.
+    [[nodiscard]] u32 PixelShaderOutputs() const;
+    /// Whether `old` is a render target that `made`, being bound as one, is again at another size.
+    [[nodiscard]] bool ReplacesResizedTarget(const ImageBase& made, const ImageBase& old) const;
     [[nodiscard]] bool GobViewBytesReady(DAddr cpu_addr, size_t size, bool native_piece = false);
     /// Collector write-backs waiting for the GPU: written to guest
     /// memory once their command buffer is done, except bytes the guest writes first; dropped if
@@ -1323,6 +1354,12 @@ private:
     Common::ScratchBuffer<u8> unswizzle_data_buffer;
     u64 host_oom_retry_frame{};
     u64 download_oom_retry_frame{};
+    /// Guest memory of images a read couldn't download. The read disarmed its traps, and they are
+    /// armed again at the frame below: at once, the read would trap forever.
+    KeepRanges refused_read_ranges;
+    u64 refused_read_retry_frame{};
+    u64 refused_helpers{};
+    std::chrono::steady_clock::time_point refused_helper_log_time{};
     u64 host_oom_failures{};
     std::chrono::steady_clock::time_point host_oom_log_time{};
     /// What the last CPU upload spent touching, reading and untiling guest memory, for

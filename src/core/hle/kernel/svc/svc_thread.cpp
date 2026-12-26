@@ -162,8 +162,7 @@ Result StartThread(Core::System& system, Handle thread_handle) {
         if (NeedsStarvedWorkerSlices(program_id, build_id_prefix, caller.GetActiveCore(),
                                      caller.GetPriority(), thread->GetActiveCore(),
                                      thread->GetPriority())) {
-            kernel.GlobalSchedulerContext().AddStarvedWorker(kernel, &caller,
-                                                             thread.GetPointerUnsafe());
+            kernel.GlobalSchedulerContext().AddStarvedWorker(&caller, thread.GetPointerUnsafe());
         }
     }
 

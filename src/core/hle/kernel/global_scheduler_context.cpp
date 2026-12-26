@@ -10,7 +10,6 @@
 #include "common/assert.h"
 #include "core/core.h"
 #include "core/hle/kernel/global_scheduler_context.h"
-#include "core/hle/kernel/k_hardware_timer.h"
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/physical_core.h"
@@ -56,28 +55,20 @@ void GlobalSchedulerContext::PreemptThreads(KernelCore& kernel) noexcept {
     for (u32 core_id = 0; core_id < per_core.size(); core_id++)
         KScheduler::RotateScheduledQueue(kernel, core_id, per_core[core_id]);
 
-    if (m_starved_worker_slices_until != 0) {
-        const s64 now = kernel.HardwareTimer().GetTick();
-        if (now >= m_starved_worker_slices_until) {
-            m_starved_worker_slices_until = 0;
-            return;
-        }
+    if (m_has_starved_workers) {
         for (u32 core_id = 0; core_id < per_core.size(); core_id++) {
             if (SliceStarvedWorker<KSchedulerPriorityQueue, KThread>(
-                    m_priority_queue, static_cast<s32>(core_id), now) != nullptr) {
-                m_starved_worker_slices_until = now + StarvedWorkerSliceNanoseconds;
+                    m_priority_queue, static_cast<s32>(core_id)) != nullptr) {
                 m_scheduler_update_needed = true;
             }
         }
     }
 }
 
-void GlobalSchedulerContext::AddStarvedWorker(KernelCore& kernel, KThread* creator,
-                                              KThread* worker) noexcept {
+void GlobalSchedulerContext::AddStarvedWorker(KThread* creator, KThread* worker) noexcept {
     ASSERT(this->IsLocked());
-    const s64 deadline = kernel.HardwareTimer().GetTick() + StarvedWorkerSliceNanoseconds;
-    worker->SetStarvedWorkerOf(creator->GetThreadId(), deadline);
-    m_starved_worker_slices_until = (std::max)(m_starved_worker_slices_until, deadline);
+    worker->SetStarvedWorkerOf(creator->GetThreadId());
+    m_has_starved_workers = true;
     LOG_INFO(Kernel, "Starved-worker slices: t{} may run ahead of its creator t{}",
              worker->GetThreadId(), creator->GetThreadId());
 }
