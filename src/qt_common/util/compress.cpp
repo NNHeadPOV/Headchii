@@ -8,18 +8,25 @@
 #include <system_error>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <QDirIterator>
+#include <QTemporaryFile>
 #include <quazipfile.h>
 
 /** This is a modified version of JlCompress **/
 namespace QtCommon::Compress {
 
-// A zip is written under its name plus this until it is complete.
-static const QString PartialSuffix = QStringLiteral(".part");
+static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
+                               std::size_t total, std::size_t& progress,
+                               const QtCommon::QtProgressCallback& callback,
+                               const QString& skipPath);
 
-static bool WriteZip(const QString& path, const QString& dir, const Options& options,
-                     const QtCommon::QtProgressCallback& callback) {
+static bool WriteZip(const QString& path, const QString& skipPath, const QString& dir,
+                     const Options& options, const QtCommon::QtProgressCallback& callback) {
     QuaZip zip(path);
     if (!zip.open(QuaZip::mdCreate)) {
         return false;
@@ -37,10 +44,12 @@ static bool WriteZip(const QString& path, const QString& dir, const Options& opt
     }
 
     std::size_t progress = 0;
-    callback(total, progress);
+    if (callback && !callback(total, progress)) {
+        return false;
+    }
 
     // Add the files and subdirectories
-    if (!compressSubDir(&zip, dir, dir, options, total, progress, callback)) {
+    if (!compressSubDirImpl(&zip, dir, dir, options, total, progress, callback, skipPath)) {
         return false;
     }
 
@@ -64,27 +73,63 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     if (!QDir(dir).exists()) {
         return false;
     }
-    QDir().mkpath(QFileInfo(fileCompressed).absolutePath());
+    const QString destAbs = QFileInfo(fileCompressed).absoluteFilePath();
+    QDir().mkpath(QFileInfo(destAbs).absolutePath());
 
-    // An earlier zip of that name stays until the new one is complete.
-    const QString partial = fileCompressed + PartialSuffix;
-    QFile::remove(partial);
-    if (!WriteZip(partial, dir, options, callback) || !HasEndRecord(partial)) {
-        QFile::remove(partial);
+    // Write into an exclusively created staging file (owner-only 0600 on POSIX) so an earlier
+    // archive or unrelated .part file stays untouched until the new archive is complete.
+    QTemporaryFile partial(destAbs + QStringLiteral(".XXXXXX.part"));
+    if (!partial.open()) {
         return false;
     }
+    const QString partialPath = QFileInfo(partial.fileName()).absoluteFilePath();
+    partial.close();
+
+    if (!WriteZip(partialPath, destAbs, dir, options, callback) || !HasEndRecord(partialPath)) {
+        return false;
+    }
+
     std::error_code ec;
-    std::filesystem::rename(std::filesystem::path{partial.toStdU16String()},
-                            std::filesystem::path{fileCompressed.toStdU16String()}, ec);
+    const std::filesystem::path stagingPath{partialPath.toStdU16String()};
+    const std::filesystem::path destPath{destAbs.toStdU16String()};
+    const auto status = std::filesystem::status(destPath, ec);
+    if (!ec && std::filesystem::exists(status)) {
+#ifndef _WIN32
+        auto permissions = status.permissions();
+        struct stat target_stat {};
+        if (stat(destPath.c_str(), &target_stat) != 0 ||
+            chown(stagingPath.c_str(), static_cast<uid_t>(-1), target_stat.st_gid) != 0) {
+            permissions &= std::filesystem::perms::owner_all;
+        }
+#else
+        const auto permissions = status.permissions();
+#endif
+        std::filesystem::permissions(stagingPath, permissions, ec);
+        if (ec) {
+            return false;
+        }
+    }
+    ec.clear();
+    std::filesystem::rename(stagingPath, destPath, ec);
     if (ec) {
-        QFile::remove(partial);
+        std::error_code perm_ec;
+        std::filesystem::permissions(stagingPath, std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::add, perm_ec);
         return false;
     }
+    partial.setAutoRemove(false);
     return true;
 }
 
 bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& options,
                     std::size_t total, std::size_t& progress, QtProgressCallback callback) {
+    return compressSubDirImpl(zip, std::move(dir), std::move(origDir), options, total, progress,
+                              callback, QString{});
+}
+
+static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
+                               std::size_t total, std::size_t& progress,
+                               const QtProgressCallback& callback, const QString& skipPath) {
     // zip: object where to add the file
     // dir: current real directory
     // origDir: original real directory
@@ -116,8 +161,8 @@ bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& op
     QFileInfoList subfiles =
         directory.entryInfoList(QDir::AllDirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::Dirs);
     for (const auto& file : std::as_const(subfiles)) {
-        if (!compressSubDir(zip, file.absoluteFilePath(), origDir, options, total, progress,
-                            callback)) {
+        if (!compressSubDirImpl(zip, file.absoluteFilePath(), origDir, options, total, progress,
+                                callback, skipPath)) {
             return false;
         }
     }
@@ -128,7 +173,7 @@ bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& op
         // If it's not a file or it's the compressed file being created or replaced
         const QString path = file.absoluteFilePath();
         if (!file.isFile() || path == zip->getZipName() ||
-            path + PartialSuffix == zip->getZipName())
+            (!skipPath.isEmpty() && path == skipPath))
             continue;
 
         // Create relative name for the compressed file
@@ -203,7 +248,7 @@ bool copyData(QIODevice& inFile, QIODevice& outFile, std::size_t total, std::siz
             return false;
 
         progress += readLen;
-        if (!callback(total, progress)) {
+        if (callback && !callback(total, progress)) {
             return false;
         }
     }
