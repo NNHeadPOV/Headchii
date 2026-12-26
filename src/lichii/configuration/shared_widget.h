@@ -85,6 +85,14 @@ public:
     bool Valid() const;
     u32 SettingId() const;
 
+    /// The value shown now, as text in the setting's own form. Empty for an unmanaged widget.
+    [[nodiscard]] std::string ShownValue() const;
+
+    /// In the settings for all games, stores the row through store(global_at_entry, text) in
+    /// place of the setting's present selection. global_at_entry: the setting used the value for
+    /// all games when this row was built.
+    void SetGlobalStore(std::function<void(bool, const std::string&)> store);
+
     /**
      * Creates a button to appear when a setting has been modified. This exists for custom
      * configurations and wasn't designed to work for the global configuration. It has public access
@@ -150,6 +158,9 @@ private:
     Settings::BasicSetting& setting;
     std::vector<std::function<void(bool)>>& apply_funcs;
 
+    std::function<std::string()> shown_value;
+    std::function<void(bool, const std::string&)> global_store;
+    bool global_at_entry{true};
     bool created{false};
     bool runtime_lock{false};
 };

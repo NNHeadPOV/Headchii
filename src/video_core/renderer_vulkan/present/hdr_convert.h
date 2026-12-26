@@ -56,8 +56,9 @@ struct HdrConvertParams {
 [[nodiscard]] HdrEncoding EncodingOf(VkColorSpaceKHR color_space);
 
 /// The picture tuning controls for a frame: the set last published from the settings
-/// (VideoCommon::HdrTuning::PublishSettings, on the thread that applies settings), taken whole
-/// under its lock. The settings themselves are not read here: they can change on another thread
+/// (VideoCommon::HdrTuning::PublishSettings, on the thread that applies settings), or the set a
+/// settings window is showing over it (VideoCommon::HdrTuning::ShowPreview), taken whole under
+/// its lock. The settings themselves are not read here: they can change on another thread
 /// while a game runs.
 [[nodiscard]] VideoCommon::HdrTuning::Controls ReadHdrTuningControls();
 

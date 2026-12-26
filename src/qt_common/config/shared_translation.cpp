@@ -182,7 +182,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Turns the brightness and colour controls below on, for every game. Off (default) "
               "shows the picture exactly as without them.\nThey act on the game's finished "
               "picture while HDR output is active, HUD included. A change takes effect when this "
-              "settings window closes, also while a game runs.\nWhen a game's HDR picture is "
+              "settings window closes, also while a game runs. In the settings for all games it "
+              "also shows at once while the running game uses these values.\nWhen a game's HDR "
+              "picture is "
               "shown or captured without HDR, the sliders still apply before it is converted; "
               "the tone mapper does not.\nThe controls follow RenoDX."));
     INSERT(Settings, hdr_profile, tr("Profile:"),

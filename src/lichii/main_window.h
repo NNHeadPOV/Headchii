@@ -37,6 +37,7 @@
 #include "qt_common/util/game.h"
 #include "lichii/close_confirmation.h"
 #include "lichii/compatibility_report.h"
+#include "lichii/configuration/settings_entry.h"
 #include "lichii/game/common.h"
 #include "lichii/hotkeys.h"
 #include "lichii/user_data_migration.h"
@@ -597,6 +598,8 @@ private:
     void LoadTranslation();
     void OpenPerGameConfiguration(u64 title_id, const std::string& file_name);
     void OpenGlobalConfiguration(bool profiles, bool get_started = false, bool bug_reports = false);
+    /// Whether no settings window may be built now: a game session is being started or ended.
+    [[nodiscard]] bool SettingsEntryClosed() const;
     bool OpenModStore(QWidget* parent, u64 initial_title_id, const std::string& file_name,
                       QSet<QString>& store_toggled);
     bool CheckFirmwarePresence();
@@ -752,6 +755,10 @@ private:
     bool emulation_running = false;
     std::optional<CompatibilityReporting::Session> report_session;
     bool boot_in_progress = false;
+    // Held while a settings window, for all games or for one, is open.
+    SettingsEntry settings_entry;
+    // The cleanup of a stopped session has begun and the settings for all games are not back.
+    bool restoring_global_settings = false;
     bool mod_store_open = false;
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;

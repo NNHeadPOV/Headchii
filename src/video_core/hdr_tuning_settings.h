@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <mutex>
+#include <string>
+
 #include "common/common_types.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -13,13 +16,19 @@
 
 namespace VideoCommon::HdrTuning {
 
-/// The controls of the chosen profile, or the settings' own for Custom. Off: all default.
-[[nodiscard]] inline Controls ControlsFromSettings() {
-    const auto& values = Settings::values;
-    if (!values.hdr_tuning.GetValue()) {
+namespace Detail {
+// Held while the picture tuning settings are read for publication and while StoreForAllGames
+// writes one, so a set is never read with a setting's selection switched for that write.
+inline std::mutex settings_mutex;
+} // namespace Detail
+
+/// The controls of the chosen profile, or custom for Custom. Off: all default.
+[[nodiscard]] inline Controls ResolveControls(bool enabled, Settings::HdrProfile profile,
+                                              const Controls& custom) {
+    if (!enabled) {
         return {};
     }
-    switch (values.hdr_profile.GetValue()) {
+    switch (profile) {
     case Settings::HdrProfile::Neutral: {
         // Every control at its default: the picture as without the tuning.
         Controls neutral{};
@@ -40,7 +49,16 @@ namespace VideoCommon::HdrTuning {
     case Settings::HdrProfile::Custom:
         break;
     }
-    return {
+    Controls own{custom};
+    own.enabled = true;
+    return own;
+}
+
+/// The controls the settings hold now, with their profile.
+[[nodiscard]] inline Controls ControlsFromSettings() {
+    std::scoped_lock lock{Detail::settings_mutex};
+    const auto& values = Settings::values;
+    const Controls custom{
         .enabled = true,
         .tone_mapper = static_cast<u32>(values.hdr_tone_mapper.GetValue()),
         .scaling = static_cast<u32>(values.hdr_tone_scaling.GetValue()),
@@ -60,6 +78,42 @@ namespace VideoCommon::HdrTuning {
         .blowout = values.hdr_blowout.GetValue(),
         .flare = values.hdr_flare.GetValue(),
     };
+    return ResolveControls(values.hdr_tuning.GetValue(), values.hdr_profile.GetValue(), custom);
+}
+
+/// Whether none of the picture tuning settings holds a value of the running game's own, so the
+/// picture comes from the values for all games.
+[[nodiscard]] inline bool TuningUsesGlobalValues() {
+    std::scoped_lock lock{Detail::settings_mutex};
+    const auto& values = Settings::values;
+    return values.hdr_tuning.UsingGlobal() && values.hdr_profile.UsingGlobal() &&
+           values.hdr_tone_mapper.UsingGlobal() && values.hdr_tone_scaling.UsingGlobal() &&
+           values.hdr_working_space.UsingGlobal() && values.hdr_hue_processor.UsingGlobal() &&
+           values.hdr_white_clip.UsingGlobal() && values.hdr_hue_correction.UsingGlobal() &&
+           values.hdr_gamma_correction.UsingGlobal() && values.hdr_sdr_to_hdr.UsingGlobal() &&
+           values.hdr_sdr_boost.UsingGlobal() && values.hdr_exposure.UsingGlobal() &&
+           values.hdr_highlights.UsingGlobal() && values.hdr_shadows.UsingGlobal() &&
+           values.hdr_contrast.UsingGlobal() && values.hdr_saturation.UsingGlobal() &&
+           values.hdr_highlight_saturation.UsingGlobal() && values.hdr_blowout.UsingGlobal() &&
+           values.hdr_flare.UsingGlobal();
+}
+
+/// Stores a row of the settings for all games in the setting's value for all games. Which value
+/// the row holds is decided when its window opens (global_at_entry: the setting used the value
+/// for all games then), not when it closes: a game that started or stopped in between changes
+/// which value the setting uses, not which one the row showed. A row that showed a game's own
+/// value is not stored; any other is stored in the value for all games, and a running game's
+/// own value stays in use and unchanged.
+inline void StoreForAllGames(Settings::BasicSetting& setting, bool global_at_entry,
+                             const std::string& text) {
+    if (!global_at_entry) {
+        return;
+    }
+    std::scoped_lock lock{Detail::settings_mutex};
+    const bool using_global = setting.UsingGlobal();
+    setting.SetGlobal(true);
+    setting.LoadString(text);
+    setting.SetGlobal(using_global);
 }
 
 /// Publishes the settings' controls as one whole set for the presentation.

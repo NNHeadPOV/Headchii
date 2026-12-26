@@ -931,7 +931,8 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                  QStringLiteral("hdr_tuning|%1|%2")
                      .arg(tr("Picture tuning"),
                           tr("Brightness and colour controls for every game while HDR is active. "
-                             "Changes apply when this window closes")),
+                             "Changes show at once while the running game uses these values "
+                             "and apply when this window closes")),
                  QStringLiteral(">hdr_profile|%1|%2")
                      .arg(tr("Profile"), tr("Custom uses the controls below")),
                  QStringLiteral(">hdr_tone_mapper|%1|%2")

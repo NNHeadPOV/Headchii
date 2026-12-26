@@ -7,14 +7,23 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <initializer_list>
 #include <limits>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/settings.h"
+#include "core/core.h"
+#include "core/hle/service/acc/profile_manager.h"
+#include "lichii/configuration/settings_entry.h"
 #include "video_core/hdr_tuning.h"
 #include "video_core/hdr_tuning_settings.h"
 
@@ -2317,4 +2326,968 @@ TEST_CASE("HDR tuning: the settings' profile is what gets published", "[video_co
     values.hdr_tone_mapper.SetValue(tone_mapper);
     values.hdr_exposure.SetValue(exposure);
     PublishControls(Controls{});
+}
+
+// ---------------------------------------------------------------------------------------------
+// The preview of a settings window (PublishedControls, PreviewProgram, ShowPreview, EndPreview,
+// ProgramStarted, ProgramChanging, ProgramChanged, ProgramStopping) and the store of its rows
+// (StoreForAllGames).
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+Controls WithExposure(u32 exposure) {
+    Controls c{};
+    c.enabled = true;
+    c.exposure = exposure;
+    return c;
+}
+
+// A case starts with a running program and no preview. Afterwards the published set and the
+// program's state (running, being replaced) are what they were before the case; every number
+// the case read is dead.
+struct PreviewCase {
+    PreviewCase() {
+        {
+            std::scoped_lock lock{Detail::published_mutex};
+            published = Detail::published_controls;
+            running = Detail::program_running;
+            changing = Detail::program_changing;
+            Detail::program_changing = false;
+        }
+        ProgramStarted();
+    }
+    ~PreviewCase() {
+        std::scoped_lock lock{Detail::published_mutex};
+        Detail::NewProgramStateLocked();
+        Detail::published_controls = published;
+        Detail::program_running = running;
+        Detail::program_changing = changing;
+    }
+    Controls published;
+    bool running;
+    bool changing;
+};
+
+// Puts a switchable setting back as it was: both values and which one is used.
+template <typename SettingType>
+struct SettingRestore {
+    explicit SettingRestore(SettingType& setting_)
+        : setting{setting_}, using_global{setting_.UsingGlobal()} {
+        setting.SetGlobal(true);
+        for_all_games = setting.GetValue();
+        setting.SetGlobal(false);
+        own = setting.GetValue();
+        setting.SetGlobal(using_global);
+    }
+    ~SettingRestore() {
+        setting.SetGlobal(true);
+        setting.SetValue(for_all_games);
+        setting.SetGlobal(false);
+        setting.SetValue(own);
+        setting.SetGlobal(using_global);
+    }
+    SettingType& setting;
+    bool using_global;
+    std::remove_cvref_t<decltype(std::declval<SettingType&>().GetValue())> for_all_games{};
+    std::remove_cvref_t<decltype(std::declval<SettingType&>().GetValue())> own{};
+};
+
+// Settings::RestoreGlobalState puts every switchable setting on its value for all games and
+// clears a flag. A case that calls it puts all of that back as it found it.
+struct SelectionsRestore {
+    SelectionsRestore() : squashed{Settings::values.use_squashed_iterated_blend} {
+        for (const auto& [category, settings] : Settings::values.linkage.by_category) {
+            for (Settings::BasicSetting* const setting : settings) {
+                if (setting->Switchable()) {
+                    selections.emplace_back(setting, setting->UsingGlobal());
+                }
+            }
+        }
+    }
+    ~SelectionsRestore() {
+        for (const auto& [setting, using_global] : selections) {
+            setting->SetGlobal(using_global);
+        }
+        Settings::values.use_squashed_iterated_blend = squashed;
+    }
+    std::vector<std::pair<Settings::BasicSetting*, bool>> selections;
+    bool squashed;
+};
+
+// What the graphics tab of a settings window for all games does with the preview: it reads the
+// number when it is built and ends its preview when it is destroyed.
+struct TuningTab {
+    TuningTab() : program{PreviewProgram()} {}
+    ~TuningTab() {
+        if (program != 0) {
+            EndPreview(program);
+        }
+    }
+    bool Show(u32 exposure) const {
+        return ShowPreview(program, WithExposure(exposure));
+    }
+    u64 program;
+};
+
+// What MainWindow::OpenGlobalConfiguration does around its window: the hold, the window, the
+// window's event loop (inside: what arrives while it runs), the window destroyed, the release.
+// closed: what MainWindow::SettingsEntryClosed answers at that moment. False when the request was
+// dropped.
+bool OpenSettings(SettingsEntry& entry, bool closed,
+                  const std::function<void(TuningTab&)>& inside) {
+    const SettingsEntry::Hold hold{entry, closed};
+    if (!hold) {
+        return false;
+    }
+    TuningTab tab;
+    inside(tab);
+    return true;
+}
+} // namespace
+
+TEST_CASE("HDR tuning preview: shown over the applied set, which it never replaces",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+    const u64 window = PreviewProgram();
+    REQUIRE(window != 0);
+    // Reading the number changes nothing.
+    CHECK(PublishedControls().exposure == 110);
+
+    REQUIRE(ShowPreview(window, WithExposure(175)));
+    CHECK(PublishedControls().exposure == 175);
+    CHECK(AppliedControls().exposure == 110);
+
+    // Settings applied from elsewhere meanwhile are kept under the preview, not lost and not shown.
+    PublishControls(WithExposure(120));
+    CHECK(PublishedControls().exposure == 175);
+    CHECK(AppliedControls().exposure == 120);
+
+    // A preview with the tuning switched off shows the picture without tuning.
+    REQUIRE(ShowPreview(window, Controls{}));
+    CHECK_FALSE(PublishedControls().enabled);
+
+    // The end shows the applied set again; the window can show once more while its program state
+    // lasts (the tab drops its number at the end and does not).
+    REQUIRE(EndPreview(window));
+    CHECK(PublishedControls().exposure == 120);
+    CHECK(AppliedControls().exposure == 120);
+}
+
+TEST_CASE("HDR tuning preview: no number, no preview", "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+    CHECK_FALSE(ShowPreview(0, WithExposure(175)));
+    CHECK_FALSE(EndPreview(0));
+    // A number that was never given out.
+    CHECK_FALSE(ShowPreview(PreviewProgram() + 1, WithExposure(175)));
+    CHECK(PublishedControls().exposure == 110);
+}
+
+TEST_CASE("HDR tuning preview: a window built in an earlier program state cannot show",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+
+    // The window reads the number, builds its rows, and the program is replaced before the first
+    // row moves.
+    const u64 before_change = PreviewProgram();
+    REQUIRE(before_change != 0);
+    ProgramChanging();
+    ProgramChanged();
+    CHECK_FALSE(ShowPreview(before_change, WithExposure(175)));
+    CHECK(PreviewProgram() != before_change);
+
+    // The same with a stop request, and with a stop and the start of the next program: the
+    // number of the program before is not good for the next one.
+    const u64 before_stop = PreviewProgram();
+    REQUIRE(before_stop != 0);
+    ProgramStopping();
+    CHECK_FALSE(ShowPreview(before_stop, WithExposure(175)));
+    ProgramStarted();
+    CHECK_FALSE(ShowPreview(before_stop, WithExposure(175)));
+    CHECK_FALSE(ShowPreview(before_change, WithExposure(175)));
+    CHECK(PublishedControls().exposure == 110);
+
+    // A window built now shows, and the refused ones ended nothing.
+    const u64 window = PreviewProgram();
+    REQUIRE(ShowPreview(window, WithExposure(175)));
+    CHECK_FALSE(EndPreview(before_stop));
+    CHECK_FALSE(EndPreview(before_change));
+    CHECK(PublishedControls().exposure == 175);
+}
+
+TEST_CASE("HDR tuning preview: none from the stop request until the next program starts",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+    const u64 window = PreviewProgram();
+    REQUIRE(ShowPreview(window, WithExposure(175)));
+
+    // The stop is asked for; the program still runs for a while and nobody has acted on it yet.
+    ProgramStopping();
+    CHECK(PublishedControls().exposure == 110);
+    CHECK_FALSE(ShowPreview(window, WithExposure(175)));
+    CHECK(PreviewProgram() == 0);
+    // The teardown asks again; a program change inside it opens nothing either.
+    ProgramStopping();
+    ProgramChanging();
+    CHECK(PreviewProgram() == 0);
+    ProgramChanged();
+    CHECK(PreviewProgram() == 0);
+    CHECK_FALSE(ShowPreview(window, WithExposure(175)));
+    CHECK(PublishedControls().exposure == 110);
+
+    ProgramStarted();
+    CHECK_FALSE(ShowPreview(window, WithExposure(175)));
+    const u64 next = PreviewProgram();
+    REQUIRE(next != 0);
+    REQUIRE(ShowPreview(next, WithExposure(130)));
+    CHECK(PublishedControls().exposure == 130);
+}
+
+TEST_CASE("HDR tuning preview: closed while one program is being replaced by another",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    // Program A runs on the values for all games; its window drags exposure to 175.
+    PublishControls(WithExposure(110));
+    const u64 window_a = PreviewProgram();
+    REQUIRE(ShowPreview(window_a, WithExposure(175)));
+
+    // The service thread starts the change and is held up before B's process and id are written.
+    ProgramChanging();
+    CHECK(PublishedControls().exposure == 110);
+    // A window that opens inside that interval reads no number, so its rows show nothing ...
+    const u64 inside = PreviewProgram();
+    CHECK(inside == 0);
+    CHECK_FALSE(ShowPreview(inside, WithExposure(160)));
+    // ... and the window of A is refused there too, to show and to end.
+    CHECK_FALSE(ShowPreview(window_a, WithExposure(175)));
+    CHECK_FALSE(EndPreview(window_a));
+    CHECK(PublishedControls().exposure == 110);
+
+    // B is current. Neither the number read before the interval nor the one read inside it
+    // shows over B, on any later try.
+    ProgramChanged();
+    CHECK_FALSE(ShowPreview(window_a, WithExposure(175)));
+    CHECK_FALSE(ShowPreview(inside, WithExposure(160)));
+    CHECK_FALSE(EndPreview(window_a));
+    CHECK(PublishedControls().exposure == 110);
+
+    // A window built after the change is B's.
+    const u64 window_b = PreviewProgram();
+    REQUIRE(window_b != 0);
+    REQUIRE(window_b != window_a);
+    REQUIRE(ShowPreview(window_b, WithExposure(90)));
+    CHECK_FALSE(ShowPreview(window_a, WithExposure(175)));
+    CHECK_FALSE(EndPreview(window_a));
+    CHECK(PublishedControls().exposure == 90);
+    REQUIRE(EndPreview(window_b));
+    CHECK(PublishedControls().exposure == 110);
+}
+
+TEST_CASE("HDR tuning preview: the end of a program change does not undo a stop asked inside it",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+    const u64 window = PreviewProgram();
+    REQUIRE(ShowPreview(window, WithExposure(175)));
+
+    ProgramChanging();
+    // Another thread asks for the stop while the change is under way.
+    ProgramStopping();
+    ProgramChanged();
+    CHECK(PreviewProgram() == 0);
+    CHECK_FALSE(ShowPreview(window, WithExposure(175)));
+    CHECK(PublishedControls().exposure == 110);
+
+    // And a program that starts inside a change stays closed until the change is over.
+    ProgramChanging();
+    ProgramStarted();
+    CHECK(PreviewProgram() == 0);
+    ProgramChanged();
+    const u64 next = PreviewProgram();
+    REQUIRE(next != 0);
+    REQUIRE(ShowPreview(next, WithExposure(130)));
+    CHECK(PublishedControls().exposure == 130);
+}
+
+TEST_CASE("HDR tuning preview: a stop request closes it before the frontend is told",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+    // Scratch: the users of this system are not read from the shared file and none is written.
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+
+    // The running program asks to exit (Core::System::Exit). The frontend's callback stands for
+    // both consumers of that request, neither of which has done anything yet when it runs.
+    const u64 window = PreviewProgram();
+    REQUIRE(ShowPreview(window, WithExposure(175)));
+    u64 number_at_request = 1;
+    bool shown_at_request = true;
+    u32 picture_at_request = 0;
+    u32 requests = 0;
+    system.RegisterExitCallback([&] {
+        ++requests;
+        number_at_request = PreviewProgram();
+        shown_at_request = ShowPreview(window, WithExposure(175));
+        picture_at_request = PublishedControls().exposure;
+    });
+    system.Exit();
+    REQUIRE(requests == 1);
+    CHECK(number_at_request == 0);
+    CHECK_FALSE(shown_at_request);
+    CHECK(picture_at_request == 110);
+    // Still closed while the interface and the emulation thread have yet to act.
+    CHECK(PreviewProgram() == 0);
+    CHECK_FALSE(ShowPreview(window, WithExposure(175)));
+    CHECK_FALSE(EndPreview(window));
+    CHECK(PublishedControls().exposure == 110);
+
+    // The stop asked for by the frontend (Core::System::SetShuttingDown) closes it the same way,
+    // and clearing that flag for the next launch opens nothing: only a started program does.
+    ProgramStarted();
+    const u64 next = PreviewProgram();
+    REQUIRE(ShowPreview(next, WithExposure(130)));
+    system.SetShuttingDown(true);
+    CHECK(PublishedControls().exposure == 110);
+    CHECK(PreviewProgram() == 0);
+    CHECK_FALSE(ShowPreview(next, WithExposure(130)));
+    system.SetShuttingDown(false);
+    CHECK(PreviewProgram() == 0);
+    CHECK_FALSE(ShowPreview(next, WithExposure(130)));
+    CHECK(PublishedControls().exposure == 110);
+}
+
+TEST_CASE("HDR tuning preview: closing a window publishes nothing",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+
+    // A live window closes with its values applied: the settings are published under the
+    // preview, then the preview ends. The applied values show before and after.
+    const u64 live = PreviewProgram();
+    REQUIRE(ShowPreview(live, WithExposure(160)));
+    PublishControls(WithExposure(160));
+    CHECK(PublishedControls().exposure == 160);
+    REQUIRE(EndPreview(live));
+    CHECK(PublishedControls().exposure == 160);
+    CHECK(AppliedControls().exposure == 160);
+
+    // A window drags, the program is replaced, and the window closes without another change:
+    // its end is refused, and neither set is touched by it.
+    const u64 stale = PreviewProgram();
+    REQUIRE(ShowPreview(stale, WithExposure(175)));
+    ProgramChanging();
+    ProgramChanged();
+    PublishControls(WithExposure(140));
+    CHECK_FALSE(EndPreview(stale));
+    CHECK(PublishedControls().exposure == 140);
+    CHECK(AppliedControls().exposure == 140);
+
+    // The same after the program stopped: the store of an idle program is not written.
+    const u64 stopped = PreviewProgram();
+    REQUIRE(ShowPreview(stopped, WithExposure(175)));
+    ProgramStopping();
+    CHECK_FALSE(EndPreview(stopped));
+    CHECK(PublishedControls().exposure == 140);
+    CHECK(AppliedControls().exposure == 140);
+}
+
+TEST_CASE("HDR tuning preview: the old window is refused on every try from the change on",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(110));
+    const u64 window = PreviewProgram();
+    REQUIRE(ShowPreview(window, WithExposure(175)));
+
+    // The window keeps sending from its thread while the program is replaced on another. It also
+    // reads a number on every round, as a window that opens just then would, and tries with it.
+    // A try that started after ProgramChanging returned must be refused, inside the change and
+    // after it, and the store must give the applied set from then on. What a frame presents that
+    // took its copy before is not checked here.
+    std::atomic<bool> stop{false};
+    // 0 before the change, 1 inside it, 2 while it ends (not counted), 3 after it has ended
+    std::atomic<u32> phase{0};
+    std::atomic<u32> tries_before{0};
+    std::atomic<u32> tries_inside{0};
+    std::atomic<u32> tries_after{0};
+    std::atomic<u32> old_accepted{0};
+    std::atomic<u32> numbers_inside{0};
+    std::thread sender{[&] {
+        while (!stop.load()) {
+            const u32 at = phase.load();
+            const u64 fresh = PreviewProgram();
+            const bool shown = ShowPreview(window, WithExposure(175));
+            if (at == 0) {
+                ++tries_before;
+                continue;
+            }
+            if (shown) {
+                ++old_accepted;
+            }
+            if (at == 1) {
+                ++tries_inside;
+                // Phase 1 ends before ProgramChanged is called: a number only counts as read
+                // inside while the change was still under way after it was read.
+                if (fresh != 0 && phase.load() == 1) {
+                    ++numbers_inside;
+                }
+            } else if (at == 3) {
+                // This try began after ProgramChanged had returned.
+                ++tries_after;
+            }
+        }
+    }};
+    while (tries_before.load() == 0) {
+        std::this_thread::yield();
+    }
+    u32 wrong = 0;
+    ProgramChanging();
+    phase.store(1);
+    while (tries_inside.load() < 1000) {
+        if (PublishedControls().exposure != 110) {
+            ++wrong;
+        }
+    }
+    // The end of the change is a phase of its own: a try that overlaps ProgramChanged is counted
+    // neither as inside nor as after (it must still be refused). After counts from its return.
+    phase.store(2);
+    ProgramChanged();
+    phase.store(3);
+    while (tries_after.load() < 1000) {
+        if (PublishedControls().exposure != 110) {
+            ++wrong;
+        }
+    }
+    stop.store(true);
+    sender.join();
+    REQUIRE(tries_before.load() > 0);
+    REQUIRE(tries_inside.load() >= 1000);
+    REQUIRE(tries_after.load() >= 1000);
+    CHECK(old_accepted.load() == 0);
+    CHECK(numbers_inside.load() == 0);
+    CHECK(wrong == 0);
+    CHECK(PublishedControls().exposure == 110);
+}
+
+TEST_CASE("HDR tuning rows: an edit for all games is stored when a game with its own value started",
+          "[video_core][hdr_tuning]") {
+    auto& exposure = Settings::values.hdr_exposure;
+    const SettingRestore restore{exposure};
+    const SettingRestore restore_switch{Settings::values.hdr_tuning};
+    const SettingRestore restore_profile{Settings::values.hdr_profile};
+    Settings::values.hdr_tuning.SetGlobal(true);
+    Settings::values.hdr_tuning.SetValue(true);
+    Settings::values.hdr_profile.SetGlobal(true);
+    Settings::values.hdr_profile.SetValue(Settings::HdrProfile::Custom);
+    // The window opens on the value for all games, 100, and the row is moved to 160.
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    const bool global_at_entry = exposure.UsingGlobal();
+    REQUIRE(global_at_entry);
+    // Another game starts under the open window and loads its own 140.
+    exposure.SetGlobal(false);
+    exposure.SetValue(140);
+
+    StoreForAllGames(exposure, global_at_entry, "160");
+    // The edit is in the value for all games; the running game keeps using its own.
+    CHECK(exposure.GetValue(true) == 160);
+    CHECK_FALSE(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 140);
+    CHECK(exposure.ToStringGlobal() == "160");
+    // What gets published is still the running game's value.
+    CHECK(ControlsFromSettings().exposure == 140);
+}
+
+TEST_CASE("HDR tuning rows: a row that showed a game's own value is never stored for all games",
+          "[video_core][hdr_tuning]") {
+    auto& exposure = Settings::values.hdr_exposure;
+    const SettingRestore restore{exposure};
+    // The window opens while a game uses its own 140: the row shows 140 and is locked.
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    exposure.SetGlobal(false);
+    exposure.SetValue(140);
+    const bool global_at_entry = exposure.UsingGlobal();
+    REQUIRE_FALSE(global_at_entry);
+    // The game stops under the open window: the value for all games is used again.
+    exposure.SetGlobal(true);
+
+    StoreForAllGames(exposure, global_at_entry, "140");
+    CHECK(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 100);
+
+    // And while the game still runs: neither value changes.
+    exposure.SetGlobal(false);
+    StoreForAllGames(exposure, global_at_entry, "140");
+    CHECK_FALSE(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 140);
+    CHECK(exposure.GetValue(true) == 100);
+}
+
+TEST_CASE("HDR tuning rows: with no game change the row is stored as before",
+          "[video_core][hdr_tuning]") {
+    auto& values = Settings::values;
+    const SettingRestore restore_exposure{values.hdr_exposure};
+    const SettingRestore restore_switch{values.hdr_tuning};
+    const SettingRestore restore_profile{values.hdr_profile};
+    values.hdr_exposure.SetGlobal(true);
+    values.hdr_tuning.SetGlobal(true);
+    values.hdr_profile.SetGlobal(true);
+    values.hdr_exposure.SetValue(100);
+    values.hdr_tuning.SetValue(false);
+    values.hdr_profile.SetValue(Settings::HdrProfile::Custom);
+
+    StoreForAllGames(values.hdr_exposure, true, "160");
+    StoreForAllGames(values.hdr_tuning, true, "true");
+    StoreForAllGames(values.hdr_profile, true,
+                     std::to_string(static_cast<u32>(Settings::HdrProfile::Neutral)));
+    CHECK(values.hdr_exposure.UsingGlobal());
+    CHECK(values.hdr_exposure.GetValue() == 160);
+    CHECK(values.hdr_tuning.GetValue());
+    CHECK(values.hdr_profile.GetValue() == Settings::HdrProfile::Neutral);
+    CHECK(TuningUsesGlobalValues());
+}
+
+TEST_CASE("HDR tuning rows: after a launch that was given up the row is the one for all games",
+          "[video_core][hdr_tuning]") {
+    const SelectionsRestore selections;
+    auto& exposure = Settings::values.hdr_exposure;
+    const SettingRestore restore{exposure};
+    const bool squashed = Settings::values.use_squashed_iterated_blend;
+    // All games: 100. A launch loads game A's own 140 and is then given up (user selection
+    // cancelled): the interface puts the settings for all games back, as it does when a game
+    // stops (Settings::RestoreGlobalState with nothing powered on).
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    exposure.SetGlobal(false);
+    exposure.SetValue(140);
+    Settings::RestoreGlobalState(false);
+    Settings::values.use_squashed_iterated_blend = squashed;
+
+    // The window for all games opens with nothing running: the row starts at 100 ...
+    const bool global_at_entry = exposure.UsingGlobal();
+    REQUIRE(global_at_entry);
+    CHECK(exposure.GetValue() == 100);
+    // ... its edit to 160 is kept ...
+    StoreForAllGames(exposure, global_at_entry, "160");
+    CHECK(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 160);
+    CHECK(exposure.ToStringGlobal() == "160");
+    // ... and A's own value is still 140.
+    exposure.SetGlobal(false);
+    CHECK(exposure.GetValue() == 140);
+
+    // Without that restore the same row showed A's 140 and its edit was dropped.
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    exposure.SetGlobal(false);
+    const bool own_at_entry = exposure.UsingGlobal();
+    REQUIRE_FALSE(own_at_entry);
+    StoreForAllGames(exposure, own_at_entry, "160");
+    CHECK(exposure.GetValue(true) == 100);
+}
+
+TEST_CASE("HDR tuning preview: a second settings window is not built while one is open",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    PublishControls(WithExposure(100));
+    SettingsEntry entry;
+
+    // The window for all games is open over a running game and its row is dragged to 160. The
+    // shortcut for the settings is pressed again on the controller: the request is queued and
+    // arrives inside the window's event loop.
+    u32 built = 0;
+    bool second = true;
+    bool third = true;
+    REQUIRE(OpenSettings(entry, false, [&](TuningTab& outer) {
+        ++built;
+        REQUIRE(outer.Show(160));
+        second = OpenSettings(entry, false, [&](TuningTab&) { ++built; });
+        // The dropped request released nothing, so the next one is dropped too ...
+        CHECK(entry.Held());
+        third = OpenSettings(entry, false, [&](TuningTab&) { ++built; });
+        CHECK(entry.Held());
+        // ... and the open window still shows, and can go on showing.
+        CHECK(PublishedControls().exposure == 160);
+        CHECK(outer.Show(170));
+        CHECK(PublishedControls().exposure == 170);
+    }));
+    CHECK_FALSE(second);
+    CHECK_FALSE(third);
+    CHECK(built == 1);
+    // The window is destroyed: its preview ended, the entry is free.
+    CHECK(PublishedControls().exposure == 100);
+    CHECK_FALSE(entry.Held());
+
+    // Opening the settings again afterwards works as ever.
+    REQUIRE(OpenSettings(entry, false, [&](TuningTab& again) {
+        ++built;
+        REQUIRE(again.Show(130));
+        CHECK(PublishedControls().exposure == 130);
+    }));
+    CHECK(built == 2);
+    CHECK(PublishedControls().exposure == 100);
+    CHECK_FALSE(entry.Held());
+
+    // Without the entry the second window was built, and closing it untouched took the first
+    // one's preview away: the row at 160, the picture at 100.
+    {
+        const TuningTab outer;
+        REQUIRE(outer.Show(160));
+        { const TuningTab inner; }
+        CHECK(PublishedControls().exposure == 100);
+    }
+}
+
+TEST_CASE("HDR tuning rows: no settings window is built while a launch is on its way",
+          "[video_core][hdr_tuning]") {
+    const SelectionsRestore selections;
+    auto& exposure = Settings::values.hdr_exposure;
+    const SettingRestore restore{exposure};
+    const bool squashed = Settings::values.use_squashed_iterated_blend;
+    SettingsEntry entry;
+    u32 built = 0;
+
+    // All games: 100. A launch begins (MainWindow::BootGame sets boot_in_progress), loads game
+    // A's own 140 and asks which user plays.
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    bool launch_in_progress = true;
+    exposure.SetGlobal(false);
+    exposure.SetValue(140);
+
+    // The settings are asked for while that question is open: no window.
+    CHECK_FALSE(OpenSettings(entry, launch_in_progress, [&](TuningTab&) { ++built; }));
+    CHECK(built == 0);
+    CHECK_FALSE(entry.Held());
+    // Built there, its row showed A's 140 as the value for all games and its edit was dropped.
+    {
+        const bool own_at_entry = exposure.UsingGlobal();
+        REQUIRE_FALSE(own_at_entry);
+        StoreForAllGames(exposure, own_at_entry, "160");
+        CHECK(exposure.GetValue(true) == 100);
+    }
+
+    // The question is cancelled: the launch puts the settings for all games back and is over.
+    Settings::RestoreGlobalState(false);
+    Settings::values.use_squashed_iterated_blend = squashed;
+    launch_in_progress = false;
+
+    // Now the window is built, on the value for all games, and its edit is kept.
+    REQUIRE(OpenSettings(entry, launch_in_progress, [&](TuningTab&) {
+        ++built;
+        const bool global_at_entry = exposure.UsingGlobal();
+        REQUIRE(global_at_entry);
+        CHECK(exposure.GetValue() == 100);
+        StoreForAllGames(exposure, global_at_entry, "160");
+    }));
+    CHECK(built == 1);
+    CHECK(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 160);
+    // A's own value is still 140.
+    exposure.SetGlobal(false);
+    CHECK(exposure.GetValue() == 140);
+    exposure.SetGlobal(true);
+
+    // A window that was open before the launch began keeps its entry through it.
+    REQUIRE(OpenSettings(entry, false, [&](TuningTab&) {
+        ++built;
+        launch_in_progress = true;
+        CHECK_FALSE(OpenSettings(entry, launch_in_progress, [&](TuningTab&) { ++built; }));
+        CHECK(entry.Held());
+        launch_in_progress = false;
+    }));
+    CHECK(built == 2);
+    CHECK_FALSE(entry.Held());
+}
+
+TEST_CASE("HDR tuning rows: no settings window is built while a game session is ending",
+          "[video_core][hdr_tuning]") {
+    const SelectionsRestore selections;
+    auto& exposure = Settings::values.hdr_exposure;
+    const SettingRestore restore{exposure};
+    SettingsEntry entry;
+    u32 built = 0;
+    const auto count = [&](TuningTab&) { ++built; };
+    // Both ways in ask the same question (MainWindow::SettingsEntryClosed): the window for all
+    // games, and the window of the running game, which asks before it looks that game up.
+    const auto both_refused = [&](const SettingsEntry::Session& now) {
+        const bool all_games = OpenSettings(entry, SettingsEntry::Closed(now), count);
+        const bool this_game = OpenSettings(entry, SettingsEntry::Closed(now), count);
+        return !all_games && !this_game && !entry.Held();
+    };
+
+    // Nothing runs: open. A launch: closed.
+    CHECK_FALSE(SettingsEntry::Closed({}));
+    CHECK(SettingsEntry::Closed({.launch_in_progress = true}));
+
+    // All games: 100. Game A runs on its own 140.
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    exposure.SetGlobal(false);
+    exposure.SetValue(140);
+    SettingsEntry::Session session{.open = true, .powered_on = true};
+    // While it runs a settings window opens as ever.
+    REQUIRE(OpenSettings(entry, SettingsEntry::Closed(session), count));
+    CHECK(built == 1);
+
+    // The stop is asked for: by the interface (either way of stopping), or by the emulation
+    // thread's teardown after the game asked to exit, before the interface heard of it.
+    session.shutting_down = true;
+    CHECK(both_refused(session));
+    // The emulation thread has taken the program away; the interface has not cleaned up yet.
+    session.powered_on = false;
+    CHECK(both_refused(session));
+    // Lost power alone closes it, whatever the flag says.
+    session.shutting_down = false;
+    CHECK(both_refused(session));
+    session.shutting_down = true;
+    CHECK(built == 1);
+
+    // Asked only whether a launch is in progress, the request got in here. The core looks
+    // idle, so the row is built enabled, on A's 140, and its edit to 160 is dropped.
+    {
+        REQUIRE_FALSE(session.launch_in_progress);
+        const bool own_at_entry = exposure.UsingGlobal();
+        REQUIRE_FALSE(own_at_entry);
+        StoreForAllGames(exposure, own_at_entry, "160");
+        CHECK(exposure.GetValue(true) == 100);
+    }
+
+    // The interface's cleanup begins: the session is no longer open, and the settings for all
+    // games are not back yet.
+    session.open = false;
+    session.restoring = true;
+    CHECK(both_refused(session));
+    CHECK(built == 1);
+
+    // They are back. The core's flag stays set until the next launch and must not keep the
+    // settings shut while nothing runs.
+    Settings::RestoreGlobalState(false);
+    session.restoring = false;
+    REQUIRE(session.shutting_down);
+    REQUIRE_FALSE(session.powered_on);
+    REQUIRE(OpenSettings(entry, SettingsEntry::Closed(session), [&](TuningTab&) {
+        ++built;
+        const bool global_at_entry = exposure.UsingGlobal();
+        REQUIRE(global_at_entry);
+        CHECK(exposure.GetValue() == 100);
+        StoreForAllGames(exposure, global_at_entry, "160");
+    }));
+    CHECK(built == 2);
+    CHECK(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 160);
+    // A's own value is still 140.
+    exposure.SetGlobal(false);
+    CHECK(exposure.GetValue() == 140);
+    exposure.SetGlobal(true);
+
+    // A window that was open while the game ran keeps its entry through the whole stop; the
+    // requests that arrive meanwhile are dropped and release nothing.
+    session = {.open = true, .powered_on = true};
+    REQUIRE(OpenSettings(entry, SettingsEntry::Closed(session), [&](TuningTab&) {
+        ++built;
+        session.shutting_down = true;
+        CHECK_FALSE(OpenSettings(entry, SettingsEntry::Closed(session), count));
+        session.powered_on = false;
+        CHECK_FALSE(OpenSettings(entry, SettingsEntry::Closed(session), count));
+        session.open = false;
+        session.restoring = true;
+        CHECK_FALSE(OpenSettings(entry, SettingsEntry::Closed(session), count));
+        session.restoring = false;
+        // Restored, but the first window is still open.
+        CHECK_FALSE(OpenSettings(entry, SettingsEntry::Closed(session), count));
+        CHECK(entry.Held());
+    }));
+    CHECK(built == 3);
+    CHECK_FALSE(entry.Held());
+    REQUIRE(OpenSettings(entry, SettingsEntry::Closed(session), count));
+    CHECK(built == 4);
+}
+
+TEST_CASE("HDR tuning rows: a row on a game's own value stays locked when the core stops under "
+          "the window being built",
+          "[video_core][hdr_tuning]") {
+    const SelectionsRestore selections;
+    auto& exposure = Settings::values.hdr_exposure;
+    const SettingRestore restore{exposure};
+    SettingsEntry entry;
+    // How Widget builds a row of the settings for all games and stores it: one reading of
+    // which value the setting uses, the lock from SettingsEntry::RowEditable, the store through
+    // StoreForAllGames. exposure can be changed while a game runs and can hold a game's own
+    // value.
+    struct Row {
+        bool global_at_entry;
+        bool editable;
+    };
+    const auto build_row = [&](bool idle) {
+        const bool global_at_entry = exposure.UsingGlobal();
+        return Row{global_at_entry, SettingsEntry::RowEditable(idle, exposure.RuntimeModifiable(),
+                                                               exposure.Switchable(),
+                                                               global_at_entry)};
+    };
+    REQUIRE(exposure.RuntimeModifiable());
+    REQUIRE(exposure.Switchable());
+
+    // All games: 100. Game A runs on its own 140.
+    exposure.SetGlobal(true);
+    exposure.SetValue(100);
+    exposure.SetGlobal(false);
+    exposure.SetValue(140);
+    SettingsEntry::Session session{.open = true, .powered_on = true};
+
+    bool edited = false;
+    REQUIRE(OpenSettings(entry, SettingsEntry::Closed(session), [&](TuningTab&) {
+        // The request is admitted while the game runs. Before the builder looks at the core,
+        // the game asks to exit and the emulation thread takes the program away. The interface
+        // has done nothing yet: the game's own values are still in use.
+        session.shutting_down = true;
+        session.powered_on = false;
+        const bool idle = !session.powered_on;
+        REQUIRE(idle);
+        const Row row = build_row(idle);
+        CHECK_FALSE(row.global_at_entry);
+        // The row shows A's 140 and is locked, although the core looks idle.
+        CHECK_FALSE(row.editable);
+        CHECK(exposure.GetValue() == 140);
+
+        // The same row by the rule before this repair (locked only if the builder saw a
+        // running core) was editable here.
+        const bool editable_before = (idle || exposure.RuntimeModifiable()) &&
+                                     (idle || exposure.UsingGlobal());
+        CHECK(editable_before);
+
+        // The interface's cleanup runs inside the window's event loop.
+        session.open = false;
+        Settings::RestoreGlobalState(false);
+        // The locked row cannot be moved; the window is accepted with what it shows.
+        edited = row.editable;
+        StoreForAllGames(exposure, row.global_at_entry, "140");
+    }));
+    CHECK_FALSE(edited);
+    // Nothing was written: all games still 100, A's own still 140.
+    CHECK(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 100);
+    exposure.SetGlobal(false);
+    CHECK(exposure.GetValue() == 140);
+    exposure.SetGlobal(true);
+
+    // What the editable row of before did with an edit to 160, accepted after the cleanup:
+    // the store dropped it (the fault) ...
+    StoreForAllGames(exposure, false, "160");
+    CHECK(exposure.GetValue() == 100);
+    // ... where 3b53dbc9, which asked at accept time, wrote it.
+    if (exposure.UsingGlobal()) {
+        exposure.LoadString("160");
+    }
+    CHECK(exposure.GetValue() == 160);
+    exposure.SetValue(100);
+
+    // A window opened now, with nothing running, has the row on 100 and editable; its edit to
+    // 160 is stored and A's own 140 is untouched.
+    REQUIRE(OpenSettings(entry, SettingsEntry::Closed(session), [&](TuningTab&) {
+        const Row row = build_row(!session.powered_on);
+        REQUIRE(row.global_at_entry);
+        REQUIRE(row.editable);
+        CHECK(exposure.GetValue() == 100);
+        StoreForAllGames(exposure, row.global_at_entry, "160");
+    }));
+    CHECK(exposure.UsingGlobal());
+    CHECK(exposure.GetValue() == 160);
+    exposure.SetGlobal(false);
+    CHECK(exposure.GetValue() == 140);
+    exposure.SetGlobal(true);
+
+    // The rule in every state. Nothing running: every row editable. A running game: a row on
+    // the value for all games is editable if the setting can change while a game runs; a row
+    // on the game's own value never is. A row outside the settings for all games, or of a
+    // setting without own values, is not concerned.
+    CHECK(SettingsEntry::RowEditable(true, false, true, true));
+    CHECK(SettingsEntry::RowEditable(true, true, true, true));
+    CHECK(SettingsEntry::RowEditable(false, true, true, true));
+    CHECK_FALSE(SettingsEntry::RowEditable(false, false, true, true));
+    CHECK_FALSE(SettingsEntry::RowEditable(false, true, true, false));
+    CHECK_FALSE(SettingsEntry::RowEditable(true, true, true, false));
+    CHECK_FALSE(SettingsEntry::RowEditable(true, false, true, false));
+    CHECK(SettingsEntry::RowEditable(true, false, false, false));
+    CHECK(SettingsEntry::RowEditable(false, true, false, false));
+    CHECK_FALSE(SettingsEntry::RowEditable(false, false, false, true));
+}
+
+TEST_CASE("HDR tuning rows: the offer of the running game's settings ends with its session",
+          "[video_core][hdr_tuning]") {
+    // The window for all games offers "Running game" for the session it was built in
+    // (MainWindow::OpenGlobalConfiguration) and can stay open past it.
+    const int session_a = 0;
+    const int session_b = 0;
+    // The session still runs: the hand-over is good.
+    CHECK(SettingsEntry::SameSession(true, &session_a, &session_a));
+    // The game exited and was cleaned up under the open window: nothing runs.
+    CHECK_FALSE(SettingsEntry::SameSession(false, nullptr, nullptr));
+    CHECK_FALSE(SettingsEntry::SameSession(false, &session_a, &session_a));
+    // Another game was started since: not the session the offer was made for, also when the
+    // new one sits where the old one was (the offer's pointer went null with its session).
+    CHECK_FALSE(SettingsEntry::SameSession(true, &session_a, &session_b));
+    CHECK_FALSE(SettingsEntry::SameSession(true, nullptr, &session_b));
+}
+
+TEST_CASE("HDR tuning preview: a profile means in the window what it means in the settings",
+          "[video_core][hdr_tuning]") {
+    Controls custom{};
+    custom.tone_mapper = Id(Mapper::Clip);
+    custom.exposure = 150;
+    custom.sdr_to_hdr = 1;
+
+    // Off: no tuning, whatever the profile.
+    CHECK_FALSE(ResolveControls(false, Settings::HdrProfile::RenoDxZelda, custom).enabled);
+    CHECK(MakeParams(ResolveControls(false, Settings::HdrProfile::Custom, custom), true, false, true)
+              .flags == 0);
+    // RenoDX Zelda and Neutral ignore the controls below them.
+    Controls c = ResolveControls(true, Settings::HdrProfile::RenoDxZelda, custom);
+    CHECK(c.enabled);
+    CHECK(c.tone_mapper == Id(Mapper::PsychoV));
+    CHECK(c.gamma == 1);
+    CHECK(c.exposure == 100);
+    c = ResolveControls(true, Settings::HdrProfile::Neutral, custom);
+    CHECK(c.enabled);
+    CHECK(MakeParams(c, true, false, true).flags == 0);
+    // Custom: the controls, switched on.
+    c = ResolveControls(true, Settings::HdrProfile::Custom, custom);
+    CHECK(c.enabled);
+    CHECK(c.tone_mapper == Id(Mapper::Clip));
+    CHECK(c.exposure == 150);
+}
+
+TEST_CASE("HDR tuning preview: only while no tuning setting holds a game's own value",
+          "[video_core][hdr_tuning]") {
+    auto& values = Settings::values;
+    REQUIRE(TuningUsesGlobalValues());
+    const auto own = [](auto& setting) {
+        setting.SetGlobal(false);
+        const bool global = TuningUsesGlobalValues();
+        setting.SetGlobal(true);
+        return !global;
+    };
+    CHECK(own(values.hdr_tuning));
+    CHECK(own(values.hdr_profile));
+    CHECK(own(values.hdr_tone_mapper));
+    CHECK(own(values.hdr_tone_scaling));
+    CHECK(own(values.hdr_working_space));
+    CHECK(own(values.hdr_hue_processor));
+    CHECK(own(values.hdr_white_clip));
+    CHECK(own(values.hdr_hue_correction));
+    CHECK(own(values.hdr_gamma_correction));
+    CHECK(own(values.hdr_sdr_to_hdr));
+    CHECK(own(values.hdr_sdr_boost));
+    CHECK(own(values.hdr_exposure));
+    CHECK(own(values.hdr_highlights));
+    CHECK(own(values.hdr_shadows));
+    CHECK(own(values.hdr_contrast));
+    CHECK(own(values.hdr_saturation));
+    CHECK(own(values.hdr_highlight_saturation));
+    CHECK(own(values.hdr_blowout));
+    CHECK(own(values.hdr_flare));
+    CHECK(TuningUsesGlobalValues());
 }

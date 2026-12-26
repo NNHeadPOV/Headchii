@@ -1372,24 +1372,118 @@ inline Color Apply(const Stage& s, const Color& nits) {
 // applies them and read while a frame is presented, so the reader never touches the settings: a
 // whole set of controls is published under a lock after every load, restore or apply
 // (Core::System::ApplySettings), and the presentation takes one copy for a frame.
+//
+// A settings window can show a set that is not applied yet. That set lies over the published
+// one and never replaces it. The running program's present state has a number. It changes, and
+// the shown set goes, where the program starts, starts to be replaced by another, or is asked
+// to stop (ProgramStarted, ProgramChanging, ProgramStopping). A window reads the number before
+// it builds its rows (PreviewProgram) and can show and end with it only while it still stands.
+// There is no number to read, and none stands, while no program runs, from a stop request
+// until the next start, and while one program is being replaced by another. All of it is
+// checked under the lock that guards the sets, so a window of an earlier program state cannot
+// change the picture.
 // ---------------------------------------------------------------------------------------------
 
 namespace Detail {
 inline std::mutex published_mutex;
 inline Controls published_controls{};
+inline Controls preview_controls{};
+inline bool preview_shown{};
+inline u64 program_number{1};
+inline bool program_running{};
+inline bool program_changing{};
+
+// With published_mutex held: the program's state is another one from here on.
+inline void NewProgramStateLocked() {
+    ++program_number;
+    preview_shown = false;
+}
+
+// With published_mutex held: whether program is the number of the present state of a running
+// program that is neither being replaced nor asked to stop.
+[[nodiscard]] inline bool StandsLocked(u64 program) {
+    return program != 0 && program_running && !program_changing && program == program_number;
+}
 } // namespace Detail
 
-/// Publishes a whole set of controls.
+/// Publishes a whole set of controls. A set a settings window is showing stays over it.
 inline void PublishControls(const Controls& controls) {
     std::scoped_lock lock{Detail::published_mutex};
     Detail::published_controls = controls;
 }
 
-/// The last published set, whole: never half of one set and half of another. Off until a set is
-/// published.
+/// The set the presentation uses, whole: never half of one set and half of another. It is the
+/// set a settings window is showing, else the last published one. Off until a set is published.
 [[nodiscard]] inline Controls PublishedControls() {
     std::scoped_lock lock{Detail::published_mutex};
+    return Detail::preview_shown ? Detail::preview_controls : Detail::published_controls;
+}
+
+/// The last published set, without what a settings window is showing.
+[[nodiscard]] inline Controls AppliedControls() {
+    std::scoped_lock lock{Detail::published_mutex};
     return Detail::published_controls;
+}
+
+/// The number of the running program's present state, for ShowPreview and EndPreview. 0 while
+/// no program runs, while the running one is being replaced, and once it was asked to stop.
+[[nodiscard]] inline u64 PreviewProgram() {
+    std::scoped_lock lock{Detail::published_mutex};
+    return Detail::StandsLocked(Detail::program_number) ? Detail::program_number : 0;
+}
+
+/// Shows controls over the published set, for a window that read program from PreviewProgram
+/// before it built its rows. False, with nothing changed, when that number no longer stands.
+inline bool ShowPreview(u64 program, const Controls& controls) {
+    std::scoped_lock lock{Detail::published_mutex};
+    if (!Detail::StandsLocked(program)) {
+        return false;
+    }
+    Detail::preview_controls = controls;
+    Detail::preview_shown = true;
+    return true;
+}
+
+/// Ends the preview of that window: the published set shows again. False, with nothing changed,
+/// when the number no longer stands.
+inline bool EndPreview(u64 program) {
+    std::scoped_lock lock{Detail::published_mutex};
+    if (!Detail::StandsLocked(program)) {
+        return false;
+    }
+    Detail::preview_shown = false;
+    return true;
+}
+
+// Each of the four below is called where it happens, on the thread that does it.
+
+/// A program starts (its renderer is created).
+inline void ProgramStarted() {
+    std::scoped_lock lock{Detail::published_mutex};
+    Detail::NewProgramStateLocked();
+    Detail::program_running = true;
+}
+
+/// Another program is about to become the running one inside the same session: nothing shows
+/// and no number can be read until ProgramChanged.
+inline void ProgramChanging() {
+    std::scoped_lock lock{Detail::published_mutex};
+    Detail::NewProgramStateLocked();
+    Detail::program_changing = true;
+}
+
+/// The other program is the running one now. A stop asked for in between stays asked for.
+inline void ProgramChanged() {
+    std::scoped_lock lock{Detail::published_mutex};
+    Detail::program_changing = false;
+}
+
+/// The running program is asked to stop, or is torn down: nothing shows and no number can be
+/// read until the next program starts.
+inline void ProgramStopping() {
+    std::scoped_lock lock{Detail::published_mutex};
+    Detail::NewProgramStateLocked();
+    Detail::program_running = false;
 }
 
 } // namespace VideoCommon::HdrTuning

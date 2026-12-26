@@ -7,6 +7,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <type_traits>
 #include <typeindex>
@@ -42,6 +43,7 @@ class ConfigureGraphics;
 
 namespace ConfigurationShared {
 class Builder;
+class Widget;
 }
 
 class ConfigureGraphics : public ConfigurationShared::Tab {
@@ -110,6 +112,15 @@ private:
     QPushButton* vsync_restore_global_button;
     QWidget* vulkan_device_widget;
     std::vector<QWidget*> hdr_widgets;
+
+    // The picture tuning rows by setting, and the number of the running program's state read
+    // before they were built (VideoCommon::HdrTuning::PreviewProgram), with which the window for
+    // all games shows them in the running game. 0: no preview.
+    std::map<u32, ConfigurationShared::Widget*> tuning_widgets;
+    u64 tuning_program{};
+    void ConnectTuningPreview();
+    void ShowTuningPreview();
+    void EndTuningPreview();
     QWidget* api_widget;
     QComboBox* aspect_ratio_combobox;
     QComboBox* resolution_combobox{};

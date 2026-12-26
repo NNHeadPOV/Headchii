@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: 2016 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <functional>
+#include <string>
 #include <vector>
 #include <QBoxLayout>
 #include <QCheckBox>
@@ -16,6 +18,7 @@
 #include <QPixmap>
 #include <QPushButton>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStringLiteral>
 #include <QtCore/qobjectdefs.h>
 #include <qabstractbutton.h>
@@ -33,6 +36,7 @@
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 #include "ui_configure_graphics.h"
+#include "video_core/hdr_tuning_settings.h"
 #include "lichii/configuration/configuration_shared.h"
 #include "lichii/configuration/configure_graphics.h"
 #include "lichii/configuration/amd_fsr4_panel.h"
@@ -58,6 +62,10 @@ ConfigureGraphics::ConfigureGraphics(
       records{records_}, expose_compute_option{expose_compute_option_},
       update_aspect_ratio{update_aspect_ratio_}, system{system_},
       combobox_translations{builder.ComboboxTranslations()} {
+    // Before any row reads a setting: the rows belong to the running program's present state.
+    // Only the window for all games previews; a game's own values keep to its own window.
+    tuning_program =
+        Settings::IsConfiguringGlobal() ? VideoCommon::HdrTuning::PreviewProgram() : 0;
     vulkan_device = Settings::values.vulkan_device.GetValue();
     RetrieveVulkanDevices();
 
@@ -137,6 +145,8 @@ ConfigureGraphics::ConfigureGraphics(
     if (Settings::IsConfiguringGlobal()) {
         ui->bg_widget->setEnabled(Settings::values.bg_red.UsingGlobal());
     }
+
+    ConnectTuningPreview();
 }
 
 void ConfigureGraphics::PopulateVSyncModeSelection(bool use_setting) {
@@ -205,7 +215,85 @@ void ConfigureGraphics::UpdateDeviceSelection(int device) {
     UpdateAmdFsr4Visibility();
 }
 
-ConfigureGraphics::~ConfigureGraphics() = default;
+ConfigureGraphics::~ConfigureGraphics() {
+    // The preview stays over the published set while the window's values are applied
+    // (Core::System::ApplySettings publishes them) and ends here: the published picture shows
+    // again. A window whose program state is over changes nothing here.
+    EndTuningPreview();
+}
+
+void ConfigureGraphics::ConnectTuningPreview() {
+    constexpr std::size_t tuning_settings = 19;
+    if (tuning_program == 0 || tuning_widgets.size() != tuning_settings) {
+        return;
+    }
+    for (const auto& [id, widget] : tuning_widgets) {
+        const auto changed = [this] { ShowTuningPreview(); };
+        if (widget->combobox != nullptr) {
+            connect(widget->combobox, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                    changed);
+        }
+        if (widget->slider != nullptr) {
+            connect(widget->slider, &QSlider::valueChanged, this, changed);
+        }
+        if (widget->spinbox != nullptr) {
+            connect(widget->spinbox, QOverload<int>::of(&QSpinBox::valueChanged), this, changed);
+        }
+        if (widget->checkbox != nullptr) {
+            connect(widget->checkbox, &QCheckBox::toggled, this, changed);
+        }
+    }
+}
+
+void ConfigureGraphics::ShowTuningPreview() {
+    if (tuning_program == 0) {
+        return;
+    }
+    const auto& values = Settings::values;
+    const auto shown = [this](u32 setting_id) {
+        return tuning_widgets.at(setting_id)->ShownValue();
+    };
+    const auto number = [&shown](u32 setting_id) {
+        return static_cast<u32>(std::strtoul(shown(setting_id).c_str(), nullptr, 0));
+    };
+    const VideoCommon::HdrTuning::Controls custom{
+        .enabled = true,
+        .tone_mapper = number(values.hdr_tone_mapper.Id()),
+        .scaling = number(values.hdr_tone_scaling.Id()),
+        .working_space = number(values.hdr_working_space.Id()),
+        .hue_processor = number(values.hdr_hue_processor.Id()),
+        .white_clip = number(values.hdr_white_clip.Id()),
+        .hue_correction = number(values.hdr_hue_correction.Id()),
+        .gamma = number(values.hdr_gamma_correction.Id()),
+        .sdr_to_hdr = number(values.hdr_sdr_to_hdr.Id()) + 1,
+        .sdr_boost = number(values.hdr_sdr_boost.Id()),
+        .exposure = number(values.hdr_exposure.Id()),
+        .highlights = number(values.hdr_highlights.Id()),
+        .shadows = number(values.hdr_shadows.Id()),
+        .contrast = number(values.hdr_contrast.Id()),
+        .saturation = number(values.hdr_saturation.Id()),
+        .highlight_saturation = number(values.hdr_highlight_saturation.Id()),
+        .blowout = number(values.hdr_blowout.Id()),
+        .flare = number(values.hdr_flare.Id()),
+    };
+    const auto controls = VideoCommon::HdrTuning::ResolveControls(
+        shown(values.hdr_tuning.Id()) == "true",
+        static_cast<Settings::HdrProfile>(number(values.hdr_profile.Id())), custom);
+    // Only while the values for all games are what the running game's picture is made from, and
+    // only in the program state this window was built in: once the program started, began to
+    // change or was asked to stop, the preview is over for this window.
+    if (!VideoCommon::HdrTuning::TuningUsesGlobalValues() ||
+        !VideoCommon::HdrTuning::ShowPreview(tuning_program, controls)) {
+        EndTuningPreview();
+    }
+}
+
+void ConfigureGraphics::EndTuningPreview() {
+    if (tuning_program != 0) {
+        VideoCommon::HdrTuning::EndPreview(tuning_program);
+        tuning_program = 0;
+    }
+}
 
 void ConfigureGraphics::SetConfiguration() {}
 
@@ -326,6 +414,21 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             setting->Id() == Settings::values.hdr_gamma_correction.Id() ||
             is_hdr_tuning_slider(setting->Id())) {
             hdr_widgets.push_back(widget);
+            if (setting->Id() != Settings::values.hdr_mode.Id() &&
+                setting->Id() != Settings::values.hdr_swapchain.Id() &&
+                setting->Id() != Settings::values.hdr_reference_white.Id() &&
+                setting->Id() != Settings::values.hdr_peak_luminance.Id()) {
+                tuning_widgets.emplace(setting->Id(), widget);
+                if (Settings::IsConfiguringGlobal()) {
+                    // A game that starts or stops under the open window changes which value the
+                    // setting uses; the row keeps to the one it showed.
+                    widget->SetGlobalStore(
+                        [setting](bool global_at_entry, const std::string& text) {
+                            VideoCommon::HdrTuning::StoreForAllGames(*setting, global_at_entry,
+                                                                    text);
+                        });
+                }
+            }
         }
 
         if (setting->Id() == Settings::values.renderer_backend.Id()) {

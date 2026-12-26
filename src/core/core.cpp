@@ -98,6 +98,7 @@
 #include "hid_core/hid_core.h"
 #include "launch_timestamp_cache.h"
 #include "network/network.h"
+#include "video_core/hdr_tuning.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_stutter_trace.h"
@@ -938,6 +939,11 @@ struct System::Impl {
     }
 
     void SetShuttingDown(bool shutting_down) {
+        if (shutting_down) {
+            // The frontend's stop request and the teardown both come through here: a settings
+            // window's picture tuning preview ends, and none shows until the next program starts.
+            VideoCommon::HdrTuning::ProgramStopping();
+        }
         is_shutting_down = shutting_down;
     }
 
@@ -1562,6 +1568,9 @@ void System::RegisterExitCallback(ExitCallback&& callback) {
 }
 
 void System::Exit() {
+    // The running program asks to stop. A settings window's picture tuning preview ends before
+    // the frontend is told, so nothing shows while the stop is on its way.
+    VideoCommon::HdrTuning::ProgramStopping();
     if (impl->exit_callback) {
         impl->exit_callback();
     } else {

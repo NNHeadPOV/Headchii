@@ -52,6 +52,7 @@
 #include "common/settings_common.h"
 #include "qt_common/config/shared_translation.h"
 #include "qt_common/qt_compat.h"
+#include "lichii/configuration/settings_entry.h"
 
 namespace ConfigurationShared {
 
@@ -715,13 +716,16 @@ void Widget::SetupComponent(const QString& label, std::function<void()>& load_fu
     if (!managed) {
         return;
     }
+    shown_value = serializer;
 
     if (Settings::IsConfiguringGlobal()) {
         load_func = [this, serializer, checkbox_serializer, require_checkbox, other_setting]() {
             if (require_checkbox && other_setting->UsingGlobal()) {
                 other_setting->LoadString(checkbox_serializer());
             }
-            if (setting.UsingGlobal()) {
+            if (global_store) {
+                global_store(global_at_entry, serializer());
+            } else if (setting.UsingGlobal()) {
                 setting.LoadString(serializer());
             }
         };
@@ -777,6 +781,14 @@ u32 Widget::SettingId() const {
     return setting.Id();
 }
 
+std::string Widget::ShownValue() const {
+    return shown_value ? shown_value() : std::string{};
+}
+
+void Widget::SetGlobalStore(std::function<void(bool, const std::string&)> store) {
+    global_store = std::move(store);
+}
+
 void Widget::SetCustom(bool custom) {
     setProperty("custom", custom);
     if (combobox != nullptr) {
@@ -822,6 +834,8 @@ Widget::Widget(Settings::BasicSetting* setting_, const TranslationMap& translati
 
     std::function<void()> load_func = []() {};
 
+    // Before the row reads the setting: which of its values the row shows.
+    global_at_entry = setting.UsingGlobal();
     SetupComponent(label, load_func, managed, request, multiplier, other_setting, suffix);
 
     if (!created) {
@@ -835,12 +849,11 @@ Widget::Widget(Settings::BasicSetting* setting_, const TranslationMap& translati
         }
     });
 
-    bool enable = runtime_lock || setting.RuntimeModifiable();
-    if (setting.Switchable() && Settings::IsConfiguringGlobal() && !runtime_lock) {
-        enable &= setting.UsingGlobal();
-    }
-
-    this->setEnabled(enable);
+    // runtime_lock is the builder's reading of the core (true: it held no program). It is not
+    // asked whether the row shows a game's own value: that is global_at_entry, read above.
+    this->setEnabled(SettingsEntry::RowEditable(
+        runtime_lock, setting.RuntimeModifiable(),
+        setting.Switchable() && Settings::IsConfiguringGlobal(), global_at_entry));
 
     this->setToolTip(tooltip);
 }

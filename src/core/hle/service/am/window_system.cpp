@@ -14,6 +14,7 @@
 #include "core/hle/service/am/event_observer.h"
 #include "core/hle/service/am/process_creation.h"
 #include "core/hle/service/am/window_system.h"
+#include "video_core/hdr_tuning.h"
 
 namespace Service::AM {
 
@@ -93,8 +94,13 @@ void WindowSystem::UpdateCurrentApplicationLocked() {
 
     LOG_INFO(Service_AM, "Current application is now {:016X}", candidate->program_id);
 
+    // A settings window's picture tuning preview belongs to the program that ran before: it ends
+    // here, and none can be shown or prepared until both the process and its id are the next
+    // program's.
+    VideoCommon::HdrTuning::ProgramChanging();
     m_system.Kernel().SetApplicationProcess(process);
     Settings::SetCurrentProgramID(candidate->program_id);
+    VideoCommon::HdrTuning::ProgramChanged();
 
     m_pending_application_notification = candidate->program_id;
 }
