@@ -268,11 +268,6 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
         Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir, path);
         return Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir) == path;
     };
-    const auto use = [&] {
-        if (!set(to)) {
-            stay(tr("Save Data Directory"), tr("This folder cannot be used:\n%1").arg(text(to)));
-        }
-    };
     const auto game_runs = [] { return QtCommon::system->IsPoweredOn(); };
     const auto other_runs = [] { return RunningMark::OfLichii().OtherRuns(); };
     const QString close_game =
@@ -286,6 +281,24 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     if (other_runs()) {
         return stay(tr("Migrate Save Data"), close_other);
     }
+    // Publish first, then check for other instances. Startup registers first, then checks
+    // for this mark, so it either blocks the change or stops before reading the old path.
+    std::unique_ptr<RunningMark> pending;
+    const auto begin = [&] {
+        pending = std::make_unique<RunningMark>(RunningMark::MigrationName);
+        return game_runs() ? close_game
+                           : (!pending->Registered() || other_runs()) ? close_other : QString{};
+    };
+    const auto use = [&] {
+        const auto busy = begin();
+        if (!busy.isEmpty()) {
+            stay(tr("Save Data Directory"), busy);
+        } else if (!set(to)) {
+            stay(tr("Save Data Directory"), tr("This folder cannot be used:\n%1").arg(text(to)));
+        } else {
+            migration = std::move(pending);
+        }
+    };
     std::error_code ec;
     if (!fs::is_directory(to, ec)) {
         return stay(tr("Save Data Directory"),
@@ -368,7 +381,7 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     const auto hook = [&](SaveStep step) {
         QCoreApplication::processEvents();
         if (step == SaveStep::PutInPlace) { // One can have been started during the copy
-            in_use = game_runs() ? close_game : other_runs() ? close_other : QString{};
+            in_use = begin();
         }
         return in_use.isEmpty() && !progress.wasCanceled();
     };
@@ -380,6 +393,9 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     }
     // Right after the last look at the old saves: no event is handled and nothing shown in between.
     const bool changed = !made.empty() && set(made);
+    if (changed) {
+        migration = std::move(pending);
+    }
     const bool cancelled = progress.wasCanceled();
     progress.close();
 

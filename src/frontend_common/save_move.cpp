@@ -8,6 +8,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -210,7 +211,9 @@ bool CopyUnchanged(const std::function<bool(SaveList&)>& gather, const fs::path&
         error = "The save data changed while it was copied. Does a game run in another window?";
         return false;
     }
-    return true;
+    // The listing only keeps size and time. A rewrite that keeps both would pass that check, so
+    // the bytes are compared again before the copy is used.
+    return CheckList(list, folder, {}, error);
 }
 
 fs::path MakeCopyFolder(const fs::path& parent, std::string& error) {
@@ -248,17 +251,55 @@ bool RenameFolder(const fs::path& from, const fs::path& to, std::string& error) 
     return Fail(error, "Could not rename the copy to", to, ec);
 }
 
-/// user/save/<space>/<profile>/<game>: what belongs together. A shorter path stands for itself.
-fs::path SaveOf(const fs::path& relative) {
-    fs::path save;
-    int parts = 0;
+/// SaveDataFactory prints the legacy user as high/low words, but account paths use the
+/// UUID's bytes in memory order. Future paths also clear the program ID's low byte.
+/// Keep distinct legacy IDs separate when no future path shadows them.
+std::pair<std::string, std::string> SaveKeys(const fs::path& relative) {
+    std::vector<std::string> parts;
     for (const fs::path& part : relative) {
-        save /= part;
-        if (++parts == 3) {
+        parts.push_back(Common::FS::PathToUTF8String(part));
+        if (parts.size() == 3) {
             break;
         }
     }
-    return save;
+    const auto hex = [](std::string& value, size_t length) {
+        if (value.size() != length || value.find_first_not_of("0123456789abcdefABCDEF") !=
+                                          std::string::npos) {
+            return false;
+        }
+        for (char& c : value) {
+            if (c >= 'A' && c <= 'F') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return true;
+    };
+    if (parts.size() == 3 && (parts[0] == "0000000000000000" || parts[0] == "account") &&
+        hex(parts[1], 32) && hex(parts[2], 16)) {
+        if (parts[0] == "account") {
+            const auto id = parts[1] + "/" + parts[2];
+            return {"future/" + id, "future/" + id};
+        }
+        std::string uuid;
+        for (size_t i = 32; i != 0; i -= 2) {
+            uuid.append(parts[1], i - 2, 2);
+        }
+        const auto owner = uuid == std::string(32, '0') ? "device" : uuid;
+        return {"legacy/" + uuid + "/" + parts[2],
+                "future/" + owner + "/" + parts[2].substr(0, 14) + "00"};
+    }
+    if (parts.size() >= 2 && parts[0] == "device" && hex(parts[1], 16)) {
+        const auto key = "future/device/" + parts[1];
+        return {key, key};
+    }
+    if (parts.size() >= 2 && (parts[0] == "device" || parts[0] == "cache")) {
+        parts.resize(2);
+    }
+    std::string key{"path"};
+    for (const std::string& part : parts) {
+        key += "/" + part;
+    }
+    return {key, key};
 }
 
 } // Anonymous namespace
@@ -281,6 +322,28 @@ RunningMark::~RunningMark() {
 RunningMark& RunningMark::OfLichii() {
     static RunningMark mark{"Lichii"};
     return mark;
+}
+
+bool RunningMark::Registered() const {
+#ifdef _WIN32
+    return handle != nullptr;
+#else
+    return true;
+#endif
+}
+
+bool RunningMark::MigrationPending() {
+#ifdef _WIN32
+    const auto migration = fs::path{fmt::format("Local\\{}-running", MigrationName)}.wstring();
+    const HANDLE pending = OpenMutexW(SYNCHRONIZE, FALSE, migration.c_str());
+    if (!pending) {
+        return GetLastError() != ERROR_FILE_NOT_FOUND;
+    }
+    CloseHandle(pending);
+    return true;
+#else
+    return false;
+#endif
 }
 
 bool RunningMark::OtherRuns() {
@@ -407,7 +470,11 @@ bool CopySaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
         }
     }
     if (!done) {
-        fs::remove_all(copy, ec); // Made above, by us
+        std::error_code remove_ec;
+        fs::remove_all(copy, remove_ec); // Made above, by us
+        if (remove_ec) {
+            error += " " + Tell("Could not remove the temporary copy", copy, remove_ec);
+        }
     }
     return done;
 }
@@ -427,17 +494,30 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
             !ListFolder(SaveFolder(to), {}, 0, there, error)) {
             return false;
         }
-        std::set<fs::path> taken;
+        std::set<std::string> taken;
+        std::set<std::string> aliases;
+        const auto take = [&](const fs::path& name) {
+            const auto [key, alias] = SaveKeys(name);
+            taken.insert(key);
+            aliases.insert(alias);
+        };
+        const auto available = [&](const fs::path& name) {
+            const auto [key, alias] = SaveKeys(name);
+            return !taken.contains(key) && !aliases.contains(key) && !taken.contains(alias);
+        };
         for (const auto& [name, file] : list.files) {
-            taken.insert(SaveOf(name));
+            take(name);
+        }
+        for (const fs::path& name : list.folders) {
+            take(name);
         }
         for (const auto& [name, file] : there.files) {
-            if (!taken.contains(SaveOf(name))) {
+            if (available(name)) {
                 list.files.emplace(name, file);
             }
         }
         for (const fs::path& name : there.folders) {
-            if (!taken.contains(SaveOf(name))) {
+            if (available(name)) {
                 list.folders.insert(name);
             }
         }
@@ -467,7 +547,11 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
         }
     }
     if (directory.empty()) {
-        fs::remove_all(copy, ec); // Made above, by us
+        std::error_code remove_ec;
+        fs::remove_all(copy, remove_ec); // Made above, by us
+        if (remove_ec) {
+            error += " " + Tell("Could not remove the temporary copy", copy, remove_ec);
+        }
     }
     return directory;
 }

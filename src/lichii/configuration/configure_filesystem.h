@@ -11,6 +11,10 @@
 
 class QLineEdit;
 
+namespace FrontendCommon {
+class RunningMark;
+}
+
 namespace Ui {
 class ConfigureFilesystem;
 }
@@ -50,4 +54,6 @@ private:
     void UpdateEnabledControls();
 
     std::unique_ptr<Ui::ConfigureFilesystem> ui;
+    // The settings dialog outlives MainWindow's SaveAllValues, including Apply then Cancel.
+    std::unique_ptr<FrontendCommon::RunningMark> migration;
 };

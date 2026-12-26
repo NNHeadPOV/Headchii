@@ -31,6 +31,10 @@ public:
     /// The program's own, taken at the first call
     static RunningMark& OfLichii();
 
+    static constexpr std::string_view MigrationName = "Lichii-save-move";
+    [[nodiscard]] static bool MigrationPending();
+    [[nodiscard]] bool Registered() const;
+
     /// Whether another process has the mark of this name, or may have it
     [[nodiscard]] bool OtherRuns();
 

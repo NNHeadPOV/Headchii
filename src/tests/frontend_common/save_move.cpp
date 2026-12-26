@@ -248,6 +248,52 @@ TEST_CASE("A copy of saves that change meanwhile is not used", "[frontend_common
     }
 }
 
+TEST_CASE("A same-size rewrite with its old time is caught before installation",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto name = Profile + "0400486024DEC000/file.bin";
+    const auto file = FrontendCommon::SaveFolder(dirs.from) / name;
+    const auto time = fs::last_write_time(file);
+    std::string error;
+    bool final_check = false;
+    const auto change = [&](SaveStep step) {
+        CHECK_FALSE(final_check);
+        if (step == SaveStep::PutInPlace) {
+            final_check = true;
+            SaveDirs::Write(dirs.from, name, "new zelda");
+            fs::last_write_time(file, time);
+        }
+        return true;
+    };
+    CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, change, error));
+    CHECK(final_check);
+    CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(dirs.to)));
+    CHECK(SaveDirs::Read(dirs.from).at(name) == "new zelda");
+}
+
+TEST_CASE("Combine respects the source game across save layouts", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const std::string account = "account/00000000000000000100000000000000/";
+    const std::string other = "account/00000000000000010000000000000000/";
+    const std::string game = "0400486024DEC000/";
+    const std::string empty = "01007EF00011E000/";
+    fs::create_directories(FrontendCommon::SaveFolder(dirs.from) / (Profile + empty));
+    SaveDirs::Write(dirs.to, account + game + "0/new.bin", "shadow");
+    SaveDirs::Write(dirs.to, other + game + "0/new.bin", "other profile");
+    SaveDirs::Write(dirs.to, Profile + empty + "new.bin", "empty in source");
+    SaveDirs::Write(dirs.to, Profile + "0400486024DEC001/file.bin", "another program");
+    std::string error;
+    const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+    REQUIRE_FALSE(both.empty());
+    const auto combined = SaveDirs::Read(both);
+    CHECK(combined.at(Profile + game + "file.bin") == "old zelda");
+    CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(both) / (account + game + "0")));
+    CHECK(combined.at(other + game + "0/new.bin") == "other profile");
+    CHECK(fs::is_empty(FrontendCommon::SaveFolder(both) / (Profile + empty)));
+    CHECK(combined.at(Profile + "0400486024DEC001/file.bin") == "another program");
+    CHECK(SaveDirs::Read(dirs.to).size() == 4);
+}
+
 TEST_CASE("Saves at the new place are never written to", "[frontend_common][save_move]") {
     const SaveDirs dirs;
     dirs.FillTarget();
