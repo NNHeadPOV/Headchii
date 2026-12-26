@@ -30,6 +30,15 @@ val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toIn
 
 val edenDir = project(":Eden").projectDir
 
+// The notices of the code the picture tuning takes from RenoDX (video_core/hdr_tuning.h, built
+// into the native library) go into the package as assets/licenses/renodx/MIT-RenoDX.txt. The one
+// file in LICENSES is copied when the build is configured, beside SDL's generated sources.
+val renodxNoticeAssets = "${edenDir}/externals/generated/licenses/assets"
+copy {
+    from("${edenDir}/LICENSES/MIT-RenoDX.txt")
+    into("${renodxNoticeAssets}/licenses/renodx")
+}
+
 @Suppress("UnstableApiUsage")
 android {
     namespace = "io.github.zortos293.lichii"
@@ -270,6 +279,7 @@ android {
         named("main") {
             java.srcDir("${edenDir}/externals/generated/sdl/java")
             kotlin.srcDir("${edenDir}/externals/generated/sdl/java")
+            assets.srcDir(renodxNoticeAssets)
         }
     }
 }

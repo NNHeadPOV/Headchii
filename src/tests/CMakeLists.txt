@@ -39,6 +39,7 @@ add_executable(tests
     video_core/frame_dump_decode.cpp
     video_core/frame_dump_readback.cpp
     video_core/frame_gen_generations.cpp
+    video_core/hdr_tuning.cpp
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp

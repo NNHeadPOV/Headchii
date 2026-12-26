@@ -183,6 +183,18 @@ ENUM(NvidiaDlssQuality, Automatic, Native, Quality, Balanced, Performance, Ultra
 ENUM(NvidiaDlssPreset, M, NvidiaDefault, E, F, J, K, L);
 ENUM(HdrMode, Off, On, Auto);
 ENUM(HdrSwapchain, Hdr10, Scrgb);
+// Picture tuning (video_core/hdr_tuning.h). New values go at the end: saved configs store the
+// index, and the conversion shader gets it as a number.
+// HdrToneMapper is VideoCommon::HdrTuning::Mapper: Clip and RollOff are Lichii's own, the rest are
+// RenoDX's (https://github.com/clshortfuse/renodx): RenoDRT with its Daniele curve, PsychoV in
+// its version 35, ACES.
+ENUM(HdrToneMapper, Off, Clip, RollOff, RenoDrt, PsychoV, Aces);
+ENUM(HdrToneScaling, Brightness, PerChannel, MaxChannel);
+ENUM(HdrGammaCorrection, Off, Gamma22, Gamma24);
+ENUM(HdrWorkingSpace, Bt709, Bt2020, Ap1);
+ENUM(HdrHueProcessor, Oklab, Ictcp, Dtucs);
+ENUM(HdrSdrToHdr, InverseNeutwo, Bt2446a);
+ENUM(HdrProfile, Custom, Neutral, RenoDxZelda);
 ENUM(AspectRatio, R16_9, R4_3, R21_9, R16_10, Stretch, R32_9);
 ENUM(ConsoleMode, Handheld, Docked);
 ENUM(AppletMode, HLE, LLE, Disabled);

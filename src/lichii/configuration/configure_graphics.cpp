@@ -218,6 +218,16 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
 
     QLayout& graphics_layout = *ui->graphics_widget->layout();
 
+    // The picture tuning sliders (video_core/hdr_tuning.h), in percent.
+    const auto is_hdr_tuning_slider = [](u32 id) {
+        const auto& values = Settings::values;
+        return id == values.hdr_hue_correction.Id() || id == values.hdr_sdr_boost.Id() ||
+               id == values.hdr_exposure.Id() || id == values.hdr_highlights.Id() ||
+               id == values.hdr_shadows.Id() || id == values.hdr_contrast.Id() ||
+               id == values.hdr_saturation.Id() || id == values.hdr_highlight_saturation.Id() ||
+               id == values.hdr_blowout.Id() || id == values.hdr_flare.Id();
+    };
+
     std::map<u32, QWidget*> hold_graphics;
     std::vector<QWidget*> hold_api;
     QCheckBox* frame_gen_checkbox = nullptr;
@@ -264,10 +274,15 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
 
         ConfigurationShared::Widget* widget = [&]() {
             if (setting->Id() == Settings::values.hdr_reference_white.Id() ||
-                setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
+                setting->Id() == Settings::values.hdr_peak_luminance.Id() ||
+                setting->Id() == Settings::values.hdr_white_clip.Id()) {
                 return builder.BuildWidget(setting, apply_funcs,
                                            ConfigurationShared::RequestType::SpinBox, true, 1.0f,
                                            nullptr, tr("nits"));
+            } else if (is_hdr_tuning_slider(setting->Id())) {
+                // Picture tuning: a slider with its value in percent beside it.
+                return builder.BuildWidget(setting, apply_funcs,
+                                           ConfigurationShared::RequestType::Slider);
             } else if (setting->Id() == Settings::values.fsr_sharpening_slider.Id()) {
                 // FSR needs a reversed slider and a 0.5 multiplier
                 return builder.BuildWidget(
@@ -299,7 +314,17 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         if (setting->Id() == Settings::values.hdr_mode.Id() ||
             setting->Id() == Settings::values.hdr_swapchain.Id() ||
             setting->Id() == Settings::values.hdr_reference_white.Id() ||
-            setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
+            setting->Id() == Settings::values.hdr_peak_luminance.Id() ||
+            setting->Id() == Settings::values.hdr_tuning.Id() ||
+            setting->Id() == Settings::values.hdr_profile.Id() ||
+            setting->Id() == Settings::values.hdr_working_space.Id() ||
+            setting->Id() == Settings::values.hdr_hue_processor.Id() ||
+            setting->Id() == Settings::values.hdr_sdr_to_hdr.Id() ||
+            setting->Id() == Settings::values.hdr_tone_mapper.Id() ||
+            setting->Id() == Settings::values.hdr_tone_scaling.Id() ||
+            setting->Id() == Settings::values.hdr_white_clip.Id() ||
+            setting->Id() == Settings::values.hdr_gamma_correction.Id() ||
+            is_hdr_tuning_slider(setting->Id())) {
             hdr_widgets.push_back(widget);
         }
 

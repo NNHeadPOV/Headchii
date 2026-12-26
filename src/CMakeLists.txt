@@ -368,6 +368,13 @@ if (ENABLE_QT)
     endif()
 endif()
 
+# The notices of the code the picture tuning takes from RenoDX (video_core/hdr_tuning.h) go with
+# either program that cmake --install puts in place.
+if (UNIX AND NOT APPLE AND NOT ANDROID AND (LICHII_CMD OR ENABLE_QT))
+    install(FILES "${PROJECT_SOURCE_DIR}/LICENSES/MIT-RenoDX.txt"
+            DESTINATION share/licenses/renodx)
+endif()
+
 if (ENABLE_WEB_SERVICE)
     add_subdirectory(web_service)
 endif()

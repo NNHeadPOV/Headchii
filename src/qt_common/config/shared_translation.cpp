@@ -178,6 +178,95 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Switch 2 HDR calibration's starting value.\n"
               "Also the HDR10 metadata peak, and what an HDR image rolls off to on an SDR "
               "screen."));
+    INSERT(Settings, hdr_tuning, tr("Picture tuning"),
+           tr("Turns the brightness and colour controls below on, for every game. Off (default) "
+              "shows the picture exactly as without them.\nThey act on the game's finished "
+              "picture while HDR output is active, HUD included. A change takes effect when this "
+              "settings window closes, also while a game runs.\nWhen a game's HDR picture is "
+              "shown or captured without HDR, the sliders still apply before it is converted; "
+              "the tone mapper does not.\nThe controls follow RenoDX."));
+    INSERT(Settings, hdr_profile, tr("Profile:"),
+           tr("Custom uses the controls below. The other choices set the whole group at once "
+              "and ignore the controls below.\n"
+              "Neutral: every control at its default.\n"
+              "RenoDX Zelda: the tone mapper RenoDX's Ocarina of Time mod uses (PsychoV) with "
+              "the gamma correction 2.2 of its Tears of the Kingdom and Breath of the Wild mods. "
+              "Their copying of the game's SDR colours needs the game's own shaders and is not "
+              "part of it."));
+    INSERT(Settings, hdr_tone_mapper, tr("Tone mapper:"),
+           tr("How brightness is brought under the peak brightness after the controls below. "
+              "Off leaves it to the display.\n"
+              "Clip at peak and Roll off to peak are Lichii's own: Roll off leaves brightness "
+              "up to half the peak alone and bends the rest smoothly under the peak.\n"
+              "The others are RenoDX's, by their names there. RenoDRT is RenoDX's own transform "
+              "with the curve its template uses (Daniele); it applies exposure, highlights, "
+              "shadows, contrast and the colour controls itself. PsychoV is RenoDX's model of "
+              "the eye, in the version its Ocarina of Time mod uses (35, marked experimental by "
+              "its author); it takes exposure, highlights, shadows, contrast and saturation "
+              "itself and has no white clip. ACES is the film industry's reference look: it adds "
+              "film contrast and lets bright colours fade.\n"
+              "All of them act on the game's finished picture. While the white clip is at the "
+              "peak (the automatic value when no control raises the brightness), Roll off leaves "
+              "a picture alone that already ends at the peak; a colour outside what a standard "
+              "screen can show can still be moved by the last step, which keeps every colour "
+              "channel under the peak. "
+              "RenoDRT, PsychoV and ACES bend the picture everywhere and so change its look, also "
+              "with every control at its default."));
+    INSERT(Settings, hdr_tone_scaling, tr("Scaling:"),
+           tr("What the tone mapper's curve works on. Brightness keeps colours as they are. "
+              "Each colour channel lets very bright colours fade towards white, as film does. "
+              "Largest channel keeps colours and never lets a channel pass the peak."));
+    INSERT(Settings, hdr_working_space, tr("Working colour space:"),
+           tr("The colour space the RenoDRT tone mapper works in. It changes how \"Each colour "
+              "channel\" shifts bright colours."));
+    INSERT(Settings, hdr_hue_processor, tr("Hue processor:"),
+           tr("The colour model used to keep or bring back colour tones: in the RenoDRT tone "
+              "mapper and in \"Hue correction\"."));
+    INSERT(Settings, hdr_white_clip, tr("White clip:"),
+           tr("With Roll off: the brightness that ends up exactly at the peak, in nits. Anything "
+              "brighter is cut, and a value under the peak counts as the peak. 0 (default) is "
+              "automatic: it takes a grey at the peak for an HDR picture, or at reference white "
+              "after any highlight boost for a picture without HDR, applies the brightness "
+              "controls below to it and never goes under the peak. Brighter inputs can still be "
+              "cut."));
+    INSERT(Settings, hdr_hue_correction, tr("Hue correction:"),
+           tr("How much of the original colour tone is brought back after the tone mapper, in "
+              "the chosen hue processor. It matters with \"Each colour channel\": 0 lets bright "
+              "colours drift, for example red towards orange."));
+    INSERT(Settings, hdr_gamma_correction, tr("Gamma correction:"),
+           tr("For pictures made for a standard screen (games without HDR, menus) on an HDR "
+              "output: shows dark tones as a screen with a 2.2 or 2.4 curve would, darker than "
+              "Off. No effect on a game's own HDR picture."));
+    INSERT(Settings, hdr_sdr_to_hdr, tr("SDR to HDR method:"),
+           tr("How \"SDR highlight boost\" stretches a picture without HDR. Inverse Neutwo "
+              "(RenoDX) mainly raises the bright parts. BT.2446-A is the broadcast standard's "
+              "method; it also brightens middle tones."));
+    INSERT(Settings, hdr_sdr_boost, tr("SDR highlight boost:"),
+           tr("For games without HDR on an HDR output: stretches the bright parts up towards "
+              "the peak brightness. 100 puts the game's white at the peak, before the sliders "
+              "and the tone mapper act. No effect on a game's own HDR picture."));
+    INSERT(Settings, hdr_exposure, tr("Exposure:"),
+           tr("Makes the whole picture brighter or darker. 100 is unchanged."));
+    INSERT(Settings, hdr_highlights, tr("Highlights:"),
+           tr("Brightens or dims the bright parts; middle tones and shadows stay. 100 is "
+              "unchanged."));
+    INSERT(Settings, hdr_shadows, tr("Shadows:"),
+           tr("Lifts or deepens the dark parts; middle tones and highlights stay. 100 is "
+              "unchanged."));
+    INSERT(Settings, hdr_contrast, tr("Contrast:"),
+           tr("More or less difference between dark and bright, around middle grey. 100 is "
+              "unchanged."));
+    INSERT(Settings, hdr_saturation, tr("Saturation:"),
+           tr("Colour strength. 0 is black and white, 100 is unchanged."));
+    INSERT(Settings, hdr_highlight_saturation, tr("Highlight saturation:"),
+           tr("Colour strength of the bright parts only. 100 is unchanged."));
+    INSERT(Settings, hdr_blowout, tr("Blowout:"),
+           tr("Lets colour fade out as brightness rises, as an overexposed photo does. 0 is "
+              "unchanged."));
+    INSERT(Settings, hdr_flare, tr("Flare:"),
+           tr("Removes haze from the darkest tones: what is nearly black goes to black. 0 is "
+              "unchanged. The scale is RenoDX's and rises steeply: up to about 30 it does "
+              "little, 50 is strong, and 100 darkens everything under middle grey."));
     INSERT(Settings, renderer_backend, tr("API:"),
            tr("Changes the output graphics API.\nVulkan is recommended."));
     INSERT(Settings, vulkan_device, tr("Device:"),
@@ -793,6 +882,50 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                           {
                               PAIR(HdrSwapchain, Hdr10, tr("HDR10 (10-bit)")),
                               PAIR(HdrSwapchain, Scrgb, tr("scRGB (16-bit float)")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrToneMapper>::Index(),
+                          {
+                              PAIR(HdrToneMapper, Off, tr("Off")),
+                              PAIR(HdrToneMapper, Clip, tr("Clip at peak")),
+                              PAIR(HdrToneMapper, RollOff, tr("Roll off to peak")),
+                              PAIR(HdrToneMapper, RenoDrt, tr("RenoDRT")),
+                              PAIR(HdrToneMapper, PsychoV, tr("PsychoV 35 (experimental)")),
+                              PAIR(HdrToneMapper, Aces, tr("ACES")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrToneScaling>::Index(),
+                          {
+                              PAIR(HdrToneScaling, Brightness, tr("Brightness")),
+                              PAIR(HdrToneScaling, PerChannel, tr("Each colour channel")),
+                              PAIR(HdrToneScaling, MaxChannel, tr("Largest channel")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrWorkingSpace>::Index(),
+                          {
+                              PAIR(HdrWorkingSpace, Bt709, tr("BT.709")),
+                              PAIR(HdrWorkingSpace, Bt2020, tr("BT.2020")),
+                              PAIR(HdrWorkingSpace, Ap1, tr("AP1")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrHueProcessor>::Index(),
+                          {
+                              PAIR(HdrHueProcessor, Oklab, tr("OKLab")),
+                              PAIR(HdrHueProcessor, Ictcp, tr("ICtCp")),
+                              PAIR(HdrHueProcessor, Dtucs, tr("darktable UCS")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrSdrToHdr>::Index(),
+                          {
+                              PAIR(HdrSdrToHdr, InverseNeutwo, tr("Inverse Neutwo")),
+                              PAIR(HdrSdrToHdr, Bt2446a, tr("BT.2446-A")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrProfile>::Index(),
+                          {
+                              PAIR(HdrProfile, Custom, tr("Custom")),
+                              PAIR(HdrProfile, Neutral, tr("Neutral")),
+                              PAIR(HdrProfile, RenoDxZelda, tr("RenoDX Zelda")),
+                          }});
+    translations->insert({Settings::EnumMetadata<Settings::HdrGammaCorrection>::Index(),
+                          {
+                              PAIR(HdrGammaCorrection, Off, tr("Off")),
+                              PAIR(HdrGammaCorrection, Gamma22, tr("2.2")),
+                              PAIR(HdrGammaCorrection, Gamma24, tr("2.4")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AspectRatio>::Index(),
                           {

@@ -927,7 +927,34 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                      .arg(tr("HDR output"), tr("Needs an HDR-capable display and Vulkan")),
                  QStringLiteral("hdr_swapchain|%1").arg(tr("HDR format")),
                  QStringLiteral("hdr_reference_white|%1").arg(tr("Reference white")),
-                 QStringLiteral("hdr_peak_luminance|%1").arg(tr("Peak brightness"))},
+                 QStringLiteral("hdr_peak_luminance|%1").arg(tr("Peak brightness")),
+                 QStringLiteral("hdr_tuning|%1|%2")
+                     .arg(tr("Picture tuning"),
+                          tr("Brightness and colour controls for every game while HDR is active. "
+                             "Changes apply when this window closes")),
+                 QStringLiteral(">hdr_profile|%1|%2")
+                     .arg(tr("Profile"), tr("Custom uses the controls below")),
+                 QStringLiteral(">hdr_tone_mapper|%1|%2")
+                     .arg(tr("Tone mapper"), tr("Lichii's own and RenoDX's")),
+                 QStringLiteral(">hdr_tone_scaling|%1").arg(tr("Scaling")),
+                 QStringLiteral(">hdr_working_space|%1").arg(tr("Working colour space")),
+                 QStringLiteral(">hdr_hue_processor|%1").arg(tr("Hue processor")),
+                 QStringLiteral(">hdr_white_clip|%1").arg(tr("White clip")),
+                 QStringLiteral(">hdr_hue_correction|%1").arg(tr("Hue correction")),
+                 QStringLiteral(">hdr_gamma_correction|%1|%2")
+                     .arg(tr("Gamma correction"), tr("For games without HDR")),
+                 QStringLiteral(">hdr_sdr_to_hdr|%1|%2")
+                     .arg(tr("SDR to HDR method"), tr("For games without HDR")),
+                 QStringLiteral(">hdr_sdr_boost|%1|%2")
+                     .arg(tr("SDR highlight boost"), tr("For games without HDR")),
+                 QStringLiteral(">hdr_exposure|%1").arg(tr("Exposure")),
+                 QStringLiteral(">hdr_highlights|%1").arg(tr("Highlights")),
+                 QStringLiteral(">hdr_shadows|%1").arg(tr("Shadows")),
+                 QStringLiteral(">hdr_contrast|%1").arg(tr("Contrast")),
+                 QStringLiteral(">hdr_saturation|%1").arg(tr("Saturation")),
+                 QStringLiteral(">hdr_highlight_saturation|%1").arg(tr("Highlight saturation")),
+                 QStringLiteral(">hdr_blowout|%1").arg(tr("Blowout")),
+                 QStringLiteral(">hdr_flare|%1").arg(tr("Flare"))},
                 effects},
             AdvancedSection{
                 tr("Post-processing"),

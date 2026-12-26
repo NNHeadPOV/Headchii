@@ -607,6 +607,21 @@ if (APPLE)
     target_sources(lichii PRIVATE ${_noto_sans_files})
 endif()
 
+# The notices of the code the picture tuning takes from RenoDX (video_core/hdr_tuning.h) go with
+# the program: licenses/renodx beside it, Resources/licenses/renodx in the macOS bundle.
+set(_renodx_notice "${PROJECT_SOURCE_DIR}/LICENSES/MIT-RenoDX.txt")
+if (APPLE)
+    set_source_files_properties("${_renodx_notice}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION Resources/licenses/renodx)
+    target_sources(lichii PRIVATE "${_renodx_notice}")
+else()
+    add_custom_command(TARGET lichii POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:lichii>/licenses/renodx"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_renodx_notice}" "$<TARGET_FILE_DIR:lichii>/licenses/renodx"
+        VERBATIM)
+endif()
+
 get_target_property(FLYHIGH_DIR video_core FLYHIGH_RUNTIME_DIR)
 if (FLYHIGH_DIR)
     target_sources(lichii PRIVATE

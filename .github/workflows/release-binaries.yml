@@ -981,6 +981,8 @@ jobs:
             cp -r build/release/bin/licenses/renhdrum AppDir/usr/share/licenses/
           fi
           cp build/release/bin/nx2_switches.txt AppDir/usr/bin/
+          # The notices of the RenoDX code in the picture tuning (LICENSES/MIT-RenoDX.txt).
+          cp -r build/release/bin/licenses/renodx AppDir/usr/share/licenses/
           mkdir -p AppDir/usr/share/lichii
           cp -r build/release/bin/fonts AppDir/usr/share/lichii/
           # The emulator loads fsr4-vk from <exe dir>/../lib (FfxRuntime::PortLibrary).
@@ -1028,6 +1030,9 @@ jobs:
             echo "::error::The package bundles the Vulkan loader"
             exit 1
           fi
+          # Every package must carry the notices of the RenoDX code in the picture tuning.
+          test "$(tar -tzf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" |
+            grep -cFx lichii/usr/share/licenses/renodx/MIT-RenoDX.txt)" = 1
           # Both x86-64 packages must carry fsr4-vk and its licences.
           if [ "$arch" = x86_64 ]; then
             test "$(tar -tzf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" |
@@ -1045,7 +1050,7 @@ jobs:
         if: startsWith(matrix.platform, 'windows')
         shell: pwsh
         run: |
-          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE', 'fonts/OFL.txt', 'fonts/noto_sans_jp.ttf', 'fonts/noto_sans_kr.ttf', 'fonts/noto_sans_sc.ttf', 'fonts/noto_sans_tc.ttf') {
+          foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE', 'licenses/renodx/MIT-RenoDX.txt', 'fonts/OFL.txt', 'fonts/noto_sans_jp.ttf', 'fonts/noto_sans_kr.ttf', 'fonts/noto_sans_sc.ttf', 'fonts/noto_sans_tc.ttf') {
             if (-not (Test-Path "build/release/bin/$file" -PathType Leaf)) {
               throw "build/release/bin/$file was not produced"
             }
@@ -1082,6 +1087,7 @@ jobs:
           cmp dist/nx2_switches.txt "$app/Contents/Resources/nx2_switches.txt"
           test ! -e "$app/Contents/MacOS/nx2_switches.txt"
           diff -r build/release/bin/fonts "$app/Contents/Resources/fonts"
+          cmp LICENSES/MIT-RenoDX.txt "$app/Contents/Resources/licenses/renodx/MIT-RenoDX.txt"
           python3 tools/nx2/test_switches.py SwitchDiscovery.test_signed_macos_resources_and_precedence
           # strip -S then drops only the debug map that points at the build's object files.
           mkdir -p build/release/symbols

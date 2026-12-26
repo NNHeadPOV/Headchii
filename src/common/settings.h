@@ -68,6 +68,13 @@ SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(NvidiaDlssPreset, false);
 SWITCHABLE(HdrMode, false);
 SWITCHABLE(HdrSwapchain, false);
+SWITCHABLE(HdrToneMapper, false);
+SWITCHABLE(HdrToneScaling, false);
+SWITCHABLE(HdrGammaCorrection, false);
+SWITCHABLE(HdrWorkingSpace, false);
+SWITCHABLE(HdrHueProcessor, false);
+SWITCHABLE(HdrSdrToHdr, false);
+SWITCHABLE(HdrProfile, false);
 SWITCHABLE(AspectRatio, true);
 SWITCHABLE(AstcDecodeMode, true);
 SWITCHABLE(AstcRecompression, true);
@@ -358,6 +365,92 @@ struct Values {
                                                   Category::Renderer, Specialization::Scalar};
     SwitchableSetting<u16, true> hdr_peak_luminance{linkage, 0, 0, 10000, "hdr_peak_luminance",
                                                  Category::Renderer, Specialization::Scalar};
+
+    // Picture tuning, after RenoDX's controls (video_core/hdr_tuning.h): brightness and colour
+    // controls on the presented picture of any game, in the conversion every layer of an HDR
+    // frame goes through. With hdr_tuning off, or every control at its default, the picture is
+    // what it was without them. Unlike the four above these can change while a game runs: each
+    // time settings are applied one whole copy of them is published for the presentation
+    // (video_core/hdr_tuning_settings.h), which never reads these itself.
+    SwitchableSetting<bool> hdr_tuning{linkage, false, "hdr_tuning", Category::Renderer,
+                                       Specialization::Default, true, true};
+    // Custom: the controls below. The others set the whole group at once and ignore them.
+    SwitchableSetting<HdrProfile> hdr_profile{linkage, HdrProfile::Custom, "hdr_profile",
+                                              Category::Renderer, Specialization::Default, true,
+                                              true};
+    SwitchableSetting<HdrToneMapper> hdr_tone_mapper{linkage, HdrToneMapper::Off,
+                                                     "hdr_tone_mapper", Category::Renderer,
+                                                     Specialization::Default, true, true};
+    SwitchableSetting<HdrToneScaling> hdr_tone_scaling{linkage, HdrToneScaling::Brightness,
+                                                       "hdr_tone_scaling", Category::Renderer,
+                                                       Specialization::Default, true, true};
+    // RenoDX's "Working Color Space" and "Hue Processor": used by the RenoDRT tone mappers and by
+    // the hue correction.
+    SwitchableSetting<HdrWorkingSpace> hdr_working_space{linkage, HdrWorkingSpace::Bt709,
+                                                         "hdr_working_space", Category::Renderer,
+                                                         Specialization::Default, true, true};
+    SwitchableSetting<HdrHueProcessor> hdr_hue_processor{linkage, HdrHueProcessor::Oklab,
+                                                         "hdr_hue_processor", Category::Renderer,
+                                                         Specialization::Default, true, true};
+    // Nits that land exactly on the peak with RollOff. 0: the brightest value the controls can
+    // produce (VideoCommon::HdrTuning::AutoWhiteClip).
+    SwitchableSetting<u16, true> hdr_white_clip{linkage, 0, 0, 10000, "hdr_white_clip",
+                                                Category::Renderer, Specialization::Scalar, true,
+                                                true};
+    SwitchableSetting<u16, true> hdr_hue_correction{linkage, 100, 0, 100, "hdr_hue_correction",
+                                                    Category::Renderer,
+                                                    Specialization::Scalar |
+                                                        Specialization::Percentage,
+                                                    true, true};
+    // The next two act on SDR layers shown on an HDR frame only.
+    SwitchableSetting<HdrGammaCorrection> hdr_gamma_correction{linkage, HdrGammaCorrection::Off,
+                                                               "hdr_gamma_correction",
+                                                               Category::Renderer,
+                                                               Specialization::Default, true,
+                                                               true};
+    SwitchableSetting<HdrSdrToHdr> hdr_sdr_to_hdr{linkage, HdrSdrToHdr::InverseNeutwo,
+                                                  "hdr_sdr_to_hdr", Category::Renderer,
+                                                  Specialization::Default, true, true};
+    SwitchableSetting<u16, true> hdr_sdr_boost{linkage, 0, 0, 100, "hdr_sdr_boost",
+                                               Category::Renderer,
+                                               Specialization::Scalar | Specialization::Percentage,
+                                               true, true};
+    // Percent; 100 (or 0 for the last two) leaves the picture alone.
+    SwitchableSetting<u16, true> hdr_exposure{linkage, 100, 10, 200, "hdr_exposure",
+                                              Category::Renderer,
+                                              Specialization::Scalar | Specialization::Percentage,
+                                              true, true};
+    SwitchableSetting<u16, true> hdr_highlights{linkage, 100, 50, 200, "hdr_highlights",
+                                                Category::Renderer,
+                                                Specialization::Scalar |
+                                                    Specialization::Percentage,
+                                                true, true};
+    SwitchableSetting<u16, true> hdr_shadows{linkage, 100, 0, 200, "hdr_shadows",
+                                             Category::Renderer,
+                                             Specialization::Scalar | Specialization::Percentage,
+                                             true, true};
+    SwitchableSetting<u16, true> hdr_contrast{linkage, 100, 50, 200, "hdr_contrast",
+                                              Category::Renderer,
+                                              Specialization::Scalar | Specialization::Percentage,
+                                              true, true};
+    SwitchableSetting<u16, true> hdr_saturation{linkage, 100, 0, 200, "hdr_saturation",
+                                                Category::Renderer,
+                                                Specialization::Scalar |
+                                                    Specialization::Percentage,
+                                                true, true};
+    SwitchableSetting<u16, true> hdr_highlight_saturation{linkage, 100, 0, 200,
+                                                          "hdr_highlight_saturation",
+                                                          Category::Renderer,
+                                                          Specialization::Scalar |
+                                                              Specialization::Percentage,
+                                                          true, true};
+    SwitchableSetting<u16, true> hdr_blowout{linkage, 0, 0, 100, "hdr_blowout",
+                                             Category::Renderer,
+                                             Specialization::Scalar | Specialization::Percentage,
+                                             true, true};
+    SwitchableSetting<u16, true> hdr_flare{linkage, 0, 0, 100, "hdr_flare", Category::Renderer,
+                                           Specialization::Scalar | Specialization::Percentage,
+                                           true, true};
     SwitchableSetting<RendererBackend, true> renderer_backend{linkage, RendererBackend::Vulkan,
                                                               "backend", Category::Renderer};
     SwitchableSetting<u32> vulkan_device{linkage, 0, "vulkan_device", Category::Renderer, Specialization::RuntimeList};
