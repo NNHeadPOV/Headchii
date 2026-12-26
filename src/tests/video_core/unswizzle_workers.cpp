@@ -264,12 +264,14 @@ TEST_CASE("Parallel swizzle does not wait behind a saturated pool", "[unswizzle_
         release.wait();
     });
     entered.wait();
-    auto result = std::async(std::launch::async,
-                             [&] { return layout.ParallelBack(actual, input, true, pool); });
+    // Release the blocked worker even if launch throws, and before the future can wait.
+    std::future<bool> result;
     auto unblock = SCOPE_GUARD {
         release.count_down();
         pool.WaitForRequests();
     };
+    result = std::async(std::launch::async,
+                        [&] { return layout.ParallelBack(actual, input, true, pool); });
     REQUIRE(result.wait_for(2s) == std::future_status::ready);
     REQUIRE(result.get());
     REQUIRE(actual == expected);
