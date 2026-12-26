@@ -4,16 +4,38 @@
 #include "compress.h"
 #include "quazipfileinfo.h"
 
+#include <cerrno>
 #include <filesystem>
 #include <system_error>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <aclapi.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "advapi32.lib")
+#endif
+#elif defined(__APPLE__)
+#include <sys/acl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 #include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QRandomGenerator>
+#include <QStringList>
 #include <QTemporaryFile>
 #include <quazipfile.h>
 
@@ -23,10 +45,147 @@ namespace QtCommon::Compress {
 static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
                                std::size_t total, std::size_t& progress,
                                const QtCommon::QtProgressCallback& callback,
-                               const QString& skipPath);
+                               const QStringList& skipPaths, const QString& destAbs);
 
-static bool WriteZip(const QString& path, const QString& skipPath, const QString& dir,
-                     const Options& options, const QtCommon::QtProgressCallback& callback) {
+static bool SameExistingFile(const QString& path, const QString& other) {
+    if (path.isEmpty() || other.isEmpty()) {
+        return false;
+    }
+    if (path == other) {
+        return true;
+    }
+    std::error_code ec;
+    const bool same =
+        std::filesystem::equivalent(std::filesystem::path{path.toStdU16String()},
+                                    std::filesystem::path{other.toStdU16String()}, ec);
+    return !ec && same;
+}
+
+static bool SameFolder(const QString& path, const QString& other) {
+    if (path == other) {
+        return true;
+    }
+#ifdef _WIN32
+    if (path.compare(other, Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+#endif
+    return SameExistingFile(path, other);
+}
+
+// QTemporaryFile names the staging file <archive>.XXXXXX.part. A killed export can leave that
+// file behind; a later export of the same folder must not pack it.
+static bool IsExportStagingFile(const QString& path, const QString& destAbs) {
+    if (destAbs.isEmpty()) {
+        return false;
+    }
+    const QFileInfo file(path);
+    const QFileInfo dest(destAbs);
+    if (!SameFolder(file.absolutePath(), dest.absolutePath())) {
+        return false;
+    }
+    const QString name = file.fileName();
+    const QString prefix = dest.fileName() + QLatin1Char('.');
+    const QString suffix = QStringLiteral(".part");
+#ifdef _WIN32
+    if (!name.startsWith(prefix, Qt::CaseInsensitive) ||
+        !name.endsWith(suffix, Qt::CaseInsensitive)) {
+        return false;
+    }
+#else
+    if (!name.startsWith(prefix) || !name.endsWith(suffix)) {
+        return false;
+    }
+#endif
+    return name.size() == prefix.size() + 6 + suffix.size();
+}
+
+static void RestoreStagingWrite(const std::filesystem::path& stagingPath) {
+    std::error_code perm_ec;
+    std::filesystem::permissions(stagingPath, std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::add, perm_ec);
+}
+
+static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath) {
+    static constexpr char Alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        QString mid(6, QLatin1Char('A'));
+        for (int i = 0; i < 6; ++i) {
+            mid[i] = QLatin1Char(Alphabet[QRandomGenerator::global()->bounded(62)]);
+        }
+        const QString path = destAbs + QLatin1Char('.') + mid + QStringLiteral(".part");
+        QFile file(path);
+        if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            partialPath = QFileInfo(path).absoluteFilePath();
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& from,
+                               [[maybe_unused]] const std::filesystem::path& to) {
+#ifdef _WIN32
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(from.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr,
+                              nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
+        return false;
+    }
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION;
+    if (GetSecurityDescriptorControl(descriptor, &control, &revision) &&
+        (control & SE_DACL_PROTECTED) != 0) {
+        info |= PROTECTED_DACL_SECURITY_INFORMATION;
+    }
+    std::wstring dest = to.wstring();
+    const DWORD set =
+        SetNamedSecurityInfoW(dest.data(), SE_FILE_OBJECT, info, nullptr, nullptr, dacl, nullptr);
+    LocalFree(descriptor);
+    return set == ERROR_SUCCESS;
+#elif defined(__APPLE__)
+    acl_t acl = acl_get_file(from.c_str(), ACL_TYPE_EXTENDED);
+    if (!acl) {
+        if (errno != ENOENT && errno != ENOTSUP && errno != EOPNOTSUPP) {
+            return false;
+        }
+        acl_t empty = acl_init(0);
+        if (!empty) {
+            return false;
+        }
+        const bool cleared = acl_set_file(to.c_str(), ACL_TYPE_EXTENDED, empty) == 0;
+        const int clear_error = errno;
+        acl_free(empty);
+        return cleared || clear_error == ENOENT || clear_error == ENOTSUP ||
+               clear_error == EOPNOTSUPP;
+    }
+    const bool copied = acl_set_file(to.c_str(), ACL_TYPE_EXTENDED, acl) == 0;
+    acl_free(acl);
+    return copied;
+#elif defined(__linux__)
+    const ssize_t size = getxattr(from.c_str(), "system.posix_acl_access", nullptr, 0);
+    if (size < 0) {
+        if (errno != ENODATA && errno != ENOTSUP && errno != EOPNOTSUPP) {
+            return false;
+        }
+        return removexattr(to.c_str(), "system.posix_acl_access") == 0 || errno == ENODATA ||
+               errno == ENOTSUP || errno == EOPNOTSUPP;
+    }
+    std::vector<char> acl(static_cast<std::size_t>(size));
+    if (getxattr(from.c_str(), "system.posix_acl_access", acl.data(), acl.size()) != size) {
+        return false;
+    }
+    return setxattr(to.c_str(), "system.posix_acl_access", acl.data(), acl.size(), 0) == 0;
+#else
+    return true;
+#endif
+}
+
+static bool WriteZip(const QString& path, const QStringList& skipPaths, const QString& destAbs,
+                     const QString& dir, const Options& options,
+                     const QtCommon::QtProgressCallback& callback) {
     QuaZip zip(path);
     if (!zip.open(QuaZip::mdCreate)) {
         return false;
@@ -49,7 +208,8 @@ static bool WriteZip(const QString& path, const QString& skipPath, const QString
     }
 
     // Add the files and subdirectories
-    if (!compressSubDirImpl(&zip, dir, dir, options, total, progress, callback, skipPath)) {
+    if (!compressSubDirImpl(&zip, dir, dir, options, total, progress, callback, skipPaths,
+                            destAbs)) {
         return false;
     }
 
@@ -73,19 +233,48 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     if (!QDir(dir).exists()) {
         return false;
     }
-    const QString destAbs = QFileInfo(fileCompressed).absoluteFilePath();
+    const QString chosenAbs = QFileInfo(fileCompressed).absoluteFilePath();
+    QString destAbs = chosenAbs;
+    // A save path that is a symlink should update the file it points at, as an in-place write did.
+    const QFileInfo chosen(destAbs);
+    if (chosen.isSymLink()) {
+        const QString target = chosen.canonicalFilePath();
+        if (!target.isEmpty()) {
+            destAbs = target;
+        }
+    }
     QDir().mkpath(QFileInfo(destAbs).absolutePath());
 
-    // Write into an exclusively created staging file (owner-only 0600 on POSIX) so an earlier
-    // archive or unrelated .part file stays untouched until the new archive is complete.
-    QTemporaryFile partial(destAbs + QStringLiteral(".XXXXXX.part"));
-    if (!partial.open()) {
+    // Write into an exclusively created staging file so an earlier archive or unrelated .part
+    // file stays untouched until the new archive is complete. A replacement stays owner-only
+    // while it is written. A new archive is created as a normal file, so the system applies
+    // the umask and any folder default access list.
+    QString partialPath;
+    if (QFileInfo::exists(destAbs)) {
+        // QTemporaryFile::close() keeps the native handle open on Windows, and that handle
+        // does not share deletion. Destroy the owner before the replacement rename.
+        QTemporaryFile partial(destAbs + QStringLiteral(".XXXXXX.part"));
+        if (!partial.open()) {
+            return false;
+        }
+        partialPath = QFileInfo(partial.fileName()).absoluteFilePath();
+        partial.setAutoRemove(false);
+    } else if (!CreateNewStagingFile(destAbs, partialPath)) {
         return false;
     }
-    const QString partialPath = QFileInfo(partial.fileName()).absoluteFilePath();
-    partial.close();
+    struct RemovePartial {
+        QString path;
+        bool keep = false;
+        ~RemovePartial() {
+            if (!keep) {
+                QFile::remove(path);
+            }
+        }
+    } remove_partial{partialPath};
 
-    if (!WriteZip(partialPath, destAbs, dir, options, callback) || !HasEndRecord(partialPath)) {
+    if (!WriteZip(partialPath, QStringList{chosenAbs, destAbs, partialPath}, destAbs, dir, options,
+                  callback) ||
+        !HasEndRecord(partialPath)) {
         return false;
     }
 
@@ -94,42 +283,48 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     const std::filesystem::path destPath{destAbs.toStdU16String()};
     const auto status = std::filesystem::status(destPath, ec);
     if (!ec && std::filesystem::exists(status)) {
+        bool copy_access = true;
 #ifndef _WIN32
         auto permissions = status.permissions();
         struct stat target_stat {};
         if (stat(destPath.c_str(), &target_stat) != 0 ||
             chown(stagingPath.c_str(), static_cast<uid_t>(-1), target_stat.st_gid) != 0) {
             permissions &= std::filesystem::perms::owner_all;
+            copy_access = false;
         }
 #else
         const auto permissions = status.permissions();
 #endif
         std::filesystem::permissions(stagingPath, permissions, ec);
         if (ec) {
+            RestoreStagingWrite(stagingPath);
+            return false;
+        }
+        if (copy_access && !CopyExistingAccess(destPath, stagingPath)) {
+            RestoreStagingWrite(stagingPath);
             return false;
         }
     }
     ec.clear();
     std::filesystem::rename(stagingPath, destPath, ec);
     if (ec) {
-        std::error_code perm_ec;
-        std::filesystem::permissions(stagingPath, std::filesystem::perms::owner_write,
-                                     std::filesystem::perm_options::add, perm_ec);
+        RestoreStagingWrite(stagingPath);
         return false;
     }
-    partial.setAutoRemove(false);
+    remove_partial.keep = true;
     return true;
 }
 
 bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& options,
                     std::size_t total, std::size_t& progress, QtProgressCallback callback) {
     return compressSubDirImpl(zip, std::move(dir), std::move(origDir), options, total, progress,
-                              callback, QString{});
+                              callback, QStringList{}, QString{});
 }
 
 static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
                                std::size_t total, std::size_t& progress,
-                               const QtProgressCallback& callback, const QString& skipPath) {
+                               const QtProgressCallback& callback, const QStringList& skipPaths,
+                               const QString& destAbs) {
     // zip: object where to add the file
     // dir: current real directory
     // origDir: original real directory
@@ -162,7 +357,7 @@ static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const 
         directory.entryInfoList(QDir::AllDirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::Dirs);
     for (const auto& file : std::as_const(subfiles)) {
         if (!compressSubDirImpl(zip, file.absoluteFilePath(), origDir, options, total, progress,
-                                callback, skipPath)) {
+                                callback, skipPaths, destAbs)) {
             return false;
         }
     }
@@ -172,8 +367,15 @@ static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const 
     for (const auto& file : std::as_const(files)) {
         // If it's not a file or it's the compressed file being created or replaced
         const QString path = file.absoluteFilePath();
-        if (!file.isFile() || path == zip->getZipName() ||
-            (!skipPath.isEmpty() && path == skipPath))
+        bool skipped = !file.isFile() || path == zip->getZipName() ||
+                       IsExportStagingFile(path, destAbs);
+        for (const QString& skip : skipPaths) {
+            skipped = skipped || path == skip;
+            if (!file.isSymLink()) {
+                skipped = skipped || SameExistingFile(path, skip);
+            }
+        }
+        if (skipped)
             continue;
 
         // Create relative name for the compressed file
