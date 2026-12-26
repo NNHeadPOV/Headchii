@@ -12,10 +12,14 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string_view>
+#include <thread>
 
 #include "common/logging.h"
+#include "common/polyfill_thread.h"
 #include "common/settings.h"
+#include "common/shutdown_progress.h"
 #include "video_core/dlss_evaluation.h"
 #include "video_core/dlss_mode.h"
 #include "video_core/ocarina_upscale.h"
@@ -823,6 +827,15 @@ void WarmOcarinaDlss(const Device& device, Scheduler& scheduler,
     if (!sizes) {
         return;
     }
+    // The driver compile cannot be cancelled once it starts. Note progress while it runs so a
+    // stop waits for it, instead of treating the emulation thread as stuck after ten seconds.
+    Common::NoteShutdownProgress();
+    std::jthread keep_stop_wait{[](std::stop_token stop) {
+        // Wakes at once when the warm-up is done, so the start does not wait for the second to end.
+        while (Common::StoppableTimedWait(stop, std::chrono::seconds{1})) {
+            Common::NoteShutdownProgress();
+        }
+    }};
     const VkExtent2D render{sizes->render_width, sizes->render_height};
 
     // Colour, depth and motion as OcarinaUpscaler hands them over.
