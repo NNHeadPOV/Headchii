@@ -5,6 +5,7 @@
 // place stay as they were, and no half of a copy is taken for saves.
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -29,6 +30,8 @@
 #endif
 #include <windows.h>
 #include <winioctl.h>
+#else
+#include <sys/stat.h>
 #endif
 
 namespace {
@@ -282,6 +285,37 @@ TEST_CASE("Combine respects the source game across save layouts", "[frontend_com
     SaveDirs::Write(dirs.to, Profile + empty + "new.bin", "empty in source");
     SaveDirs::Write(dirs.to, Profile + "0400486024DEC001/file.bin", "another program");
     std::string error;
+    SECTION("An empty account title parent cannot stand in for its numbered save") {
+        fs::create_directories(FrontendCommon::SaveFolder(dirs.from) / (account + game));
+        SaveDirs::Write(dirs.to, account + game + "0/new.bin", "shared");
+        CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
+        CHECK(error.find("shared save") != std::string::npos);
+        CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+        CHECK(SaveDirs::Read(dirs.to).at(account + game + "0/new.bin") == "shared");
+        CHECK(SaveDirs::Names(dirs.to) == Names{"user"});
+    }
+    SECTION("A device title parent without a numbered save leaves the other save available") {
+        const std::string device = "device/" + game;
+        fs::create_directories(FrontendCommon::SaveFolder(dirs.from) / device);
+        SaveDirs::Write(dirs.to, device + "0/new.bin", "shared");
+        const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        REQUIRE_FALSE(both.empty());
+        CHECK(SaveDirs::Read(both).at(device + "0/new.bin") == "shared");
+    }
+    SECTION("Mixed case title parents keep the numbered save at the factory path") {
+        const std::string mixed = "0400486024dec000/";
+        const std::string user = "account/abcdef01000000000000000000000000/";
+        const std::string upper = "account/ABCDEF01000000000000000000000000/";
+        fs::create_directories(FrontendCommon::SaveFolder(dirs.from) / ("device/" + game));
+        fs::create_directories(FrontendCommon::SaveFolder(dirs.from) / (upper + mixed));
+        SaveDirs::Write(dirs.to, "device/" + mixed + "0/new.bin", "device");
+        SaveDirs::Write(dirs.to, user + game + "0/New.bin", "account");
+        const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        REQUIRE_FALSE(both.empty());
+        const auto combined = SaveDirs::Read(both);
+        CHECK(combined.at("device/" + game + "0/new.bin") == "device");
+        CHECK(combined.at(user + game + "0/New.bin") == "account");
+    }
     SECTION("A shared save may also serve an ID with no legacy entry") {
         SaveDirs::Write(dirs.to, account + game + "0/new.bin", "shared");
         const auto before = SaveDirs::Read(dirs.to);
@@ -507,7 +541,8 @@ TEST_CASE("A second process sees a save migration until commit", "[frontend_comm
     REQUIRE(running.Registered());
     CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
     {
-        FrontendCommon::RunningMark migration{name + "-move"};
+        FrontendCommon::RunningMark migration{name + "-move",
+                                              FrontendCommon::RunningMark::Kind::Migration};
         REQUIRE(migration.Registered());
         std::wstring exe(32768, L'\0');
         const DWORD len = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
@@ -538,21 +573,53 @@ TEST_CASE("A second process sees a save migration until commit", "[frontend_comm
 #endif
 
 TEST_CASE("Another Lichii that runs is noticed", "[frontend_common][save_move]") {
-#ifdef _WIN32
-    // Windows counts the marks, not the processes: two in one are the same to it.
+#ifndef _WIN32
+    const SaveDirs dirs;
+    const char* const old_home = std::getenv("HOME");
+    struct RestoreHome {
+        bool present;
+        std::string value;
+        ~RestoreHome() {
+            if (present) {
+                ::setenv("HOME", value.c_str(), 1);
+            } else {
+                ::unsetenv("HOME");
+            }
+        }
+    } restore{old_home != nullptr, old_home ? old_home : ""};
+    REQUIRE(::setenv("HOME", dirs.root.c_str(), 1) == 0);
+    struct RestoreMask {
+        mode_t previous = ::umask(0777);
+        ~RestoreMask() {
+            ::umask(previous);
+        }
+    } restore_mask;
+#endif
     const std::string name = fmt::format("lichii-test-{:08x}", std::random_device{}());
     FrontendCommon::RunningMark mine{name};
+    REQUIRE(mine.Registered());
+#ifndef _WIN32
+    const auto locks = dirs.root / ".lichii-locks";
+    CHECK((fs::status(locks).permissions() & fs::perms::all) == fs::perms::owner_all);
+    fs::permissions(locks, fs::perms::others_read, fs::perm_options::add);
+    CHECK_FALSE(FrontendCommon::RunningMark{name}.Registered());
+    fs::permissions(locks, fs::perms::owner_all);
+#endif
+    CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
     CHECK_FALSE(mine.OtherRuns());
     {
         FrontendCommon::RunningMark other{name};
+        REQUIRE(other.Registered());
+        FrontendCommon::RunningMark migration{name + "-move",
+                                              FrontendCommon::RunningMark::Kind::Migration};
+        REQUIRE(migration.Registered());
+        CHECK(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
         CHECK(mine.OtherRuns());
         CHECK(other.OtherRuns());
         CHECK(mine.OtherRuns());
     }
     CHECK_FALSE(mine.OtherRuns());
-#else
-    SKIP("Only on Windows");
-#endif
+    CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
 }
 
 TEST_CASE("Combining saves leaves a whole folder or none", "[frontend_common][save_move]") {

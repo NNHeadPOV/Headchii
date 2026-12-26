@@ -293,9 +293,14 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     // for this mark, so it either blocks the change or stops before reading the old path.
     std::unique_ptr<RunningMark> pending;
     const auto begin = [&] {
-        pending = std::make_unique<RunningMark>(RunningMark::MigrationName);
+        // Apply can change the folder twice before this dialog closes.
+        if (!migration) {
+            pending = std::make_unique<RunningMark>(RunningMark::MigrationName,
+                                                    RunningMark::Kind::Migration);
+        }
+        const auto& mark = migration ? migration : pending;
         return game_runs() ? close_game
-                           : (!pending->Registered() || other_runs()) ? close_other : QString{};
+                           : (!mark->Registered() || other_runs()) ? close_other : QString{};
     };
     const auto use = [&] {
         const auto busy = begin();
@@ -305,7 +310,7 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
             stay(tr("Save Data Directory"),
                  tr("Could not save the new directory setting. Check the folder and settings "
                     "file permissions.\n%1").arg(text(to)));
-        } else {
+        } else if (pending) {
             migration = std::move(pending);
         }
     };
@@ -403,7 +408,7 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     }
     // Right after the last look at the old saves: no event is handled and nothing shown in between.
     const bool changed = !made.empty() && set(made);
-    if (changed) {
+    if (changed && pending) {
         migration = std::move(pending);
     }
     const bool cancelled = progress.wasCanceled();

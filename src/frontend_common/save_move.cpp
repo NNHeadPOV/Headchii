@@ -31,6 +31,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -317,14 +318,67 @@ bool RenameFolder(const fs::path& from, const fs::path& to, std::string& error) 
     return Fail(error, "Could not rename the copy to", to, ec);
 }
 
+// Match SaveDataFactory's spelling on both sides before merging. An empty source
+// parent and a destination's numbered save must use the same path in the copy
+// and in its verification list, even on case-sensitive volumes.
+fs::path CombinedName(const fs::path& name) {
+    const auto hex = [](const fs::path& part, size_t length, bool upper) {
+        auto text = Common::FS::PathToUTF8String(part);
+        if (text.size() != length ||
+            text.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
+            return part;
+        }
+        for (auto& c : text) {
+            if (upper && c >= 'a' && c <= 'f') {
+                c = static_cast<char>(c - 'a' + 'A');
+            } else if (!upper && c >= 'A' && c <= 'F') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return fs::path{text};
+    };
+    auto it = name.begin();
+    if (it == name.end() || (*it != "account" && *it != "device")) {
+        return name;
+    }
+    fs::path result = *it++;
+    if (result == "account" && it != name.end()) {
+        result /= hex(*it++, 32, false);
+    }
+    if (it != name.end()) {
+        result /= hex(*it++, 16, true);
+    }
+    for (; it != name.end(); ++it) {
+        result /= *it;
+    }
+    return result;
+}
+
+bool NormalizeSaveNames(SaveList& list, std::string& error) {
+    SaveList normalized;
+    for (const auto& name : list.folders) {
+        if (!normalized.folders.insert(CombinedName(name)).second) {
+            return Fail(error, "Two save folders differ only in case", name);
+        }
+    }
+    for (const auto& [name, file] : list.files) {
+        const auto key = CombinedName(name);
+        if (normalized.folders.contains(key) || !normalized.files.emplace(key, file).second) {
+            return Fail(error, "Two save entries differ only in case", name);
+        }
+    }
+    list = std::move(normalized);
+    return true;
+}
+
 /// SaveDataFactory prints the legacy user as high/low words, but account paths use the
 /// UUID's bytes in memory order. Future paths also clear the program ID's low byte.
 /// Keep distinct legacy IDs separate when no future path shadows them.
-std::pair<std::string, std::string> SaveKeys(const fs::path& relative) {
+std::pair<std::string, std::string> SaveKeys(const fs::path& relative, bool directory) {
     std::vector<std::string> parts;
     for (const fs::path& part : relative) {
         parts.push_back(Common::FS::PathToUTF8String(part));
-        if (parts.size() == 3) {
+        if (parts.size() == 5) {
             break;
         }
     }
@@ -340,11 +394,21 @@ std::pair<std::string, std::string> SaveKeys(const fs::path& relative) {
         }
         return true;
     };
-    if (parts.size() == 3 && (parts[0] == "0000000000000000" || parts[0] == "account") &&
+    // SaveDataFactory opens the numbered directory. Its parent alone (or a file
+    // named "0") cannot supply the save for any of the matching program IDs.
+    const auto numbered = [&](size_t index) {
+        return parts.size() > index && parts[index] == "0" &&
+               (directory || parts.size() > index + 1);
+    };
+    if (parts.size() >= 3 && (parts[0] == "0000000000000000" || parts[0] == "account") &&
         hex(parts[1], 32) && hex(parts[2], 16)) {
-        if (parts[0] == "account") {
+        if (parts[0] == "account" && numbered(3)) {
             const auto id = parts[1] + "/" + parts[2];
             return {"future/" + id, "future/" + id};
+        }
+        if (parts[0] == "account") {
+            const auto key = "path/account/" + parts[1] + "/" + parts[2];
+            return {key, key};
         }
         std::string uuid;
         for (size_t i = 32; i != 0; i -= 2) {
@@ -354,12 +418,14 @@ std::pair<std::string, std::string> SaveKeys(const fs::path& relative) {
         return {"legacy/" + uuid + "/" + parts[2],
                 "future/" + owner + "/" + parts[2].substr(0, 14) + "00"};
     }
-    if (parts.size() >= 2 && parts[0] == "device" && hex(parts[1], 16)) {
+    if (parts.size() >= 2 && parts[0] == "device" && hex(parts[1], 16) && numbered(2)) {
         const auto key = "future/device/" + parts[1];
         return {key, key};
     }
     if (parts.size() >= 2 && (parts[0] == "device" || parts[0] == "cache")) {
         parts.resize(2);
+    } else if (parts.size() > 3) {
+        parts.resize(3);
     }
     std::string key{"path"};
     for (const std::string& part : parts) {
@@ -368,13 +434,63 @@ std::pair<std::string, std::string> SaveKeys(const fs::path& relative) {
     return {key, key};
 }
 
+#ifndef _WIN32
+// Leave the inode in place for late openers. The kernel releases the lock on
+// close, including a crash.
+int OpenMark(std::string_view name, int mode) {
+    // Keep the names out of shared temporary storage. All profiles under the
+    // same home must see each other, including portable installations.
+    const auto home = Common::FS::GetHomeDirectory();
+    if (!home.is_absolute() || name.find('/') != std::string_view::npos) {
+        return -1;
+    }
+    const auto folder = home / ".lichii-locks";
+    // A restrictive umask must not prevent this launch or the next from
+    // opening its own private marks. Never open up a shared directory.
+    struct stat initial {};
+    if ((::mkdir(folder.c_str(), 0700) != 0 && errno != EEXIST) ||
+        ::lstat(folder.c_str(), &initial) != 0 || !S_ISDIR(initial.st_mode) ||
+        initial.st_uid != ::geteuid() || (initial.st_mode & 0077) != 0 ||
+        ((initial.st_mode & 0700) != 0700 && ::chmod(folder.c_str(), 0700) != 0)) {
+        return -1;
+    }
+    const int dir = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) {
+        return -1;
+    }
+    struct stat directory {};
+    if (::fstat(dir, &directory) != 0 || directory.st_uid != ::geteuid() ||
+        (directory.st_mode & 0777) != 0700) {
+        ::close(dir);
+        return -1;
+    }
+    const auto file = fmt::format("{}.lock", name);
+    const int fd = ::openat(dir, file.c_str(),
+                            O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    ::close(dir);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat info {};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
+        info.st_nlink != 1 || ((info.st_mode & 0777) != 0600 && ::fchmod(fd, 0600) != 0) ||
+        ::flock(fd, mode | LOCK_NB) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
 } // Anonymous namespace
 
-RunningMark::RunningMark(std::string_view name_)
-    : name{fs::path{fmt::format("Local\\{}-running", name_)}.wstring()} {
+RunningMark::RunningMark(std::string_view name_, [[maybe_unused]] Kind kind)
 #ifdef _WIN32
+    : name{fs::path{fmt::format("Local\\{}-running", name_)}.wstring()} {
     // Holding a reference is enough. A lower-integrity process may not have modify access.
     handle = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE);
+#else
+    : name{name_}, handle{OpenMark(name, kind == Kind::Migration ? LOCK_EX : LOCK_SH)} {
 #endif
 }
 
@@ -382,6 +498,10 @@ RunningMark::~RunningMark() {
 #ifdef _WIN32
     if (handle != nullptr) {
         CloseHandle(handle);
+    }
+#else
+    if (handle >= 0) {
+        ::close(handle);
     }
 #endif
 }
@@ -395,7 +515,7 @@ bool RunningMark::Registered() const {
 #ifdef _WIN32
     return handle != nullptr;
 #else
-    return true;
+    return handle >= 0;
 #endif
 }
 
@@ -409,6 +529,12 @@ bool RunningMark::MigrationPending([[maybe_unused]] std::string_view name_) {
     CloseHandle(pending);
     return true;
 #else
+    // Startups can check concurrently. A mover holds this mark exclusively.
+    const int probe = OpenMark(name_, LOCK_SH);
+    if (probe < 0) {
+        return true;
+    }
+    ::close(probe);
     return false;
 #endif
 }
@@ -424,7 +550,16 @@ bool RunningMark::OtherRuns() {
     // It can't be opened if another user's or an administrator's program made it.
     return GetLastError() == ERROR_ALREADY_EXISTS || handle == nullptr;
 #else
-    return false;
+    // Converting a shared flock to exclusive may first release it. Serialize
+    // probes so that two movers cannot both miss the other's running mark.
+    const int probe = OpenMark(name + "-probe", LOCK_EX);
+    if (probe < 0) {
+        return true;
+    }
+    const bool other = ::flock(handle, LOCK_EX | LOCK_NB) != 0;
+    const bool registered = ::flock(handle, LOCK_SH | LOCK_NB) == 0;
+    ::close(probe);
+    return other || !registered;
 #endif
 }
 
@@ -535,7 +670,11 @@ bool CopySaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
         if (done) {
             // "user" itself can have been created above. A flush failure leaves the
             // published copy alone and prevents the caller from changing its setting.
-            return SyncCopy(target.parent_path(), true, error) && SyncCopy(to, true, error);
+            if (SyncCopy(target.parent_path(), true, error) && SyncCopy(to, true, error)) {
+                return true;
+            }
+            error += " " + Tell("The copy remains here", target, {});
+            return false;
         }
         if (!done && was_empty) {
             fs::create_directory(target, ec);
@@ -563,19 +702,20 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
     const auto gather = [&](SaveList& list) {
         SaveList there;
         if (!ListFolder(SaveFolder(from), {}, 0, list, error) ||
-            !ListFolder(SaveFolder(to), {}, 0, there, error)) {
+            !ListFolder(SaveFolder(to), {}, 0, there, error) ||
+            !NormalizeSaveNames(list, error) || !NormalizeSaveNames(there, error)) {
             return false;
         }
         std::set<std::string> taken;
         std::set<std::string> aliases;
-        const auto take = [&](const fs::path& name) {
-            const auto [key, alias] = SaveKeys(name);
+        const auto take = [&](const fs::path& name, bool directory) {
+            const auto [key, alias] = SaveKeys(name, directory);
             taken.insert(key);
             aliases.insert(alias);
         };
         bool ambiguous = false;
-        const auto available = [&](const fs::path& name) {
-            const auto [key, alias] = SaveKeys(name);
+        const auto available = [&](const fs::path& name, bool directory) {
+            const auto [key, alias] = SaveKeys(name, directory);
             // A future save may serve several program IDs. Dropping it in favour of
             // one exact legacy ID would leave the others without their shared save.
             if (aliases.contains(key) && !taken.contains(key)) {
@@ -584,18 +724,18 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
             return !taken.contains(key) && !aliases.contains(key) && !taken.contains(alias);
         };
         for (const auto& [name, file] : list.files) {
-            take(name);
+            take(name, false);
         }
         for (const fs::path& name : list.folders) {
-            take(name);
+            take(name, true);
         }
         for (const auto& [name, file] : there.files) {
-            if (available(name)) {
+            if (available(name, false)) {
                 list.files.emplace(name, file);
             }
         }
         for (const fs::path& name : there.folders) {
-            if (available(name)) {
+            if (available(name, true)) {
                 list.folders.insert(name);
             }
         }

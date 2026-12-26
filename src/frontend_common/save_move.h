@@ -18,11 +18,12 @@
 /// `error` receives English text in UTF-8.
 namespace FrontendCommon {
 
-/// Shows other processes that this one runs, for as long as it lives. Only on Windows, and versions
-/// without it are not noticed.
+/// Shows other processes that this one runs, for as long as it lives. On POSIX the
+/// marks are shared by instances using the same private home directory.
 class RunningMark {
 public:
-    explicit RunningMark(std::string_view name);
+    enum class Kind { Instance, Migration };
+    explicit RunningMark(std::string_view name, Kind kind = Kind::Instance);
     ~RunningMark();
 
     RunningMark(const RunningMark&) = delete;
@@ -39,8 +40,13 @@ public:
     [[nodiscard]] bool OtherRuns();
 
 private:
-    [[maybe_unused]] std::wstring name;
-    [[maybe_unused]] void* handle{};
+#ifdef _WIN32
+    std::wstring name;
+    void* handle{};
+#else
+    std::string name;
+    int handle{-1};
+#endif
 };
 
 enum class SaveStep {
