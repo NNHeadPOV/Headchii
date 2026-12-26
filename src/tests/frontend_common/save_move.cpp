@@ -19,7 +19,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include "common/fs/path_util.h"
 #include "frontend_common/save_move.h"
+#include "tests/common/restore_eden_path.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -302,6 +304,43 @@ TEST_CASE("Combine respects the source game across save layouts", "[frontend_com
         REQUIRE_FALSE(both.empty());
         CHECK(SaveDirs::Read(both).at(device + "0/new.bin") == "shared");
     }
+    SECTION("Changing case cannot activate a stale save over a legacy save") {
+        const std::string legacy = "0000000000000000/00000000000000000000000000000000/";
+        for (const auto& side : {dirs.from, dirs.to}) {
+            SaveDirs::Write(side, legacy + game + "current.bin", "current");
+            SaveDirs::Write(side, "device/0400486024dec000/0/stale.bin", "stale");
+            const auto before = SaveDirs::Read(side);
+            CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
+            CHECK(error.find("hide another save") != std::string::npos);
+            CHECK(SaveDirs::Read(side) == before);
+            CHECK(SaveDirs::Names(dirs.to) == Names{"user"});
+            fs::remove_all(FrontendCommon::SaveFolder(side) / "device");
+        }
+    }
+    SECTION("A canonical source wins over a stale lowercase destination") {
+        SaveDirs::Write(dirs.from, "device/" + game + "0/current.bin", "current");
+        SaveDirs::Write(dirs.to, "device/0400486024dec000/0/stale.bin", "stale");
+        const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        REQUIRE_FALSE(both.empty());
+        const auto combined = SaveDirs::Read(both);
+        CHECK(combined.at("device/" + game + "0/current.bin") == "current");
+        CHECK_FALSE(combined.contains("device/" + game + "0/stale.bin"));
+        CHECK(combined.at(other + game + "0/new.bin") == "other profile");
+    }
+    SECTION("A renamed source cannot displace either destination layout") {
+        SaveDirs::Write(dirs.from, "device/0400486024dec000/0/stale.bin", "stale");
+        SECTION("Legacy") {
+            SaveDirs::Write(dirs.to, "0000000000000000/00000000000000000000000000000000/" +
+                                         game + "current.bin", "current");
+        }
+        SECTION("Numbered") {
+            SaveDirs::Write(dirs.to, "device/" + game + "0/current.bin", "current");
+        }
+        const auto before = SaveDirs::Read(dirs.to);
+        CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
+        CHECK(error.find("hide another save") != std::string::npos);
+        CHECK(SaveDirs::Read(dirs.to) == before);
+    }
     SECTION("Mixed case title parents keep the numbered save at the factory path") {
         const std::string mixed = "0400486024dec000/";
         const std::string user = "account/abcdef01000000000000000000000000/";
@@ -575,6 +614,14 @@ TEST_CASE("A second process sees a save migration until commit", "[frontend_comm
 TEST_CASE("Another Lichii that runs is noticed", "[frontend_common][save_move]") {
 #ifndef _WIN32
     const SaveDirs dirs;
+    using Common::FS::EdenPath;
+    struct RestoreConfig {
+        fs::path path = Common::FS::GetEdenPath(EdenPath::ConfigDir);
+        ~RestoreConfig() {
+            Tests::RestoreEdenPath(EdenPath::ConfigDir, path);
+        }
+    } restore_config;
+    Common::FS::SetEdenPath(EdenPath::ConfigDir, dirs.root);
     const char* const old_home = std::getenv("HOME");
     struct RestoreHome {
         bool present;
@@ -587,7 +634,7 @@ TEST_CASE("Another Lichii that runs is noticed", "[frontend_common][save_move]")
             }
         }
     } restore{old_home != nullptr, old_home ? old_home : ""};
-    REQUIRE(::setenv("HOME", dirs.root.c_str(), 1) == 0);
+    REQUIRE(::setenv("HOME", (dirs.root / "missing").c_str(), 1) == 0);
     struct RestoreMask {
         mode_t previous = ::umask(0777);
         ~RestoreMask() {
@@ -598,11 +645,18 @@ TEST_CASE("Another Lichii that runs is noticed", "[frontend_common][save_move]")
     const std::string name = fmt::format("lichii-test-{:08x}", std::random_device{}());
     FrontendCommon::RunningMark mine{name};
     REQUIRE(mine.Registered());
-#ifndef _WIN32
+#ifdef _WIN32
+    const auto probe_name = fs::path{"Local\\" + name + "-running-probe"}.wstring();
+    const HANDLE probe = CreateMutexExW(nullptr, probe_name.c_str(), 0, SYNCHRONIZE);
+    REQUIRE(probe != nullptr);
+    CHECK(mine.OtherRuns());
+    CHECK(mine.Registered());
+    CloseHandle(probe);
+#else
     const auto locks = dirs.root / ".lichii-locks";
     CHECK((fs::status(locks).permissions() & fs::perms::all) == fs::perms::owner_all);
     fs::permissions(locks, fs::perms::others_read, fs::perm_options::add);
-    CHECK_FALSE(FrontendCommon::RunningMark{name}.Registered());
+    CHECK(FrontendCommon::RunningMark{name}.Registered());
     fs::permissions(locks, fs::perms::owner_all);
 #endif
     CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
@@ -621,6 +675,142 @@ TEST_CASE("Another Lichii that runs is noticed", "[frontend_common][save_move]")
     CHECK_FALSE(mine.OtherRuns());
     CHECK_FALSE(FrontendCommon::RunningMark::MigrationPending(name + "-move"));
 }
+
+#ifndef _WIN32
+TEST_CASE("Combine excludes other profiles using either destination path",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    fs::create_directories(dirs.to / "user");
+    fs::create_directory_symlink(dirs.to / "user", dirs.root / "user");
+    FrontendCommon::SaveTreeMark mover;
+    {
+        FrontendCommon::SaveTreeMark peer;
+        REQUIRE(peer.Acquire(dirs.to));
+        dirs.FillTarget();
+        CHECK_FALSE(mover.BeginMove(dirs.to));
+        REQUIRE(mover.EndMove());
+        CHECK_FALSE(mover.BeginMove(dirs.root));
+        REQUIRE(mover.EndMove());
+    }
+    REQUIRE(mover.BeginMove(dirs.to));
+    FrontendCommon::SaveTreeMark startup;
+    CHECK_FALSE(startup.Acquire(dirs.root));
+    CHECK_FALSE(startup.Acquire(dirs.to));
+}
+
+TEST_CASE("A user link to the save root does not conflict with itself",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    fs::create_directory_symlink(".", dirs.to / "user");
+    std::string error;
+    FrontendCommon::SaveTreeMark active;
+    REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error, &active));
+    CHECK_FALSE(FrontendCommon::SaveTreeMark{}.Acquire(dirs.to));
+    REQUIRE(active.EndMove());
+    CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+    {
+        FrontendCommon::SaveTreeMark peer;
+        REQUIRE(peer.Acquire(dirs.to));
+        CHECK_FALSE(active.BeginMove(dirs.to));
+        REQUIRE(active.EndMove());
+    }
+    REQUIRE(active.BeginMove(dirs.to));
+    CHECK_FALSE(FrontendCommon::SaveTreeMark{}.Acquire(dirs.to));
+    REQUIRE(active.EndMove());
+}
+
+TEST_CASE("Copy excludes peers at a free destination through commit",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    SECTION("Only the root exists") {
+        REQUIRE_FALSE(fs::exists(dirs.to / "user"));
+    }
+    SECTION("A peer has the empty save directory open") {
+        fs::create_directories(FrontendCommon::SaveFolder(dirs.to));
+    }
+    std::string error;
+    FrontendCommon::SaveTreeMark destination;
+    {
+        FrontendCommon::SaveTreeMark peer;
+        REQUIRE(peer.Acquire(dirs.to));
+        CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error, &destination));
+        CHECK(SaveDirs::Read(dirs.to).empty());
+    }
+    REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error, &destination));
+    CHECK_FALSE(FrontendCommon::SaveTreeMark{}.Acquire(dirs.to));
+    FrontendCommon::SaveTreeMark active;
+    active.Swap(destination);
+    REQUIRE(active.EndMove());
+    CHECK(FrontendCommon::SaveTreeMark{}.Acquire(dirs.to));
+    fs::create_directories(dirs.root / "user");
+    fs::create_directory_symlink(FrontendCommon::SaveFolder(dirs.to),
+                                 FrontendCommon::SaveFolder(dirs.root));
+    FrontendCommon::SaveTreeMark mover;
+    CHECK_FALSE(mover.BeginMove(dirs.root));
+    CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+}
+
+TEST_CASE("A first save is protected through a peer's link", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    FrontendCommon::SaveTreeMark peer;
+    REQUIRE(peer.Acquire(dirs.to));
+    REQUIRE_FALSE(fs::exists(FrontendCommon::SaveFolder(dirs.to)));
+    REQUIRE(peer.PrepareForWrite(dirs.to));
+    fs::create_directories(dirs.root / "user");
+    fs::create_directory_symlink(FrontendCommon::SaveFolder(dirs.to),
+                                 FrontendCommon::SaveFolder(dirs.root));
+    FrontendCommon::SaveTreeMark mover;
+    CHECK_FALSE(mover.BeginMove(dirs.root));
+    REQUIRE(mover.EndMove());
+}
+
+TEST_CASE("A refused save location cannot be written", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    FrontendCommon::SaveTreeMark mover;
+    REQUIRE(mover.BeginMove(dirs.from));
+    FrontendCommon::SaveTreeMark peer;
+    REQUIRE(peer.Acquire(dirs.to));
+    CHECK_FALSE(peer.PrepareForWrite(dirs.from));
+    CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(dirs.to)));
+}
+
+TEST_CASE("Save locks follow a linked save directory", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    fs::create_directories(dirs.to / "user");
+    fs::create_directory_symlink(FrontendCommon::SaveFolder(dirs.from),
+                                 FrontendCommon::SaveFolder(dirs.to));
+    {
+        FrontendCommon::SaveTreeMark peer;
+        REQUIRE(peer.Acquire(dirs.to));
+        FrontendCommon::SaveTreeMark mover;
+        CHECK_FALSE(mover.BeginMove(dirs.from));
+        REQUIRE(mover.EndMove());
+    }
+    FrontendCommon::SaveTreeMark mover;
+    REQUIRE(mover.BeginMove(dirs.to));
+    bool busy = false;
+    CHECK_FALSE(FrontendCommon::SaveTreeMark{}.Acquire(dirs.from, &busy));
+    CHECK(busy);
+}
+
+TEST_CASE("A failed source upgrade keeps the active registration", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    FrontendCommon::SaveTreeMark active;
+    REQUIRE(active.Acquire(dirs.from));
+    {
+        FrontendCommon::SaveTreeMark other;
+        REQUIRE(other.Acquire(dirs.from));
+        CHECK_FALSE(active.BeginMove(dirs.from));
+        REQUIRE(active.EndMove());
+        CHECK_FALSE(other.BeginMove(dirs.from));
+        REQUIRE(other.EndMove());
+    }
+    REQUIRE(active.BeginMove(dirs.from));
+    CHECK_FALSE(FrontendCommon::SaveTreeMark{}.Acquire(dirs.from));
+    REQUIRE(active.EndMove());
+    CHECK(FrontendCommon::SaveTreeMark{}.Acquire(dirs.from));
+}
+#endif
 
 TEST_CASE("Combining saves leaves a whole folder or none", "[frontend_common][save_move]") {
     // Three files copied, three compared, put in place
@@ -711,6 +901,12 @@ TEST_CASE("The new place can be the old one or lie inside it", "[frontend_common
     const fs::path inside = FrontendCommon::SaveFolder(dirs.from) / "in";
     CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, inside, error) == SaveTarget::InsideOld);
     CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, inside, {}, error));
+
+#ifndef _WIN32
+    const auto overlap = dirs.from / "user";
+    CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, overlap, {}, error));
+    CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(overlap)));
+#endif
 
     // By way of a link to a folder below the old saves
     fs::create_directory(inside);

@@ -50,6 +50,7 @@ ConfigureGeneral::ConfigureGeneral(const Core::System& system_,
 ConfigureGeneral::~ConfigureGeneral() = default;
 
 void ConfigureGeneral::SetConfiguration() {
+    ui->button_reset_defaults->setEnabled(!system.IsPoweredOn());
     UpdateExternalContentList();
 }
 
@@ -98,6 +99,9 @@ void ConfigureGeneral::SetResetCallback(std::function<void()> callback) {
 }
 
 void ConfigureGeneral::ResetDefaults() {
+    if (system.IsPoweredOn()) {
+        return;
+    }
     SettingsCard::Message confirmation{
         this,
         470,
@@ -106,7 +110,7 @@ void ConfigureGeneral::ResetDefaults() {
            "your games or saves. A running game must stop first."),
         tr("Reset all settings"),
         tr("Cancel")};
-    if (confirmation.exec() != QDialog::Accepted) {
+    if (confirmation.exec() != QDialog::Accepted || system.IsPoweredOn()) {
         return;
     }
     UISettings::values.reset_to_defaults = true;

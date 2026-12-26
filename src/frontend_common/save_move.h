@@ -19,7 +19,7 @@
 namespace FrontendCommon {
 
 /// Shows other processes that this one runs, for as long as it lives. On POSIX the
-/// marks are shared by instances using the same private home directory.
+/// marks are shared by instances using the same config directory.
 class RunningMark {
 public:
     enum class Kind { Instance, Migration };
@@ -46,6 +46,36 @@ private:
 #else
     std::string name;
     int handle{-1};
+#endif
+};
+
+/// POSIX profiles and accounts can share a save location. Hold the directory
+/// open while selected. Exclude peers on both sides during a move.
+/// Windows already checks all windows in the session.
+class SaveTreeMark {
+public:
+    SaveTreeMark() = default;
+    ~SaveTreeMark();
+    SaveTreeMark(const SaveTreeMark&) = delete;
+    SaveTreeMark& operator=(const SaveTreeMark&) = delete;
+
+    static SaveTreeMark& Active();
+    [[nodiscard]] bool Acquire(const std::filesystem::path& path, bool* busy = nullptr);
+    /// Include the first save folder in the registration before using it.
+    [[nodiscard]] bool PrepareForWrite(const std::filesystem::path& path);
+    [[nodiscard]] bool BeginMove(const std::filesystem::path& path);
+    /// Hold the new tree through commit and the old empty folder through rename.
+    [[nodiscard]] bool BeginCopy(const std::filesystem::path& path,
+                                 const std::filesystem::path& staged, SaveTreeMark& previous);
+    [[nodiscard]] bool EndMove();
+    void Swap(SaveTreeMark& other);
+
+private:
+#ifndef _WIN32
+    int root{-1};
+    int user{-1};
+    int saves{-1};
+    bool upgrading{};
 #endif
 };
 
@@ -85,8 +115,10 @@ enum class SaveTarget {
 
 /// Copies the saves of `from` to `to`, which has to be Free, and compares them. They are there as a
 /// whole or not at all. Fails if a save changed meanwhile, or at a link among the saves.
+/// To keep the destination locked, pass a fresh mark, then call EndMove after committing.
 [[nodiscard]] bool CopySaves(const std::filesystem::path& from, const std::filesystem::path& to,
-                             const SaveHook& hook, std::string& error);
+                             const SaveHook& hook, std::string& error,
+                             SaveTreeMark* destination = nullptr);
 
 /// Makes a new save data directory in `to`, which has to be Filled, with a copy of both. Where both
 /// have a save of the same game and profile, the one of `from` is taken as a whole. A shared

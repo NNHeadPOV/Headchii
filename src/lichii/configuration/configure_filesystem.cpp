@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <filesystem>
+#include <optional>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
@@ -199,11 +200,15 @@ void TellSavesMoved(QWidget* parent, const std::filesystem::path& from,
             Common::FS::PathToUTF8String(FrontendCommon::SaveFolder(directory))));
     };
     const QString old_folder = text(from);
+    const auto old_in_use = [&] {
+        FrontendCommon::SaveTreeMark original;
+        return FrontendCommon::RunningMark::OfLichii().OtherRuns() || !original.BeginMove(from);
+    };
     const QString what_next =
-        FrontendCommon::RunningMark::OfLichii().OtherRuns()
+        old_in_use()
             ? ConfigureFilesystem::tr(
-                  "Another Lichii was opened meanwhile and may still save in the old folder. "
-                  "Close it, and check this setting again before you delete anything.")
+                  "The old folder may still be in use. Check other Lichii windows. "
+                  "Check this setting again before you delete anything.")
             : ConfigureFilesystem::tr(
                   "Start your games first and check that your saves are there. After that you can "
                   "delete the old folder yourself. Lichii never deletes it.");
@@ -274,7 +279,12 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
                                  tr("The save data directory was not changed."));
     };
     const auto set = [this, &rollback_failed](const fs::path& path) {
-        return config.CommitSaveDirectory(path, &rollback_failed);
+        SaveTreeMark next;
+        if (!next.Acquire(path) || !config.CommitSaveDirectory(path, &rollback_failed)) {
+            return false;
+        }
+        SaveTreeMark::Active().Swap(next);
+        return true;
     };
     const auto game_runs = [] { return QtCommon::system->IsPoweredOn(); };
     const auto other_runs = [] { return RunningMark::OfLichii().OtherRuns(); };
@@ -335,7 +345,8 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     }
 
     const QString places =
-        tr("Close older versions of Lichii first: they would go on saving in the old location.") +
+        tr("Close all other Lichii windows using either location first, including older "
+           "versions and other profiles. They could keep saving to the original folders.") +
         QStringLiteral("\n\n") +
         tr("Old: %1\nNew: %2").arg(text(SaveFolder(from)), text(SaveFolder(to)));
     bool combine = false;
@@ -387,6 +398,13 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     }
     }
 
+    std::optional<SaveTreeMark> destination;
+    if (combine && !destination.emplace().BeginMove(to)) {
+        destination.reset();
+        return stay(tr("Migration Failed"),
+                    tr("Could not lock the destination. Check for overlapping folders, "
+                       "other windows using this location, or missing permissions."));
+    }
     QProgressDialog progress(tr("Copying save data..."), tr("Cancel"), 0, 0, parent);
     progress.setWindowModality(Qt::ApplicationModal);
     progress.setMinimumDuration(0);
@@ -397,17 +415,30 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
         QCoreApplication::processEvents();
         if (step == SaveStep::PutInPlace) { // One can have been started during the copy
             in_use = begin();
+            if (in_use.isEmpty() && !SaveTreeMark::Active().BeginMove(from)) {
+                in_use = tr("Could not lock the source. Close other windows using it "
+                            "and check folder permissions.");
+            }
         }
         return in_use.isEmpty() && !progress.wasCanceled();
     };
     fs::path made;
     if (combine) {
         made = CombineSaves(from, to, hook, error);
-    } else if (CopySaves(from, to, hook, error)) {
+    } else if (CopySaves(from, to, hook, error, &destination.emplace())) {
         made = to;
     }
     // Right after the last look at the old saves: no event is handled and nothing shown in between.
-    const bool changed = !made.empty() && set(made);
+    const bool changed = !made.empty() &&
+                         (combine ? set(made) : config.CommitSaveDirectory(made, &rollback_failed));
+    if (changed && !combine) {
+        SaveTreeMark::Active().Swap(*destination);
+    }
+    destination.reset();
+    const bool restored = SaveTreeMark::Active().EndMove();
+    if (!changed && !restored) {
+        in_use = tr("Could not restore the save directory lock. Restart before playing.");
+    }
     if (changed && pending) {
         migration = std::move(pending);
     }
@@ -431,6 +462,12 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
 
     // The path is already committed. Wait for the settings window to close before
     // showing the notice, in case the user changes the directory again with Apply.
+    if (!restored) {
+        QMessageBox::warning(parent, tr("Save Data Directory"),
+                             tr("The copy was saved, but its directory lock could not be "
+                                "restored. Restart before playing."));
+        return;
+    }
     QWidget* const main_window = window()->parentWidget();
     connect(
         this, &QObject::destroyed, main_window,
