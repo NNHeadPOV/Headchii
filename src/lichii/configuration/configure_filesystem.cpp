@@ -260,13 +260,21 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
     const auto text = [](const fs::path& path) {
         return QString::fromStdString(Common::FS::PathToUTF8String(path));
     };
-    const auto stay = [parent](const QString& title, const QString& why) {
+    bool rollback_failed = false;
+    const auto stay = [parent, &rollback_failed](const QString& title, const QString& why) {
+        if (rollback_failed) {
+            QMessageBox::warning(parent, title,
+                                 tr("The previous save directory is still in use, but its "
+                                    "setting could not be restored. Check the save directory "
+                                    "before playing after a restart."));
+            return;
+        }
         QMessageBox::warning(parent, title,
                              why + QStringLiteral("\n\n") +
                                  tr("The save data directory was not changed."));
     };
-    const auto set = [this](const fs::path& path) {
-        return config.CommitSaveDirectory(path);
+    const auto set = [this, &rollback_failed](const fs::path& path) {
+        return config.CommitSaveDirectory(path, &rollback_failed);
     };
     const auto game_runs = [] { return QtCommon::system->IsPoweredOn(); };
     const auto other_runs = [] { return RunningMark::OfLichii().OtherRuns(); };

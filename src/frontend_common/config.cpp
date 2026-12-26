@@ -783,8 +783,11 @@ void Config::SaveCoreValues() {
     EndGroup();
 }
 
-bool Config::CommitSaveDirectory(const std::filesystem::path& path) {
+bool Config::CommitSaveDirectory(const std::filesystem::path& path, bool* rollback_failed) {
     using Common::FS::EdenPath;
+    if (rollback_failed) {
+        *rollback_failed = false;
+    }
     if (!global || !Common::FS::IsDir(path)) {
         return false;
     }
@@ -804,6 +807,9 @@ bool Config::CommitSaveDirectory(const std::filesystem::path& path) {
         SaveDataStorageValues();
         if (!WriteToIni()) {
             LOG_ERROR(Config, "Could not write back the previous save directory");
+            if (rollback_failed) {
+                *rollback_failed = true;
+            }
         }
         return false;
     }

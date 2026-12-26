@@ -83,7 +83,8 @@ enum class SaveTarget {
                              const SaveHook& hook, std::string& error);
 
 /// Makes a new save data directory in `to`, which has to be Filled, with a copy of both. Where both
-/// have a save of the same game and profile, the one of `from` is taken, as a whole. The directory
+/// have a save of the same game and profile, the one of `from` is taken as a whole. A shared
+/// destination save that would be hidden by one legacy program stops the move. The directory
 /// is there as a whole or not at all. Returns it, or an empty path if that failed.
 [[nodiscard]] std::filesystem::path CombineSaves(const std::filesystem::path& from,
                                                  const std::filesystem::path& to,

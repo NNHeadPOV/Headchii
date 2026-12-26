@@ -30,6 +30,7 @@
 #else
 #include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -125,6 +126,54 @@ bool ListFolder(const fs::path& from, const fs::path& relative, int depth, SaveL
     return ec ? Fail(error, "Could not read the folder", from, ec) : true;
 }
 
+bool SyncCopy(const fs::path& path, bool directory, std::string& error) {
+#ifdef _WIN32
+    if (directory) {
+        return true; // The containing folder is published with MOVEFILE_WRITE_THROUGH.
+    }
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    const bool read_only = attributes != INVALID_FILE_ATTRIBUTES &&
+                           (attributes & FILE_ATTRIBUTE_READONLY) != 0;
+    if (read_only && !SetFileAttributesW(path.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY)) {
+        return Fail(error, "Could not prepare the copy for flushing", path,
+                    {static_cast<int>(GetLastError()), std::system_category()});
+    }
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const bool flushed = file != INVALID_HANDLE_VALUE && FlushFileBuffers(file) != FALSE;
+    const DWORD failure = GetLastError();
+    if (file != INVALID_HANDLE_VALUE) {
+        CloseHandle(file);
+    }
+    if (read_only && !SetFileAttributesW(path.c_str(), attributes)) {
+        return Fail(error, "Could not restore the read-only attribute", path,
+                    {static_cast<int>(GetLastError()), std::system_category()});
+    }
+    if (flushed) {
+        return true;
+    }
+    const std::error_code ec{static_cast<int>(failure), std::system_category()};
+#else
+    // The user-selected destination and its user directory can themselves be links.
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC |
+                                           (directory ? O_DIRECTORY : O_NOFOLLOW));
+    if (fd >= 0) {
+        const int result = ::fsync(fd);
+        const int failure = errno;
+        const bool unsupported = directory && (failure == EINVAL || failure == ENOTSUP);
+        if (::close(fd) == 0 && (result == 0 || unsupported)) {
+            return true;
+        }
+        if (result != 0) {
+            errno = failure;
+        }
+    }
+    const std::error_code ec{errno, std::generic_category()};
+#endif
+    return Fail(error, "Could not flush the copy", path, ec);
+}
+
 bool CopyList(const SaveList& list, const fs::path& to, const SaveHook& hook, std::string& error) {
     std::error_code ec;
     fs::create_directories(to, ec);
@@ -144,8 +193,17 @@ bool CopyList(const SaveList& list, const fs::path& to, const SaveHook& hook, st
         if (!fs::copy_file(file.source, to / name, ec)) {
             return Fail(error, "Could not copy", file.source, ec);
         }
+        if (!SyncCopy(to / name, false, error)) {
+            return false;
+        }
     }
-    return true;
+    // Children before their parents, including empty folders.
+    for (auto it = list.folders.rbegin(); it != list.folders.rend(); ++it) {
+        if (!SyncCopy(to / *it, true, error)) {
+            return false;
+        }
+    }
+    return SyncCopy(to, true, error);
 }
 
 bool SameBytes(const fs::path& a, const fs::path& b, std::vector<char>& a_part,
@@ -245,7 +303,7 @@ bool RenameFolder(const fs::path& from, const fs::path& to, std::string& error) 
             std::this_thread::sleep_for(std::chrono::milliseconds{50});
         }
 #ifdef _WIN32
-        if (MoveFileExW(from.c_str(), to.c_str(), 0) != FALSE) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE) {
             return true;
         }
         ec = {static_cast<int>(GetLastError()), std::system_category()};
@@ -315,7 +373,8 @@ std::pair<std::string, std::string> SaveKeys(const fs::path& relative) {
 RunningMark::RunningMark(std::string_view name_)
     : name{fs::path{fmt::format("Local\\{}-running", name_)}.wstring()} {
 #ifdef _WIN32
-    handle = CreateMutexW(nullptr, FALSE, name.c_str());
+    // Holding a reference is enough. A lower-integrity process may not have modify access.
+    handle = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE);
 #endif
 }
 
@@ -361,7 +420,7 @@ bool RunningMark::OtherRuns() {
         CloseHandle(handle);
     }
     SetLastError(ERROR_SUCCESS);
-    handle = CreateMutexW(nullptr, FALSE, name.c_str());
+    handle = CreateMutexExW(nullptr, name.c_str(), 0, SYNCHRONIZE);
     // It can't be opened if another user's or an administrator's program made it.
     return GetLastError() == ERROR_ALREADY_EXISTS || handle == nullptr;
 #else
@@ -473,6 +532,11 @@ bool CopySaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
         // If anything else than an empty folder is there by now, it stays and the rename fails.
         const bool was_empty = RemoveEmptyFolder(target);
         done = RenameFolder(copy, target, error);
+        if (done) {
+            // "user" itself can have been created above. A flush failure leaves the
+            // published copy alone and prevents the caller from changing its setting.
+            return SyncCopy(target.parent_path(), true, error) && SyncCopy(to, true, error);
+        }
         if (!done && was_empty) {
             fs::create_directory(target, ec);
         }
@@ -509,8 +573,14 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
             taken.insert(key);
             aliases.insert(alias);
         };
+        bool ambiguous = false;
         const auto available = [&](const fs::path& name) {
             const auto [key, alias] = SaveKeys(name);
+            // A future save may serve several program IDs. Dropping it in favour of
+            // one exact legacy ID would leave the others without their shared save.
+            if (aliases.contains(key) && !taken.contains(key)) {
+                ambiguous = true;
+            }
             return !taken.contains(key) && !aliases.contains(key) && !taken.contains(alias);
         };
         for (const auto& [name, file] : list.files) {
@@ -529,6 +599,10 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
                 list.folders.insert(name);
             }
         }
+        if (ambiguous) {
+            return Fail(error, "Cannot combine a shared save with a legacy save for one "
+                               "program. Choose an empty destination to keep both sets", to);
+        }
         return true;
     };
 
@@ -539,13 +613,18 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
     }
     fs::path directory;
     std::error_code ec;
-    if (CopyUnchanged(gather, SaveFolder(copy), hook, error)) {
+    if (CopyUnchanged(gather, SaveFolder(copy), hook, error) &&
+        SyncCopy(copy / "user", true, error) && SyncCopy(copy, true, error)) {
         for (int number = 1; number < 100 && directory.empty(); ++number) {
             const fs::path name = to / (number == 1 ? std::string{"Lichii saves"}
                                                     : fmt::format("Lichii saves ({})", number));
             if (fs::symlink_status(name, ec).type() == fs::file_type::not_found) {
                 if (!RenameFolder(copy, name, error)) {
                     break;
+                }
+                if (!SyncCopy(to, true, error)) {
+                    error += " " + Tell("The copy remains here", name, {});
+                    return {};
                 }
                 directory = name;
             }

@@ -278,21 +278,86 @@ TEST_CASE("Combine respects the source game across save layouts", "[frontend_com
     const std::string game = "0400486024DEC000/";
     const std::string empty = "01007EF00011E000/";
     fs::create_directories(FrontendCommon::SaveFolder(dirs.from) / (Profile + empty));
-    SaveDirs::Write(dirs.to, account + game + "0/new.bin", "shadow");
     SaveDirs::Write(dirs.to, other + game + "0/new.bin", "other profile");
     SaveDirs::Write(dirs.to, Profile + empty + "new.bin", "empty in source");
     SaveDirs::Write(dirs.to, Profile + "0400486024DEC001/file.bin", "another program");
     std::string error;
-    const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
-    REQUIRE_FALSE(both.empty());
-    const auto combined = SaveDirs::Read(both);
-    CHECK(combined.at(Profile + game + "file.bin") == "old zelda");
-    CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(both) / (account + game + "0")));
-    CHECK(combined.at(other + game + "0/new.bin") == "other profile");
-    CHECK(fs::is_empty(FrontendCommon::SaveFolder(both) / (Profile + empty)));
-    CHECK(combined.at(Profile + "0400486024DEC001/file.bin") == "another program");
-    CHECK(SaveDirs::Read(dirs.to).size() == 4);
+    SECTION("A shared save may also serve an ID with no legacy entry") {
+        SaveDirs::Write(dirs.to, account + game + "0/new.bin", "shared");
+        const auto before = SaveDirs::Read(dirs.to);
+        CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
+        CHECK(error.find("shared save") != std::string::npos);
+        CHECK(SaveDirs::Read(dirs.to) == before);
+        CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+        CHECK(SaveDirs::Names(dirs.to) == Names{"user"});
+        return;
+    }
+    SECTION("Other profiles and distinct legacy programs can be combined") {
+        const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        REQUIRE_FALSE(both.empty());
+        const auto combined = SaveDirs::Read(both);
+        CHECK(combined.at(Profile + game + "file.bin") == "old zelda");
+        CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(both) / (account + game + "0")));
+        CHECK(combined.at(other + game + "0/new.bin") == "other profile");
+        CHECK(fs::is_empty(FrontendCommon::SaveFolder(both) / (Profile + empty)));
+        CHECK(combined.at(Profile + "0400486024DEC001/file.bin") == "another program");
+        CHECK(SaveDirs::Read(dirs.to).size() == 3);
+    }
 }
+
+#ifdef _WIN32
+TEST_CASE("Flushing a read-only save preserves its attributes", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto relative = Profile + "0400486024DEC000/file.bin";
+    const auto source = FrontendCommon::SaveFolder(dirs.from) / relative;
+    const auto attributes = GetFileAttributesW(source.c_str());
+    REQUIRE(attributes != INVALID_FILE_ATTRIBUTES);
+    REQUIRE(SetFileAttributesW(source.c_str(), attributes | FILE_ATTRIBUTE_READONLY));
+    std::string error;
+    fs::path result;
+    SECTION("Copy") {
+        CHECK(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        result = dirs.to;
+    }
+    SECTION("Combine") {
+        dirs.FillTarget();
+        result = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        CHECK_FALSE(result.empty());
+    }
+    CHECK(GetFileAttributesW(source.c_str()) == (attributes | FILE_ATTRIBUTE_READONLY));
+    CHECK(SetFileAttributesW(source.c_str(), attributes));
+    if (!result.empty()) {
+        const auto copy = FrontendCommon::SaveFolder(result) / relative;
+        const auto copied = GetFileAttributesW(copy.c_str());
+        REQUIRE(copied != INVALID_FILE_ATTRIBUTES);
+        CHECK((copied & FILE_ATTRIBUTE_READONLY) != 0);
+        CHECK(SetFileAttributesW(copy.c_str(), attributes));
+    }
+}
+#else
+TEST_CASE("Publication flushes linked destination folders", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto alias = dirs.root / "alias";
+    std::string error;
+    fs::create_directory_symlink(dirs.to, alias);
+    SECTION("Linked destination") {
+        CHECK(FrontendCommon::CopySaves(dirs.from, alias, {}, error));
+        CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+    }
+    SECTION("Linked user folder") {
+        fs::create_directory(dirs.root / "user");
+        fs::create_directory_symlink(dirs.root / "user", dirs.to / "user");
+        CHECK(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
+    }
+    SECTION("Combine") {
+        dirs.FillTarget();
+        const auto combined = FrontendCommon::CombineSaves(dirs.from, alias, {}, error);
+        REQUIRE_FALSE(combined.empty());
+        CHECK(SaveDirs::Read(combined) == dirs.Both);
+    }
+}
+#endif
 
 TEST_CASE("Saves at the new place are never written to", "[frontend_common][save_move]") {
     const SaveDirs dirs;
@@ -457,6 +522,10 @@ TEST_CASE("A second process sees a save migration until commit", "[frontend_comm
                                CREATE_NO_WINDOW, nullptr, dirs.root.c_str(), &startup, &process));
         CloseHandle(process.hThread);
         const auto wait = WaitForSingleObject(process.hProcess, 15000);
+        if (wait != WAIT_OBJECT_0) {
+            TerminateProcess(process.hProcess, 1);
+            WaitForSingleObject(process.hProcess, 5000);
+        }
         DWORD code = 1;
         const auto read = GetExitCodeProcess(process.hProcess, &code);
         CloseHandle(process.hProcess);
