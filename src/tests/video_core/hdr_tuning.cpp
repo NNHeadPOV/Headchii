@@ -2349,7 +2349,7 @@ struct PreviewCase {
     PreviewCase() {
         {
             std::scoped_lock lock{Detail::published_mutex};
-            published = Detail::published_controls;
+            overrides.swap(Detail::overrides);
             global = Detail::global_controls;
             owner = Detail::settings_owner;
             current = Detail::current_program;
@@ -2362,14 +2362,14 @@ struct PreviewCase {
     ~PreviewCase() {
         std::scoped_lock lock{Detail::published_mutex};
         Detail::NewProgramStateLocked();
-        Detail::published_controls = published;
+        Detail::overrides.swap(overrides);
         Detail::global_controls = global;
         Detail::settings_owner = owner;
         Detail::current_program = current;
         Detail::program_running = running;
         Detail::program_changing = changing;
     }
-    Controls published;
+    decltype(Detail::overrides) overrides;
     Controls global;
     u64 owner;
     u64 current;
@@ -2491,17 +2491,122 @@ TEST_CASE("HDR tuning preview: captures and successor programs use only their ap
     REQUIRE(ShowPreview(PreviewProgram(), WithExposure(175)));
     CHECK(PublishedControls().exposure == 175);
     CHECK(AppliedControls().exposure == 125);
-    ProgramChanging(2);
-    CHECK(AppliedControls().exposure == 105);
-    ProgramChanged();
+    ProgramChanging();
+    CHECK(AppliedControls().exposure == 125);
+    ProgramChanged(2);
     CHECK(PublishedControls().exposure == 105);
     // A settings refresh still reads the booted game's override.
     PublishControls(WithExposure(130), WithExposure(110));
     CHECK(AppliedControls().exposure == 110);
     CHECK(PublishedControls().exposure == 110);
-    ProgramChanging(1);
-    ProgramChanged();
+    ProgramChanging();
+    ProgramChanged(1);
     CHECK(PublishedControls().exposure == 130);
+}
+
+TEST_CASE("HDR tuning preview: per-game apply belongs to the edited title",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    const SelectionsRestore selections;
+    auto& values = Settings::values;
+    const SettingRestore tuning{values.hdr_tuning};
+    const SettingRestore profile{values.hdr_profile};
+    const SettingRestore exposure{values.hdr_exposure};
+    const SettingRestore contrast{values.hdr_contrast};
+    Settings::RestoreGlobalState(false);
+    values.hdr_contrast.SetValue(100);
+    values.hdr_tuning.SetValue(true);
+    values.hdr_profile.SetValue(Settings::HdrProfile::Custom);
+    values.hdr_exposure.SetValue(105);
+    ProgramStarted(1);
+    values.hdr_exposure.SetGlobal(false);
+    values.hdr_exposure.SetValue(125);
+    PublishSettings();
+    ProgramChanging();
+    ProgramChanged(2);
+    SettingsLoaded(2);
+    values.hdr_contrast.SetValue(135);
+    values.hdr_exposure.SetValue(140);
+    PublishSettings();
+    CHECK(PublishedControls().exposure == 140);
+    CHECK(AppliedControls().exposure == 140);
+
+    ProgramChanging();
+    ProgramChanged(1);
+    CHECK(PublishedControls().exposure == 125);
+    CHECK(PublishedControls().contrast == 135);
+    // The editor for 2 can still apply after returning to 1.
+    values.hdr_exposure.SetValue(150);
+    values.hdr_exposure.SetGlobal(true);
+    values.hdr_exposure.SetValue(110);
+    values.hdr_exposure.SetGlobal(false);
+    PublishSettings();
+    CHECK(AppliedControls().exposure == 125);
+    ProgramChanging();
+    ProgramChanged(3);
+    CHECK(AppliedControls().exposure == 110);
+    ProgramChanging();
+    ProgramChanged(2);
+    CHECK(PublishedControls().exposure == 150);
+
+    // Restore inheritance for 2 and change the global value from the editor for 1.
+    values.hdr_exposure.SetGlobal(true);
+    PublishSettings();
+    CHECK(TuningUsesGlobalValues());
+    ProgramChanging();
+    ProgramChanged(1);
+    CHECK_FALSE(TuningUsesGlobalValues());
+    ProgramChanging();
+    ProgramChanged(2);
+    SettingsLoaded(1);
+    values.hdr_exposure.SetValue(115);
+    values.hdr_exposure.SetGlobal(false);
+    values.hdr_exposure.SetValue(125);
+    PublishSettings();
+    CHECK(PublishedControls().exposure == 115);
+    ProgramStarted(3);
+    CHECK(AppliedControls().exposure == 115);
+    ProgramChanging();
+    ProgramChanged(1);
+    CHECK(AppliedControls().exposure == 115);
+}
+
+TEST_CASE("HDR tuning preview: queued frames retain their program across a handoff",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    ProgramStarted(1);
+    PublishControls(WithExposure(125), WithExposure(105));
+    const auto first = FrameOwner();
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(175)));
+    CHECK(PublishedControls(first).exposure == 175);
+    CHECK(AppliedControls(first).exposure == 125);
+    ProgramChanging();
+    const auto during = FrameOwner();
+    CHECK(PublishedControls().exposure == 125);
+    ProgramChanged(2);
+    const auto second = FrameOwner();
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(180)));
+    CHECK(PublishedControls(second).exposure == 180);
+    CHECK(PublishedControls(first).exposure == 125);
+    CHECK(AppliedControls(during).exposure == 125);
+    CHECK(PublishedControls(during).exposure == 125);
+    ProgramChanging();
+    CHECK(AppliedControls().exposure == 105);
+    ProgramChanged(1);
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(185)));
+    CHECK(PublishedControls(first).exposure == 125);
+    CHECK(PublishedControls(second).exposure == 105);
+    CHECK(AppliedControls(second).exposure == 105);
+    CHECK(PublishedControls(FrameOwner()).exposure == 185);
+
+    // The next process is another instance of the same title.
+    ProgramChanging();
+    const auto between = FrameOwner();
+    ProgramChanged(1);
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(190)));
+    CHECK(PublishedControls(FrameOwner()).exposure == 190);
+    CHECK(PublishedControls(between).exposure == 125);
+    CHECK(AppliedControls(between).exposure == 125);
 }
 
 TEST_CASE("HDR tuning preview: no number, no preview", "[video_core][hdr_tuning]") {

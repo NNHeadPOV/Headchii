@@ -14,6 +14,7 @@
 #include "core/hle/service/nvnflinger/hwc_layer.h"
 #include "core/hle/service/nvnflinger/pixel_format.h"
 #include "core/hle/service/nvnflinger/ui/fence.h"
+#include "video_core/hdr_tuning_frame.h"
 
 namespace Tegra {
 
@@ -46,6 +47,7 @@ struct FramebufferConfig {
     u32 layer_stack_mask{Service::Nvnflinger::DefaultLayerStackMask};
     ColorSpace color_space{ColorSpace::RGB709};
     u16 linear_unit_luminance{}; // Nits per linear 1.0; typically 80 for scRGB (observed in MKW's SDK).
+    VideoCommon::HdrTuning::FrameProgram tuning_program{};
 };
 
 Common::Rectangle<f32> NormalizeCrop(const FramebufferConfig& framebuffer, u32 texture_width,

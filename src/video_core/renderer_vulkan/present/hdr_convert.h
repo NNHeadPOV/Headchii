@@ -60,7 +60,8 @@ struct HdrConvertParams {
 /// settings window is showing over it (VideoCommon::HdrTuning::ShowPreview), taken whole under
 /// its lock. The settings themselves are not read here: they can change on another thread
 /// while a game runs.
-[[nodiscard]] VideoCommon::HdrTuning::Controls ReadHdrTuningControls();
+[[nodiscard]] VideoCommon::HdrTuning::Controls ReadHdrTuningControls(
+    VideoCommon::HdrTuning::FrameProgram program = {});
 
 /// The conversion of a layer with framebuffer's encoding into a frame presented as output, with
 /// the picture tuning output carries. The tuning is part of the layer's conversion, so each

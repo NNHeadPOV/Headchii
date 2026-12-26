@@ -35,8 +35,9 @@ static_assert(sizeof(PushConstants) == 96); // Vulkan guarantees 128 bytes of pu
 
 } // Anonymous namespace
 
-VideoCommon::HdrTuning::Controls ReadHdrTuningControls() {
-    return VideoCommon::HdrTuning::PublishedControls();
+VideoCommon::HdrTuning::Controls ReadHdrTuningControls(
+    VideoCommon::HdrTuning::FrameProgram program) {
+    return VideoCommon::HdrTuning::PublishedControls(program);
 }
 
 HdrEncoding EncodingOf(Tegra::ColorSpace color_space) {

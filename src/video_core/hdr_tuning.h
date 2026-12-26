@@ -22,9 +22,11 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <map>
 #include <mutex>
 
 #include "common/common_types.h"
+#include "video_core/hdr_tuning_frame.h"
 
 namespace VideoCommon::HdrTuning {
 
@@ -1386,15 +1388,21 @@ inline Color Apply(const Stage& s, const Color& nits) {
 
 namespace Detail {
 inline std::mutex published_mutex;
-inline Controls published_controls{};
+// The switchable settings belong to the last program the frontend loaded. This can
+// differ from both the active program and the one whose frame is ready to present.
+struct TitleControls {
+    Controls applied;
+    // Only explicit values by setting id. Inherited fields follow later global edits.
+    std::map<u32, u32> own;
+};
+inline std::map<u64, TitleControls> overrides;
 inline Controls global_controls{};
 inline u64 settings_owner{};
 inline u64 current_program{};
 
-// The frontend loads overrides for the booted program. An in-session switch changes
-// the active process without loading another game's configuration.
-inline Controls AppliedLocked() {
-    return settings_owner == current_program ? published_controls : global_controls;
+inline Controls AppliedLocked(u64 id) {
+    const auto it = overrides.find(id);
+    return it == overrides.end() ? global_controls : it->second.applied;
 }
 
 inline Controls preview_controls{};
@@ -1416,28 +1424,48 @@ inline void NewProgramStateLocked() {
 }
 } // namespace Detail
 
-/// Publishes a whole set of controls. A set a settings window is showing stays over it.
-inline void PublishControls(const Controls& controls, const Controls& global) {
+// A refresh without a title still reads the same switchable settings, even after
+// an in-session application switch. Only loading another configuration changes ownership.
+inline void SettingsLoaded(u64 title_id) {
     std::scoped_lock lock{Detail::published_mutex};
-    Detail::published_controls = controls;
+    Detail::settings_owner = title_id;
+}
+
+inline void PublishControls(const Controls& controls, const Controls& global,
+                            bool use_global = false) {
+    std::scoped_lock lock{Detail::published_mutex};
+    if (use_global) {
+        Detail::overrides.erase(Detail::settings_owner);
+    } else {
+        Detail::overrides[Detail::settings_owner] = {.applied = controls, .own = {}};
+    }
     Detail::global_controls = global;
 }
 
 inline void PublishControls(const Controls& controls) {
-    PublishControls(controls, controls);
+    PublishControls(controls, controls, true);
 }
 
-/// The set the presentation uses, whole: never half of one set and half of another. It is the
-/// set a settings window is showing, else the last published one. Off until a set is published.
-[[nodiscard]] inline Controls PublishedControls() {
+[[nodiscard]] inline FrameProgram FrameOwner() {
     std::scoped_lock lock{Detail::published_mutex};
-    return Detail::preview_shown ? Detail::preview_controls : Detail::AppliedLocked();
+    return {Detail::current_program, Detail::program_number};
 }
 
-/// The last published set, without what a settings window is showing.
-[[nodiscard]] inline Controls AppliedControls() {
+// An old frame can outlive a switch and even a return to the same title. Never
+// apply a later window's preview to it. Untagged callers read the active program.
+[[nodiscard]] inline Controls PublishedControls(FrameProgram frame = {}) {
     std::scoped_lock lock{Detail::published_mutex};
-    return Detail::AppliedLocked();
+    if (frame.generation != 0 && (frame.generation != Detail::program_number ||
+                                  frame.id != Detail::current_program)) {
+        return Detail::AppliedLocked(frame.id);
+    }
+    return Detail::preview_shown ? Detail::preview_controls
+                                 : Detail::AppliedLocked(Detail::current_program);
+}
+
+[[nodiscard]] inline Controls AppliedControls(FrameProgram frame = {}) {
+    std::scoped_lock lock{Detail::published_mutex};
+    return Detail::AppliedLocked(frame.generation ? frame.id : Detail::current_program);
 }
 
 /// The number of the running program's present state, for ShowPreview and EndPreview. 0 while
@@ -1475,6 +1503,7 @@ inline bool EndPreview(u64 program) {
 /// A program starts (its renderer is created).
 inline void ProgramStarted(u64 program_id = 0) {
     std::scoped_lock lock{Detail::published_mutex};
+    Detail::overrides.clear();
     Detail::settings_owner = program_id;
     Detail::current_program = program_id;
     Detail::NewProgramStateLocked();
@@ -1483,16 +1512,19 @@ inline void ProgramStarted(u64 program_id = 0) {
 
 /// Another program is about to become the running one inside the same session: nothing shows
 /// and no number can be read until ProgramChanged.
-inline void ProgramChanging(u64 next_program = 0) {
+inline void ProgramChanging() {
     std::scoped_lock lock{Detail::published_mutex};
-    Detail::current_program = next_program;
     Detail::NewProgramStateLocked();
     Detail::program_changing = true;
 }
 
 /// The other program is the running one now. A stop asked for in between stays asked for.
-inline void ProgramChanged() {
+inline void ProgramChanged(u64 program_id = 0) {
     std::scoped_lock lock{Detail::published_mutex};
+    // A replacement process can have the same title ID. Frames submitted in
+    // the transition must never pick up its new preview.
+    Detail::NewProgramStateLocked();
+    Detail::current_program = program_id;
     Detail::program_changing = false;
 }
 

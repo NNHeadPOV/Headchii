@@ -110,6 +110,7 @@
 #include "qt_common/util/game.h"
 #include "qt_common/util/vk.h"
 #include "ui_configure_per_game.h"
+#include "video_core/hdr_tuning.h"
 
 namespace {
 
@@ -552,6 +553,11 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     const auto config_file_name = title_id == 0 ? Common::FS::PathToUTF8String(file_path.filename())
                                                 : fmt::format("{:016X}", title_id);
     game_config = std::make_unique<QtConfig>(config_file_name, Config::ConfigType::PerGameConfig);
+    // The dialog can outlive a change of active program. Subsequent applies read
+    // the configuration loaded here, even when another title is presenting.
+    if (system.IsPoweredOn()) {
+        VideoCommon::HdrTuning::SettingsLoaded(title_id);
+    }
     auto_preset = game_config->IsAutoGraphicsPreset();
     addons_tab = std::make_unique<ConfigurePerGameAddons>(system_, this);
     connect(addons_tab.get(), &ConfigurePerGameAddons::BrowseModsRequested, this,

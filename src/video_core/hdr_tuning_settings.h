@@ -8,6 +8,7 @@
 
 #include <mutex>
 #include <string>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/settings.h"
@@ -55,42 +56,40 @@ inline std::mutex settings_mutex;
 }
 
 namespace Detail {
-[[nodiscard]] inline Controls ReadControlsLocked(bool global) {
+[[nodiscard]] inline Controls ReadControlsLocked(const auto& read) {
     const auto& values = Settings::values;
     const Controls custom{
         .enabled = true,
-        .tone_mapper = static_cast<u32>(values.hdr_tone_mapper.GetValue(global)),
-        .scaling = static_cast<u32>(values.hdr_tone_scaling.GetValue(global)),
-        .working_space = static_cast<u32>(values.hdr_working_space.GetValue(global)),
-        .hue_processor = static_cast<u32>(values.hdr_hue_processor.GetValue(global)),
-        .white_clip = values.hdr_white_clip.GetValue(global),
-        .hue_correction = values.hdr_hue_correction.GetValue(global),
-        .gamma = static_cast<u32>(values.hdr_gamma_correction.GetValue(global)),
-        .sdr_to_hdr = static_cast<u32>(values.hdr_sdr_to_hdr.GetValue(global)) + 1,
-        .sdr_boost = values.hdr_sdr_boost.GetValue(global),
-        .exposure = values.hdr_exposure.GetValue(global),
-        .highlights = values.hdr_highlights.GetValue(global),
-        .shadows = values.hdr_shadows.GetValue(global),
-        .contrast = values.hdr_contrast.GetValue(global),
-        .saturation = values.hdr_saturation.GetValue(global),
-        .highlight_saturation = values.hdr_highlight_saturation.GetValue(global),
-        .blowout = values.hdr_blowout.GetValue(global),
-        .flare = values.hdr_flare.GetValue(global),
+        .tone_mapper = static_cast<u32>(read(values.hdr_tone_mapper)),
+        .scaling = static_cast<u32>(read(values.hdr_tone_scaling)),
+        .working_space = static_cast<u32>(read(values.hdr_working_space)),
+        .hue_processor = static_cast<u32>(read(values.hdr_hue_processor)),
+        .white_clip = read(values.hdr_white_clip),
+        .hue_correction = read(values.hdr_hue_correction),
+        .gamma = static_cast<u32>(read(values.hdr_gamma_correction)),
+        .sdr_to_hdr = static_cast<u32>(read(values.hdr_sdr_to_hdr)) + 1,
+        .sdr_boost = read(values.hdr_sdr_boost),
+        .exposure = read(values.hdr_exposure),
+        .highlights = read(values.hdr_highlights),
+        .shadows = read(values.hdr_shadows),
+        .contrast = read(values.hdr_contrast),
+        .saturation = read(values.hdr_saturation),
+        .highlight_saturation = read(values.hdr_highlight_saturation),
+        .blowout = read(values.hdr_blowout),
+        .flare = read(values.hdr_flare),
     };
-    return ResolveControls(values.hdr_tuning.GetValue(global), values.hdr_profile.GetValue(global), custom);
+    return ResolveControls(read(values.hdr_tuning), read(values.hdr_profile), custom);
 }
 
 } // namespace Detail
 
 [[nodiscard]] inline Controls ControlsFromSettings() {
     std::scoped_lock lock{Detail::settings_mutex};
-    return Detail::ReadControlsLocked(false);
+    return Detail::ReadControlsLocked([](const auto& setting) { return setting.GetValue(); });
 }
 
-/// Whether none of the picture tuning settings holds a value of the running game's own, so the
-/// picture comes from the values for all games.
-[[nodiscard]] inline bool TuningUsesGlobalValues() {
-    std::scoped_lock lock{Detail::settings_mutex};
+namespace Detail {
+[[nodiscard]] inline bool UsesGlobalLocked() {
     const auto& values = Settings::values;
     return values.hdr_tuning.UsingGlobal() && values.hdr_profile.UsingGlobal() &&
            values.hdr_tone_mapper.UsingGlobal() && values.hdr_tone_scaling.UsingGlobal() &&
@@ -102,6 +101,16 @@ namespace Detail {
            values.hdr_contrast.UsingGlobal() && values.hdr_saturation.UsingGlobal() &&
            values.hdr_highlight_saturation.UsingGlobal() && values.hdr_blowout.UsingGlobal() &&
            values.hdr_flare.UsingGlobal();
+}
+
+} // namespace Detail
+
+/// A global preview needs global rows and a running title without retained overrides.
+[[nodiscard]] inline bool TuningUsesGlobalValues() {
+    std::scoped_lock lock{Detail::settings_mutex, Detail::published_mutex};
+    return Detail::UsesGlobalLocked() &&
+           (!Detail::program_running || Detail::current_program == Detail::settings_owner ||
+            !Detail::overrides.contains(Detail::current_program));
 }
 
 /// Stores a row of the settings for all games in the setting's value for all games. Which value
@@ -124,8 +133,37 @@ inline void StoreForAllGames(Settings::BasicSetting& setting, bool global_at_ent
 
 /// Publishes the settings' controls as one whole set for the presentation.
 inline void PublishSettings() {
-    std::scoped_lock lock{Detail::settings_mutex};
-    PublishControls(Detail::ReadControlsLocked(false), Detail::ReadControlsLocked(true));
+    std::scoped_lock lock{Detail::settings_mutex, Detail::published_mutex};
+    Detail::TitleControls loaded;
+    loaded.applied = Detail::ReadControlsLocked([&](const auto& setting) {
+        const auto value = setting.GetValue();
+        if (!setting.UsingGlobal()) {
+            loaded.own.emplace(setting.Id(), static_cast<u32>(value));
+        }
+        return value;
+    });
+    if (loaded.own.empty()) {
+        Detail::overrides.erase(Detail::settings_owner);
+    } else {
+        Detail::overrides.insert_or_assign(Detail::settings_owner, std::move(loaded));
+    }
+    Detail::global_controls =
+        Detail::ReadControlsLocked([](const auto& setting) { return setting.GetValue(true); });
+
+    // Re-resolve profiles and inherited rows on the applying thread. Presentation only
+    // reads the resulting controls, even for a frame queued before a program switch.
+    for (auto& [id, title] : Detail::overrides) {
+        if (id == Detail::settings_owner) {
+            continue;
+        }
+        title.applied = Detail::ReadControlsLocked([&](const auto& setting) {
+            auto value = setting.GetValue(true);
+            if (const auto it = title.own.find(setting.Id()); it != title.own.end()) {
+                value = static_cast<decltype(value)>(it->second);
+            }
+            return value;
+        });
+    }
 }
 
 } // namespace VideoCommon::HdrTuning

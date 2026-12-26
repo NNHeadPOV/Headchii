@@ -42,12 +42,14 @@
 #include "video_core/nx2_debug_control.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/engines/maxwell_dma.h"
+#include "video_core/framebuffer_config.h"
 #include "video_core/gpu_trace/recorder.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/pending_maps.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_timestamp.h"
+#include "video_core/hdr_tuning.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
@@ -539,6 +541,12 @@ struct GPU::Impl {
                           std::function<void()> on_composited) {
         if (sync_request_failed.load(std::memory_order_acquire)) {
             return;
+        }
+        // Tag before waiting on fences. Filtering a layer stack for capture can
+        // discard the first layer, so every layer carries the same owner.
+        const auto owner = VideoCommon::HdrTuning::FrameOwner();
+        for (auto& layer : layers) {
+            layer.tuning_program = owner;
         }
         VideoCommon::GpuTrace::NotePresent(layers, fences);
         const size_t num_fences{fences.size()};

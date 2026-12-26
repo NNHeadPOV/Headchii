@@ -114,7 +114,7 @@ private:
     /// again when the HDR settings or the monitor's state changed.
     HdrPresent UpdateHdrPresent();
     /// SDR, with the luminances the game was told: screenshots and captures tone map HDR layers.
-    HdrPresent CaptureHdrPresent() const;
+    HdrPresent CaptureHdrPresent(std::span<const Tegra::FramebufferConfig> layers = {}) const;
 
     vk::Buffer RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
                               const Layout::FramebufferLayout& layout, VkFormat format,

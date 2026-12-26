@@ -337,7 +337,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     HdrPresent output = UpdateHdrPresent();
     // One whole set of the picture tuning controls for every layer of this frame.
-    output.tuning = ReadHdrTuningControls();
+    if (!framebuffers.empty()) {
+        output.tuning = ReadHdrTuningControls(framebuffers.front().tuning_program);
+    }
     frame->color_space = output.color_space;
 
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -460,14 +462,17 @@ HdrPresent RendererVulkan::UpdateHdrPresent() {
     return {output_format.colorSpace, output_reference_white, output_peak};
 }
 
-HdrPresent RendererVulkan::CaptureHdrPresent() const {
+HdrPresent RendererVulkan::CaptureHdrPresent(
+    std::span<const Tegra::FramebufferConfig> layers) const {
+    const auto program = layers.empty() ? VideoCommon::HdrTuning::FrameProgram{}
+                                        : layers.front().tuning_program;
     // The luminances the game was told (nx2:vi2 QueryDisplayHdrStatus / PaperWhite).
     const auto told = Common::ResolveHdrOutput(Common::DisplayHdrMonitor::Instance().Current(),
                                                Settings::HdrMode::On,
                                                Settings::values.hdr_peak_luminance.GetValue(),
                                                Settings::values.hdr_reference_white.GetValue());
     return {VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, static_cast<f32>(told.reference_white),
-            static_cast<f32>(told.peak_luminance), VideoCommon::HdrTuning::AppliedControls()};
+            static_cast<f32>(told.peak_luminance), VideoCommon::HdrTuning::AppliedControls(program)};
 }
 
 VkSurfaceKHR RendererVulkan::PresentationSurface() {
@@ -521,7 +526,7 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     auto& frame = screenshot_frame;
     auto dst_buffer = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
     blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format,
-                             CaptureHdrPresent());
+                             CaptureHdrPresent(framebuffers));
 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
@@ -615,7 +620,7 @@ void RendererVulkan::RenderAppletCaptureLayer(
 
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_applet.DrawToFrame(device, rasterizer, &applet_frame, capture_layers, VideoCore::Capture::Layout, 1,
-                            CaptureFormat, CaptureHdrPresent());
+                            CaptureFormat, CaptureHdrPresent(capture_layers));
 }
 
 #ifdef EGLANTINE_STREAMLINE
