@@ -481,12 +481,14 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
             .pSignalSemaphoreInfos = num_signal_semaphores ? &signal_info : nullptr,
         };
 
-        auto fence = GetFreeFence();
-        auto result = device.GetGraphicsQueue().Submit2(submit_info2, *fence);
+        std::list<Waitable> pending;
+        pending.emplace_back(host_tick, GetFreeFence());
+        const auto result =
+            device.GetGraphicsQueue().Submit2(submit_info2, *pending.front().second);
 
         if (result == VK_SUCCESS) {
             std::scoped_lock lock{wait_mutex};
-            wait_queue.emplace(host_tick, std::move(fence));
+            wait_queue.splice(wait_queue.end(), pending);
             wait_cv.notify_one();
         }
 
@@ -516,12 +518,13 @@ VkResult MasterSemaphore::SubmitQueueFence(vk::CommandBuffer& cmdbuf,
         .pSignalSemaphores = p_signal_sems,
     };
 
-    auto fence = GetFreeFence();
-    auto result = device.GetGraphicsQueue().Submit(submit_info, *fence);
+    std::list<Waitable> pending;
+    pending.emplace_back(host_tick, GetFreeFence());
+    const auto result = device.GetGraphicsQueue().Submit(submit_info, *pending.front().second);
 
     if (result == VK_SUCCESS) {
         std::scoped_lock lock{wait_mutex};
-        wait_queue.emplace(host_tick, std::move(fence));
+        wait_queue.splice(wait_queue.end(), pending);
         wait_cv.notify_one();
     }
 
@@ -539,7 +542,7 @@ void MasterSemaphore::WaitThread(std::stop_token token) {
                 return;
             }
             std::tie(host_tick, fence) = std::move(wait_queue.front());
-            wait_queue.pop();
+            wait_queue.pop_front();
         }
 
         fence.Wait();
