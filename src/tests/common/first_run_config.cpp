@@ -165,6 +165,7 @@ void CheckUnchangedProfile() {
     CHECK(values.gpu_unswizzle_stream_size.GetValue() == Settings::GpuUnswizzle::Medium);
     CHECK(values.gpu_unswizzle_chunk_size.GetValue() == Settings::GpuUnswizzleChunk::Medium);
     CHECK_FALSE(values.gpu_unswizzle_enabled.GetValue());
+    CHECK_FALSE(values.prepare_textures.GetValue());
     CHECK(values.dyna_state.GetValue() == values.dyna_state.GetDefault());
     CHECK(values.sample_shading.GetValue() == 0);
     CHECK(values.vertex_input_dynamic_state.GetValue());
@@ -955,5 +956,63 @@ TEST_CASE("Legacy OpenGL renderer_backend configs fall back to Vulkan without sh
         }
 
         Settings::values.renderer_backend.SetValue(RendererBackend::Vulkan);
+    }
+}
+
+TEST_CASE("prepare_textures defaults off, persists globally and per-game, and resets with recommended settings",
+          "[config][texture_ahead]") {
+    ConfigDirectory directory;
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK_FALSE(Settings::values.prepare_textures.GetValue());
+        CHECK_FALSE(Settings::values.prepare_textures.GetDefault());
+        Settings::values.prepare_textures.SetValue(true);
+        global.SaveValues();
+    }
+    Settings::values.prepare_textures.SetValue(false);
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(Settings::values.prepare_textures.GetValue());
+
+        FileConfig game{std::string{"0400486024DEC000"}, Config::ConfigType::PerGameConfig};
+        CHECK(Settings::values.prepare_textures.UsingGlobal());
+        CHECK(Settings::values.prepare_textures.GetValue());
+
+        Settings::values.prepare_textures.SetGlobal(false);
+        Settings::values.prepare_textures.SetValue(false);
+        game.SaveValues();
+        Settings::RestoreGlobalState(false);
+        CHECK(Settings::values.prepare_textures.GetValue());
+    }
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(Settings::values.prepare_textures.GetValue());
+        FileConfig game{std::string{"0400486024DEC000"}, Config::ConfigType::PerGameConfig};
+        CHECK_FALSE(Settings::values.prepare_textures.UsingGlobal());
+        CHECK_FALSE(Settings::values.prepare_textures.GetValue());
+        CHECK(Settings::values.prepare_textures.GetValue(true));
+
+        Settings::values.prepare_textures.SetGlobal(true);
+        game.SaveValues();
+        Settings::RestoreGlobalState(false);
+    }
+    {
+        FileConfig global{std::string{"qt-config"}};
+        {
+            FileConfig game{std::string{"0400486024DEC000"}, Config::ConfigType::PerGameConfig};
+            CHECK(Settings::values.prepare_textures.UsingGlobal());
+            CHECK(Settings::values.prepare_textures.GetValue());
+            Settings::RestoreGlobalState(false);
+        }
+        const auto changes = Settings::ApplyRecommendedSettings(Settings::values);
+        CHECK_FALSE(Settings::values.prepare_textures.GetValue());
+        CHECK(std::ranges::any_of(changes, [](const Settings::RecommendedSettingChange& change) {
+            return change.setting == &Settings::values.prepare_textures &&
+                   change.previous == "true" && change.current == "false";
+        }));
+        CHECK_FALSE(Settings::RestorePreviousSettings(Settings::values).empty());
+        CHECK(Settings::values.prepare_textures.GetValue());
+        Settings::values.prepare_textures.SetValue(false);
+        global.SaveValues();
     }
 }

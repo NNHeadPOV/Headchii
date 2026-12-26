@@ -218,6 +218,7 @@ add_executable(tests
     video_core/ampere_logged_numeric.cpp
     video_core/ampere_logged_textures.cpp
     video_core/native_texture_header_index.cpp
+    video_core/texture_ahead.cpp
     video_core/texture_alias_ticks.cpp
     video_core/texture_cache_gob_layout.cpp
     video_core/image_view_slots.cpp

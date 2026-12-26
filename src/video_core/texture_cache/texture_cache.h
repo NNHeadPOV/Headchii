@@ -371,7 +371,7 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
                            &evict_bad_overlaps](ImageId image_id,
                                                 bool* out_must_download = nullptr) {
         const auto& image = slot_images[image_id];
-        if (True(image.flags & ImageFlagBits::IsDecoding) ||
+        if (image.ahead_index != 0 || True(image.flags & ImageFlagBits::IsDecoding) ||
             (evict_bad_overlaps && False(image.flags & ImageFlagBits::BadOverlap))) {
             return false;
         }
@@ -1851,16 +1851,20 @@ void TextureCache<P>::TickFrame() {
         pending_sentenced_bytes += bytes;
     }
     u64 pressure_headroom = 0;
+    bool pressure_event = false;
+    if constexpr (requires { runtime.MemoryPressureEvents(); }) {
+        pressure_event = runtime.MemoryPressureEvents() != seen_pressure_events;
+    }
     if constexpr (requires {
                       runtime.FailedImages();
                       runtime.MemoryPressureEvents();
                   }) {
-        hard_pressure = runtime.FailedImages() != seen_failed_images ||
-                        runtime.MemoryPressureEvents() != seen_pressure_events ||
-                        spill_margin != 0;
+        hard_pressure =
+            runtime.FailedImages() != seen_failed_images || pressure_event || spill_margin != 0;
         const u64 driver_usage = runtime.GetDeviceMemoryUsage();
         const u64 live_usage =
-            driver_usage - (std::min)(driver_usage, pending_sentenced_bytes + pool_bytes);
+            driver_usage -
+            (std::min)(driver_usage, pending_sentenced_bytes + pool_bytes + ahead.held);
         const u64 limit = retention_limit != 0 ? retention_limit : critical_memory;
         pressure_headroom = limit > live_usage ? limit - live_usage : 0;
         soft_pressure = retention_limit != 0
@@ -1933,6 +1937,7 @@ void TextureCache<P>::TickFrame() {
             const u64 current_pool_bytes = runtime.TransientImagePoolBytes();
             total_used_memory -= (std::min)(total_used_memory, current_pool_bytes);
         }
+        total_used_memory -= (std::min)(total_used_memory, ahead.held);
     }
     bool spill_collect = false; ///< Memory spilled to host memory: collect hard this frame
     if constexpr (HAS_DEVICE_MEMORY_INFO) {
@@ -2014,9 +2019,6 @@ void TextureCache<P>::TickFrame() {
                         if (spill_forced_collects < MaxSpillCollects) {
                             if (spill_forced_collects == 0 ||
                                 frame_tick >= spill_last_collect + SpillCollectSpacing) {
-                                spill_last_collect = frame_tick;
-                                ++spill_forced_collects;
-                                ++spill_log_collects;
                                 spill_collect = true;
                             }
                         } else if (since >= SpillGraceFrames) {
@@ -2080,10 +2082,13 @@ void TextureCache<P>::TickFrame() {
                     critical_memory = budget - (std::min)(reserved, budget / 2);
                     // The device's budget is not all the room there is: see HostCriticalMemory.
                     // The usage is the driver's, which still counts images waiting to be freed.
+                    // The limit is for the usage without the images made ahead.
                     const std::optional<u64> commit_room = Common::HostMemory::SpareCommitRoom();
+                    const u64 device_usage = runtime.GetDeviceMemoryUsage();
                     const u64 host_critical =
                         commit_room
-                            ? HostCriticalMemory(runtime.GetDeviceMemoryUsage(), *commit_room)
+                            ? HostCriticalMemory(
+                                  device_usage - (std::min)(device_usage, ahead.held), *commit_room)
                             : (std::numeric_limits<u64>::max)();
                     critical_memory = (std::min)(critical_memory, host_critical);
                     retention_budget = RetentionBudget(retention_budget, budget);
@@ -2137,6 +2142,9 @@ void TextureCache<P>::TickFrame() {
                         if (capped_share) {
                             u64 image_bytes = 0;
                             for (const auto [image_id, image] : slot_images) {
+                                if (image->ahead_index != 0) {
+                                    continue; // not in total_used_memory either
+                                }
                                 image_bytes += ImageAllocationBytes(*image);
                                 if (image->HasScaled()) {
                                     image_bytes += GetScaledImageSizeBytes(*image);
@@ -2338,14 +2346,30 @@ void TextureCache<P>::TickFrame() {
         out_of_memory = failed != seen_failed_images;
         seen_failed_images = failed;
     }
+    if constexpr (requires { runtime.MemoryPressureEvents(); }) {
+        const u32 events = runtime.MemoryPressureEvents();
+        pressure_event |= events != seen_pressure_events;
+        seen_pressure_events = events;
+    }
+    // Reclaim speculative prepared textures before forcing active game textures out of the cache.
+    const u64 ahead_held_before = ahead.held;
+    TickTexturesAhead(out_of_memory || spill_collect || pressure_event);
+    const bool freed_ahead = ahead.held < ahead_held_before;
+    const bool collect_oom = out_of_memory && !freed_ahead;
+    const bool collect_spill = spill_collect && !freed_ahead;
+    if (collect_spill) {
+        spill_last_collect = frame_tick;
+        ++spill_forced_collects;
+        ++spill_log_collects;
+    }
     // A forced collect for memory spilled to host memory collects as at the critical threshold
     // for this frame: it stops once usage is under it and keeps the retention floor. Collecting as
     // out of memory instead deleted every image unused for 10 frames, decoded ASTC included, on a
     // 4 GB GTX 1650 whose scene does not fit (#2127): each spill episode evicted the working set,
     // which was decoded again (ASTC decodes 1000-1585 per 5 s against 2-15 on a 16 GB card) and
     // spilled again, with frames up to 2.5 s.
-    if (out_of_memory || spill_collect || total_used_memory > minimum_memory) {
-        RunGarbageCollector(out_of_memory, spill_collect);
+    if (collect_oom || collect_spill || total_used_memory > minimum_memory) {
+        RunGarbageCollector(collect_oom, collect_spill);
     }
     if (out_of_memory) {
         // Textures left out for lack of memory are made again on their next read, once a frame
@@ -2598,6 +2622,9 @@ struct FillImageViewsTable {
 
 template <class P>
 void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist) {
+    if (ahead.due && !compute) {
+        PrepareTexturesAhead();
+    }
     auto& desc_table =
         compute ? channel_state->compute_image_table : channel_state->graphics_image_table;
     const bool native_tiling = gpu_memory->UsesNativeTiling();
@@ -2691,6 +2718,357 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
 }
 
 template <class P>
+void TextureCache<P>::PrepareTexturesAhead() {
+    const auto& table = channel_state->graphics_image_table;
+    const u32 frame = static_cast<u32>(frame_tick);
+    // Which order the texels of a hinted title's texture are in depends on what was written there
+    // before its first draw.
+    if (!gpu_memory->UsesNativeTiling() ||
+        UsesHintedMaxwellGob(Settings::GetCurrentProgramID())) {
+        ahead.due = false;
+        return;
+    }
+    if (!ahead.table.Follow(gpu_memory->GetID(), table.current_gpu_addr, table.current_limit,
+                            frame)) {
+        return; // the table being followed may be bound later in this frame
+    }
+    ahead.due = false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto spent = [&start] {
+        return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count());
+    };
+    SCOPE_EXIT {
+        ahead.counts.longest_ns = (std::max)(ahead.counts.longest_ns, spent());
+    };
+    const size_t images_before = ahead.images.size();
+    const bool making = !ahead.busy && ahead.held < ahead.limit;
+    // One caught half written changes again, and has to settle first.
+    std::array<TICEntry, TextureAhead::ReadEntries> headers;
+    u32 left = (std::min)(TextureAhead::ScanEntries, ahead.table.Size());
+    while (left != 0) {
+        const u32 begin = ahead.table.Cursor();
+        const u32 count =
+            (std::min)({TextureAhead::ReadEntries, left, ahead.table.Size() - begin});
+        gpu_memory->ReadBlockUnsafe(table.current_gpu_addr + u64{begin} * sizeof(TICEntry),
+                                    headers.data(), count * sizeof(TICEntry));
+        for (u32 i = 0; i < count; ++i) {
+            const u32 index = begin + i;
+            const TICEntry& header = headers[i];
+            const u64 hash = TextureAhead::HashOf(header);
+            if (hash != 0 && ahead.table.WantsLaterDraw(index, frame)) {
+                const auto it = channel_state->image_views.find(header);
+                if (it != channel_state->image_views.end() && it->second != NULL_IMAGE_VIEW_ID) {
+                    const ImageId image_id = slot_image_views[it->second].image_id;
+                    if (image_id != NULL_IMAGE_ID && slot_images[image_id].ahead_index == 0 &&
+                        frame_tick - slot_images[image_id].last_lru_tick <
+                            TextureAhead::DrawnFrames / 2) {
+                        ahead.table.NoteDrawn(
+                            index, static_cast<u32>(slot_images[image_id].last_lru_tick), frame);
+                    }
+                }
+            }
+            if (!ahead.table.Look(index, hash, frame)) {
+                continue;
+            }
+            if (!making) {
+                ahead.short_of_room |= ahead.limit != 0 && ahead.held >= ahead.limit &&
+                                       ahead.table.IsBeside(index, frame);
+                continue;
+            }
+            const bool tried =
+                MakeTextureAhead(index, hash, header, ahead.images.size() == images_before);
+            if (!tried || ahead.held >= ahead.limit || spent() >= TextureAhead::FrameNanoseconds) {
+                ahead.table.MoveTo(tried ? index + 1 : index);
+                return;
+            }
+        }
+        ahead.table.MoveTo(begin + count);
+        left -= count;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::MakeTextureAhead(u32 index, u64 hash, const TICEntry& header, bool first) {
+    using TextureAhead::State;
+    // What can't be made here is left to the draw that uses it.
+    ahead.table.Set(index, hash, State::Done);
+    const TICEntry config = TextureViewHeader(header, true);
+    if (!TextureAhead::Suits(config)) {
+        return true;
+    }
+    if (const auto it = channel_state->image_views.find(header);
+        it != channel_state->image_views.end()) {
+        const ImageId image_id = it->second != NULL_IMAGE_VIEW_ID
+                                     ? slot_image_views[it->second].image_id
+                                     : NULL_IMAGE_ID;
+        if (image_id != NULL_IMAGE_ID && slot_images[image_id].ahead_index != 0) {
+            // Made for an entry that holds something else now, or for one of another table.
+            ahead.images[slot_images[image_id].ahead_index - 1].index = index;
+            ahead.table.Set(index, hash, State::Made);
+        }
+        return true;
+    }
+    if (!IsValidEntry(*gpu_memory, header)) {
+        return true;
+    }
+    const ImageInfo info(config);
+    const GPUVAddr gpu_addr = config.Address();
+    const u64 size = CalculateGuestSizeInBytes(info);
+    if (size == 0 || size > TextureAhead::MaxTextureBytes) {
+        return true;
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr || !gpu_memory->IsContinuousRange(gpu_addr, size)) {
+        return true;
+    }
+    if (size > TextureAhead::LargeTextureBytes && !first) {
+        ahead.table.Set(index, hash, State::Waiting);
+        return false;
+    }
+    // With nothing else in its memory, making it deletes, joins and copies no other image.
+    bool overlaps = false;
+    const auto found = [&overlaps](ImageId, ImageBase&) {
+        overlaps = true;
+        return true;
+    };
+    ForEachImageInRegion(*cpu_addr, size, found);
+    if (!overlaps) {
+        ForEachImageInRegionGPU(gpu_memory->GetID(), gpu_addr, size, found);
+    }
+    // Nor is one made of memory the GPU wrote, or whose bytes are still on their way.
+    if (overlaps || Tegra::Nx2MayBeGpuWritten(*cpu_addr, size) ||
+        stale_pages.Any(*cpu_addr, size) || WritebackPendingOver(*cpu_addr, size)) {
+        return true;
+    }
+
+    const auto failed_images = [&]() -> u32 {
+        if constexpr (requires { runtime.FailedImages(); }) {
+            return runtime.FailedImages();
+        } else {
+            return 0;
+        }
+    };
+    const auto start = std::chrono::steady_clock::now();
+    const u32 failed_before = failed_images();
+    // As VisitImageViewPrepared does for a draw. The table's own record of the entry is left alone:
+    // the first draw still reads it as changed, and finds this view.
+    const auto [pair, is_new] = channel_state->image_views.try_emplace(header);
+    bool retry = false;
+    const ImageViewId view_id = CreateImageView(header, retry);
+    pair->second = view_id;
+    const bool alloc_failed = failed_images() != failed_before;
+    const ImageId image_id =
+        view_id != NULL_IMAGE_VIEW_ID ? slot_image_views[view_id].image_id : NULL_IMAGE_ID;
+    const bool unbacked =
+        image_id != NULL_IMAGE_ID && True(slot_images[image_id].flags & ImageFlagBits::Unbacked);
+    if (retry || view_id == NULL_IMAGE_VIEW_ID || image_id == NULL_IMAGE_ID || alloc_failed ||
+        unbacked) {
+        channel_state->image_views.erase(pair);
+        if (unbacked) {
+            Image& failed_image = slot_images[image_id];
+            if (True(failed_image.flags & ImageFlagBits::Tracked)) {
+                UntrackImage(failed_image, image_id);
+            }
+            if (True(failed_image.flags & ImageFlagBits::Registered)) {
+                UnregisterImage(image_id);
+            }
+            trace_delete_reason = "made ahead";
+            DeleteImage(image_id);
+        }
+        if (alloc_failed || unbacked) {
+            ahead.paused_until = frame_tick + TextureAhead::PauseFrames;
+            ahead.limit = 0;
+        }
+        return true;
+    }
+    image_view_descriptors[view_id].emplace_back(current_channel_id, header);
+    Image& image = slot_images[image_id];
+    const u64 bytes = ImageAllocationBytes(image);
+    if (bytes > ahead.limit - ahead.held) {
+        DropPreparedImage(image_id);
+        return true;
+    }
+    const u64 memory_bytes = ImageMemoryBytes(image);
+    total_used_memory -= (std::min)(total_used_memory, memory_bytes);
+    ahead.held += bytes;
+    ahead.images.push_back(TextureAhead::Prepared{.image_id = image_id,
+                                                  .index = index,
+                                                  .hash = hash,
+                                                  .bytes = bytes,
+                                                  .memory_bytes = memory_bytes});
+    image.ahead_index = static_cast<u32>(ahead.images.size());
+    ahead.table.Set(index, hash, State::Made);
+    ++ahead.counts.made;
+    ahead.counts.made_ns += static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 std::chrono::steady_clock::now() - start)
+                                                 .count());
+    return true;
+}
+
+template <class P>
+void TextureCache<P>::TickTexturesAhead(bool no_memory) {
+    TickTexturesAhead(no_memory, TextureAhead::MostHeld());
+}
+
+template <class P>
+void TextureCache<P>::TickTexturesAhead(bool no_memory, u64 most) {
+    if (most == 0 && ahead.images.empty()) {
+        if (ahead.table.Size() != 0) {
+            ahead.table = {};
+        }
+        ahead.limit = 0;
+        ahead.due = false;
+        return;
+    }
+    if (no_memory) {
+        ahead.paused_until = frame_tick + TextureAhead::PauseFrames;
+    }
+    if (frame_tick % 30 == 0) {
+        ahead.budget = 0;
+        if constexpr (requires { runtime.GetDeviceMemoryBudget(); }) {
+            if (runtime.CanReportMemoryUsage()) {
+                ahead.budget = runtime.GetDeviceMemoryBudget();
+            }
+        }
+    }
+    // Deleted images hold their memory until the GPU is past them.
+    ahead.limit = frame_tick < ahead.paused_until
+                      ? 0
+                      : TextureAhead::HeldLimit(most, ahead.budget, expected_memory,
+                                                total_used_memory + gpu_sentenced_bytes);
+
+    // The game loaded something else there, unmapped it or put another texture in the entry: the
+    // image is of no use any more. Each is looked at every 32 frames, which also keeps it away from
+    // the old end of the collector's list.
+    const u32 frame = static_cast<u32>(frame_tick);
+    const size_t checks = (std::min)(ahead.images.size(), ahead.images.size() / 32 + 1);
+    for (size_t i = 0; i < checks; ++i) {
+        ahead.checked = ahead.checked + 1 < ahead.images.size() ? ahead.checked + 1 : 0;
+        TextureAhead::Prepared& prepared = ahead.images[ahead.checked];
+        ImageBase& image = slot_images[prepared.image_id];
+        image.last_lru_tick = frame_tick;
+        lru_cache.Touch(image.lru_index, frame_tick);
+        prepared.written = True(image.flags & ImageFlagBits::CpuModified) &&
+                           False(image.flags & ImageFlagBits::Remapped);
+        prepared.drop = prepared.written || True(image.flags & ImageFlagBits::Remapped) ||
+                        ahead.table.Replaced(prepared.index, prepared.hash);
+        ahead.drops |= prepared.drop;
+    }
+
+    // Over the limit the last ones made go first: those beside drawn ones were made before them.
+    u64 over = ahead.held - (std::min)(ahead.held, ahead.limit);
+    u64 wanted = std::exchange(ahead.short_of_room, false) ? TextureAhead::RoomStep : 0;
+    if (over != 0 || wanted != 0 || ahead.drops) {
+        size_t left = (no_memory || ahead.limit == 0) ? ahead.images.size()
+                                                      : TextureAhead::DropsPerFrame;
+        ahead.drops = false;
+        for (size_t i = ahead.images.size(); i-- > 0;) {
+            const TextureAhead::Prepared prepared = ahead.images[i];
+            const bool passed = wanted != 0 && !ahead.table.IsBeside(prepared.index, frame);
+            if (!prepared.drop && over == 0 && !passed) {
+                continue;
+            }
+            if (left == 0) {
+                ahead.drops |= prepared.drop;
+                break;
+            }
+            --left;
+            over -= (std::min)(over, prepared.bytes);
+            wanted -= (std::min)(wanted, prepared.bytes);
+            DropPreparedImage(prepared.image_id);
+        }
+    }
+
+    ahead.busy = ahead.made_by_draws >= TextureAhead::BusyTextures;
+    ahead.counts.made_by_draws += std::exchange(ahead.made_by_draws, 0);
+    ahead.due = most != 0;
+    if (frame_tick % 600 == 0) {
+        const TextureAhead::Counts counts = std::exchange(ahead.counts, {});
+        LOG_INFO(HW_GPU,
+                 "Textures ahead, last 600 frames: {} made ({:.1f} ms, at most {:.2f} ms in a "
+                 "frame), {} of them used first by a draw, {} let go, {} made by draws; {} wait "
+                 "({} MiB of {} MiB)",
+                 counts.made, static_cast<double>(counts.made_ns) / 1e6,
+                 static_cast<double>(counts.longest_ns) / 1e6, counts.used, counts.let_go,
+                 counts.made_by_draws, ahead.images.size(), ahead.held >> 20, ahead.limit >> 20);
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteTextureDrawn(u32 index, const TICEntry& header, bool made) {
+    if (!ahead.table.Follows(gpu_memory->GetID(),
+                             channel_state->graphics_image_table.current_gpu_addr)) {
+        return;
+    }
+    const u32 frame = static_cast<u32>(frame_tick);
+    ahead.table.NoteDrawn(index, frame, frame);
+    if (made && TextureAhead::Suits(TextureViewHeader(header, true))) {
+        ++ahead.made_by_draws;
+    }
+}
+
+template <class P>
+bool TextureCache<P>::IsPreparedImageOutdated(const ImageBase& image) {
+    // No page trap sees what the GPU writes: those pages are looked up.
+    return True(image.flags & (ImageFlagBits::CpuModified | ImageFlagBits::Remapped)) ||
+           Tegra::Nx2MayBeGpuWritten(image.cpu_addr, image.guest_size_bytes);
+}
+
+template <class P>
+void TextureCache<P>::ReleasePreparedImage(ImageBase& image, bool used) {
+    const size_t place = image.ahead_index - 1;
+    const TextureAhead::Prepared prepared = ahead.images[place];
+    ahead.images[place] = ahead.images.back();
+    slot_images[ahead.images[place].image_id].ahead_index = image.ahead_index;
+    ahead.images.pop_back();
+    image.ahead_index = 0;
+    ahead.held -= prepared.bytes;
+    total_used_memory += prepared.memory_bytes;
+    if (used) {
+        ahead.table.Set(prepared.index, prepared.hash, TextureAhead::State::Done);
+        ++ahead.counts.used;
+        return;
+    }
+    const bool written = prepared.written || (True(image.flags & ImageFlagBits::CpuModified) &&
+                                              False(image.flags & ImageFlagBits::Remapped));
+    if (written) {
+        ahead.table.Again(prepared.index, prepared.hash, static_cast<u32>(frame_tick));
+    } else {
+        ahead.table.Set(prepared.index, prepared.hash, TextureAhead::State::LetGo);
+    }
+    ++ahead.counts.let_go;
+}
+
+template <class P>
+void TextureCache<P>::DropPreparedImage(ImageId image_id) {
+    Image& image = slot_images[image_id];
+    if (True(image.flags & ImageFlagBits::Tracked)) {
+        UntrackImage(image, image_id);
+    }
+    UnregisterImage(image_id); // takes it from the list
+    trace_delete_reason = "made ahead";
+    DeleteImage(image_id);
+}
+
+template <class P>
+void TextureCache<P>::DropPreparedImagesIn(DAddr cpu_addr, u64 size) {
+    if (ahead.images.empty()) {
+        return;
+    }
+    boost::container::small_vector<ImageId, 8> prepared;
+    ForEachImageInRegion(cpu_addr, size, [&prepared](ImageId image_id, ImageBase& image) {
+        if (image.ahead_index != 0) {
+            prepared.push_back(image_id);
+        }
+    });
+    for (const ImageId image_id : prepared) {
+        DropPreparedImage(image_id);
+    }
+}
+
+template <class P>
 bool TextureCache<P>::TextureMemoStillHolds(const SampledTextureMemo& memo,
                                             std::span<const GPUVAddr> handle_addresses) const {
     const auto& image_table = channel_state->graphics_image_table;
@@ -2726,6 +3104,9 @@ bool TextureCache<P>::ResolveMemoizedTextures(SampledTextureMemo& memo,
                                               std::span<const GPUVAddr> handle_addresses,
                                               std::span<ImageViewInOut> views,
                                               std::span<SamplerId> samplers) {
+    if (ahead.due) {
+        PrepareTexturesAhead();
+    }
     if (views.size() != handle_addresses.size() || samplers.size() != handle_addresses.size() ||
         !TextureMemoStillHolds(memo, handle_addresses)) {
         return false;
@@ -3385,6 +3766,16 @@ ImageViewId TextureCache<P>::VisitImageViewPrepared(u32 index, bool compute, boo
         descriptor_ptr != nullptr) [[unlikely]] {
         const auto& descriptor = *descriptor_ptr;
         if (IsValidEntry(*gpu_memory, descriptor)) {
+            if (!ahead.images.empty()) {
+                const auto it = channel_state->image_views.find(descriptor);
+                if (it != channel_state->image_views.end() && it->second != NULL_IMAGE_VIEW_ID) {
+                    const ImageId image_id = slot_image_views[it->second].image_id;
+                    if (image_id != NULL_IMAGE_ID && slot_images[image_id].ahead_index != 0 &&
+                        IsPreparedImageOutdated(slot_images[image_id])) {
+                        DropPreparedImage(image_id); // and its view: both are made anew
+                    }
+                }
+            }
             const auto [pair, is_new_tc] = channel_state->image_views.try_emplace(descriptor);
             if (is_new_tc) {
                 const auto failed_images = [&]() -> u32 {
@@ -3418,6 +3809,9 @@ ImageViewId TextureCache<P>::VisitImageViewPrepared(u32 index, bool compute, boo
             if (!is_new_tc && !bytes_ready(pair->second)) {
                 BindImageViewTicSlot(table, index, pair->second, compute);
                 return NULL_IMAGE_VIEW_ID;
+            }
+            if (!compute && pair->second != NULL_IMAGE_VIEW_ID && ahead.limit != 0) {
+                NoteTextureDrawn(index, descriptor, is_new_tc);
             }
             PrepareImageView(pair->second, false, false);
             BindImageViewTicSlot(table, index, pair->second, compute);
@@ -3605,6 +3999,7 @@ bool TextureCache<P>::PrepareComputeStorageWrite(BufferType dst_buffer, u64 dst_
         if (write_size == 0 || device_addr == 0) {
             return false;
         }
+        DropPreparedImagesIn(device_addr, write_size);
         boost::container::small_vector<ImageId, 4> covered;
         ForEachImageInRegion(device_addr, write_size, [&](ImageId image_id, Image& image) {
             if (image.info.type == ImageType::Buffer ||
@@ -3712,6 +4107,7 @@ void TextureCache<P>::SyncComputeStorageWrite(BufferType src_buffer, u64 src_off
         if (write_size == 0 || device_addr == 0) {
             return;
         }
+        DropPreparedImagesIn(device_addr, write_size);
         boost::container::small_vector<ImageId, 4> covered;
         ForEachImageInRegion(device_addr, write_size, [&](ImageId image_id, Image& image) {
             if (image.info.type == ImageType::Buffer ||
@@ -6258,6 +6654,12 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
         if (True(existing_image.flags & ImageFlagBits::Remapped)) {
             return false;
         }
+        if (existing_image.ahead_index != 0 &&
+            (options != RelaxedOptions{} || existing_image.gpu_addr != gpu_addr ||
+             !TextureAhead::SameTexture(existing_image.info, info) ||
+             IsPreparedImageOutdated(existing_image))) {
+            return false; // as if it was not made yet: InsertImage deletes it
+        }
         if (info.type == ImageType::Linear || existing_image.info.type == ImageType::Linear)
             [[unlikely]] {
             const bool strict_size = False(options & RelaxedOptions::Size) &&
@@ -6709,6 +7111,7 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
         cpu_addr = std::optional<DAddr>(fake_addr);
     }
     ASSERT_MSG(cpu_addr, "Tried to insert an image to an invalid gpu_addr={:#x}", gpu_addr);
+    DropPreparedImagesIn(*cpu_addr, CalculateGuestSizeInBytes(info));
     ImageInfo storage_info = info;
     storage_info.native_tiling = gpu_memory->UsesNativeGobOrder() && !info.maxwell_gob_layout;
     if (storage_info.native_tiling && info.type == ImageType::e3D) {
@@ -7249,7 +7652,8 @@ ImageId TextureCache<P>::FindDMAImage(const ImageInfo& info, GPUVAddr gpu_addr) 
     ImageId image_id{};
     boost::container::small_vector<ImageId, 8> image_ids;
     const auto lambda = [&](ImageId existing_image_id, ImageBase& existing_image) {
-        if (True(existing_image.flags & (ImageFlagBits::Remapped | ImageFlagBits::CompactLayers))) {
+        if (True(existing_image.flags & (ImageFlagBits::Remapped | ImageFlagBits::CompactLayers)) ||
+            existing_image.ahead_index != 0) {
             return false;
         }
         if (info.type == ImageType::Linear || existing_image.info.type == ImageType::Linear)
@@ -7839,6 +8243,9 @@ void TextureCache<P>::UnregisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already registered image");
+    if (image.ahead_index != 0) {
+        ReleasePreparedImage(image, false);
+    }
     image.flags &= ~ImageFlagBits::Registered;
     image.flags &= ~ImageFlagBits::BadOverlap;
     lru_cache.Free(image.lru_index);
@@ -8654,6 +9061,9 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
         }
     }
     Image& image = slot_images[image_id];
+    if (image.ahead_index != 0) {
+        ReleasePreparedImage(image, true);
+    }
     if (is_modification && !invalidate && !async_overlap_downloads.empty() &&
         WritebackWouldReload(image)) {
         // Its write-back landing would reload it, but not once the GPU has written to it: a

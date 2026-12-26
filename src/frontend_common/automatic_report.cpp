@@ -73,7 +73,7 @@ constexpr auto SettingNames = std::to_array<std::string_view>({
     "vertex_input_dynamic_state", "mesh_shaders", "skip_cpu_inner_invalidation",
     "async_presentation", "fix_bloom_effects", "emulate_bgr565", "use_asynchronous_shaders",
     "gpu_unswizzle_texture_size", "gpu_unswizzle_stream_size", "gpu_unswizzle_chunk_size",
-    "gpu_unswizzle_enabled", "pin_gpu_threads",
+    "gpu_unswizzle_enabled", "prepare_textures", "pin_gpu_threads",
     // Debugging
     "debug", "shader_feedback", "use_graphics_pipeline_library", "nsight_aftermath",
     "disable_shader_loop_safety_checks", "disable_buffer_reorder",

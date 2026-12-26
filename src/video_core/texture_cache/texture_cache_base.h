@@ -54,6 +54,7 @@
 #include "video_core/texture_cache/render_targets.h"
 #include "video_core/texture_cache/sampled_views.h"
 #include "video_core/texture_cache/stale_pages.h"
+#include "video_core/texture_cache/texture_ahead.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/texture_cache/writeback_ranges.h"
@@ -1228,6 +1229,40 @@ private:
 
     /// The CPU address an image at gpu_addr is keyed by: its backing, or a fixed stand-in.
     [[nodiscard]] std::optional<DAddr> ImageCpuAddress(GPUVAddr gpu_addr, size_t size) const;
+
+    /// Textures made before the first draw that uses them (texture_ahead.h). Their memory is left
+    /// out of total_used_memory until a draw takes them: they have a limit of their own, and must
+    /// not make the collector delete images in use.
+    struct {
+        TextureAhead::Table table;
+        std::vector<TextureAhead::Prepared> images;
+        u64 held{};         ///< Device memory of `images`
+        u64 limit{};        ///< What they may hold now; 0 = make none
+        u64 budget{};       ///< The driver's, read now and then
+        u64 paused_until{}; ///< frame_tick; device memory ran out
+        size_t checked{};   ///< The place in `images` last checked for changes
+        u32 made_by_draws{};
+        bool busy{};          ///< The last frame's draws made some themselves
+        bool due{};           ///< This frame's step is still to be done
+        bool drops{};         ///< An image is marked to be deleted
+        bool short_of_room{}; ///< One beside those being drawn waits for room
+        TextureAhead::Counts counts;
+    } ahead;
+    /// Makes textures ahead for up to FrameNanoseconds.
+    void PrepareTexturesAhead();
+    /// False when the texture is to be the first of a frame and isn't.
+    bool MakeTextureAhead(u32 index, u64 hash, const TICEntry& header, bool first);
+    /// The end of a frame. `no_memory`: device memory ran out or came under pressure in it.
+    void TickTexturesAhead(bool no_memory);
+    void TickTexturesAhead(bool no_memory, u64 most_ahead);
+    /// A draw read a changed table entry and looked its texture up.
+    void NoteTextureDrawn(u32 index, const TICEntry& header, bool made);
+    /// Whether the image doesn't hold what one made now would.
+    [[nodiscard]] static bool IsPreparedImageOutdated(const ImageBase& image);
+    /// The image is in use (`used`) or about to be deleted: takes it from the list.
+    void ReleasePreparedImage(ImageBase& image, bool used);
+    void DropPreparedImage(ImageId image_id);
+    void DropPreparedImagesIn(DAddr cpu_addr, u64 size);
 
     bool has_deleted_images = false;
     std::vector<ImageId>* prepare_log{}; ///< LogPrepares

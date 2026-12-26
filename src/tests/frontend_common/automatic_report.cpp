@@ -241,7 +241,9 @@ TEST_CASE("A report holds no text of the player, a folder or another program",
 
 TEST_CASE("Every reported setting exists and is a switch or a number",
           "[frontend_common][automatic_report][privacy]") {
-    for (const std::string_view name : BugReports::ReportedSettings()) {
+    const auto reported = BugReports::ReportedSettings();
+    CHECK(std::ranges::find(reported, std::string_view{"prepare_textures"}) != reported.end());
+    for (const std::string_view name : reported) {
         INFO(name);
         const auto found = Settings::values.linkage.by_key.find(std::string{name});
         CHECK(found != Settings::values.linkage.by_key.end());

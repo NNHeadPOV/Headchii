@@ -1011,6 +1011,8 @@ void ConfigurePerGame::BuildSettings() {
          tr("Changing these from their default may cause issues"),
          {row("fix_bloom_effects", tr("Fix bloom effects")),
           row("gpu_unswizzle_enabled", tr("GPU unswizzle")),
+          row("prepare_textures", tr("Prepare textures early"),
+              tr("Switch 2 games; uses up to 6 GB more video memory")),
           row("pin_gpu_threads", tr("Pin GPU threads to their own cores"))},
          advanced_chip},
         {tr("HDR"),

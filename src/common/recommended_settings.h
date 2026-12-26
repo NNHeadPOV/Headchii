@@ -59,6 +59,7 @@ void ForEachRecommendedSetting(Values& settings, Func&& func) {
     entry(settings.gpu_unswizzle_stream_size, GpuUnswizzle::Medium);
     entry(settings.gpu_unswizzle_chunk_size, GpuUnswizzleChunk::Medium);
     entry(settings.gpu_unswizzle_enabled, false);
+    entry(settings.prepare_textures, false);
 #if defined(_WIN32) || defined(__linux__)
     // Other hosts skip the pinning.
     entry(settings.pin_gpu_threads, true);

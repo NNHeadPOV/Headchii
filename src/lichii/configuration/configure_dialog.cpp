@@ -917,6 +917,9 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 {QStringLiteral("fix_bloom_effects|%1|%2")
                      .arg(tr("Fix bloom effects"), tr("For games with incorrect bloom")),
                  QStringLiteral("gpu_unswizzle_enabled|%1").arg(tr("GPU unswizzle")),
+                 QStringLiteral("prepare_textures|%1|%2")
+                     .arg(tr("Prepare textures early"),
+                          tr("Switch 2 games; uses up to 6 GB more video memory")),
                  QStringLiteral("pin_gpu_threads|%1")
                      .arg(tr("Pin GPU threads to their own cores"))},
                 advanced},

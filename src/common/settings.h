@@ -859,6 +859,11 @@ struct Values {
     SwitchableSetting<bool> gpu_unswizzle_enabled{linkage, false, "gpu_unswizzle_enabled",
                                                   Category::RendererHacks};
 
+    // Makes textures the game has loaded before the first draw that uses them, for up to 6 GiB of
+    // device memory (video_core/texture_cache/texture_ahead.h). Switch 2 titles.
+    SwitchableSetting<bool> prepare_textures{linkage, false, "prepare_textures",
+                                             Category::RendererHacks};
+
     SwitchableSetting<bool> pin_gpu_threads{linkage, true, "pin_gpu_threads",
                                             Category::RendererHacks};
 
