@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <future>
 #include <latch>
+#include <new>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -60,6 +61,16 @@ struct Layout {
                   UnswizzleWorker& worker, Common::ThreadWorker& pool, bool verify = false) const {
         return worker.TryUnswizzle(output, input, bpp, width, height, 1, block_height, 0, alignment,
                                    native, verify, &pool);
+    }
+
+    void SerialBack(std::span<u8> output, std::span<const u8> input, bool native) const {
+        SwizzleTexture(output, input, bpp, width, height, 1, block_height, 0, alignment, native);
+    }
+
+    bool ParallelBack(std::span<u8> output, std::span<const u8> input, bool native,
+                      Common::ThreadWorker& pool) const {
+        return TryParallelSwizzle(output, input, bpp, width, height, 1, block_height, 0, alignment,
+                                  native, &pool);
     }
 };
 
@@ -166,6 +177,137 @@ TEST_CASE("Unswizzle leaves output untouched when a delayed worker saturates the
         pool.WaitForRequests();
         REQUIRE(layout.Parallel(actual, input, true, worker, pool));
         REQUIRE(actual == expected);
+    }
+}
+
+TEST_CASE("Parallel swizzle writes the bytes of the original across GOB layouts",
+          "[unswizzle_workers]") {
+    Common::ThreadWorker pool{3, "SwizzleTest"};
+    for (const bool native : {false, true}) {
+        for (const u32 bpp : {1U, 2U, 3U, 4U, 6U, 8U, 12U, 16U}) {
+            for (const u32 block_height : {0U, 1U, 2U, 3U, 4U, 5U}) {
+                for (const u32 alignment : {1U, 6U}) {
+                    const Layout layout{2049 / bpp + 1, 1025, bpp, block_height, alignment};
+                    CAPTURE(native, bpp, block_height, alignment);
+                    std::vector<u8> input(layout.HostBytes());
+                    Fill(input);
+                    // The padding of the block layout and the bytes around it stay as they were.
+                    std::vector<u8> expected(layout.GuestBytes() + 64, 0xCD);
+                    std::vector<u8> actual(expected.size(), 0xCD);
+                    layout.SerialBack(std::span{expected}.subspan(32, layout.GuestBytes()), input,
+                                      native);
+                    REQUIRE(layout.ParallelBack(
+                        std::span{actual}.subspan(32, layout.GuestBytes()), input, native, pool));
+                    REQUIRE(actual == expected);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Parallel swizzle finishes after allocation fails on the second enqueue",
+          "[unswizzle_workers]") {
+    const Layout layout{1025, 1025, 2, 4, 1};
+    std::vector<u8> input(layout.HostBytes());
+    Fill(input);
+    std::vector<u8> expected(layout.GuestBytes(), 0xCD);
+    std::vector<u8> actual(expected.size(), 0xCD);
+    layout.SerialBack(expected, input, true);
+
+    Common::ThreadWorker pool{2, "SwizzleAllocationFailure"};
+    bool completed{};
+    REQUIRE_NOTHROW(completed = TryParallelSwizzle(
+                        actual, input, layout.bpp, layout.width, layout.height, 1,
+                        layout.block_height, 0, layout.alignment, true, &pool,
+                        +[](size_t queued) {
+                            if (queued == 1) {
+                                throw std::bad_alloc{};
+                            }
+                        }));
+    REQUIRE(completed);
+    REQUIRE(actual == expected);
+}
+
+TEST_CASE("Small and unsplittable swizzles write nothing", "[unswizzle_workers]") {
+    Common::ThreadWorker pool{1, "SwizzleTest"};
+    for (const Layout layout : {Layout{256, 256, 4, 4, 1}, Layout{65537, 32, 1, 5, 1}}) {
+        std::vector<u8> input(layout.HostBytes());
+        std::vector<u8> output(layout.GuestBytes(), 0xCD);
+        REQUIRE_FALSE(layout.ParallelBack(output, input, true, pool));
+        REQUIRE(std::ranges::all_of(output, [](u8 byte) { return byte == 0xCD; }));
+    }
+    const Layout layout{1025, 1024, 2, 0, 1};
+    std::vector<u8> input(layout.HostBytes());
+    std::vector<u8> output(layout.GuestBytes(), 0xCD);
+    REQUIRE_FALSE(TryParallelSwizzle(output, input, 2, 1025, 1024, 2, 0, 1, 1, true, &pool));
+    REQUIRE_FALSE(
+        layout.ParallelBack(output, std::span{input}.first(input.size() - 1), true, pool));
+    REQUIRE_FALSE(
+        layout.ParallelBack(std::span{output}.first(output.size() - 1), input, true, pool));
+    REQUIRE(std::ranges::all_of(output, [](u8 byte) { return byte == 0xCD; }));
+    REQUIRE(layout.ParallelBack(output, input, true, pool));
+}
+
+TEST_CASE("Parallel swizzle does not wait behind a saturated pool", "[unswizzle_workers]") {
+    using namespace std::chrono_literals;
+    const Layout layout{1025, 1025, 2, 4, 1};
+    std::vector<u8> input(layout.HostBytes());
+    Fill(input);
+    std::vector<u8> expected(layout.GuestBytes(), 0xCD);
+    layout.SerialBack(expected, input, true);
+    std::vector<u8> actual(expected.size(), 0xCD);
+    Common::ThreadWorker pool{1, "SwizzleTest"};
+    std::latch entered{1};
+    std::latch release{1};
+    pool.QueueWork([&] {
+        entered.count_down();
+        release.wait();
+    });
+    entered.wait();
+    auto result = std::async(std::launch::async,
+                             [&] { return layout.ParallelBack(actual, input, true, pool); });
+    auto unblock = SCOPE_GUARD {
+        release.count_down();
+        pool.WaitForRequests();
+    };
+    REQUIRE(result.wait_for(2s) == std::future_status::ready);
+    REQUIRE(result.get());
+    REQUIRE(actual == expected);
+}
+
+TEST_CASE("Swizzle microbenchmark", "[.swizzle_benchmark]") {
+    using Clock = std::chrono::steady_clock;
+    auto& pool = GetThreadWorkers();
+    std::printf("width,height,bpp,serial_us,parallel_us,ratio\n");
+    for (const Layout layout : {Layout{1920, 1080, 4, 4, 1}, Layout{2560, 1440, 4, 4, 1},
+                                Layout{2560, 1440, 8, 4, 1}, Layout{3840, 2160, 4, 4, 1}}) {
+        std::vector<u8> input(layout.HostBytes());
+        Fill(input);
+        std::vector<u8> expected(layout.GuestBytes());
+        std::vector<u8> actual(layout.GuestBytes());
+        std::vector<double> serial_times;
+        std::vector<double> parallel_times;
+        for (int i = 0; i < 34; ++i) {
+            const auto begin = Clock::now();
+            layout.SerialBack(expected, input, true);
+            const auto middle = Clock::now();
+            REQUIRE(layout.ParallelBack(actual, input, true, pool));
+            const auto end = Clock::now();
+            pool.WaitForRequests();
+            REQUIRE(actual == expected);
+            if (i >= 2) {
+                serial_times.push_back(
+                    std::chrono::duration<double, std::micro>(middle - begin).count());
+                parallel_times.push_back(
+                    std::chrono::duration<double, std::micro>(end - middle).count());
+            }
+        }
+        std::ranges::sort(serial_times);
+        std::ranges::sort(parallel_times);
+        const double s = serial_times[serial_times.size() / 2];
+        const double p = parallel_times[parallel_times.size() / 2];
+        std::printf("%u,%u,%u,%.2f,%.2f,%.3f\n", layout.width, layout.height, layout.bpp, s, p,
+                    p / s);
     }
 }
 
@@ -660,8 +802,46 @@ TEST_CASE("Parallel ASTC::IsOpaque matches exact alpha detection across >1 MiB b
     REQUIRE(Tegra::Texture::ASTC::IsOpaque(data));
 }
 
-TEST_CASE("TryReadSingleSlice3D matches full guest read across block depths and tilings",
-          "[unswizzle_workers]") {
+namespace {
+
+void CheckSwizzleImageWriteBack(Tegra::MemoryManager& memory, GPUVAddr gpu_addr, DAddr dev_addr) {
+    using namespace VideoCommon;
+    ImageInfo info;
+    info.type = ImageType::e2D;
+    info.format = PixelFormat::A2B10G10R10_UNORM;
+    info.size = {1025, 513, 1};
+    info.block = {0, 3, 0};
+    info.resources = {1, 1};
+    const Layout layout{info.size.width, info.size.height, 4, info.block.height, 1};
+    const size_t guest_bytes = CalculateGuestSizeInBytes(info);
+    REQUIRE(guest_bytes == layout.GuestBytes());
+    REQUIRE(layout.HostBytes() >= ParallelSwizzleMinBytes);
+    memory.Map(gpu_addr, dev_addr, Common::AlignUp(guest_bytes, size_t{0x10000}),
+               Tegra::PTEKind::PITCH, true);
+    SCOPE_EXIT {
+        memory.Unmap(gpu_addr, Common::AlignUp(guest_bytes, size_t{0x10000}));
+    };
+    std::vector<u8> input(layout.HostBytes());
+    std::vector<u8> expected(guest_bytes, 0xCD);
+    std::vector<u8> actual = expected;
+    Fill(input);
+    memory.WriteBlockUnsafe(gpu_addr, actual.data(), actual.size());
+    layout.SerialBack(expected, input, false);
+
+    BufferImageCopy copy{};
+    copy.buffer_size = input.size();
+    copy.image_subresource.num_layers = 1;
+    copy.image_extent = info.size;
+    Common::ScratchBuffer<u8> scratch;
+    SwizzleImage(memory, gpu_addr, info, std::span{&copy, 1}, input, scratch);
+    memory.ReadBlockUnsafe(gpu_addr, actual.data(), actual.size());
+    REQUIRE(actual == expected);
+}
+
+} // namespace
+
+TEST_CASE("Mapped SwizzleImage write-back and TryReadSingleSlice3D match serial copies",
+          "[unswizzle_workers][swizzle_image_writeback]") {
     using namespace VideoCommon;
     struct LocalNullRasterizer final : VideoCore::RasterizerInterface {
         void Draw(bool, u32) override {}
@@ -737,6 +917,13 @@ TEST_CASE("TryReadSingleSlice3D matches full guest read across block depths and 
         device_memory.Unmap(BaseDev, MaxBytes);
         device_memory.UnregisterProcess(asid);
     };
+
+    {
+        Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};
+        memory.BindRasterizer(&rasterizer);
+        INFO("SwizzleImage mapped write-back matches serial swizzle");
+        CheckSwizzleImageWriteBack(memory, BaseGpu, BaseDev);
+    }
 
     for (const bool native : {false, true}) {
         Tegra::MemoryManager memory{system, device_memory, 32, 1ULL << 31, 16};

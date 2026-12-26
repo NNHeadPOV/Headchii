@@ -576,9 +576,13 @@ void SwizzleBlockLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
             dst = tmp_buffer.data();
             gpu_memory.ReadBlockUnsafe(gpu_addr + guest_offset, dst, subresource_size);
         }
-        SwizzleTexture(std::span{dst, subresource_size}, src, bytes_per_block, num_tiles.width,
-                       num_tiles.height, num_tiles.depth, block.height, block.depth, 1,
-                       info.native_tiling);
+        const std::span<u8> output{dst, subresource_size};
+        if (!Tegra::Texture::TryParallelSwizzle(output, src, bytes_per_block, num_tiles.width,
+                                                num_tiles.height, num_tiles.depth, block.height,
+                                                block.depth, 1, info.native_tiling)) {
+            SwizzleTexture(output, src, bytes_per_block, num_tiles.width, num_tiles.height,
+                           num_tiles.depth, block.height, block.depth, 1, info.native_tiling);
+        }
         if (copied) {
             gpu_memory.WriteBlockUnsafe(gpu_addr + guest_offset, dst, subresource_size);
         }
