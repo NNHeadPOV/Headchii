@@ -43,6 +43,8 @@ public:
     [[nodiscard]] bool EvaluationFailed() const;
     /// Whether the last recorded DLSS result is linear HDR light.
     [[nodiscard]] bool RecordedHdr() const;
+    /// Whether HDR recording was available and enabled for that frame.
+    [[nodiscard]] bool HdrEnabled() const;
     /// Keep the 1440p scene before the HUD in case an SDR layer presents this frame.
     void SaveSceneReference(VkImageView color);
     /// Composite the HUD from the guest image over the matching 4K scene.

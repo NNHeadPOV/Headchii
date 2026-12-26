@@ -113,6 +113,7 @@ PresentLayer ToLayer(const Tegra::FramebufferConfig& config) {
     layer.layer_stack_mask = config.layer_stack_mask;
     layer.color_space = static_cast<u32>(config.color_space);
     layer.linear_unit_luminance = config.linear_unit_luminance;
+    layer.layer_hdr = EncodeHdr(config.layer_hdr);
     return layer;
 }
 
@@ -222,7 +223,8 @@ void WriteSubmit(const Tegra::CommandList& list, s32 channel, Recorder& r) {
                               static_cast<u32>(prefetch.size()),
                               static_cast<u32>(list.submitted_offsets.size()),
                               words.size(),
-                              static_cast<u32>(list.deferred_entries.size())};
+                              static_cast<u32>(list.deferred_entries.size()),
+                              EncodeHdr(list.guest_hdr)};
     const std::array<std::span<const u8>, 6> parts{
         Bytes(header),
         ArrayBytes(std::span<const u64>{entries}),

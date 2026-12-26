@@ -25,7 +25,8 @@ inline constexpr std::array<char, 8> Magic{'L', 'X', 'G', 'T', 'R', 'A', 'C', 'E
 /// 2: the pusher state holds its copy-engine and inline-to-memory registers (DmaPusher::
 /// dma_registers, inline_to_memory_registers) in place of the DMA semaphore's three words, and the
 /// QMD states no longer hold their descriptors.
-inline constexpr u32 FormatVersion = 2;
+/// 3: submitted lists and presented layers carry independent HDR answers.
+inline constexpr u32 FormatVersion = 3;
 /// The oldest format Reader reads (StateAccess::Restore takes its state records as they were).
 inline constexpr u32 OldestFormatVersion = 1;
 inline constexpr u64 PageBits = 12;
@@ -142,6 +143,18 @@ struct MemoryRecord {
     Hash hash;
 };
 
+// Reuse one padding word per record. Older versions never encoded a decision.
+constexpr u32 EncodeHdr(std::optional<bool> answer) {
+    return answer ? (*answer ? 2u : 1u) : 0u;
+}
+
+constexpr std::optional<bool> DecodeHdr(u32 version, u32 value) {
+    if (version < 3 || value == 0 || value > 2) {
+        return std::nullopt;
+    }
+    return value == 2;
+}
+
 /// Followed by u64 GPFIFO entries[entry_count], u32 prefetch words[prefetch_count], u32
 /// submitted_offsets[offset_count], u32 submitted words[word_count] and u32
 /// deferred_entries[deferred_count] (entries whose words weren't copied at submit).
@@ -152,7 +165,7 @@ struct SubmitRecord {
     u32 offset_count;
     u64 word_count;
     u32 deferred_count;
-    u32 padding{};
+    u32 guest_hdr{};
 };
 
 struct PresentLayer {
@@ -172,7 +185,7 @@ struct PresentLayer {
     u32 layer_stack_mask;
     u32 color_space;
     u32 linear_unit_luminance;
-    u32 padding{};
+    u32 layer_hdr{};
 };
 
 struct PresentFence {

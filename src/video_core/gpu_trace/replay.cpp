@@ -525,7 +525,8 @@ bool Replayer::Submit(const Record& record, std::string& error) {
         list.submitted_words.push_back(Tegra::CommandHeader{word});
     }
     list.deferred_entries.assign(deferred.begin(), deferred.end());
-    system.GPU().PushGPUEntries(it->second->bind_id, std::move(list));
+    list.guest_hdr = DecodeHdr(reader.Version(), header.guest_hdr);
+    system.GPU().ReplayGPUEntries(it->second->bind_id, std::move(list));
     return true;
 }
 
@@ -547,6 +548,7 @@ bool Replayer::Present(const Record& record, std::string& error) {
     u32 height = 0;
     for (const PresentLayer& layer : layers) {
         configs.push_back(ToConfig(layer));
+        configs.back().layer_hdr = DecodeHdr(reader.Version(), layer.layer_hdr);
         const u32 layer_width =
             layer.crop_right > layer.crop_left ? static_cast<u32>(layer.crop_right - layer.crop_left)
                                                : layer.width;

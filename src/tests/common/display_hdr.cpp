@@ -48,13 +48,15 @@ TEST_CASE("An SDR replacement can use its first 4K scene before handoff", "[disp
     layer.hdr_session = next;
     layer.layer_hdr = false;
     REQUIRE(monitor.ToldGuestHdr() == true);
-    CHECK(layer.UseSdrComposite(*monitor.ToldGuestHdr()));
+    CHECK(layer.UseSdrComposite(*monitor.ToldGuestHdr(), true));
     CHECK(monitor.ToldGuestHdr() == true);
     layer.layer_hdr = true;
-    CHECK_FALSE(layer.UseSdrComposite(false));
+    CHECK_FALSE(layer.UseSdrComposite(false, true));
+    CHECK(layer.UseSdrComposite(false, false));
     layer.color_space = Tegra::ColorSpace::RGB709_Linear;
     layer.layer_hdr = false;
-    CHECK_FALSE(layer.UseSdrComposite(false));
+    CHECK_FALSE(layer.UseSdrComposite(false, true));
+    CHECK_FALSE(layer.UseSdrComposite(false, false));
     next.reset();
     CHECK(layer.hdr_session.expired());
     CHECK(monitor.ToldGuestHdr() == true);

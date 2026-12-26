@@ -793,6 +793,7 @@ struct OcarinaUpscaler::Impl {
     std::unique_ptr<OcarinaColorPass> color_hdr_pass;
     std::unique_ptr<OcarinaColorPass> output_hdr_pass;
     std::optional<bool> recorded_hdr; ///< none before the first frame
+    bool hdr_enabled{};
     std::unique_ptr<OcarinaEffects> effects;
     std::unique_ptr<OcarinaEffectsPass<1>> effects_base_pass;
     std::unique_ptr<OcarinaEffectsPass<2>> effects_mark_pass;
@@ -830,7 +831,12 @@ bool OcarinaUpscaler::RecordedHdr() const {
     return impl->recorded_hdr.value_or(false);
 }
 
-bool OcarinaTakesHdr() {
+bool OcarinaUpscaler::HdrEnabled() const {
+    return impl->hdr_enabled;
+}
+
+// No value means HDR recording is disabled, independent of the VI2 answer.
+static std::optional<bool> OcarinaHdrMode() {
 #ifdef EGLANTINE_STREAMLINE
     static const bool enabled = [] {
         const char* const value = std::getenv("EDEN_NX2_ZELDA_HDR");
@@ -838,7 +844,7 @@ bool OcarinaTakesHdr() {
     }();
     const auto mode = Settings::values.hdr_mode.GetValue();
     if (!enabled || mode == Settings::HdrMode::Off || !StreamlineDlssUpscaler::HdrAllowed()) {
-        return false;
+        return std::nullopt;
     }
     // A later query or presentation cannot change a command list already submitted.
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
@@ -851,8 +857,12 @@ bool OcarinaTakesHdr() {
                                          monitor.PresentingHdr())
         .enabled;
 #else
-    return false;
+    return std::nullopt;
 #endif
+}
+
+bool OcarinaTakesHdr() {
+    return OcarinaHdrMode().value_or(false);
 }
 
 void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
@@ -1021,7 +1031,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
     state.queue.Acquire(state.scheduler, 2);
     state.queue.AddSampledImage(color, sampler);
     state.queue.AddImage(*resources.color_view);
-    const bool hdr = !state.fsr && OcarinaTakesHdr();
+    const auto hdr_mode = state.fsr ? std::nullopt : OcarinaHdrMode();
+    const bool hdr = hdr_mode.value_or(false);
     if (hdr && !state.output_hdr_pass) {
         state.color_hdr_pass = std::make_unique<OcarinaColorPass>(
             state.device, state.scheduler, state.pool, OCARINA_DLSS_COLOR_HDR_COMP_SPV);
@@ -1157,6 +1168,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
                           reset);
     }
     state.scheduler.InvalidateState();
+    state.hdr_enabled = hdr_mode.has_value();
     if (std::exchange(state.recorded_hdr, hdr) != hdr &&
         Settings::values.hdr_mode.GetValue() != Settings::HdrMode::Off) {
         LOG_INFO(Render_Vulkan, "Ocarina HDR: the temporal upscaler {}",

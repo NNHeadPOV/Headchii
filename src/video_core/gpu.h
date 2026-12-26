@@ -269,6 +269,8 @@ public:
 
     /// Push GPU command entries to be processed
     void PushGPUEntries(s32 channel, Tegra::CommandList&& entries);
+    /// Replay the captured answer, including an unknown one, without querying the live session.
+    void ReplayGPUEntries(s32 channel, Tegra::CommandList&& entries);
 
     /// Notify rasterizer that any caches of the specified region should be flushed to Switch memory
     [[nodiscard]] VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size);

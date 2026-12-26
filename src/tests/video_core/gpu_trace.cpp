@@ -54,6 +54,39 @@ void Append(std::vector<u8>& bytes, const T& value) {
 }
 } // Anonymous namespace
 
+TEST_CASE("GPU traces preserve independent list and layer HDR decisions", "[video_core][gpu_trace]") {
+    const Tests::TempDir directory{"lichii-gpu-trace-hdr"};
+    const auto path = directory / "hdr.lxtrace";
+    {
+        Writer writer{path};
+        REQUIRE(writer.IsOpen());
+        SubmitRecord submit{};
+        submit.guest_hdr = EncodeHdr(true);
+        writer.WritePod(RecordType::Submit, submit);
+        PresentLayer layer{};
+        layer.layer_hdr = EncodeHdr(false);
+        const PresentRecord header{0, 1, 0};
+        std::vector<u8> payload(sizeof(header) + sizeof(layer));
+        std::memcpy(payload.data(), &header, sizeof(header));
+        std::memcpy(payload.data() + sizeof(header), &layer, sizeof(layer));
+        writer.Write(RecordType::Present, payload);
+        REQUIRE(writer.Finish());
+    }
+    Reader reader{path};
+    const auto submit = reader.Next();
+    REQUIRE(submit);
+    REQUIRE(submit->payload.size() == sizeof(SubmitRecord));
+    CHECK(DecodeHdr(reader.Version(), submit->As<SubmitRecord>().guest_hdr) == true);
+    const auto present = reader.Next();
+    REQUIRE(present);
+    REQUIRE(present->payload.size() == sizeof(PresentRecord) + sizeof(PresentLayer));
+    PresentLayer layer{};
+    std::memcpy(&layer, present->payload.data() + sizeof(PresentRecord), sizeof(layer));
+    CHECK(DecodeHdr(reader.Version(), layer.layer_hdr) == false);
+    CHECK_FALSE(DecodeHdr(reader.Version(), EncodeHdr(std::nullopt)).has_value());
+    CHECK_FALSE(DecodeHdr(2, EncodeHdr(true)).has_value());
+}
+
 TEST_CASE("GPU trace records read back in order, blobs stored once", "[video_core][gpu_trace]") {
     const Tests::TempDir directory{"lichii-gpu-trace-roundtrip"};
     const auto path = directory / "trace.lxtrace";

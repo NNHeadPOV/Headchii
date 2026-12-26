@@ -57,8 +57,9 @@ struct FramebufferConfig {
     std::weak_ptr<Common::GuestHdrSession> hdr_session{};
     std::optional<bool> layer_hdr{};
 
-    [[nodiscard]] bool UseSdrComposite(bool recorded_hdr) const {
-        return color_space == ColorSpace::RGB709 && !layer_hdr.value_or(recorded_hdr);
+    [[nodiscard]] bool UseSdrComposite(bool recorded_hdr, bool hdr_enabled) const {
+        return color_space == ColorSpace::RGB709 &&
+               (!hdr_enabled || !layer_hdr.value_or(recorded_hdr));
     }
 };
 

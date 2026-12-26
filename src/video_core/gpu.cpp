@@ -429,7 +429,6 @@ struct GPU::Impl {
 
     /// Push GPU command entries to be processed
     void PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
-        entries.guest_hdr = Common::DisplayHdrMonitor::Instance().ToldGuestHdr();
         gpu_thread.SubmitList(channel, std::move(entries), is_async);
     }
 
@@ -940,6 +939,11 @@ void GPU::ReleaseContext() {
 }
 
 void GPU::PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
+    entries.guest_hdr = Common::DisplayHdrMonitor::Instance().ToldGuestHdr();
+    impl->PushGPUEntries(channel, std::move(entries));
+}
+
+void GPU::ReplayGPUEntries(s32 channel, Tegra::CommandList&& entries) {
     impl->PushGPUEntries(channel, std::move(entries));
 }
 

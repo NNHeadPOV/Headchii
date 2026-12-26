@@ -6965,7 +6965,8 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
         info.image == oot_4k_guest_present && info.image_view &&
         info.width == 2560 && info.height == 1440 && !scaled &&
         image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM &&
-        !oot_live_dlss->EvaluationFailed() && config.UseSdrComposite(oot_live_dlss->RecordedHdr()) &&
+        !oot_live_dlss->EvaluationFailed() &&
+        config.UseSdrComposite(oot_live_dlss->RecordedHdr(), oot_live_dlss->HdrEnabled()) &&
         !frame_dump.Capturing()) {
         try {
             oot_live_dlss->Composite4k(info.image_view, render_trace_frame);
