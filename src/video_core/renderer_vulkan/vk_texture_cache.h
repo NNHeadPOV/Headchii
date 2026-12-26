@@ -28,6 +28,7 @@
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/depth_image_reuse.h"
 #include "video_core/texture_cache/image_view_base.h"
+#include "video_core/vulkan_common/image_view_reuse.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -52,6 +53,12 @@ class Framebuffer;
 class RenderPassCache;
 class StagingBufferPool;
 class Scheduler;
+
+/// A host image in the transient image pool, with the views its next life can use.
+struct RecycledImage {
+    vk::Image image;
+    KeptImageViews<vk::ImageView> views; ///< After the image, so destroyed before it
+};
 
 struct ByteAddressedShadow {
     VkImage original{};
@@ -145,7 +152,7 @@ public:
                                          u64 headroom_bytes = 0);
     bool ReclaimTransientImages() noexcept;
     void RetireTransientImages(Image& image);
-    vk::Image AcquireTransientImage(const VideoCommon::TransientImageReuseKey& key);
+    RecycledImage AcquireTransientImage(const VideoCommon::TransientImageReuseKey& key);
     /// Cached per-VkFormat optimal tiling bits: bit 0 = depth compare, bit 1 = minmax filter.
     [[nodiscard]] u8 GetFormatViewCaps(VkFormat vk_format);
 
@@ -581,7 +588,7 @@ public:
     /// TickFrame has logged that the image pool could not be made.
     bool image_pool_absence_logged{};
     u64 depth_image_pool_frames{};
-    std::optional<VideoCommon::TransientImageReusePool<vk::Image>> transient_image_pool;
+    std::optional<VideoCommon::TransientImageReusePool<RecycledImage>> transient_image_pool;
     u64 transient_image_pool_frames{};
     u64 transient_pool_normal_bytes{u64{192} << 20};
     size_t transient_pool_normal_images{192};
@@ -783,7 +790,20 @@ public:
     Image& operator=(Image&&) = default;
 
     void RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool);
-    void RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Image>& pool);
+    void RecycleTransientImages(VideoCommon::TransientImageReusePool<RecycledImage>& pool);
+
+    /// Takes over the host views of view, a view of this image that goes away with it, if the
+    /// transient image pool may take the host image they show. From here on they share its fate:
+    /// into the pool with it, or destroyed with it once the GPU is done.
+    void KeepViews(ImageView& view) noexcept;
+
+    /// Moves the kept views of the given kinds (bits by Shader::TextureType) that equal the ones
+    /// view would make into it.
+    void GiveKeptViews(ImageView& view, u32 types);
+
+    [[nodiscard]] size_t NumKeptViews() const noexcept {
+        return kept_views.Size();
+    }
 
     u32 HostMipLevels() const noexcept;
 
@@ -1023,6 +1043,8 @@ private:
     vk::Image scaled_image;
     VideoCommon::TransientImageReuseKey original_reuse_key{};
     VideoCommon::TransientImageReuseKey scaled_reuse_key{};
+    /// Views of original_image and scaled_image without an owner. After them, so destroyed before.
+    KeptImageViews<vk::ImageView> kept_views;
 
     vk::Buffer compute_unswizzle_buffer;
     VkDeviceSize compute_unswizzle_buffer_size = 0;
@@ -1145,6 +1167,8 @@ public:
     }
 
 private:
+    friend class Image; ///< KeepViews and GiveKeptViews move image_views
+
     struct StorageViews {
         std::array<std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES>,
                    static_cast<size_t>(Shader::ImageFormat::R32G32B32A32_UINT) + 1> formats;
@@ -1156,6 +1180,8 @@ private:
 
     [[nodiscard]] VkImageView TypelessReadView(Shader::TextureType texture_type,
                                                Shader::TexturePixelFormat read_format);
+
+    [[nodiscard]] ImageViewKey LazyViewKey(Shader::TextureType texture_type) const noexcept;
 
     [[nodiscard]] VkImageView CreateLazyView(Shader::TextureType texture_type) const noexcept;
 

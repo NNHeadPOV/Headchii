@@ -8206,6 +8206,12 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
     const auto erase_views = [&](std::span<const ImageViewId> views) {
         for (const ImageViewId image_view_id : views) {
             if (!immediate_delete) {
+                if constexpr (requires {
+                                  slot_images[image_id].KeepViews(slot_image_views[image_view_id]);
+                              }) {
+                    // Host views the next image made from this one can use stay with it.
+                    slot_images[image_id].KeepViews(slot_image_views[image_view_id]);
+                }
                 sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
             }
             slot_image_views.erase(image_view_id);

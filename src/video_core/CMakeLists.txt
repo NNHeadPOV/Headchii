@@ -262,6 +262,7 @@ add_library(video_core STATIC
     vulkan_common/descriptor_limits.h
     vulkan_common/device_buffer_pool.h
     vulkan_common/graphics_pipeline_library_policy.h
+    vulkan_common/image_view_reuse.h
     vulkan_common/integrated_vram_cap.h
     vulkan_common/push_descriptor_policy.h
     vulkan_common/ffx_files.h

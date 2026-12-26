@@ -4098,7 +4098,7 @@ void TextureCacheRuntime::RetireTransientImages(Image& image) {
     }
 }
 
-vk::Image TextureCacheRuntime::AcquireTransientImage(
+RecycledImage TextureCacheRuntime::AcquireTransientImage(
     const VideoCommon::TransientImageReuseKey& key) {
     if (!key.IsValid()) {
         return {};
@@ -4291,7 +4291,9 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
         if (!format_override && runtime_.TransientImageReuseEnabled()) {
             original_reuse_key = MakeTransientImageReuseKey(device, host, view_formats);
             if (!original_image && original_reuse_key.IsValid()) {
-                original_image = runtime_.AcquireTransientImage(original_reuse_key);
+                RecycledImage reused = runtime_.AcquireTransientImage(original_reuse_key);
+                original_image = std::move(reused.image);
+                kept_views.Absorb(std::move(reused.views));
             }
         }
         if (original_image) {
@@ -4452,6 +4454,8 @@ void Image::RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool)
         std::ranges::any_of(storage_layer_views, has_view)) {
         return;
     }
+    // This pool keeps no views. They go first: once it has the image, it may destroy it.
+    kept_views.Clear();
     const auto memory = original_image.GetMemoryBlock();
     const VkImage handle = *original_image;
     if (pool.Recycle(*key, original_image, (std::max)(memory.size, memory.block_size)) &&
@@ -4460,7 +4464,7 @@ void Image::RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool)
     }
 }
 
-void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Image>& pool) {
+void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<RecycledImage>& pool) {
     if (host_level_offset != 0 ||
         True(flags & (VideoCommon::ImageFlagBits::Remapped | VideoCommon::ImageFlagBits::Sparse |
                       VideoCommon::ImageFlagBits::Unbacked)) ||
@@ -4477,27 +4481,77 @@ void Image::RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Imag
     // Destroy views and framebuffers attached to these images before pooling the VkImage handles.
     scale_framebuffer.reset();
     normal_framebuffer.reset();
+    for (ImageView* const view : {scale_view.get(), normal_view.get()}) {
+        if (view != nullptr) {
+            KeepViews(*view);
+        }
+    }
     scale_view.reset();
     normal_view.reset();
     storage_image_views.clear();
     raw_storage_image_views.clear();
     storage_layer_views.clear();
 
-    if (can_original) {
-        const auto memory = original_image.GetMemoryBlock();
-        const VkImage handle = *original_image;
-        if (pool.Recycle(original_reuse_key, original_image, memory.size) &&
-            ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
+    const auto recycle = [&](const VideoCommon::TransientImageReuseKey& key, vk::Image& image) {
+        const auto memory = image.GetMemoryBlock();
+        const VkImage handle = *image;
+        RecycledImage recycled{
+            .image = std::move(image),
+            .views = kept_views.TakeImage(handle),
+        };
+        if (!pool.Recycle(key, recycled, memory.size)) {
+            // Destroyed with this object, as without the pool.
+            image = std::move(recycled.image);
+        } else if (ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
             runtime->EraseResolveShadow(handle);
         }
+    };
+    if (can_original) {
+        recycle(original_reuse_key, original_image);
     }
     if (can_scaled) {
-        const auto memory = scaled_image.GetMemoryBlock();
-        const VkImage handle = *scaled_image;
-        if (pool.Recycle(scaled_reuse_key, scaled_image, memory.size) &&
-            ENABLE_MSAA_RESOLVE_CONSUME && runtime != nullptr) {
-            runtime->EraseResolveShadow(handle);
+        recycle(scaled_reuse_key, scaled_image);
+    }
+}
+
+void Image::KeepViews(ImageView& view) noexcept {
+    const VkImage handle = view.image_handle;
+    if (handle == VK_NULL_HANDLE) {
+        return;
+    }
+    // The transient pool never takes other images: their views are destroyed as before.
+    const bool poolable = (original_reuse_key.IsValid() && handle == *original_image) ||
+                          (scaled_reuse_key.IsValid() && handle == *scaled_image);
+    if (!poolable) {
+        return;
+    }
+    for (size_t type = 0; type < view.image_views.size(); ++type) {
+        vk::ImageView& made = view.image_views[type];
+        if (made) {
+            // Full or without host memory, it stays with view.
+            kept_views.Add(view.LazyViewKey(static_cast<Shader::TextureType>(type)), made);
         }
+    }
+}
+
+void Image::GiveKeptViews(ImageView& view, u32 types) {
+    if (kept_views.Empty()) {
+        return;
+    }
+    for (size_t type = 0; type < view.image_views.size(); ++type) {
+        if ((types & (1U << type)) == 0) {
+            continue;
+        }
+        vk::ImageView kept =
+            kept_views.Take(view.LazyViewKey(static_cast<Shader::TextureType>(type)));
+        if (!kept) {
+            continue;
+        }
+        if (view.device->HasDebuggingToolAttached()) {
+            // It has its last owner's name.
+            kept.SetObjectNameEXT(VideoCommon::Name(view, view.gpu_addr).c_str());
+        }
+        view.image_views[type] = std::move(kept);
     }
 }
 
@@ -5989,7 +6043,9 @@ bool Image::ScaleUp(bool ignore) {
         if (runtime->TransientImageReuseEnabled()) {
             scaled_reuse_key = MakeTransientImageReuseKey(runtime->device, scaled_info, view_formats);
             if (scaled_reuse_key.IsValid()) {
-                scaled_image = runtime->AcquireTransientImage(scaled_reuse_key);
+                RecycledImage reused = runtime->AcquireTransientImage(scaled_reuse_key);
+                scaled_image = std::move(reused.image);
+                kept_views.Absorb(std::move(reused.views));
             }
         }
         if (!scaled_image) {
@@ -6204,7 +6260,7 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
     const VkImageUsageFlags requested_view_usage = ImageUsageFlags(format_info, format);
     const VkImageUsageFlags image_usage = image.UsageFlags();
     view_vk_format = format_info.format;
-    view_clamped_usage = requested_view_usage & image_usage;
+    view_clamped_usage = UsageWithoutStorage(requested_view_usage & image_usage);
     view_subresource_range = MakeSubresourceRange(aspect_mask, HostRange(image, info.range));
     view_astc_decode_mode =
         device->IsExtAstcDecodeModeSupported() && IsLdrAstcFormat(format_info.format);
@@ -6248,9 +6304,44 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
         ASSERT(false);
         break;
     }
+    // A render target starts with the view it is attached with, a texture with any kind a shader
+    // may ask it for. Two views of an image with the same key then share out what is there.
+    image.GiveKeptViews(*this, info.IsRenderTarget() ? 1U << rt_texture_type
+                                                     : u32{allowed_view_types_mask});
     if (info.IsRenderTarget() && rt_texture_type != Shader::NUM_TEXTURE_TYPES) {
-        render_target = CreateLazyView(static_cast<TextureType>(rt_texture_type));
+        render_target = Handle(static_cast<TextureType>(rt_texture_type));
     }
+}
+
+ImageViewKey ImageView::LazyViewKey(Shader::TextureType tex_type) const noexcept {
+    u32 layers = view_subresource_range.layerCount;
+    switch (tex_type) {
+    case Shader::TextureType::Color1D:
+    case Shader::TextureType::Color2D:
+        layers = 1;
+        break;
+    case Shader::TextureType::ColorCube:
+        layers = 6;
+        break;
+    default:
+        break;
+    }
+    return ImageViewKey{
+        .image = image_handle,
+        .type = ImageViewType(tex_type),
+        .format = view_vk_format,
+        .r = swizzle_mapping.r,
+        .g = swizzle_mapping.g,
+        .b = swizzle_mapping.b,
+        .a = swizzle_mapping.a,
+        .aspect = view_subresource_range.aspectMask,
+        .level = view_subresource_range.baseMipLevel,
+        .levels = view_subresource_range.levelCount,
+        .layer = view_subresource_range.baseArrayLayer,
+        .layers = layers,
+        .usage = view_clamped_usage,
+        .astc_unorm8 = view_astc_decode_mode,
+    };
 }
 
 VkImageView ImageView::CreateLazyView(Shader::TextureType tex_type) const noexcept {
@@ -6258,39 +6349,8 @@ VkImageView ImageView::CreateLazyView(Shader::TextureType tex_type) const noexce
         return VK_NULL_HANDLE;
     }
     const size_t idx = static_cast<size_t>(tex_type);
-    const VkImageViewUsageCreateInfo image_view_usage{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-        .pNext = nullptr,
-        .usage = view_clamped_usage,
-    };
-    const VkImageViewASTCDecodeModeEXT astc_decode_mode{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_ASTC_DECODE_MODE_EXT,
-        .pNext = &image_view_usage,
-        .decodeMode = VK_FORMAT_R8G8B8A8_UNORM,
-    };
-    const void* view_next = view_astc_decode_mode ? static_cast<const void*>(&astc_decode_mode)
-                                                  : static_cast<const void*>(&image_view_usage);
-    VkImageViewCreateInfo ci{
-        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .pNext = view_next,
-        .flags = 0,
-        .image = image_handle,
-        .viewType = ImageViewType(tex_type),
-        .format = view_vk_format,
-        .components = swizzle_mapping,
-        .subresourceRange = view_subresource_range,
-    };
-    switch (tex_type) {
-    case Shader::TextureType::Color1D:
-    case Shader::TextureType::Color2D:
-        ci.subresourceRange.layerCount = 1;
-        break;
-    case Shader::TextureType::ColorCube:
-        ci.subresourceRange.layerCount = 6;
-        break;
-    default:
-        break;
-    }
+    const ImageViewCreateInfo create_info{LazyViewKey(tex_type)};
+    const VkImageViewCreateInfo& ci = create_info.view;
     vk::ImageView handle;
     try {
         handle = device->GetLogical().CreateImageView(ci);

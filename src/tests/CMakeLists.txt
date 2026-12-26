@@ -48,6 +48,7 @@ add_executable(tests
     video_core/frame_pacer.cpp
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp
+    video_core/image_view_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
     video_core/host_mip_limits.cpp
