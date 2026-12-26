@@ -24,6 +24,7 @@
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/hdr_tuning.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/present.h"
 #include "video_core/render_trace.h"
@@ -466,7 +467,7 @@ HdrPresent RendererVulkan::CaptureHdrPresent() const {
                                                Settings::values.hdr_peak_luminance.GetValue(),
                                                Settings::values.hdr_reference_white.GetValue());
     return {VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, static_cast<f32>(told.reference_white),
-            static_cast<f32>(told.peak_luminance), ReadHdrTuningControls()};
+            static_cast<f32>(told.peak_luminance), VideoCommon::HdrTuning::AppliedControls()};
 }
 
 VkSurfaceKHR RendererVulkan::PresentationSurface() {

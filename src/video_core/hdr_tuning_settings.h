@@ -54,31 +54,37 @@ inline std::mutex settings_mutex;
     return own;
 }
 
-/// The controls the settings hold now, with their profile.
-[[nodiscard]] inline Controls ControlsFromSettings() {
-    std::scoped_lock lock{Detail::settings_mutex};
+namespace Detail {
+[[nodiscard]] inline Controls ReadControlsLocked(bool global) {
     const auto& values = Settings::values;
     const Controls custom{
         .enabled = true,
-        .tone_mapper = static_cast<u32>(values.hdr_tone_mapper.GetValue()),
-        .scaling = static_cast<u32>(values.hdr_tone_scaling.GetValue()),
-        .working_space = static_cast<u32>(values.hdr_working_space.GetValue()),
-        .hue_processor = static_cast<u32>(values.hdr_hue_processor.GetValue()),
-        .white_clip = values.hdr_white_clip.GetValue(),
-        .hue_correction = values.hdr_hue_correction.GetValue(),
-        .gamma = static_cast<u32>(values.hdr_gamma_correction.GetValue()),
-        .sdr_to_hdr = static_cast<u32>(values.hdr_sdr_to_hdr.GetValue()) + 1,
-        .sdr_boost = values.hdr_sdr_boost.GetValue(),
-        .exposure = values.hdr_exposure.GetValue(),
-        .highlights = values.hdr_highlights.GetValue(),
-        .shadows = values.hdr_shadows.GetValue(),
-        .contrast = values.hdr_contrast.GetValue(),
-        .saturation = values.hdr_saturation.GetValue(),
-        .highlight_saturation = values.hdr_highlight_saturation.GetValue(),
-        .blowout = values.hdr_blowout.GetValue(),
-        .flare = values.hdr_flare.GetValue(),
+        .tone_mapper = static_cast<u32>(values.hdr_tone_mapper.GetValue(global)),
+        .scaling = static_cast<u32>(values.hdr_tone_scaling.GetValue(global)),
+        .working_space = static_cast<u32>(values.hdr_working_space.GetValue(global)),
+        .hue_processor = static_cast<u32>(values.hdr_hue_processor.GetValue(global)),
+        .white_clip = values.hdr_white_clip.GetValue(global),
+        .hue_correction = values.hdr_hue_correction.GetValue(global),
+        .gamma = static_cast<u32>(values.hdr_gamma_correction.GetValue(global)),
+        .sdr_to_hdr = static_cast<u32>(values.hdr_sdr_to_hdr.GetValue(global)) + 1,
+        .sdr_boost = values.hdr_sdr_boost.GetValue(global),
+        .exposure = values.hdr_exposure.GetValue(global),
+        .highlights = values.hdr_highlights.GetValue(global),
+        .shadows = values.hdr_shadows.GetValue(global),
+        .contrast = values.hdr_contrast.GetValue(global),
+        .saturation = values.hdr_saturation.GetValue(global),
+        .highlight_saturation = values.hdr_highlight_saturation.GetValue(global),
+        .blowout = values.hdr_blowout.GetValue(global),
+        .flare = values.hdr_flare.GetValue(global),
     };
-    return ResolveControls(values.hdr_tuning.GetValue(), values.hdr_profile.GetValue(), custom);
+    return ResolveControls(values.hdr_tuning.GetValue(global), values.hdr_profile.GetValue(global), custom);
+}
+
+} // namespace Detail
+
+[[nodiscard]] inline Controls ControlsFromSettings() {
+    std::scoped_lock lock{Detail::settings_mutex};
+    return Detail::ReadControlsLocked(false);
 }
 
 /// Whether none of the picture tuning settings holds a value of the running game's own, so the
@@ -118,7 +124,8 @@ inline void StoreForAllGames(Settings::BasicSetting& setting, bool global_at_ent
 
 /// Publishes the settings' controls as one whole set for the presentation.
 inline void PublishSettings() {
-    PublishControls(ControlsFromSettings());
+    std::scoped_lock lock{Detail::settings_mutex};
+    PublishControls(Detail::ReadControlsLocked(false), Detail::ReadControlsLocked(true));
 }
 
 } // namespace VideoCommon::HdrTuning

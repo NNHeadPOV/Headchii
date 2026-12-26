@@ -2350,6 +2350,9 @@ struct PreviewCase {
         {
             std::scoped_lock lock{Detail::published_mutex};
             published = Detail::published_controls;
+            global = Detail::global_controls;
+            owner = Detail::settings_owner;
+            current = Detail::current_program;
             running = Detail::program_running;
             changing = Detail::program_changing;
             Detail::program_changing = false;
@@ -2360,10 +2363,16 @@ struct PreviewCase {
         std::scoped_lock lock{Detail::published_mutex};
         Detail::NewProgramStateLocked();
         Detail::published_controls = published;
+        Detail::global_controls = global;
+        Detail::settings_owner = owner;
+        Detail::current_program = current;
         Detail::program_running = running;
         Detail::program_changing = changing;
     }
     Controls published;
+    Controls global;
+    u64 owner;
+    u64 current;
     bool running;
     bool changing;
 };
@@ -2472,6 +2481,27 @@ TEST_CASE("HDR tuning preview: shown over the applied set, which it never replac
     REQUIRE(EndPreview(window));
     CHECK(PublishedControls().exposure == 120);
     CHECK(AppliedControls().exposure == 120);
+}
+
+TEST_CASE("HDR tuning preview: captures and successor programs use only their applied values",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    ProgramStarted(1);
+    PublishControls(WithExposure(125), WithExposure(105));
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(175)));
+    CHECK(PublishedControls().exposure == 175);
+    CHECK(AppliedControls().exposure == 125);
+    ProgramChanging(2);
+    CHECK(AppliedControls().exposure == 105);
+    ProgramChanged();
+    CHECK(PublishedControls().exposure == 105);
+    // A settings refresh still reads the booted game's override.
+    PublishControls(WithExposure(130), WithExposure(110));
+    CHECK(AppliedControls().exposure == 110);
+    CHECK(PublishedControls().exposure == 110);
+    ProgramChanging(1);
+    ProgramChanged();
+    CHECK(PublishedControls().exposure == 130);
 }
 
 TEST_CASE("HDR tuning preview: no number, no preview", "[video_core][hdr_tuning]") {

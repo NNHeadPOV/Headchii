@@ -19,7 +19,7 @@ RendererBase::RendererBase(Core::Frontend::EmuWindow& window_,
                            std::unique_ptr<Core::Frontend::GraphicsContext> context_)
     : render_window{window_}, context{std::move(context_)} {
     // A new program starts: a picture tuning preview from before does not carry over.
-    VideoCommon::HdrTuning::ProgramStarted();
+    VideoCommon::HdrTuning::ProgramStarted(Settings::GetCurrentProgramID());
     RefreshBaseSettings();
 }
 

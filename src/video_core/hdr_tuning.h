@@ -1387,6 +1387,16 @@ inline Color Apply(const Stage& s, const Color& nits) {
 namespace Detail {
 inline std::mutex published_mutex;
 inline Controls published_controls{};
+inline Controls global_controls{};
+inline u64 settings_owner{};
+inline u64 current_program{};
+
+// The frontend loads overrides for the booted program. An in-session switch changes
+// the active process without loading another game's configuration.
+inline Controls AppliedLocked() {
+    return settings_owner == current_program ? published_controls : global_controls;
+}
+
 inline Controls preview_controls{};
 inline bool preview_shown{};
 inline u64 program_number{1};
@@ -1407,22 +1417,27 @@ inline void NewProgramStateLocked() {
 } // namespace Detail
 
 /// Publishes a whole set of controls. A set a settings window is showing stays over it.
-inline void PublishControls(const Controls& controls) {
+inline void PublishControls(const Controls& controls, const Controls& global) {
     std::scoped_lock lock{Detail::published_mutex};
     Detail::published_controls = controls;
+    Detail::global_controls = global;
+}
+
+inline void PublishControls(const Controls& controls) {
+    PublishControls(controls, controls);
 }
 
 /// The set the presentation uses, whole: never half of one set and half of another. It is the
 /// set a settings window is showing, else the last published one. Off until a set is published.
 [[nodiscard]] inline Controls PublishedControls() {
     std::scoped_lock lock{Detail::published_mutex};
-    return Detail::preview_shown ? Detail::preview_controls : Detail::published_controls;
+    return Detail::preview_shown ? Detail::preview_controls : Detail::AppliedLocked();
 }
 
 /// The last published set, without what a settings window is showing.
 [[nodiscard]] inline Controls AppliedControls() {
     std::scoped_lock lock{Detail::published_mutex};
-    return Detail::published_controls;
+    return Detail::AppliedLocked();
 }
 
 /// The number of the running program's present state, for ShowPreview and EndPreview. 0 while
@@ -1458,16 +1473,19 @@ inline bool EndPreview(u64 program) {
 // Each of the four below is called where it happens, on the thread that does it.
 
 /// A program starts (its renderer is created).
-inline void ProgramStarted() {
+inline void ProgramStarted(u64 program_id = 0) {
     std::scoped_lock lock{Detail::published_mutex};
+    Detail::settings_owner = program_id;
+    Detail::current_program = program_id;
     Detail::NewProgramStateLocked();
     Detail::program_running = true;
 }
 
 /// Another program is about to become the running one inside the same session: nothing shows
 /// and no number can be read until ProgramChanged.
-inline void ProgramChanging() {
+inline void ProgramChanging(u64 next_program = 0) {
     std::scoped_lock lock{Detail::published_mutex};
+    Detail::current_program = next_program;
     Detail::NewProgramStateLocked();
     Detail::program_changing = true;
 }

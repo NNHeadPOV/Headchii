@@ -97,7 +97,7 @@ void WindowSystem::UpdateCurrentApplicationLocked() {
     // A settings window's picture tuning preview belongs to the program that ran before: it ends
     // here, and none can be shown or prepared until both the process and its id are the next
     // program's.
-    VideoCommon::HdrTuning::ProgramChanging();
+    VideoCommon::HdrTuning::ProgramChanging(candidate->program_id);
     m_system.Kernel().SetApplicationProcess(process);
     Settings::SetCurrentProgramID(candidate->program_id);
     VideoCommon::HdrTuning::ProgramChanged();
