@@ -502,7 +502,9 @@ public:
 
     void Record(Scheduler& scheduler, const void* descriptors, VkImage image,
                 const OcarinaUpscaler& upscaler, u64 frame) {
-        scheduler.Record([this, descriptors, image, &upscaler, frame](vk::CommandBuffer cmd) {
+        // The next list may change the recorder before this packet runs.
+        const bool linear = upscaler.RecordedHdr();
+        scheduler.Record([this, descriptors, image, &upscaler, frame, linear](vk::CommandBuffer cmd) {
             const auto output = ProbeBarrier(image, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                                              VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                                              VK_IMAGE_LAYOUT_GENERAL);
@@ -519,8 +521,8 @@ public:
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
-            const u32 enabled = !upscaler.EvaluationFailed();
-            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, enabled);
+            const u32 encoding = upscaler.EvaluationFailed() ? 0U : linear ? 2U : 1U;
+            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, encoding);
             cmd.Dispatch(3840 / 8, 2160 / 8, 1);
             const VkMemoryBarrier complete{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -533,7 +535,7 @@ public:
                                     VK_PIPELINE_STAGE_TRANSFER_BIT |
                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, complete);
-            if (enabled && (!logged || frame % 120 == 0)) {
+            if (encoding != 0 && (!logged || frame % 120 == 0)) {
                 LOG_INFO(Render_Vulkan, "Ocarina temporal presented 3840x2160 frame={}", frame);
                 logged = true;
             }
@@ -855,9 +857,8 @@ bool OcarinaTakesHdr() {
 
 void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     auto& state = *impl;
-    if (RecordedHdr()) {
-        return; // the guest's 1440p image is shown: Composite4k takes an SDR scene and HUD
-    }
+    // The presenting session is not known until VI2 supplies the layer. Retain
+    // the reference even for a linear result in case an SDR layer needs it.
     constexpr VkExtent2D extent{2560, 1440};
     if (!state.native_scene_view) {
         constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;

@@ -3194,18 +3194,11 @@ private:
         if (fence_id < 192) {
             fences.push_back({static_cast<s32>(fence_id), fence_value});
         }
-        // Refused and fence-pending presents must leave the current recorder alone.
+        // The release callback also runs for hidden frames. Only the renderer
+        // knows whether it actually submitted this layer for presentation.
         if (m_recording_hdr) {
-            on_composited = [session = std::weak_ptr{m_recording_hdr},
-                             hdr = m_hdr_notifications.ToldHdr(),
-                             done = std::move(on_composited)] {
-                if (const auto recording = session.lock()) {
-                    recording->Composited(hdr);
-                }
-                if (done) {
-                    done();
-                }
-            };
+            layers.front().hdr_session = m_recording_hdr;
+            layers.front().layer_hdr = m_hdr_notifications.ToldHdr();
         }
         system.GPU().RequestComposite(std::move(layers), std::move(fences),
                                       std::move(on_composited));

@@ -7,6 +7,7 @@
 
 #include "common/display_hdr.h"
 #include "video_core/dma_pusher.h"
+#include "video_core/framebuffer_config.h"
 
 using Common::DisplayHdrInfo;
 using Common::ResolveHdrOutput;
@@ -34,6 +35,29 @@ TEST_CASE("Only the presenting session's HDR queries change the recorder", "[dis
     monitor.SetToldGuestHdr(std::nullopt);
     monitor.SetToldGuestHdr(false, &first);
     CHECK(monitor.ToldGuestHdr() == false);
+}
+
+TEST_CASE("An SDR replacement can use its first 4K scene before handoff", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession first{monitor};
+    first.ApplyAnswer(true);
+    first.Composited(true);
+    auto next = std::make_shared<Common::GuestHdrSession>(monitor);
+    next->ApplyAnswer(false);
+    Tegra::FramebufferConfig layer{};
+    layer.hdr_session = next;
+    layer.layer_hdr = false;
+    REQUIRE(monitor.ToldGuestHdr() == true);
+    CHECK(layer.UseSdrComposite(*monitor.ToldGuestHdr()));
+    CHECK(monitor.ToldGuestHdr() == true);
+    layer.layer_hdr = true;
+    CHECK_FALSE(layer.UseSdrComposite(false));
+    layer.color_space = Tegra::ColorSpace::RGB709_Linear;
+    layer.layer_hdr = false;
+    CHECK_FALSE(layer.UseSdrComposite(false));
+    next.reset();
+    CHECK(layer.hdr_session.expired());
+    CHECK(monitor.ToldGuestHdr() == true);
 }
 
 TEST_CASE("HDR handoff waits for a completed presentation", "[display_hdr]") {

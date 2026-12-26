@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -14,6 +16,10 @@
 #include "core/hle/service/nvnflinger/hwc_layer.h"
 #include "core/hle/service/nvnflinger/pixel_format.h"
 #include "core/hle/service/nvnflinger/ui/fence.h"
+
+namespace Common {
+class GuestHdrSession;
+}
 
 namespace Tegra {
 
@@ -46,6 +52,14 @@ struct FramebufferConfig {
     u32 layer_stack_mask{Service::Nvnflinger::DefaultLayerStackMask};
     ColorSpace color_space{ColorSpace::RGB709};
     u16 linear_unit_luminance{}; // Nits per linear 1.0; typically 80 for scRGB (observed in MKW's SDK).
+
+    // A VI2 layer may come from a different session than the last visible frame.
+    std::weak_ptr<Common::GuestHdrSession> hdr_session{};
+    std::optional<bool> layer_hdr{};
+
+    [[nodiscard]] bool UseSdrComposite(bool recorded_hdr) const {
+        return color_space == ColorSpace::RGB709 && !layer_hdr.value_or(recorded_hdr);
+    }
 };
 
 Common::Rectangle<f32> NormalizeCrop(const FramebufferConfig& framebuffer, u32 texture_width,

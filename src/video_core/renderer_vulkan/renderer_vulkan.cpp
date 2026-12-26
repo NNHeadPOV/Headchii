@@ -392,6 +392,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::Present};
         present_manager.Present(frame);
     }
+    for (const auto& layer : framebuffers) {
+        if (const auto session = layer.hdr_session.lock()) {
+            session->Composited(layer.layer_hdr.value_or(false));
+        }
+    }
     const auto presented = trace ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
 #ifdef HAS_LSFG

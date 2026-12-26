@@ -41,10 +41,9 @@ public:
     ~OcarinaUpscaler();
 
     [[nodiscard]] bool EvaluationFailed() const;
-    /// Whether the last recorded frame's DLSS result is the game's HDR picture (OcarinaTakesHdr),
-    /// which the 4K composite can't take.
+    /// Whether the last recorded DLSS result is linear HDR light.
     [[nodiscard]] bool RecordedHdr() const;
-    /// Save the 1440p temporal scene copy before the game adds its HUD. Nothing for an HDR frame.
+    /// Keep the 1440p scene before the HUD in case an SDR layer presents this frame.
     void SaveSceneReference(VkImageView color);
     /// Composite the HUD from the guest image over the matching 4K scene.
     void Composite4k(VkImageView native_composite, u64 frame);
