@@ -146,6 +146,7 @@ enum class RecoveryResult { Ready, Busy, Failed };
 /// and input profiles the file does not carry keep their settings. On failure, report whether
 /// any successful writes could not be reversed.
 bool Apply(const ImportPlan& plan, bool* rollback_failed = nullptr);
+bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_failed = nullptr);
 
 /// Whether RestoreBackup has a copy to put back: a complete one that was not put back yet.
 [[nodiscard]] bool HasBackup();
@@ -165,6 +166,7 @@ enum class RestoreResult {
     Restored,
 };
 [[nodiscard]] RestoreResult RestoreWithDetails();
+[[nodiscard]] RestoreResult RestoreWithDetails(const TransferLock& lock);
 
 /// For the unit tests: called with the name of each step that writes, moves, retires or removes a
 /// copy, before that step; the step fails when the check returns false. Empty by default.

@@ -5488,11 +5488,25 @@ void MainWindow::OnExit() {
 }
 
 void MainWindow::OnSaveConfig() {
+    SaveCurrentConfig();
+}
+
+bool MainWindow::SaveCurrentConfig() {
     if (PcTrial::SettingsLocked()) {
-        return;
+        return false;
     }
     QtCommon::system->ApplySettings();
-    config->SaveAllValues();
+    if (!config->TrySaveAllValues()) {
+        ReportSettingsSaveFailure();
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::ReportSettingsSaveFailure() {
+    QMessageBox::warning(this, tr("Settings not saved"),
+                         tr("Could not save your settings. Close other instances and check "
+                            "configuration access. Changes may be lost when you exit."));
 }
 
 void MainWindow::ErrorDisplayDisplayError(QString error_code, QString error_text) {
@@ -6262,7 +6276,8 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         if (reset == ST::ResetResult::RollbackFailed) {
             QMessageBox::warning(this, tr("Reset all settings?"),
                                  tr("Reset stopped. Some game settings or the previous Undo "
-                                    "point could not be put back. See the log for details."));
+                                    "point could not be put back. If a copy was made, restart "
+                                    "Lichii to retry recovery. See the log for details."));
         } else if (reset == ST::ResetResult::Failed) {
             QMessageBox::warning(this, tr("Reset all settings?"),
                                  tr("Reset stopped. Close other instances and check for linked, "
@@ -6292,9 +6307,8 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         configure_dialog.ApplyConfiguration();
     } else if (UISettings::values.reset_to_defaults) {
         LOG_INFO(Frontend, "Resetting all settings to defaults");
-        if (!Common::FS::RemoveFile(config->GetConfigFilePath())) {
-            LOG_WARNING(Frontend, "Failed to remove configuration file");
-        }
+        // PrepareReset removed the global file and overrides together.
+        config->DiscardOnDestruction();
         UISettings::values.reset_game_list_cache_pending = true;
 
         // Explicitly save the game directories, since reinitializing config does not explicitly do
@@ -6368,8 +6382,11 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
 #ifdef ENABLE_UPDATE_CHECKER
     ResolveUpdateChannel();
 #endif
-    config->SaveAllValues();
+    const bool settings_saved = config->TrySaveAllValues();
     reset_lock.reset();
+    if (!settings_saved) {
+        ReportSettingsSaveFailure();
+    }
 #ifdef ENABLE_UPDATE_CHECKER
     // A switch between Stable and Nightly is only offered when asked for, so changing the channel
     // checks it right away.
@@ -7147,7 +7164,9 @@ void MainWindow::OnExportSettings() {
     if (emulation_running) {
         return;
     }
-    OnSaveConfig();
+    if (!PcTrial::SettingsLocked() && !SaveCurrentConfig()) {
+        return;
+    }
     const auto collected = ST::Collect();
     if (!collected) {
         SettingsTransferDialog::ShowReadFailed(this);
@@ -7205,7 +7224,9 @@ void MainWindow::OnImportSettings() {
         return;
     }
     // A game can start behind the dialogs; leave its settings alone then.
-    OnSaveConfig();
+    if (!SaveCurrentConfig()) {
+        return;
+    }
     const auto plan = ST::Plan(*opened.bundle);
     if (!SettingsTransferDialog::AskImport(this, opened.bundle->manifest, plan) ||
         emulation_running) {
@@ -7215,7 +7236,9 @@ void MainWindow::OnImportSettings() {
              opened.bundle->manifest.build, opened.bundle->manifest.os, plan.files.size(),
              plan.moved.size(), plan.dropped.size());
     bool rollback_failed = false;
-    if (ReplaceSettingsFiles([&] { return ST::Apply(plan, &rollback_failed); })) {
+    if (ReplaceSettingsFiles([&](const ST::TransferLock& lock) {
+            return ST::Apply(lock, plan, &rollback_failed);
+        })) {
         SettingsTransferDialog::ShowImported(this, plan);
     } else {
         SettingsTransferDialog::ShowImportFailed(this, rollback_failed);
@@ -7229,22 +7252,37 @@ void MainWindow::OnUndoSettingsImport() {
     }
     namespace ST = FrontendCommon::SettingsTransfer;
     auto outcome = ST::RestoreResult::Failed;
-    ReplaceSettingsFiles([&] {
-        outcome = ST::RestoreWithDetails();
-        return outcome == ST::RestoreResult::Restored;
+    ReplaceSettingsFiles([&](const ST::TransferLock& lock) {
+        outcome = ST::RestoreWithDetails(lock);
+        return outcome == ST::RestoreResult::Restored ||
+               outcome == ST::RestoreResult::RetirementFailed;
     });
     SettingsTransferDialog::ShowUndone(this, outcome);
 }
 
-bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {
-    OnSaveConfig();
+bool MainWindow::ReplaceSettingsFiles(
+    const std::function<bool(const FrontendCommon::SettingsTransfer::TransferLock&)>& replace) {
+    namespace ST = FrontendCommon::SettingsTransfer;
+    std::optional<ST::TransferLock> lock{std::in_place};
+    if (ST::RecoverInterruptedUndo(*lock) != ST::RecoveryResult::Ready) {
+        return false;
+    }
+    QtCommon::system->ApplySettings();
+    if (!config->TrySaveAllValues()) {
+        return false;
+    }
     // The library scan reads the settings cleared below.
     const bool scan_enabled = game_list->IsScanEnabled();
     game_list->SetScanEnabled(false);
     const bool old_dev_keys = Settings::values.use_dev_keys.GetValue();
-    // The config saves itself when destroyed, so it goes before the files change.
+    // Keep the live configuration on any refusal or incomplete rollback.
+    if (!replace(*lock)) {
+        lock.reset();
+        game_list->SetScanEnabled(scan_enabled);
+        return false;
+    }
+    config->DiscardOnDestruction();
     config.reset();
-    const bool replaced = replace();
 
     // Reading the config appends to these lists.
     UISettings::values.game_dirs.clear();
@@ -7254,6 +7292,7 @@ bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {
     Settings::values.external_content_dirs.clear();
     Settings::values.disabled_addons.clear();
     config = std::make_unique<QtConfig>();
+    lock.reset();
 
     Settings::UpdateGPUAccuracy();
     QtCommon::system->ApplySettings();
@@ -7270,7 +7309,7 @@ bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {
     game_list->SetScanEnabled(scan_enabled);
     game_list->RefreshContent(Settings::values.use_dev_keys.GetValue() != old_dev_keys);
     SetFirmwareVersion();
-    return replaced;
+    return true;
 }
 
 void MainWindow::OnFocusLibrarySearch() {

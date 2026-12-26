@@ -59,7 +59,7 @@ QtConfig::QtConfig(const std::string& config_name, const ConfigType config_type)
 }
 
 QtConfig::~QtConfig() {
-    if (global) {
+    if (global && save_on_destroy) {
         QtConfig::SaveAllValues();
     }
 }
@@ -71,7 +71,9 @@ void QtConfig::ReloadAllValues() {
 }
 
 void QtConfig::SaveAllValues() {
-    static_cast<void>(TrySaveAllValues());
+    if (!TrySaveAllValues()) {
+        LOG_ERROR(Config, "Could not persist the configuration to {}", GetConfigFilePath());
+    }
 }
 
 bool QtConfig::TrySaveAllValues(std::string* saved) {

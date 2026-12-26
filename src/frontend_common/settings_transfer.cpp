@@ -73,6 +73,7 @@ constexpr char BackupDir[] = "settings_undo_backup";
 constexpr char CopyMarker[] = "copy_complete";
 constexpr char ImportCopy[] = "import";
 constexpr char ResetCopy[] = "reset";
+constexpr char PendingReset[] = "reset_in_progress";
 constexpr std::array FileDirs{"custom", "input"};
 
 #ifdef _WIN32
@@ -877,7 +878,7 @@ struct KeptCopy {
 std::optional<KeptCopy> ActiveCopy() {
     auto root = Backup().root;
     auto kind = CopyKind(root);
-    if (!kind && Absent(root)) {
+    if (!Absent(root / PendingReset) || (!kind && Absent(root))) {
         root = BackupRoot(".prev");
         kind = CopyKind(root);
     }
@@ -988,6 +989,7 @@ bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = fal
         MakePrivate(root, true);
         const Location staging{root, root / SwitchesFile};
         if (Allowed("write-files") && WriteFiles(staging, current) && Allowed("mark") &&
+            (!keep_previous || WriteFile(root / PendingReset, ResetCopy)) &&
             WriteFile(root / CopyMarker, kind) && Publish(root, keep_previous)) {
             return true;
         }
@@ -1032,9 +1034,79 @@ bool ClearJournal(const fs::path& root) {
     return true;
 }
 
+// A reset is provisional until both the overrides and the global INI are gone.
+// Leave any file recreated by an outside writer alone. Keep the before-images
+// separately when its contents differ.
+bool CancelReset(bool preserve) {
+    for (int i = 0; i < 100; ++i) {
+        auto cancelled = BackupRoot(".cancelled.");
+        cancelled += std::to_string(i);
+        if (!Absent(cancelled)) {
+            continue;
+        }
+        if (!MoveFolder("cancel-reset", Backup().root, cancelled)) {
+            return false;
+        }
+        if (!Absent(BackupRoot(".prev"))) {
+            // ActiveCopy also finds the previous point if this rename fails.
+            MoveFolder("move-back", BackupRoot(".prev"), Backup().root);
+        }
+        if (preserve) {
+            LOG_WARNING(Config, "Kept later edits. The cancelled reset copy is in {}",
+                        Common::FS::PathToUTF8String(cancelled));
+        } else {
+            std::error_code ec;
+            fs::remove_all(cancelled, ec);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool RecoverReset() {
+    const auto root = Backup().root;
+    if (Absent(root / PendingReset)) {
+        return true;
+    }
+    const auto before = ReadFiles({root, {}}, true);
+    if (!before || CopyKind(root) != ResetCopy || ReadFile(root / PendingReset) != ResetCopy ||
+        !before->contains(GlobalFile)) {
+        return false;
+    }
+    bool preserve = false;
+    for (const auto& [name, contents] : *before) {
+        if (name != GlobalFile && !name.starts_with("custom/")) {
+            continue;
+        }
+        const auto path = Live().PathOf(name);
+        std::error_code ec;
+        // Test the entry itself. Even a dangling link is a newer edit, and a
+        // writer can also recreate the name during the no-replace write.
+        auto status = fs::symlink_status(path, ec);
+        if (status.type() == fs::file_type::not_found &&
+            (!ec || ec == std::errc::no_such_file_or_directory)) {
+            if (WriteFile(path, contents, false)) {
+                continue;
+            }
+            status = fs::symlink_status(path, ec);
+        }
+        if (ec || !fs::exists(status)) {
+            return false;
+        }
+        if (!fs::is_regular_file(status) || ReadFile(path) != contents) {
+            LOG_WARNING(Config, "Leaving the newer or unreadable {} in place", name);
+            preserve = true;
+        }
+    }
+    return CancelReset(preserve);
+}
+
 // An interrupted reset Undo retains its before-image inside that exact recovery point.
 // Only reverse files that still look like our own changes. Leave later edits alone.
 bool RecoverLocked() {
+    if (!RecoverReset()) {
+        return false;
+    }
     const auto copy = ActiveCopy();
     if (!copy || copy->switches) {
         return true;
@@ -1087,6 +1159,17 @@ bool RecoverLocked() {
 
 thread_local bool owns_transfer = false;
 
+// Called under a shared lock. A new save, even one byte-identical to an Undo
+// target, must never become part of the interrupted operation.
+bool RecoveryPending() {
+    const auto root = Backup().root;
+    if (!Absent(root / PendingReset)) {
+        return true;
+    }
+    const auto active = Absent(root) ? BackupRoot(".prev") : root;
+    return !Absent(active / CopyMarker) && !Absent(active / Journal / CopyMarker);
+}
+
 } // namespace
 
 bool TransferLock::OwnsTransfer() {
@@ -1117,6 +1200,9 @@ TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save
         if (*this) {
             if (exclusive) {
                 owns_transfer = true;
+            } else if (RecoveryPending()) {
+                CloseHandle(reinterpret_cast<HANDLE>(handle));
+                handle = -1;
             }
             return;
         }
@@ -1132,6 +1218,9 @@ TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save
             handle = fd;
             if (exclusive) {
                 owns_transfer = true;
+            } else if (RecoveryPending()) {
+                ::close(fd);
+                handle = -1;
             }
             return;
         }
@@ -1224,26 +1313,8 @@ ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
         if (!restored) {
             return ResetResult::RollbackFailed;
         }
-        if (copied) {
-            // Once this copy is moved away, ActiveCopy also finds the prior
-            // recovery point in .prev if the move back cannot complete.
-            fs::path cancelled;
-            for (int i = 0; i < 100; ++i) {
-                cancelled = BackupRoot(".cancelled.");
-                cancelled += std::to_string(i);
-                if (Absent(cancelled)) {
-                    break;
-                }
-            }
-            if (!Absent(cancelled) || !MoveFolder("cancel-reset", Backup().root, cancelled)) {
-                LOG_ERROR(Config, "Could not retire the cancelled reset copy");
-                return ResetResult::RollbackFailed;
-            }
-            if (!Absent(BackupRoot(".prev"))) {
-                MoveFolder("move-back", BackupRoot(".prev"), Backup().root);
-            }
-            std::error_code ec;
-            fs::remove_all(cancelled, ec);
+        if (copied && !CancelReset(false)) {
+            return ResetResult::RollbackFailed;
         }
         return ResetResult::Failed;
     };
@@ -1263,18 +1334,36 @@ ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
         }
         removed.emplace(name, contents);
     }
+    const auto global = live.PathOf(GlobalFile);
+    std::error_code ec;
+    if (!Absent(global)) {
+        const auto it = files->find(GlobalFile);
+        if (it == files->end() || !Allowed("remove-global") ||
+            !fs::is_regular_file(fs::symlink_status(global, ec)) ||
+            ReadFile(global) != it->second || !fs::remove(global, ec)) {
+            return abort_reset();
+        }
+        removed.emplace(*it);
+    }
     if (copied) {
+        if (!Allowed("commit-reset") || !fs::remove(Backup().root / PendingReset, ec)) {
+            return abort_reset();
+        }
         RetirePrevious();
     }
     return ResetResult::Ready;
 }
 
 bool Apply(const ImportPlan& plan, bool* rollback_failed) {
+    const TransferLock lock;
+    return Apply(lock, plan, rollback_failed);
+}
+
+bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_failed) {
     if (rollback_failed) {
         *rollback_failed = false;
     }
-    const TransferLock lock;
-    if (!lock || !RecoverLocked()) {
+    if (!lock.Exclusive() || !RecoverLocked()) {
         return false;
     }
     const auto live = Live();
@@ -1309,7 +1398,11 @@ bool RestoreBackup() {
 
 RestoreResult RestoreWithDetails() {
     const TransferLock lock;
-    if (!lock || !RecoverLocked()) {
+    return RestoreWithDetails(lock);
+}
+
+RestoreResult RestoreWithDetails(const TransferLock& lock) {
+    if (!lock.Exclusive() || !RecoverLocked()) {
         return RestoreResult::Failed;
     }
     const auto copy = ActiveCopy();

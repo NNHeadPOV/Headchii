@@ -58,6 +58,9 @@
 #include "frontend_common/update_checker.h"
 #endif
 
+namespace FrontendCommon::SettingsTransfer {
+class TransferLock;
+}
 class QtConfig;
 class EmuThread;
 class GameList;
@@ -459,8 +462,6 @@ private slots:
     void OnExportSettings();
     void OnImportSettings();
     void OnUndoSettingsImport();
-    /// Writes the settings files with replace and loads them again in the running launcher.
-    bool ReplaceSettingsFiles(const std::function<bool()>& replace);
     void OnFocusLibrarySearch();
     void OnToggleStatusBar();
     void OnTogglePerfOverlay();
@@ -745,6 +746,10 @@ private:
     QString m_fpsSuffix{};
 
     UserDataMigrator user_data_migrator;
+    bool ReplaceSettingsFiles(
+        const std::function<bool(const FrontendCommon::SettingsTransfer::TransferLock&)>& replace);
+    bool SaveCurrentConfig();
+    void ReportSettingsSaveFailure();
     std::unique_ptr<QtConfig> config;
     bool per_game_auto_preset = false;
 

@@ -102,7 +102,9 @@ bool InputProfiles::CreateProfile(const std::string& profile_name, std::size_t p
 }
 
 bool InputProfiles::DeleteProfile(const std::string& profile_name) {
-    if (!ProfileExistsInMap(profile_name)) {
+    using FrontendCommon::SettingsTransfer::TransferLock;
+    const TransferLock save{TransferLock::Purpose::Save};
+    if (!save || !ProfileExistsInMap(profile_name)) {
         return false;
     }
 
@@ -115,7 +117,9 @@ bool InputProfiles::DeleteProfile(const std::string& profile_name) {
 }
 
 bool InputProfiles::LoadProfile(const std::string& profile_name, std::size_t player_index) {
-    if (!ProfileExistsInMap(profile_name)) {
+    using FrontendCommon::SettingsTransfer::TransferLock;
+    const TransferLock read{TransferLock::Purpose::Save};
+    if (!read || !ProfileExistsInMap(profile_name)) {
         return false;
     }
 
@@ -126,7 +130,10 @@ bool InputProfiles::LoadProfile(const std::string& profile_name, std::size_t pla
 
     LOG_INFO(Config, "Loading input profile `{}`", profile_name);
 
-    map_profiles[profile_name]->ReadQtControlPlayerValues(player_index);
+    // A transfer may have finished or rolled back since a failed SaveProfile.
+    auto& profile = map_profiles.at(profile_name);
+    profile = std::make_unique<QtConfig>(profile_name, Config::ConfigType::InputProfile);
+    profile->ReadQtControlPlayerValues(player_index);
     return true;
 }
 
@@ -135,14 +142,8 @@ bool InputProfiles::SaveProfile(const std::string& profile_name, std::size_t pla
         return false;
     }
 
-    const auto& profile = map_profiles.at(profile_name);
-    if (profile->SaveQtControlPlayerValues(player_index)) {
-        return true;
-    }
-    // Do not let a later Load use the unsaved in-memory bindings.
-    map_profiles.at(profile_name) =
-        std::make_unique<QtConfig>(profile_name, Config::ConfigType::InputProfile);
-    return false;
+    // LoadProfile always reads a fresh copy after obtaining the lock.
+    return map_profiles.at(profile_name)->SaveQtControlPlayerValues(player_index);
 }
 
 bool InputProfiles::ProfileExistsInMap(const std::string& profile_name) const {

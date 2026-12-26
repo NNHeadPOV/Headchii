@@ -474,6 +474,61 @@ TEST_CASE("A reset refuses a changed or newly saved game override", "[settings_t
     }
 }
 
+TEST_CASE("Reset commits the new Undo point only after the global file and games",
+          "[settings_transfer]") {
+    for (const std::string_view fail :
+         {"check-games", "remove-game", "remove-global", "commit-reset"}) {
+        for (const bool interrupt : {false, true}) {
+            const Install install;
+            install.Write("qt-config.ini", One);
+            REQUIRE(ST::KeepCopy());
+            install.Write("qt-config.ini", Two);
+            install.Write("custom/A.ini", Three);
+            {
+                const StepCheck check{[&](std::string_view step) {
+                    if (step == fail && interrupt) {
+                        throw Ended{};
+                    }
+                    return step != fail;
+                }};
+                const ST::TransferLock lock;
+                const std::string saved = Two;
+                const auto reset = [&] {
+                    return ST::PrepareReset(lock, &saved, [] { return false; });
+                };
+                if (interrupt) {
+                    REQUIRE_THROWS_AS(reset(), Ended);
+                } else {
+                    REQUIRE(reset() == ST::ResetResult::Failed);
+                }
+            }
+            if (interrupt) {
+                CHECK_FALSE(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+            }
+            REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+            CHECK(install.Read("qt-config.ini") == Two);
+            CHECK(install.Read("custom/A.ini") == Three);
+            REQUIRE(ST::RestoreBackup());
+            CHECK(install.Read("qt-config.ini") == One);
+        }
+    }
+}
+
+TEST_CASE("Import and Undo leave the caller's transfer lock held",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    ST::ImportPlan plan;
+    plan.files["qt-config.ini"] = Two;
+    const ST::TransferLock lock;
+    REQUIRE(ST::Apply(lock, plan));
+    CHECK(install.Read("qt-config.ini") == Two);
+    CHECK_FALSE(ST::KeepCopy());
+    REQUIRE(ST::RestoreWithDetails(lock) == ST::RestoreResult::Restored);
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK_FALSE(ST::KeepCopy());
+}
+
 TEST_CASE("A stopped reset restores the earlier Undo point", "[settings_transfer]") {
     const Install install;
     install.Write("qt-config.ini", One);
@@ -525,6 +580,47 @@ TEST_CASE("A stopped reset keeps a recreated game override and its recovery copy
     CHECK(ST::HasBackup());
     CHECK(install.Read("settings_undo_backup/custom/A.ini") == One);
     CHECK(install.Read("settings_undo_backup.prev/qt-config.ini") == Two);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("custom/A.ini") == Three);
+    CHECK(install.Read("settings_undo_backup.cancelled.0/custom/A.ini") == One);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == Two);
+}
+
+TEST_CASE("A dangling link cannot trap startup in an interrupted reset", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", Two);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", One);
+    install.Write("custom/A.ini", One);
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "remove-global") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        const ST::TransferLock lock;
+        const std::string saved = One;
+        REQUIRE_THROWS_AS(ST::PrepareReset(lock, &saved, [] { return false; }), Ended);
+    }
+    const auto path = install.Config() / "custom/A.ini";
+    const auto missing = install.Config() / "missing.ini";
+    REQUIRE_FALSE(install.Has("custom/A.ini"));
+    std::error_code ec;
+    fs::create_symlink(missing, path, ec);
+#ifdef _WIN32
+    if (ec.value() == ERROR_PRIVILEGE_NOT_HELD || ec == std::errc::permission_denied) {
+        SKIP("Creating a symbolic link requires permission");
+    }
+#endif
+    REQUIRE_FALSE(ec);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(fs::is_symlink(fs::symlink_status(path)));
+    CHECK_FALSE(install.Has("missing.ini"));
+    CHECK(install.Read("settings_undo_backup.cancelled.0/custom/A.ini") == One);
+    CHECK(install.Read("settings_undo_backup/qt-config.ini") == Two);
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
 }
 
 TEST_CASE("A linked game override stops reset before any removal", "[settings_transfer]") {
@@ -584,8 +680,10 @@ TEST_CASE("Startup reverses an interrupted reset Undo before loading settings",
         REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
     }
     CHECK_FALSE(install.Has("custom/C.ini"));
+    CHECK_FALSE(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
     install.Write("custom/D.ini", One);
     REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
     CHECK(install.Read("custom/C.ini") == Two);
     CHECK(install.Read("custom/D.ini") == One);
     CHECK(install.Read("settings_undo_backup.interrupted.0/custom/D.ini") == Three);
