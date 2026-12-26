@@ -26,6 +26,10 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+#include <sys/acl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
@@ -73,31 +77,36 @@ static bool SameFolder(const QString& path, const QString& other) {
     return SameExistingFile(path, other);
 }
 
-// QTemporaryFile names the staging file <archive>.XXXXXX.part. A killed export can leave that
-// file behind; a later export of the same folder must not pack it.
+// Give each staging file its own exclusive marker. Two interrupted exports must not
+// overwrite each other's record, or any existing file beside the archive.
+static const QString MarkerSuffix = QStringLiteral(".lichii-staging");
+static const QByteArray MarkerContents = QByteArrayLiteral("Lichii zip staging v1\n");
+
 static bool IsExportStagingFile(const QString& path, const QString& destAbs) {
     if (destAbs.isEmpty()) {
         return false;
     }
     const QFileInfo file(path);
     const QFileInfo dest(destAbs);
-    if (!SameFolder(file.absolutePath(), dest.absolutePath())) {
-        return false;
+    QString name = file.fileName();
+    if (name.endsWith(MarkerSuffix)) {
+        name.chop(MarkerSuffix.size());
     }
-    const QString name = file.fileName();
-    const QString prefix = dest.fileName() + QLatin1Char('.');
-    const QString suffix = QStringLiteral(".part");
 #ifdef _WIN32
-    if (!name.startsWith(prefix, Qt::CaseInsensitive) ||
-        !name.endsWith(suffix, Qt::CaseInsensitive)) {
-        return false;
-    }
+    constexpr auto comparison = Qt::CaseInsensitive;
 #else
-    if (!name.startsWith(prefix) || !name.endsWith(suffix)) {
+    constexpr auto comparison = Qt::CaseSensitive;
+#endif
+    if (name.size() != dest.fileName().size() + 12 ||
+        !name.startsWith(dest.fileName() + QLatin1Char('.'), comparison) ||
+        !name.endsWith(QStringLiteral(".part")) ||
+        !SameFolder(file.absolutePath(), dest.absolutePath())) {
         return false;
     }
-#endif
-    return name.size() == prefix.size() + 6 + suffix.size();
+    QFile marker(file.absoluteDir().filePath(name + MarkerSuffix));
+    const QFileInfo info(marker);
+    return info.isFile() && !info.isSymLink() && marker.open(QIODevice::ReadOnly) &&
+           marker.read(MarkerContents.size() + 1) == MarkerContents;
 }
 
 static void RestoreStagingWrite(const std::filesystem::path& stagingPath) {
@@ -106,7 +115,8 @@ static void RestoreStagingWrite(const std::filesystem::path& stagingPath) {
                                  std::filesystem::perm_options::add, perm_ec);
 }
 
-static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath) {
+static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath,
+                                 std::filesystem::perms& created) {
     static constexpr char Alphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     for (int attempt = 0; attempt < 128; ++attempt) {
@@ -117,6 +127,21 @@ static bool CreateNewStagingFile(const QString& destAbs, QString& partialPath) {
         const QString path = destAbs + QLatin1Char('.') + mid + QStringLiteral(".part");
         QFile file(path);
         if (file.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            // umask 0222 would otherwise leave a 0444 file that WriteZip cannot reopen.
+            std::error_code ec;
+            const std::filesystem::path native{path.toStdU16String()};
+            created = std::filesystem::status(native, ec).permissions();
+#ifndef _WIN32
+            if (!ec) {
+                std::filesystem::permissions(native, std::filesystem::perms::owner_read |
+                                                         std::filesystem::perms::owner_write,
+                                             std::filesystem::perm_options::add, ec);
+            }
+#endif
+            if (ec) {
+                file.remove();
+                return false;
+            }
             partialPath = QFileInfo(path).absoluteFilePath();
             return true;
         }
@@ -178,7 +203,32 @@ static bool CopyExistingAccess([[maybe_unused]] const std::filesystem::path& fro
         return false;
     }
     return setxattr(to.c_str(), "system.posix_acl_access", acl.data(), acl.size(), 0) == 0;
+#elif defined(__DragonFly__)
+    // The native file systems use mode bits.
+    return true;
+#elif defined(__FreeBSD__) || defined(__NetBSD__)
+#if defined(__FreeBSD__) && defined(_PC_ACL_NFS4)
+    if (pathconf(from.c_str(), _PC_ACL_NFS4) > 0) {
+        // Setting mode bits after a non-trivial NFSv4 list can change its rules.
+        acl_t nfs = acl_get_file(from.c_str(), ACL_TYPE_NFS4);
+        if (!nfs) {
+            return false;
+        }
+        int trivial = 0;
+        const bool safe = acl_is_trivial_np(nfs, &trivial) == 0 && trivial != 0;
+        acl_free(nfs);
+        return safe;
+    }
+#endif
+    acl_t acl = acl_get_file(from.c_str(), ACL_TYPE_ACCESS);
+    if (!acl) {
+        return errno == ENOTSUP || errno == EOPNOTSUPP;
+    }
+    const bool copied = acl_set_file(to.c_str(), ACL_TYPE_ACCESS, acl) == 0;
+    acl_free(acl);
+    return copied;
 #else
+    // Preserve the previous mode-only behavior on hosts without a list implementation.
     return true;
 #endif
 }
@@ -233,17 +283,55 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     if (!QDir(dir).exists()) {
         return false;
     }
+    namespace fs = std::filesystem;
+    std::error_code ec;
     const QString chosenAbs = QFileInfo(fileCompressed).absoluteFilePath();
+    auto target = fs::absolute(fs::path{fileCompressed.toStdU16String()}, ec);
+    if (ec || target.filename().empty()) {
+        return false;
+    }
     QString destAbs = chosenAbs;
-    // A save path that is a symlink should update the file it points at, as an in-place write did.
-    const QFileInfo chosen(destAbs);
-    if (chosen.isSymLink()) {
-        const QString target = chosen.canonicalFilePath();
-        if (!target.isEmpty()) {
-            destAbs = target;
+    // Let the OS resolve parents before interpreting a relative link with "..".
+    // Keep the selected spelling unless the final component is itself a link.
+    for (int hops = 0;; ++hops) {
+        if (hops > 40) {
+            return false;
         }
+        const auto status = fs::symlink_status(target, ec);
+        if (!fs::is_symlink(status)) {
+            if (status.type() != fs::file_type::not_found && !fs::is_regular_file(status)) {
+                return false;
+            }
+            if (hops != 0) {
+                fs::create_directories(target.parent_path(), ec);
+                if (ec) {
+                    return false;
+                }
+                const auto parent = fs::canonical(target.parent_path(), ec);
+                if (ec) {
+                    return false;
+                }
+                const auto resolved = parent / target.filename();
+#ifdef _WIN32
+                destAbs = QString::fromStdWString(resolved.native());
+#else
+                const auto bytes = QByteArray::fromStdString(resolved.native());
+                destAbs = QString::fromUtf8(bytes);
+                if (destAbs.toUtf8() != bytes) {
+                    return false;
+                }
+#endif
+            }
+            break;
+        }
+        const auto link = fs::read_symlink(target, ec);
+        if (ec || link.empty()) {
+            return false;
+        }
+        target = target.parent_path() / link;
     }
     QDir().mkpath(QFileInfo(destAbs).absolutePath());
+    auto created = fs::perms::unknown;
 
     // Write into an exclusively created staging file so an earlier archive or unrelated .part
     // file stays untouched until the new archive is complete. A replacement stays owner-only
@@ -259,26 +347,35 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
         }
         partialPath = QFileInfo(partial.fileName()).absoluteFilePath();
         partial.setAutoRemove(false);
-    } else if (!CreateNewStagingFile(destAbs, partialPath)) {
+    } else if (!CreateNewStagingFile(destAbs, partialPath, created)) {
         return false;
     }
     struct RemovePartial {
         QString path;
-        bool keep = false;
+        QString marker;
+        bool marked = false;
+        bool installed = false;
         ~RemovePartial() {
-            if (!keep) {
-                QFile::remove(path);
+            if ((installed || QFile::remove(path)) && marked) {
+                QFile::remove(marker);
             }
         }
-    } remove_partial{partialPath};
-
-    if (!WriteZip(partialPath, QStringList{chosenAbs, destAbs, partialPath}, destAbs, dir, options,
-                  callback) ||
-        !HasEndRecord(partialPath)) {
+    } remove_partial{partialPath, partialPath + MarkerSuffix};
+    {
+        QFile marker(remove_partial.marker);
+        if (!marker.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+            return false;
+        }
+        remove_partial.marked = true;
+        if (marker.write(MarkerContents) != MarkerContents.size() || !marker.flush()) {
+            return false;
+        }
+    }
+    if (!WriteZip(partialPath, QStringList{chosenAbs, destAbs, partialPath, remove_partial.marker},
+                  destAbs, dir, options, callback) || !HasEndRecord(partialPath)) {
         return false;
     }
 
-    std::error_code ec;
     const std::filesystem::path stagingPath{partialPath.toStdU16String()};
     const std::filesystem::path destPath{destAbs.toStdU16String()};
     const auto status = std::filesystem::status(destPath, ec);
@@ -295,23 +392,31 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
 #else
         const auto permissions = status.permissions();
 #endif
+        // Copy the access list while the staging file is still owner-only, so a group reader
+        // cannot open it in the gap before the list is installed.
+        if (copy_access && !CopyExistingAccess(destPath, stagingPath)) {
+            RestoreStagingWrite(stagingPath);
+            return false;
+        }
         std::filesystem::permissions(stagingPath, permissions, ec);
         if (ec) {
             RestoreStagingWrite(stagingPath);
             return false;
         }
-        if (copy_access && !CopyExistingAccess(destPath, stagingPath)) {
-            RestoreStagingWrite(stagingPath);
+    } else if (status.type() == fs::file_type::not_found && created != fs::perms::unknown) {
+        fs::permissions(stagingPath, created, ec);
+        if (ec) {
             return false;
         }
+    } else {
+        return false;
     }
-    ec.clear();
-    std::filesystem::rename(stagingPath, destPath, ec);
+    fs::rename(stagingPath, destPath, ec);
     if (ec) {
         RestoreStagingWrite(stagingPath);
         return false;
     }
-    remove_partial.keep = true;
+    remove_partial.installed = true;
     return true;
 }
 
