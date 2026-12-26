@@ -170,7 +170,13 @@ void DisplayHdrMonitor::SetPresentingHdr(bool hdr) {
     }
 }
 
-void DisplayHdrMonitor::SetToldGuestHdr(std::optional<bool> hdr) {
+void DisplayHdrMonitor::SetToldGuestHdr(std::optional<bool> hdr, const void* session,
+                                         bool presenting) {
+    const std::scoped_lock lock{guest_hdr_mutex};
+    if (session && guest_hdr_owner && guest_hdr_owner != session && !presenting) {
+        return;
+    }
+    guest_hdr_owner = hdr ? session : nullptr;
     const auto status = !hdr ? GuestHdr::Unknown : *hdr ? GuestHdr::Hdr : GuestHdr::Sdr;
     told_guest_hdr.store(status, std::memory_order_release);
 }

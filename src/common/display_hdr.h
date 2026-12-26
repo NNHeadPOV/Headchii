@@ -65,8 +65,10 @@ public:
         return presenting_hdr.load(std::memory_order_acquire);
     }
 
-    /// The last status returned to this guest. Clear it when starting a new guest.
-    void SetToldGuestHdr(std::optional<bool> hdr);
+    /// The first query supplies the initial mode. Once a session presents, only its
+    /// queries (or another presentation) can change the recorded mode.
+    void SetToldGuestHdr(std::optional<bool> hdr, const void* session = nullptr,
+                         bool presenting = false);
     [[nodiscard]] std::optional<bool> ToldGuestHdr() const;
 
 private:
@@ -78,6 +80,8 @@ private:
     std::atomic<void*> window{};
     std::atomic<bool> presenting_hdr{};
     enum class GuestHdr : u8 { Unknown, Sdr, Hdr };
+    std::mutex guest_hdr_mutex;
+    const void* guest_hdr_owner{}; // Identity only, released when the session closes.
     std::atomic<GuestHdr> told_guest_hdr{GuestHdr::Unknown};
     std::jthread thread;
 };

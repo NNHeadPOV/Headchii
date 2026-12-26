@@ -2251,6 +2251,7 @@ public:
     }
 
     ~INx2Vi2Session() override {
+        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(std::nullopt, this);
         // Wake waits on outstanding releases before their syncpoint returns to nvdrv.
         m_releases.reset();
         // The display stops starting frames for this session's events; other sessions keep
@@ -3193,6 +3194,10 @@ private:
         if (fence_id < 192) {
             fences.push_back({static_cast<s32>(fence_id), fence_value});
         }
+        // Use the same session's answer as the native layer above. An independent
+        // session that only asks about the display must not change the scene mode.
+        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(m_hdr_notifications.ToldHdr(),
+                                                               this, true);
         system.GPU().RequestComposite(std::move(layers), std::move(fences),
                                       std::move(on_composited));
         CaptureFrame();
@@ -3431,7 +3436,7 @@ private:
     // MKW's SDK converts these to public formats 0/1 before DefaultDisplay tests for HDR.
     void QueryDisplayHdrStatus(HLERequestContext& ctx) {
         const auto status = m_hdr_notifications.RecordStatus(QueryHostHdrOutput());
-        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(status.enabled);
+        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(status.enabled, this);
         TipcReplyWords(ctx, {status.enabled ? 2U : 1U, 0, status.peak_luminance});
     }
 
