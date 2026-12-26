@@ -2251,7 +2251,7 @@ public:
     }
 
     ~INx2Vi2Session() override {
-        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(std::nullopt, this);
+        m_recording_hdr.reset();
         // Wake waits on outstanding releases before their syncpoint returns to nvdrv.
         m_releases.reset();
         // The display stops starting frames for this session's events; other sessions keep
@@ -3194,10 +3194,19 @@ private:
         if (fence_id < 192) {
             fences.push_back({static_cast<s32>(fence_id), fence_value});
         }
-        // Use the same session's answer as the native layer above. An independent
-        // session that only asks about the display must not change the scene mode.
-        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(m_hdr_notifications.ToldHdr(),
-                                                               this, true);
+        // Refused and fence-pending presents must leave the current recorder alone.
+        if (m_recording_hdr) {
+            on_composited = [session = std::weak_ptr{m_recording_hdr},
+                             hdr = m_hdr_notifications.ToldHdr(),
+                             done = std::move(on_composited)] {
+                if (const auto recording = session.lock()) {
+                    recording->Composited(hdr);
+                }
+                if (done) {
+                    done();
+                }
+            };
+        }
         system.GPU().RequestComposite(std::move(layers), std::move(fences),
                                       std::move(on_composited));
         CaptureFrame();
@@ -3436,7 +3445,9 @@ private:
     // MKW's SDK converts these to public formats 0/1 before DefaultDisplay tests for HDR.
     void QueryDisplayHdrStatus(HLERequestContext& ctx) {
         const auto status = m_hdr_notifications.RecordStatus(QueryHostHdrOutput());
-        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(status.enabled, this);
+        if (m_recording_hdr) {
+            m_recording_hdr->ApplyAnswer(status.enabled);
+        }
         TipcReplyWords(ctx, {status.enabled ? 2U : 1U, 0, status.peak_luminance});
     }
 
@@ -3735,6 +3746,10 @@ private:
     u32 m_hdr_status_slots{};
     u32 m_hdr_paper_white_slots{};
     Nx2HdrNotifications m_hdr_notifications;
+    std::shared_ptr<Common::GuestHdrSession> m_recording_hdr =
+        system.GetApplicationProcessProgramID() == 0x0400486024DEC000ULL
+            ? std::make_shared<Common::GuestHdrSession>(Common::DisplayHdrMonitor::Instance())
+            : nullptr;
     std::shared_ptr<std::atomic<bool>> m_capture_pending = std::make_shared<std::atomic<bool>>(false);
 };
 

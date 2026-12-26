@@ -19,6 +19,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/display_hdr.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -491,6 +492,21 @@ bool DmaPusher::Step() {
     }
 
     CommandList& command_list = dma_pushbuffer.front();
+
+    // A suspended list can resume after another channel has recorded a different mode.
+    // Place the transition before its methods on both the back and the render follower.
+    if (Common::DisplayHdrMonitor::Instance().SelectListHdr(command_list.guest_hdr)) {
+        const auto select = [hdr = command_list.guest_hdr] {
+            VideoCommon::GpuSplit::Get().LendRender(
+                [hdr] { Common::DisplayHdrMonitor::Instance().RecordListHdr(hdr); });
+        };
+        auto& split = VideoCommon::GpuSplit::Get();
+        if (split.Active()) {
+            split.Defer(select, 0, VideoCommon::GpuSplit::Writes::Noted);
+        } else {
+            select();
+        }
+    }
 
     const size_t prefetch_size = command_list.prefetch_command_list.size();
     const size_t command_list_size = command_list.command_lists.size();

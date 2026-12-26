@@ -20,6 +20,7 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/assert.h"
+#include "common/display_hdr.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -428,6 +429,7 @@ struct GPU::Impl {
 
     /// Push GPU command entries to be processed
     void PushGPUEntries(s32 channel, Tegra::CommandList&& entries) {
+        entries.guest_hdr = Common::DisplayHdrMonitor::Instance().ToldGuestHdr();
         gpu_thread.SubmitList(channel, std::move(entries), is_async);
     }
 

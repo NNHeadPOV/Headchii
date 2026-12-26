@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <memory>
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/display_hdr.h"
+#include "video_core/dma_pusher.h"
 
 using Common::DisplayHdrInfo;
 using Common::ResolveHdrOutput;
@@ -31,6 +34,56 @@ TEST_CASE("Only the presenting session's HDR queries change the recorder", "[dis
     monitor.SetToldGuestHdr(std::nullopt);
     monitor.SetToldGuestHdr(false, &first);
     CHECK(monitor.ToldGuestHdr() == false);
+}
+
+TEST_CASE("HDR handoff waits for a completed presentation", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession first{monitor};
+    first.ApplyAnswer(false);
+    first.Composited(false);
+    auto second = std::make_shared<Common::GuestHdrSession>(monitor);
+    second->ApplyAnswer(true);
+    const auto complete = [weak = std::weak_ptr{second}] {
+        if (const auto session = weak.lock()) {
+            session->Composited(true);
+        }
+    };
+    // A refused or pending presentation does not invoke the completion.
+    CHECK(monitor.ToldGuestHdr() == false);
+    complete();
+    CHECK(monitor.ToldGuestHdr() == true);
+    second->ApplyAnswer(false);
+    CHECK(monitor.ToldGuestHdr() == false);
+    complete();
+    CHECK(monitor.ToldGuestHdr() == false);
+    second.reset();
+    complete();
+    CHECK_FALSE(monitor.ToldGuestHdr().has_value());
+}
+
+TEST_CASE("A suspended command list retains its HDR answer across another channel",
+          "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    Common::GuestHdrSession session{monitor};
+    session.ApplyAnswer(false);
+    Tegra::CommandList suspended;
+    suspended.guest_hdr = monitor.ToldGuestHdr();
+    REQUIRE(monitor.SelectListHdr(suspended.guest_hdr));
+    monitor.RecordListHdr(suspended.guest_hdr);
+    session.ApplyAnswer(true);
+    REQUIRE(monitor.RecordedHdr() == false);
+    Tegra::CommandList other;
+    other.guest_hdr = monitor.ToldGuestHdr();
+    REQUIRE(monitor.SelectListHdr(other.guest_hdr));
+    monitor.RecordListHdr(other.guest_hdr);
+    REQUIRE(monitor.RecordedHdr() == true);
+    REQUIRE(monitor.SelectListHdr(suspended.guest_hdr));
+    monitor.RecordListHdr(suspended.guest_hdr);
+    CHECK(monitor.RecordedHdr() == false);
+    CHECK_FALSE(monitor.SelectListHdr(suspended.guest_hdr));
+    CHECK(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(std::nullopt);
+    CHECK_FALSE(monitor.RecordedHdr().has_value());
 }
 
 TEST_CASE("Guest HDR status changes only on a new answer or guest", "[display_hdr]") {

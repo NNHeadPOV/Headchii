@@ -838,10 +838,9 @@ bool OcarinaTakesHdr() {
     if (!enabled || mode == Settings::HdrMode::Off || !StreamlineDlssUpscaler::HdrAllowed()) {
         return false;
     }
-    // The game renders for the answer it was last given. A live swapchain change can arrive
-    // before that answer is updated, so the recorder follows the told state, not the live one.
+    // A later query or presentation cannot change a command list already submitted.
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
-    if (const auto told = monitor.ToldGuestHdr()) {
+    if (const auto told = monitor.RecordedHdr()) {
         return *told;
     }
     return Common::ResolveGuestHdrOutput(monitor.Current(), mode,

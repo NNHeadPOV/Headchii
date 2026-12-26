@@ -176,6 +176,11 @@ void DisplayHdrMonitor::SetToldGuestHdr(std::optional<bool> hdr, const void* ses
     if (session && guest_hdr_owner && guest_hdr_owner != session && !presenting) {
         return;
     }
+    if (!session && !hdr) {
+        // InitializeKernel runs after teardown of the previous GPU front.
+        selected_hdr.reset();
+        RecordListHdr(std::nullopt);
+    }
     guest_hdr_owner = hdr ? session : nullptr;
     const auto status = !hdr ? GuestHdr::Unknown : *hdr ? GuestHdr::Hdr : GuestHdr::Sdr;
     told_guest_hdr.store(status, std::memory_order_release);

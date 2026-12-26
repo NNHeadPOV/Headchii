@@ -155,6 +155,8 @@ struct CommandList final {
         : prefetch_command_list{std::move(prefetch_command_list_)} {}
 
     boost::container::small_vector<CommandListHeader, 512> command_lists;
+    /// Retain the answer at submission, including while waiting for a semaphore or copy.
+    std::optional<bool> guest_hdr;
     boost::container::small_vector<CommandHeader, 512> prefetch_command_list;
     /// EDEN_NX2_PB_CHECK: hash of each entry's words when it was submitted.
     std::vector<u64> submit_hashes;
