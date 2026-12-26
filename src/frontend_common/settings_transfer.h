@@ -114,16 +114,22 @@ struct ImportPlan {
 /// Exclusive across processes using this config directory. The OS releases it on exit.
 class TransferLock {
 public:
-    explicit TransferLock(bool saving_profile = false);
+    enum class Purpose { Transfer, Startup, Save };
+    explicit TransferLock(Purpose purpose = Purpose::Transfer);
     ~TransferLock();
     TransferLock(const TransferLock&) = delete;
     TransferLock& operator=(const TransferLock&) = delete;
+    [[nodiscard]] static bool OwnsTransfer();
+    [[nodiscard]] bool Exclusive() const {
+        return handle != -1 && exclusive;
+    }
     explicit operator bool() const {
         return handle != -1;
     }
 
 private:
     std::intptr_t handle = -1;
+    bool exclusive = false;
 };
 
 enum class ResetResult { Ready, Cancelled, Failed, RollbackFailed };
@@ -134,6 +140,7 @@ enum class ResetResult { Ready, Cancelled, Failed, RollbackFailed };
 /// Finish reversing an interrupted Undo before loading the configuration.
 enum class RecoveryResult { Ready, Busy, Failed };
 [[nodiscard]] RecoveryResult RecoverInterruptedUndo();
+[[nodiscard]] RecoveryResult RecoverInterruptedUndo(const TransferLock& lock);
 
 /// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
 /// and input profiles the file does not carry keep their settings. On failure, report whether

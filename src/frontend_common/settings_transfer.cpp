@@ -5,6 +5,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -29,6 +30,11 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -146,7 +152,7 @@ void MakePrivate([[maybe_unused]] const fs::path& path, [[maybe_unused]] bool di
 }
 
 // Replaces the file only after the whole of it is written.
-bool WriteFile(const fs::path& path, const std::string& contents) {
+bool WriteFile(const fs::path& path, const std::string& contents, bool replace = true) {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
     fs::path temporary = path;
@@ -179,6 +185,35 @@ bool WriteFile(const fs::path& path, const std::string& contents) {
         written = std::fclose(file) == 0 && written;
     }
     if (!written) {
+        fs::remove(temporary, ec);
+        return false;
+    }
+    if (!replace) {
+        // A reset removed this name. Even an editor outside the transfer lock
+        // may have recreated it since then. Never overwrite the new entry.
+#ifdef _WIN32
+        if (MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            return true;
+        }
+#else
+        // Prefer a no-replace rename on volumes without hard links, including
+        // portable installations on FAT. A conflicting name is never removed.
+#if defined(__linux__) && defined(SYS_renameat2)
+        constexpr unsigned no_replace = 1; // RENAME_NOREPLACE
+        if (::syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, path.c_str(),
+                      no_replace) == 0) {
+            return true;
+        }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+        if (::renamex_np(temporary.c_str(), path.c_str(), RENAME_EXCL) == 0) {
+            return true;
+        }
+#endif
+        if (::link(temporary.c_str(), path.c_str()) == 0) {
+            fs::remove(temporary, ec);
+            return true;
+        }
+#endif
         fs::remove(temporary, ec);
         return false;
     }
@@ -912,7 +947,7 @@ bool MoveFolder(std::string_view step, const fs::path& from, const fs::path& to)
 
 // Puts a complete copy in the published place. What is there is moved aside first, never
 // removed: an earlier copy stays the one RestoreBackup takes until the new one is in its place.
-bool Publish(const fs::path& staging) {
+bool Publish(const fs::path& staging, bool keep_previous) {
     const auto published = Backup().root;
     const auto previous = BackupRoot(".prev");
     const auto earlier = Exists(published);
@@ -932,11 +967,13 @@ bool Publish(const fs::path& staging) {
         }
         return false;
     }
-    RetirePrevious();
+    if (!keep_previous) {
+        RetirePrevious();
+    }
     return true;
 }
 
-bool KeepCopyOf(const char* kind, const Files& current) {
+bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = false) {
     static std::atomic<unsigned> serial{};
     for (int attempt = 0; attempt < 128; ++attempt) {
         auto root = BackupRoot(".tmp.");
@@ -951,7 +988,7 @@ bool KeepCopyOf(const char* kind, const Files& current) {
         MakePrivate(root, true);
         const Location staging{root, root / SwitchesFile};
         if (Allowed("write-files") && WriteFiles(staging, current) && Allowed("mark") &&
-            WriteFile(root / CopyMarker, kind) && Publish(root)) {
+            WriteFile(root / CopyMarker, kind) && Publish(root, keep_previous)) {
             return true;
         }
         fs::remove_all(root, ec);
@@ -1025,23 +1062,65 @@ bool RecoverLocked() {
             changed.emplace(name, std::string{});
         }
     }
-    return Reverse(live, *before, changed) && ClearJournal(journal);
+    if (!Reverse(live, *before, changed)) {
+        return false;
+    }
+    for (const auto& [name, text] : *before) {
+        const auto now = current->find(name);
+        if (!changed.contains(name) && (now == current->end() || now->second != text)) {
+            // A later edit won. Keep the before-images outside the active copy so
+            // another Undo cannot overwrite them or mistake them for a live journal.
+            for (int i = 0; i < 100; ++i) {
+                auto saved = BackupRoot(".interrupted.");
+                saved += std::to_string(i);
+                if (Absent(saved)) {
+                    LOG_WARNING(Config, "Keeping later changes to {}. Saving the interrupted "
+                                        "Undo files in {}", name, Common::FS::PathToUTF8String(saved));
+                    return MoveFolder("preserve-journal", journal, saved);
+                }
+            }
+            return false;
+        }
+    }
+    return ClearJournal(journal);
 }
+
+thread_local bool owns_transfer = false;
 
 } // namespace
 
-TransferLock::TransferLock(bool saving_profile) {
+bool TransferLock::OwnsTransfer() {
+    return owns_transfer;
+}
+
+TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save} {
+    if (owns_transfer) {
+        return;
+    }
     const auto path = ConfigDir() / "settings_undo.lock";
-    // Ordinary profile saves may overlap each other, but never a transfer.
-    for (int attempt = 0; attempt < (saving_profile ? 5 : 1); ++attempt) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return;
+    }
+    // Ordinary saves may overlap each other, but never a transfer.
+    const auto wait = purpose == Purpose::Startup ? 2000 : purpose == Purpose::Save ? 1000 : 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{wait};
+    for (int attempt = 0; attempt == 0 || std::chrono::steady_clock::now() < deadline; ++attempt) {
         if (attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
 #ifdef _WIN32
         handle = reinterpret_cast<std::intptr_t>(CreateFileW(
-            path.c_str(), GENERIC_READ, saving_profile ? FILE_SHARE_READ : 0, nullptr, OPEN_ALWAYS,
+            path.c_str(), GENERIC_READ, exclusive ? 0 : FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        if (*this || GetLastError() != ERROR_SHARING_VIOLATION) {
+        if (*this) {
+            if (exclusive) {
+                owns_transfer = true;
+            }
+            return;
+        }
+        if (GetLastError() != ERROR_SHARING_VIOLATION) {
             return;
         }
 #else
@@ -1049,17 +1128,27 @@ TransferLock::TransferLock(bool saving_profile) {
         if (fd < 0) {
             return;
         }
-        if (::flock(fd, (saving_profile ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0) {
+        if (::flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) {
             handle = fd;
+            if (exclusive) {
+                owns_transfer = true;
+            }
             return;
         }
+        const int failure = errno;
         ::close(fd);
+        if (failure != EWOULDBLOCK && failure != EAGAIN) {
+            return;
+        }
 #endif
     }
 }
 
 TransferLock::~TransferLock() {
     if (*this) {
+        if (exclusive) {
+            owns_transfer = false;
+        }
 #ifdef _WIN32
         CloseHandle(reinterpret_cast<HANDLE>(handle));
 #else
@@ -1069,12 +1158,12 @@ TransferLock::~TransferLock() {
 }
 
 RecoveryResult RecoverInterruptedUndo() {
-    if (Absent(Backup().root / Journal / CopyMarker) &&
-        Absent(BackupRoot(".prev") / Journal / CopyMarker)) {
-        return RecoveryResult::Ready;
-    }
     const TransferLock lock;
-    if (!lock) {
+    return RecoverInterruptedUndo(lock);
+}
+
+RecoveryResult RecoverInterruptedUndo(const TransferLock& lock) {
+    if (!lock.Exclusive()) {
         return RecoveryResult::Busy;
     }
     if (!RecoverLocked()) {
@@ -1109,33 +1198,73 @@ bool KeepResetCopy(const std::string& saved) {
 ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
                          const std::function<bool()>& confirm_without_copy) {
     const Location live{ConfigDir(), {}};
-    if (!lock || !RecoverLocked()) {
+    if (!lock.Exclusive() || !RecoverLocked()) {
         return ResetResult::Failed;
     }
     const auto files = ReadFiles(live, true, saved);
     if (!files) {
         return ResetResult::Failed;
     }
-    if ((!saved || !KeepCopyOf(ResetCopy, *files)) && !confirm_without_copy()) {
+    const bool copied = saved && KeepCopyOf(ResetCopy, *files, true);
+    if (!copied && !confirm_without_copy()) {
         return ResetResult::Cancelled;
     }
+    Files removed;
+    const auto abort_reset = [&] {
+        bool restored = true;
+        for (const auto& [name, contents] : removed) {
+            const auto path = live.PathOf(name);
+            std::error_code ec;
+            if (!WriteFile(path, contents, false) &&
+                (!fs::is_regular_file(fs::symlink_status(path, ec)) || ReadFile(path) != contents)) {
+                LOG_ERROR(Config, "Could not restore the removed game settings at {}", name);
+                restored = false;
+            }
+        }
+        if (!restored) {
+            return ResetResult::RollbackFailed;
+        }
+        if (copied) {
+            // Once this copy is moved away, ActiveCopy also finds the prior
+            // recovery point in .prev if the move back cannot complete.
+            fs::path cancelled;
+            for (int i = 0; i < 100; ++i) {
+                cancelled = BackupRoot(".cancelled.");
+                cancelled += std::to_string(i);
+                if (Absent(cancelled)) {
+                    break;
+                }
+            }
+            if (!Absent(cancelled) || !MoveFolder("cancel-reset", Backup().root, cancelled)) {
+                LOG_ERROR(Config, "Could not retire the cancelled reset copy");
+                return ResetResult::RollbackFailed;
+            }
+            if (!Absent(BackupRoot(".prev"))) {
+                MoveFolder("move-back", BackupRoot(".prev"), Backup().root);
+            }
+            std::error_code ec;
+            fs::remove_all(cancelled, ec);
+        }
+        return ResetResult::Failed;
+    };
     // Never remove an override that appeared or changed after the snapshot.
     if (!Allowed("check-games") || ReadFiles(live, true, saved) != files) {
-        return ResetResult::Failed;
+        return abort_reset();
     }
-    Files removed;
     for (const auto& [name, contents] : *files) {
         if (!name.starts_with("custom/")) {
             continue;
         }
         const auto path = live.PathOf(name);
         std::error_code ec;
-        if (!fs::is_regular_file(fs::symlink_status(path, ec)) ||
+        if (!Allowed("remove-game") || !fs::is_regular_file(fs::symlink_status(path, ec)) ||
             ReadFile(path) != contents || !fs::remove(path, ec)) {
-            return Reverse(live, *files, removed) ? ResetResult::Failed
-                                                  : ResetResult::RollbackFailed;
+            return abort_reset();
         }
-        removed.emplace(name, std::string{});
+        removed.emplace(name, contents);
+    }
+    if (copied) {
+        RetirePrevious();
     }
     return ResetResult::Ready;
 }
@@ -1235,11 +1364,13 @@ RestoreResult RestoreWithDetails() {
             changed.emplace(name, std::string{});
         }
     }
-    if (!copy->switches && !ClearJournal(journal)) {
-        return rollback(RestoreResult::Failed);
-    }
-    // Spent from here on: without its marker the copy is never put back again.
+    // Retire the copy while its journal is still live. Before this point an
+    // interruption is reversible. After it, neither the journal nor the copy
+    // is active, even if deleting the directory is interrupted.
     if (!Unmark("unmark-copy", copy->root)) {
+        if (!copy->switches) {
+            return rollback(RestoreResult::Failed);
+        }
         LOG_ERROR(Config, "The settings are back, but their copy in {} could not be retired",
                   Common::FS::PathToUTF8String(copy->root));
         return RestoreResult::RetirementFailed;

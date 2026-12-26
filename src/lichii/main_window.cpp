@@ -607,17 +607,20 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     QtCommon::Init(this);
 
     Common::FS::CreateEdenPaths();
-    const auto recovery = FrontendCommon::SettingsTransfer::RecoverInterruptedUndo();
-    if (recovery == FrontendCommon::SettingsTransfer::RecoveryResult::Busy) {
-        throw std::runtime_error("Cannot lock settings for Undo recovery. Close other instances "
-                                 "and check configuration permissions.");
+    {
+        namespace ST = FrontendCommon::SettingsTransfer;
+        const ST::TransferLock startup{ST::TransferLock::Purpose::Startup};
+        const auto recovery = ST::RecoverInterruptedUndo(startup);
+        if (recovery == ST::RecoveryResult::Busy) {
+            throw std::runtime_error("Cannot lock settings for Undo recovery. Close other "
+                                     "instances and check configuration permissions.");
+        }
+        if (recovery == ST::RecoveryResult::Failed) {
+            throw std::runtime_error("Undo recovery could not finish. The recovery files have "
+                                     "been kept. Check configuration access and restart.");
+        }
+        this->config = std::make_unique<QtConfig>();
     }
-    if (recovery == FrontendCommon::SettingsTransfer::RecoveryResult::Failed) {
-        QMessageBox::warning(this, tr("Settings recovery"),
-                             tr("Undo was interrupted. Some settings may have changed. "
-                                "The recovery files have been kept."));
-    }
-    this->config = std::make_unique<QtConfig>();
     if (!PcTrial::Check(PcTrial::Stage::Global)) {
         throw std::runtime_error("PC trial refused: check the isolated profile and package.");
     }
@@ -6247,22 +6250,23 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         // A copy of a file that the save could not write would not be the current settings.
         std::string saved;
         const auto& lock = reset_lock.emplace();
-        const bool written = lock && config->TrySaveAllValues(&saved);
+        const bool recovered = ST::RecoverInterruptedUndo(lock) == ST::RecoveryResult::Ready;
+        const bool written = recovered && config->TrySaveAllValues(&saved);
         const auto reset = ST::PrepareReset(lock, written ? &saved : nullptr, [this] {
             return SettingsTransferDialog::AskResetWithoutCopy(this);
         });
         UISettings::values.reset_to_defaults = reset == ST::ResetResult::Ready;
+        if (!UISettings::values.reset_to_defaults) {
+            reset_lock.reset();
+        }
         if (reset == ST::ResetResult::RollbackFailed) {
             QMessageBox::warning(this, tr("Reset all settings?"),
-                                 tr("Reset stopped and some game settings could not be put back. "
-                                    "See the log for details."));
+                                 tr("Reset stopped. Some game settings or the previous Undo "
+                                    "point could not be put back. See the log for details."));
         } else if (reset == ST::ResetResult::Failed) {
             QMessageBox::warning(this, tr("Reset all settings?"),
                                  tr("Reset stopped. Close other instances and check for linked, "
                                     "changed or inaccessible settings files."));
-        }
-        if (!UISettings::values.reset_to_defaults) {
-            reset_lock.reset();
         }
         if (UISettings::values.reset_to_defaults) {
             // Only a reset that goes ahead changes what the game list shows.

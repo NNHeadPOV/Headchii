@@ -703,7 +703,7 @@ void QtConfig::ReadQtControlPlayerValues(std::size_t player_index) {
     EndGroup();
 }
 
-void QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {
+bool QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Controls));
 
     LOG_DEBUG(Config, "Saving players control configuration values");
@@ -712,5 +712,5 @@ void QtConfig::SaveQtControlPlayerValues(std::size_t player_index) {
 
     EndGroup();
 
-    WriteToIni();
+    return WriteToIni();
 }

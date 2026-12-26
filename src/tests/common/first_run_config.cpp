@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <map>
 #include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <system_error>
 #include <type_traits>
 #include <vector>
@@ -22,6 +25,7 @@
 #include "common/settings.h"
 #include "frontend_common/config.h"
 #include "frontend_common/recommended_settings.h"
+#include "frontend_common/settings_transfer.h"
 #include "tests/common/restore_eden_path.h"
 #include "tests/common/test_log.h"
 
@@ -42,6 +46,7 @@ public:
 
     using Config::Reload;
     using Config::SaveValues;
+    using Config::WriteToIni;
     using Config::ReadScreenshotValues;
 
 private:
@@ -100,6 +105,61 @@ public:
     const std::filesystem::path original;
     const std::filesystem::path path;
 };
+
+TEST_CASE("Only the transfer owner can save the global config during startup or reset",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    FileConfig global_config{std::string{"qt-config"}};
+    FileConfig game_config{std::string{"game"}, Config::ConfigType::PerGameConfig};
+    {
+        const FrontendCommon::SettingsTransfer::TransferLock owner;
+        REQUIRE(owner.Exclusive());
+        CHECK(global_config.WriteToIni());
+        CHECK_FALSE(game_config.WriteToIni());
+        const bool other_saved = std::async(std::launch::async, [&] {
+            return global_config.WriteToIni();
+        }).get();
+        CHECK_FALSE(other_saved);
+    }
+    CHECK(global_config.WriteToIni());
+    CHECK(game_config.WriteToIni());
+}
+
+TEST_CASE("Startup and ordinary saves can wait through a short competing write",
+          "[config][settings_transfer]") {
+    using FrontendCommon::SettingsTransfer::TransferLock;
+    using Purpose = TransferLock::Purpose;
+    const ConfigDirectory directory;
+    for (const auto first : {Purpose::Save, Purpose::Startup}) {
+        std::promise<bool> acquired;
+        auto ready = acquired.get_future();
+        auto competing = std::async(std::launch::async, [&] {
+            const TransferLock held{first};
+            acquired.set_value(static_cast<bool>(held));
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        });
+        REQUIRE(ready.get());
+        const TransferLock next{first == Purpose::Save ? Purpose::Startup : Purpose::Save};
+        CHECK(static_cast<bool>(next));
+        competing.get();
+    }
+}
+
+TEST_CASE("A custom global path works before the default config directory exists",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    const auto custom = directory.path / "custom.ini";
+    const auto standard = directory.path / "default";
+    REQUIRE(std::filesystem::create_directory(standard));
+    Common::FS::SetEdenPath(Common::FS::EdenPath::ConfigDir, standard);
+    REQUIRE(std::filesystem::remove(standard));
+    {
+        FileConfig config{std::make_optional(Common::FS::PathToUTF8String(custom))};
+        CHECK(config.WriteToIni());
+    }
+    CHECK(std::filesystem::exists(standard / "settings_undo.lock"));
+    CHECK(std::filesystem::remove(custom));
+}
 
 void CheckFreshProfile() {
     const auto& values = Settings::values;
@@ -346,6 +406,22 @@ TEST_CASE("Missing per-game and input profiles are not seeded", "[config]") {
     CheckFreshProfile();
 }
 
+TEST_CASE("A failed initial save leaves the input profile name available",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    const auto file = directory.path / "input" / "controller.ini";
+    {
+        FileConfig profile{std::string{"controller"}, Config::ConfigType::InputProfile};
+        const FrontendCommon::SettingsTransfer::TransferLock owner;
+        REQUIRE(owner.Exclusive());
+        CHECK_FALSE(profile.WriteToIni());
+    }
+    CHECK_FALSE(std::filesystem::exists(file));
+    FileConfig retry{std::string{"controller"}, Config::ConfigType::InputProfile};
+    REQUIRE(retry.WriteToIni());
+    CHECK(std::filesystem::is_regular_file(file));
+}
+
 TEST_CASE("Input profiles with non-ASCII names keep their name on disk", "[config]") {
     ConfigDirectory directory;
     const std::string name = "Handger\xC3\xA4t";
@@ -354,6 +430,7 @@ TEST_CASE("Input profiles with non-ASCII names keep their name on disk", "[confi
         FileConfig input{name, Config::ConfigType::InputProfile};
         CHECK(input.GetConfigFilePath() ==
               Common::FS::PathToUTF8String(directory.path / "input" / file_name));
+        REQUIRE(input.WriteToIni());
     }
     CHECK(std::filesystem::exists(directory.path / "input" / file_name));
 

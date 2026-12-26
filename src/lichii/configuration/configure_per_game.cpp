@@ -1929,7 +1929,11 @@ void ConfigurePerGame::ApplyConfiguration() {
     Settings::LogSettings();
 
     game_config->SetAutoGraphicsPreset(auto_preset);
-    game_config->SaveAllValues();
+    if (!game_config->TrySaveAllValues()) {
+        QMessageBox::warning(this, tr("Game Settings"),
+                             tr("The game settings could not be saved. Check file permissions "
+                                "or try again after the settings operation finishes."));
+    }
 }
 void ConfigurePerGame::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange) {
