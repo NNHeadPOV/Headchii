@@ -14,6 +14,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
@@ -122,7 +123,7 @@ struct Fixture {
     IR::Inst* routed{};
     IR::Inst* fallback{};
 
-    Fixture() {
+    explicit Fixture(bool tracked_float_add = false) {
         IR::IREmitter ir{block};
         const auto word = [&](u32 offset) { return ir.GetCbuf(ir.Imm32(0), ir.Imm32(offset)); };
         const auto address = [&](const IR::U32& low, const IR::U32& high) {
@@ -138,7 +139,12 @@ struct Fixture {
         const IR::U32 any_low{ir.Select(second, low, other)};
         ir.WriteGlobal32(address(any_low, high), value);
         fallback = &block.Instructions().back();
-        ir.WriteGlobal32(address(word(0x110), word(0x114)), value);
+        const auto tracked = address(word(0x110), word(0x114));
+        ir.WriteGlobal32(tracked, value);
+        if (tracked_float_add) {
+            block.PrependNewInst(block.end(), IR::Opcode::GlobalAtomicAddF32,
+                                 {tracked, ir.Imm32(1.0f)});
+        }
 
         program.stage = Stage::Compute;
         program.workgroup_size = {1, 1, 1};
@@ -487,6 +493,56 @@ TEST_CASE("NVIDIA compute indexes one array of its storage buffers instead of a 
         CHECK(constants.at(array_lengths.at(array)) == info.storage_buffers_descriptors.size());
         CHECK(bindings.at(variable) == 1);
     }
+}
+
+TEST_CASE("A tracked float add preserves descriptor counts alongside routed accesses",
+          "[shader][global_memory_routes][atomic_float_add]") {
+    const bool tracked_add = GENERATE(false, true);
+    const bool hardware = GENERATE(false, true);
+    HostTranslateInfo host{};
+    host.index_storage_buffer_array = true;
+    Fixture fixture{tracked_add};
+    auto& program{fixture.program};
+    REQUIRE(program.info.storage_buffers_descriptors.size() == 3);
+    REQUIRE(program.info.uses_atomic_f32_add == tracked_add);
+    Optimization::ChooseStorageBufferArray(program, host);
+    REQUIRE(program.info.storage_buffer_array == !tracked_add);
+
+    Profile profile{};
+    profile.supported_spirv = 0x00010600;
+    profile.support_int64 = true;
+    profile.support_descriptor_aliasing = true;
+    profile.support_float32_atomic_add = hardware;
+    profile.unified_descriptor_binding = true;
+    profile.min_ssbo_alignment = 16;
+    profile.select_global_memory_buffer = true;
+    Backend::Bindings bindings;
+    const auto code{Vulkan::EmitPipelineShader(profile, {}, program, bindings, 0x1234)};
+    Dump(code, std::string{tracked_add ? "tracked_add" : "array_control"} +
+                   (hardware ? "_enabled" : "_disabled"));
+    // One constant buffer and three storage buffers, independent of view count.
+    CHECK(bindings.unified == 4);
+    CHECK(program.info.storage_buffer_array == !tracked_add);
+    std::set<spv::Capability> capabilities;
+    size_t adds{};
+    size_t exchanges{};
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        REQUIRE((code[i] >> 16) != 0);
+        const auto op = static_cast<spv::Op>(code[i] & 0xffff);
+        if (op == spv::Op::OpCapability) {
+            capabilities.insert(static_cast<spv::Capability>(code.at(i + 1)));
+        } else if (op == spv::Op::OpAtomicFAddEXT) {
+            ++adds;
+        } else if (op == spv::Op::OpAtomicCompareExchange) {
+            ++exchanges;
+        }
+    }
+    CHECK(adds == (tracked_add && hardware ? 1U : 0U));
+    CHECK(exchanges == (tracked_add && !hardware ? 1U : 0U));
+    CHECK(capabilities.contains(spv::Capability::VariablePointersStorageBuffer) ==
+          (tracked_add && !hardware));
+    CHECK(capabilities.contains(spv::Capability::StorageBufferArrayNonUniformIndexing) ==
+          !tracked_add);
 }
 
 TEST_CASE("Only compute programs that can index their storage buffers use one array",

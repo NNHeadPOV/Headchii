@@ -87,3 +87,27 @@ TEST_CASE("Precache warm variant invalidates when push descriptor or descriptor 
     CHECK_FALSE(anv_effective_push);
     CHECK(variant(anv_effective_push, false) != variant(true, false));
 }
+
+TEST_CASE("Precache warm variant invalidates when the float atomic add changes",
+          "[video_core][vulkan][atomic_float_add]") {
+    using Vulkan::ComputePrecacheWarmVariant;
+    using Vulkan::PrecacheWarmVariantInput;
+
+    const auto variant = [](bool push_descriptor, bool float_add) {
+        return ComputePrecacheWarmVariant({
+            .emission_stamp = 0x123456789ABCDEF0ULL,
+            .resolution_active = true,
+            .resolution_up_scale = 2,
+            .persisted = true,
+            .push_descriptor_supported = push_descriptor,
+            .float32_atomic_add_supported = float_add,
+        });
+    };
+    // The programs that add floats are emitted differently with it.
+    CHECK(variant(true, false) != variant(true, true));
+    CHECK(variant(false, false) != variant(false, true));
+    // It is its own input: not mistaken for another one being on.
+    CHECK(variant(false, true) != variant(true, false));
+    // A device that does not get the add always has the same marker.
+    CHECK(variant(true, false) == variant(true, false));
+}

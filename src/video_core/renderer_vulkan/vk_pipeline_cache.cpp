@@ -825,6 +825,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
             device.IsExtShaderDemoteToHelperInvocationSupported(),
         .support_int64_atomics = device.IsExtShaderAtomicInt64Supported(),
         .support_shared_int64_atomics = device.IsSharedInt64AtomicsSupported(),
+        .support_float32_atomic_add = device.IsFloat32AtomicAddSupported(),
         .support_derivative_control = true,
         .support_geometry_shader_passthrough = device.IsNvGeometryShaderPassthroughSupported(),
         .support_native_ndc = device.IsExtDepthClipControlSupported(),
@@ -2699,6 +2700,7 @@ u64 WarmVariant(bool persisted, const Device& device) {
         .persisted = persisted,
         .push_descriptor_supported = device.IsKhrPushDescriptorSupported(),
         .descriptor_buffer_supported = device.IsExtDescriptorBufferSupported(),
+        .float32_atomic_add_supported = device.IsFloat32AtomicAddSupported(),
     });
 }
 } // Anonymous namespace

@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
@@ -56,7 +62,9 @@ std::vector<std::vector<u32>> Instructions(const std::vector<u32>& code, u32 opc
 
 // A compute program whose atomic address comes from global memory, so the storage buffer pass
 // tracks the load but not the atomic.
-std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode, bool select) {
+// `tracked_float_add` puts a float add to the tracked storage buffer next to it.
+std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode, bool select, bool native_float_add = false,
+                                     bool tracked_float_add = false) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::IREmitter ir{block};
@@ -87,6 +95,11 @@ std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode, bool select) {
     REQUIRE(std::ranges::any_of(block.Instructions(), [&](const IR::Inst& inst) {
         return inst.GetOpcode() == opcode;
     }));
+    if (tracked_float_add) {
+        REQUIRE_FALSE(program.info.storage_buffers_descriptors.empty());
+        block.PrependNewInst(block.end(), IR::Opcode::StorageAtomicAddF32,
+                             {ir.Imm32(0), ir.Imm32(16), ir.Imm32(1.0f)});
+    }
     Optimization::CollectShaderInfoPass(env, program);
     program.info.native_global_bounds = true;
     program.info.constant_buffer_descriptors = {{0, 1}};
@@ -98,7 +111,140 @@ std::vector<u32> EmitUntrackedAtomic(IR::Opcode opcode, bool select) {
     profile.unified_descriptor_binding = true;
     profile.min_ssbo_alignment = 16;
     profile.select_global_memory_buffer = select;
-    return Backend::SPIRV::EmitSPIRV(profile, program);
+    profile.support_float32_atomic_add = native_float_add;
+    auto code = Backend::SPIRV::EmitSPIRV(profile, program);
+    // To validate the module, the target environment is vulkan1.1.
+    const char* const directory = std::getenv("EDEN_ATOMIC_TEST_OUTPUT");
+    if (directory != nullptr && opcode == IR::Opcode::GlobalAtomicAddF32) {
+        std::filesystem::create_directories(directory);
+        const auto name = std::string{"float-add-routed"} + (tracked_float_add ? "-mixed" : "") +
+                          (select ? "-select" : "-chain") +
+                          (native_float_add ? "-hardware" : "-loop") + "-1.3.spv";
+        std::ofstream file{std::filesystem::path{directory} / name, std::ios::binary};
+        file.write(reinterpret_cast<const char*>(code.data()),
+                   static_cast<std::streamsize>(code.size() * sizeof(u32)));
+        REQUIRE(file.good());
+    }
+    return code;
+}
+
+/// What the float add tests look at in a module.
+struct FloatAddModule {
+    struct Call {
+        u32 caller;
+        u32 callee;
+        u32 result;
+    };
+    u32 entry{};
+    std::vector<Call> calls;
+    /// The functions with a compare-exchange in them
+    std::vector<u32> loops;
+    /// The functions with an OpAtomicFAddEXT in them
+    std::vector<u32> adds;
+    /// Storage buffer pointer parameters of the functions in `loops`
+    std::vector<u32> loop_buffers;
+
+    /// Whether `caller` calls `callee`, directly or through other functions.
+    bool Reaches(u32 caller, u32 callee) const {
+        std::vector<u32> pending{caller};
+        std::vector<u32> seen;
+        while (!pending.empty()) {
+            const u32 function{pending.back()};
+            pending.pop_back();
+            if (std::ranges::find(seen, function) != seen.end()) {
+                continue;
+            }
+            seen.push_back(function);
+            for (const Call& call : calls) {
+                if (call.caller != function) {
+                    continue;
+                }
+                if (call.callee == callee) {
+                    return true;
+                }
+                pending.push_back(call.callee);
+            }
+        }
+        return false;
+    }
+};
+
+FloatAddModule ParseFloatAdds(const std::vector<u32>& code) {
+    FloatAddModule result;
+    std::vector<u32> storage_pointers;
+    std::vector<std::pair<u32, u32>> parameters;
+    u32 function{};
+    for (size_t i = 5; i < code.size();) {
+        const u32 count = code[i] >> 16;
+        REQUIRE(count > 0);
+        REQUIRE(i + count <= code.size());
+        switch (static_cast<spv::Op>(code[i] & 0xffff)) {
+        case spv::Op::OpEntryPoint:
+            result.entry = code[i + 2];
+            break;
+        case spv::Op::OpTypePointer:
+            if (code[i + 2] == static_cast<u32>(spv::StorageClass::StorageBuffer)) {
+                storage_pointers.push_back(code[i + 1]);
+            }
+            break;
+        case spv::Op::OpFunction:
+            function = code[i + 2];
+            break;
+        case spv::Op::OpFunctionParameter:
+            if (std::ranges::find(storage_pointers, code[i + 1]) != storage_pointers.end()) {
+                parameters.emplace_back(function, code[i + 2]);
+            }
+            break;
+        case spv::Op::OpFunctionCall:
+            result.calls.push_back({function, code[i + 3], code[i + 2]});
+            break;
+        case spv::Op::OpAtomicCompareExchange:
+            result.loops.push_back(function);
+            break;
+        case spv::Op::OpAtomicFAddEXT:
+            result.adds.push_back(function);
+            break;
+        default:
+            break;
+        }
+        i += count;
+    }
+    for (const auto& [owner, parameter] : parameters) {
+        if (std::ranges::find(result.loops, owner) != result.loops.end()) {
+            result.loop_buffers.push_back(parameter);
+        }
+    }
+    return result;
+}
+
+/// The ids decorated Aliased.
+std::vector<u32> Aliased(const std::vector<u32>& code) {
+    std::vector<u32> result;
+    for (const auto& words : Instructions(code, static_cast<u32>(spv::Op::OpDecorate))) {
+        if (words[1] == static_cast<u32>(spv::Decoration::Aliased)) {
+            result.push_back(words[0]);
+        }
+    }
+    return result;
+}
+
+bool DeclaresFloatAdd(const std::vector<u32>& code) {
+    const auto capabilities = Instructions(code, static_cast<u32>(spv::Op::OpCapability));
+    return std::ranges::find(capabilities,
+                             std::vector<u32>{static_cast<u32>(
+                                 spv::Capability::AtomicFloat32AddEXT)}) != capabilities.end();
+}
+
+/// Whether the entry point calls a function that is not the loop but leads to it, and a bitcast
+/// takes that call's result: the routed add, whose old value the program goes on with.
+bool RoutesToLoop(const std::vector<u32>& code, const FloatAddModule& module, u32 loop) {
+    const auto casts = Instructions(code, static_cast<u32>(spv::Op::OpBitcast));
+    return std::ranges::any_of(module.calls, [&](const FloatAddModule::Call& call) {
+        return call.caller == module.entry && call.callee != loop &&
+               module.Reaches(call.callee, loop) &&
+               std::ranges::any_of(casts,
+                                   [&](const auto& words) { return words[2] == call.result; });
+    });
 }
 
 // A compute program with two tracked pointers in constant buffer 0 and, through the pointer loaded
@@ -331,5 +477,76 @@ TEST_CASE("Untracked 32-bit global atomics route to their storage buffer",
             CHECK_FALSE(Instructions(code, atomic).empty());
             CHECK_FALSE(Instructions(code, OpFunctionCall).empty());
         }
+    }
+}
+
+TEST_CASE("Untracked float atomic adds keep the compare-exchange loop on devices with the add",
+          "[shader_recompiler][global_memory][atomic_float_add]") {
+    for (const bool select : {false, true}) {
+        CAPTURE(select);
+        std::vector<u32> code;
+        REQUIRE_NOTHROW(code =
+                            EmitUntrackedAtomic(IR::Opcode::GlobalAtomicAddF32, select, true));
+        // No add to a tracked buffer: the program is the one a device without the instruction
+        // gets, with nothing declared for it.
+        CHECK(code == EmitUntrackedAtomic(IR::Opcode::GlobalAtomicAddF32, select, false));
+        CHECK_FALSE(DeclaresFloatAdd(code));
+        CHECK(Instructions(code, static_cast<u32>(spv::Op::OpAtomicFMaxEXT)).empty());
+        CHECK(Aliased(code).empty());
+        const FloatAddModule module{ParseFloatAdds(code)};
+        CHECK(module.adds.empty());
+        // The entry point reaches the one loop through the routing function.
+        REQUIRE(module.loops.size() == 1);
+        CHECK(RoutesToLoop(code, module, module.loops[0]));
+    }
+}
+
+TEST_CASE("A tracked float atomic add uses the instruction next to an untracked one's loop",
+          "[shader_recompiler][global_memory][atomic_float_add]") {
+    for (const bool select : {false, true}) {
+        CAPTURE(select);
+        std::vector<u32> code;
+        REQUIRE_NOTHROW(
+            code = EmitUntrackedAtomic(IR::Opcode::GlobalAtomicAddF32, select, true, true));
+        CHECK(DeclaresFloatAdd(code));
+        CHECK(Instructions(code, static_cast<u32>(spv::Op::OpAtomicFMaxEXT)).empty());
+        const FloatAddModule module{ParseFloatAdds(code)};
+        // The tracked add is the instruction, in the entry point itself.
+        REQUIRE(module.adds.size() == 1);
+        CHECK(module.adds[0] == module.entry);
+        // The untracked one still reaches the loop through its routing function, and nothing
+        // else calls the loop.
+        REQUIRE(module.loops.size() == 1);
+        const u32 loop{module.loops[0]};
+        CHECK(RoutesToLoop(code, module, loop));
+        CHECK(std::ranges::none_of(module.calls, [&](const FloatAddModule::Call& call) {
+            return call.caller == module.entry && call.callee == loop;
+        }));
+        // The instruction writes through a float view, so every view of a storage buffer and the
+        // loop's buffer parameter say they may overlap.
+        const auto aliased = Aliased(code);
+        size_t views{};
+        for (const auto& words : Instructions(code, static_cast<u32>(spv::Op::OpVariable))) {
+            if (words[2] == static_cast<u32>(spv::StorageClass::StorageBuffer)) {
+                ++views;
+                CHECK(std::ranges::find(aliased, words[1]) != aliased.end());
+            }
+        }
+        CHECK(views >= 2);
+        REQUIRE(module.loop_buffers.size() == 1);
+        CHECK(std::ranges::find(aliased, module.loop_buffers[0]) != aliased.end());
+
+        // Without the instruction both adds call the loop, the tracked one directly.
+        REQUIRE_NOTHROW(
+            code = EmitUntrackedAtomic(IR::Opcode::GlobalAtomicAddF32, select, false, true));
+        CHECK_FALSE(DeclaresFloatAdd(code));
+        CHECK(Aliased(code).empty());
+        const FloatAddModule fallback{ParseFloatAdds(code)};
+        CHECK(fallback.adds.empty());
+        REQUIRE(fallback.loops.size() == 1);
+        CHECK(RoutesToLoop(code, fallback, fallback.loops[0]));
+        CHECK(std::ranges::any_of(fallback.calls, [&](const FloatAddModule::Call& call) {
+            return call.caller == fallback.entry && call.callee == fallback.loops[0];
+        }));
     }
 }

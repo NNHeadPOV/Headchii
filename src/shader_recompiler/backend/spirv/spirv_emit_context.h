@@ -469,6 +469,11 @@ public:
     bool native_half_rounding{};
     std::vector<Id> interfaces;
     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
+    /// A float add to a tracked storage buffer is one OpAtomicFAddEXT through the buffer's float
+    /// view (Profile::support_float32_atomic_add). Every storage view of such a program is Aliased.
+    bool native_f32_atomic_add{};
+    /// The program still calls f32_add_cas: no hardware add, or an add routed through global memory
+    bool f32_add_needs_cas{};
 
     // Task and mesh programs. Their stage buffer: the task's output region is the task payload
     // (the mesh stage's input region); the mesh output regions live in workgroup memory until
@@ -551,6 +556,7 @@ private:
     void DefineSharedMemory(const IR::Program& program);
     void DefineSharedMemoryFunctions(const IR::Program& program);
     void DefineBarrierVoteFunctions(const IR::Program& program);
+    void SelectFloatAtomicAdd(const IR::Program& program);
     void DefineConstantBuffers(const Info& info, u32& binding);
     void DefineConstantBufferIndirectFunctions(const Info& info);
     void DefineStorageBuffers(const Info& info, u32& binding);

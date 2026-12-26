@@ -452,10 +452,16 @@ u32 NumDescriptors(const Descriptors& descriptors) {
 }
 
 /// Whether storage buffer atomics run as compare-exchange loops, functions that take the buffer
-[[nodiscard]] inline bool UsesStorageCasLoops(const Info& info) noexcept {
-    return info.uses_global_increment || info.uses_global_decrement || info.uses_atomic_f32_add ||
+[[nodiscard]] inline bool UsesStorageCasLoops(const Info& info, bool f32_add_needs_cas) noexcept {
+    return info.uses_global_increment || info.uses_global_decrement || f32_add_needs_cas ||
            info.uses_atomic_f16x2_add || info.uses_atomic_f16x2_min || info.uses_atomic_f16x2_max ||
            info.uses_atomic_f32x2_add || info.uses_atomic_f32x2_min || info.uses_atomic_f32x2_max;
+}
+
+/// Layout selection precedes emission. Keep standalone buffers whenever a float add might
+/// need a loop, even if the target later lowers every tracked add to a native instruction.
+[[nodiscard]] inline bool UsesStorageCasLoops(const Info& info) noexcept {
+    return UsesStorageCasLoops(info, info.uses_atomic_f32_add);
 }
 
 /// Vulkan graphics programs (Profile::separate_texture_arrays) keep sampled texture arrays of

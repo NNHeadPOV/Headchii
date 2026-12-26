@@ -523,14 +523,21 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
     type_def.array = struct_pointer;
     type_def.element = ctx.TypePointer(spv::StorageClass::StorageBuffer, type);
 
+    const auto decorate_buffer = [&](Id id) {
+        ctx.Decorate(id, spv::Decoration::Binding, binding);
+        ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        if (ctx.native_f32_atomic_add) {
+            // The float view is written through, so every view of the buffer says it overlaps.
+            ctx.Decorate(id, spv::Decoration::Aliased);
+        }
+    };
     if (info.storage_buffer_array) {
         const u32 count{NumDescriptors(info.storage_buffers_descriptors)};
         const Id buffers_type{ctx.TypeArray(struct_type, ctx.Const(count))};
         const Id id{ctx.AddGlobalVariable(
             ctx.TypePointer(spv::StorageClass::StorageBuffer, buffers_type),
             spv::StorageClass::StorageBuffer)};
-        ctx.Decorate(id, spv::Decoration::Binding, binding);
-        ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        decorate_buffer(id);
         ctx.Name(id, "ssbos");
         if (ctx.profile.supported_spirv >= 0x00010400) {
             ctx.interfaces.push_back(id);
@@ -543,8 +550,7 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
     u32 index{};
     for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
         const Id id{ctx.AddGlobalVariable(struct_pointer, spv::StorageClass::StorageBuffer)};
-        ctx.Decorate(id, spv::Decoration::Binding, binding);
-        ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        decorate_buffer(id);
         ctx.Name(id, fmt::format("ssbo{}", index));
         if (ctx.profile.supported_spirv >= 0x00010400) {
             ctx.interfaces.push_back(id);
@@ -615,6 +621,9 @@ Id CasLoop(EmitContext& ctx, Operation operation, Id array_pointer, Id element_p
     const Id index{ctx.OpFunctionParameter(ctx.U32[1])};
     const Id op_b{ctx.OpFunctionParameter(value_type)};
     const Id base{is_shared ? ctx.shared_memory_u32 : ctx.OpFunctionParameter(array_pointer)};
+    if (!is_shared && ctx.native_f32_atomic_add) {
+        ctx.Decorate(base, spv::Decoration::Aliased);
+    }
     ctx.AddLabel();
     // Each attempt expects the word the previous compare-exchange returned. A plain reload can
     // keep returning a stale copy (AMD), and the invocations that lost would never match again.
@@ -713,6 +722,7 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineSharedMemory(program);
     DefineSharedMemoryFunctions(program);
     DefineBarrierVoteFunctions(program);
+    SelectFloatAtomicAdd(program);
     DefineConstantBuffers(program.info, uniform_binding);
     DefineConstantBufferIndirectFunctions(program.info);
     DefineStorageBuffers(program.info, storage_binding);
@@ -1285,6 +1295,9 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     const Id func_type{TypeFunction(void_id, ptr_type, U32[1], U32[1], U32[1])};
     const Id func{OpFunction(void_id, spv::FunctionControlMask::MaskNone, func_type)};
     const Id pointer{OpFunctionParameter(ptr_type)};
+    if (native_f32_atomic_add) {
+        Decorate(pointer, spv::Decoration::Aliased);
+    }
     const Id value{OpFunctionParameter(U32[1])};
     const Id bit_offset{OpFunctionParameter(U32[1])};
     const Id bit_count{OpFunctionParameter(U32[1])};
@@ -2114,6 +2127,25 @@ void EmitContext::DefineConstantBufferIndirectFunctions(const Info& info) {
     }
 }
 
+void EmitContext::SelectFloatAtomicAdd(const IR::Program& program) {
+    if (!program.info.uses_atomic_f32_add) {
+        return;
+    }
+    bool has_tracked_add{};
+    bool has_routed_add{};
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            has_tracked_add |= inst.GetOpcode() == IR::Opcode::StorageAtomicAddF32;
+            has_routed_add |= inst.GetOpcode() == IR::Opcode::GlobalAtomicAddF32;
+        }
+    }
+    // Only an add to a tracked storage buffer becomes the instruction, so only a program with one
+    // declares it. Adds routed through global memory and the packed half forms keep their loops.
+    native_f32_atomic_add = has_tracked_add && profile.support_float32_atomic_add &&
+                            profile.support_descriptor_aliasing;
+    f32_add_needs_cas = !native_f32_atomic_add || has_routed_add;
+}
+
 void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     storage_buffer_array = info.storage_buffer_array;
     if (info.storage_buffers_descriptors.empty()) {
@@ -2124,6 +2156,12 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     IR::Type used_types{profile.support_descriptor_aliasing ? info.used_storage_buffer_types
                                                             : IR::Type::U32};
     used_types |= IR::Type::U32;
+    if (native_f32_atomic_add) {
+        // Adds to a tracked storage buffer go through its float view (SelectFloatAtomicAdd).
+        used_types |= IR::Type::F32;
+        AddExtension("SPV_EXT_shader_atomic_float_add");
+        AddCapability(spv::Capability::AtomicFloat32AddEXT);
+    }
     if (profile.support_int8 && profile.support_storage_buffer_8bit &&
         True(used_types & IR::Type::U8)) {
         DefineSsbos(*this, storage_types.U8, &StorageDefinitions::U8, info, binding, U8,
@@ -2161,7 +2199,7 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
         binding += desc.count;
     }
-    if (UsesStorageCasLoops(info)) {
+    if (UsesStorageCasLoops(info, f32_add_needs_cas)) {
         AddCapability(spv::Capability::VariablePointersStorageBuffer);
     }
     if (info.uses_global_increment) {
@@ -2172,7 +2210,7 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
         decrement_cas_ssbo = CasLoop(*this, Operation::Decrement, storage_types.U32.array,
                                      storage_types.U32.element, U32[1], spv::Scope::Device);
     }
-    if (info.uses_atomic_f32_add) {
+    if (f32_add_needs_cas) {
         f32_add_cas = CasLoop(*this, Operation::FPAdd, storage_types.U32.array,
                               storage_types.U32.element, F32[1], spv::Scope::Device);
     }
