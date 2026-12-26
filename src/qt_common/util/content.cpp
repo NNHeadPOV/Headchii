@@ -447,17 +447,35 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
 
     progress->setTitle(tr("Exporting"));
 
+    using Failure = Compress::ReplacementFailure;
+    auto failure = std::make_shared<std::atomic<Failure>>(Failure::Unspecified);
     RunDataTransfer(
         progress,
-        [zip_dump_location, dir](const QtProgressCallback& report_progress) {
-            return Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
-                                         Compress::Options(), report_progress);
+        [zip_dump_location, dir, failure](const QtProgressCallback& report_progress) {
+            Failure reason = Failure::Unspecified;
+            const bool ok = Compress::compressDir(zip_dump_location, QString::fromStdString(dir),
+                                                   Compress::Options(), report_progress, &reason);
+            failure->store(reason);
+            return ok;
         },
-        [callback = std::move(callback)](bool succeeded, bool cancelled) {
+        [callback = std::move(callback), failure](bool succeeded, bool cancelled) {
             if (succeeded) {
                 Success(tr("Exported Successfully"), tr("Data was exported successfully."));
             } else if (cancelled) {
                 Information(tr("Export Cancelled"), tr("Export was cancelled by the user."));
+            } else if (failure->load() == Failure::Lock) {
+                Critical(tr("Export Failed"),
+                         tr("Lichii could not lock the archive for replacement. Another export "
+                            "may be in progress or the lock location may be unavailable. "
+                            "Try again later or choose a new filename."));
+            } else if (failure->load() == Failure::Workspace) {
+                Critical(tr("Export Failed"),
+                         tr("Lichii could not create a private folder on the archive's volume. "
+                            "The archive was left in place. Try exporting to a new file."));
+            } else if (failure->load() == Failure::Access) {
+                Critical(tr("Export Failed"),
+                         tr("Lichii could not keep the existing archive's owner or permissions. "
+                            "The archive was left in place. Export to a new file instead."));
             } else {
                 Critical(tr("Export Failed"),
                          tr("Ensure you have write permissions on the targeted directory and try "

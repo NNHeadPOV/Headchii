@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #ifdef _WIN32
@@ -13,6 +14,9 @@
 #include <windows.h>
 #include <aclapi.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -22,7 +26,25 @@
 class DataExportTest : public QObject {
     Q_OBJECT
 
+#ifndef _WIN32
+    QString test_home;
+#endif
+
 private slots:
+    void initTestCase() {
+#ifndef _WIN32
+        QStandardPaths::setTestModeEnabled(true);
+        test_home = QtCommon::Compress::PublicationHome();
+        QVERIFY(QDir::isAbsolutePath(test_home));
+#endif
+    }
+
+    void cleanupTestCase() {
+#ifndef _WIN32
+        QStandardPaths::setTestModeEnabled(false);
+#endif
+    }
+
     void KeepsEarlierExportWithoutAFolder() {
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
@@ -180,6 +202,14 @@ private slots:
         QVERIFY(WriteFile(legacy, "older export"));
         QVERIFY(WriteFile(legacy + suffix, "Lichii zip staging v1\n"));
         QVERIFY(WriteFile(archive + suffix, "user metadata"));
+#ifndef _WIN32
+        const QString workspace = folder + QStringLiteral("/.lichii-export.private.ABCD01");
+        QVERIFY(QDir().mkpath(workspace));
+        QVERIFY(::chmod(QFile::encodeName(workspace).constData(), 0700) == 0);
+        const QString staged = workspace + QStringLiteral("/.lichii-export.012345.part");
+        QVERIFY(WriteFile(staged, "private replacement"));
+        QVERIFY(WriteFile(staged + suffix, "Lichii zip staging v2\nbackup.zip"));
+#endif
         for (int pass = 0; pass < 2; ++pass) {
             QVERIFY(QtCommon::Compress::compressDir(
                 archive, folder, QtCommon::Compress::Options(),
@@ -218,7 +248,7 @@ private slots:
         QCOMPARE(zip.getFileNameList(), QStringList{QStringLiteral("a")});
     }
 
-    void ForeignMarkerCannotHideAFileOrTransferOwnership() {
+    void IgnoresForeignMarkerAndKeepsArchiveOwner() {
 #ifdef _WIN32
         QSKIP("POSIX ownership check");
 #else
@@ -241,11 +271,108 @@ private slots:
         QVERIFY(zip.open(QuaZip::mdUnzip));
         QVERIFY(zip.getFileNameList().contains(name));
         zip.close();
-        const QByteArray old = ReadFile(archive);
         QVERIFY(::chown(QFile::encodeName(archive).constData(), other, static_cast<gid_t>(-1)) == 0);
-        QVERIFY(!QtCommon::Compress::compressDir(archive, directory.path(),
-                                                 QtCommon::Compress::Options(), run));
-        QCOMPARE(ReadFile(archive), old);
+        QVERIFY(QtCommon::Compress::compressDir(archive, directory.path(),
+                                                QtCommon::Compress::Options(), run));
+        struct stat published {};
+        QVERIFY(::stat(QFile::encodeName(archive).constData(), &published) == 0);
+        QCOMPARE(published.st_uid, other);
+#endif
+    }
+
+    void ReplacementRespectsTheExistingArchiveLock() {
+#ifdef _WIN32
+        QSKIP("POSIX archive lock");
+#else
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString source = directory.filePath(QStringLiteral("source"));
+        const QString archive = directory.filePath(QStringLiteral("backup.zip"));
+        QVERIFY(QDir().mkpath(source));
+        QVERIFY(WriteFile(source + QStringLiteral("/a"), "data"));
+        QVERIFY(WriteFile(archive, "old"));
+        struct stat id {};
+        QVERIFY(::stat(QFile::encodeName(archive).constData(), &id) == 0);
+        const QDir locks(QDir(test_home).filePath(QStringLiteral(".lichii-locks")));
+        const auto path = QFile::encodeName(locks.path());
+        QVERIFY(::mkdir(path.constData(), 0700) == 0 || errno == EEXIST);
+        const auto name = QStringLiteral("export-%1-%2.lock")
+                              .arg(static_cast<qulonglong>(id.st_dev))
+                              .arg(static_cast<qulonglong>(id.st_ino));
+        const auto guard = QFile::encodeName(locks.filePath(name));
+        QFile competing(locks.filePath(name));
+        QVERIFY(competing.open(QIODevice::ReadWrite));
+        QVERIFY(::flock(competing.handle(), LOCK_EX | LOCK_NB) == 0);
+        using Failure = QtCommon::Compress::ReplacementFailure;
+        Failure reason = Failure::Unspecified;
+        const auto replace = [&] {
+            return QtCommon::Compress::compressDir(
+                archive, source, QtCommon::Compress::Options(),
+                [](std::size_t, std::size_t) { return true; }, &reason);
+        };
+        const auto old = qgetenv("TMPDIR");
+        const auto old_home = qgetenv("HOME");
+        QVERIFY(qputenv("TMPDIR", QFile::encodeName(directory.path())));
+        QStandardPaths::setTestModeEnabled(false);
+        const auto account = QtCommon::Compress::PublicationHome();
+        const bool moved = qputenv("HOME", QFile::encodeName(directory.path()));
+        const auto after = QtCommon::Compress::PublicationHome();
+        QStandardPaths::setTestModeEnabled(true);
+        const bool published = replace();
+        if (old_home.isNull()) {
+            qunsetenv("HOME");
+        } else {
+            qputenv("HOME", old_home);
+        }
+        if (old.isNull()) {
+            qunsetenv("TMPDIR");
+        } else {
+            qputenv("TMPDIR", old);
+        }
+        QVERIFY(moved);
+        QCOMPARE(after, account);
+        QVERIFY(!published);
+        QVERIFY(reason == Failure::Lock);
+        competing.close();
+        // Simulate a crash after the lock was created under a restrictive mask.
+        QVERIFY(::chmod(guard.constData(), 0000) == 0);
+        QCOMPARE(ReadFile(archive), QByteArray("old"));
+        QVERIFY(replace());
+        QVERIFY(reason == Failure::Unspecified);
+        QVERIFY(!QFileInfo::exists(locks.filePath(name)));
+#endif
+    }
+
+    void ReplacementDoesNotRequireListingTheDestination() {
+#ifdef _WIN32
+        QSKIP("POSIX directory access check");
+#else
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString source = directory.filePath(QStringLiteral("save"));
+        const QString dest = directory.filePath(QStringLiteral("out"));
+        const QString archive = dest + QStringLiteral("/backup.zip");
+        QVERIFY(QDir().mkpath(source));
+        QVERIFY(QDir().mkpath(dest));
+        QVERIFY(WriteFile(source + QStringLiteral("/a"), "save"));
+        QVERIFY(WriteFile(archive, "old"));
+        const auto path = QFile::encodeName(dest);
+        QVERIFY(::chmod(path.constData(), 0300) == 0);
+        const bool listed = ::access(path.constData(), R_OK) == 0;
+        using Failure = QtCommon::Compress::ReplacementFailure;
+        Failure reason = Failure::Access;
+        const bool ok = QtCommon::Compress::compressDir(
+            archive, source, QtCommon::Compress::Options(),
+            [](std::size_t, std::size_t) { return true; }, &reason);
+        QVERIFY(::chmod(path.constData(), 0700) == 0);
+        if (listed) {
+            QSKIP("This user can list the destination despite its mode");
+        }
+        QVERIFY(ok);
+        QVERIFY(reason == Failure::Unspecified);
+        QuaZip zip(archive);
+        QVERIFY(zip.open(QuaZip::mdUnzip));
+        QCOMPARE(zip.getFileNameList(), QStringList{QStringLiteral("a")});
 #endif
     }
 
@@ -478,6 +605,10 @@ private slots:
         QVERIFY(WriteFile(archive, "old"));
         QVERIFY(::chmod(QFile::encodeName(archive).constData(), 0600) == 0);
         for (const auto mask : {0222, 0444}) {
+            const QString locks = QDir(test_home).filePath(QStringLiteral(".lichii-locks"));
+            if (QFileInfo::exists(locks)) {
+                QVERIFY(QDir().rmdir(locks));
+            }
             const auto old = umask(mask);
             const bool ok = QtCommon::Compress::compressDir(
                 archive, folder, QtCommon::Compress::Options(),
@@ -487,6 +618,41 @@ private slots:
             QVERIFY(QFile::permissions(archive).testFlag(QFile::ReadOwner));
             QVERIFY(QFile::permissions(archive).testFlag(QFile::WriteOwner));
         }
+#endif
+    }
+
+    void ReplacementKeepsInheritedDirectoryGroup() {
+#ifndef __linux__
+        QSKIP("Linux setgid directory inheritance");
+#else
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString archive = directory.filePath(QStringLiteral("backup.zip"));
+        const QString folder = directory.filePath(QStringLiteral("save"));
+        QVERIFY(QDir().mkpath(folder));
+        QVERIFY(WriteFile(folder + QStringLiteral("/file"), "data"));
+        QVERIFY(WriteFile(archive, "old"));
+        const auto root = QFile::encodeName(directory.path());
+        struct stat parent {};
+        QVERIFY(::chmod(root.constData(), 02700) == 0);
+        QVERIFY(::stat(root.constData(), &parent) == 0);
+        if (!(parent.st_mode & S_ISGID)) {
+            QSKIP("The filesystem did not retain setgid");
+        }
+        bool inherited = false;
+        QVERIFY(QtCommon::Compress::compressDir(
+            archive, folder, QtCommon::Compress::Options(), [&](std::size_t, std::size_t) {
+                const auto dirs = QDir(directory.path()).entryInfoList(
+                    {QStringLiteral(".lichii-export.private.*")}, QDir::Dirs | QDir::Hidden);
+                struct stat workspace {};
+                inherited = dirs.size() == 1 &&
+                            ::stat(QFile::encodeName(dirs.front().filePath()).constData(),
+                                   &workspace) == 0 &&
+                            (workspace.st_mode & 02777) == 02700 &&
+                            workspace.st_gid == parent.st_gid;
+                return true;
+            }));
+        QVERIFY(inherited);
 #endif
     }
 

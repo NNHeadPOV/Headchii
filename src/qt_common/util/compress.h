@@ -85,6 +85,8 @@ private:
     CompressionStrategy m_compressionStrategy;
 };
 
+enum class ReplacementFailure { Unspecified, Access, Lock, Workspace };
+
 /**
  * @brief Compress an entire directory and report its progress.
  * @param fileCompressed Destination file
@@ -92,11 +94,15 @@ private:
  * @param options        Compression level, etc
  * @param callback       Callback that takes in two std::size_t (total, progress) and returns false
  * if the current operation should be cancelled.
+ * @param failure Optional reason for a failed lock, private workspace or access transfer.
  */
 bool compressDir(QString fileCompressed, QString dir, const Options& options = Options(),
-                 QtCommon::QtProgressCallback callback = {});
+                 QtCommon::QtProgressCallback callback = {}, ReplacementFailure* failure = nullptr);
 
 // Internal //
+#ifndef _WIN32
+QString PublicationHome();
+#endif
 bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& options,
                     std::size_t total, std::size_t& progress,
                     QtCommon::QtProgressCallback callback);

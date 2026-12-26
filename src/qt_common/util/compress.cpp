@@ -39,7 +39,9 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <pwd.h>
 #include <sys/file.h>
+#include <cstdlib>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
@@ -50,14 +52,41 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
-#include <QLockFile>
 #include <QRandomGenerator>
+#include <QStandardPaths>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <quazipfile.h>
 
 /** This is a modified version of JlCompress **/
 namespace QtCommon::Compress {
+
+#ifndef _WIN32
+QString PublicationHome() {
+    // Keep unit tests out of the account's actual home, even with HOME unset.
+    if (QStandardPaths::isTestModeEnabled()) {
+        static const QTemporaryDir isolated;
+        return isolated.path();
+    }
+    // The account, not an environment override, determines the guard location.
+    struct passwd entry {};
+    struct passwd* result = nullptr;
+    for (std::vector<char> buffer(4096); buffer.size() <= 1024 * 1024;
+         buffer.resize(buffer.size() * 2)) {
+        const int error = ::getpwuid_r(::geteuid(), &entry, buffer.data(), buffer.size(), &result);
+        if (error == ERANGE) {
+            continue;
+        }
+        if (error || !result || !entry.pw_dir || entry.pw_dir[0] != '/') {
+            return {};
+        }
+        const auto home = QFile::decodeName(entry.pw_dir);
+        return QFile::encodeName(home) == entry.pw_dir ? home : QString{};
+    }
+    return {};
+}
+#endif
 
 static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
                                std::size_t total, std::size_t& progress,
@@ -79,7 +108,8 @@ static bool SameExistingFile(const QString& path, const QString& other) {
 }
 
 // A marker in a shared directory must not hide somebody else's file.
-static bool SameStagingOwner(QFile& marker, const QString& partial) {
+static bool SameStagingOwner(QFile& marker, const QString& partial,
+                             [[maybe_unused]] bool private_dir) {
 #ifdef _WIN32
     PSID first = nullptr;
     PSID second = nullptr;
@@ -99,9 +129,20 @@ static bool SameStagingOwner(QFile& marker, const QString& partial) {
 #else
     struct stat first {};
     struct stat second {};
-    return ::fstat(marker.handle(), &first) == 0 &&
-           ::lstat(QFile::encodeName(partial).constData(), &second) == 0 &&
-           S_ISREG(second.st_mode) && first.st_uid == second.st_uid;
+    if (::fstat(marker.handle(), &first) != 0 ||
+        ::lstat(QFile::encodeName(partial).constData(), &second) != 0 ||
+        !S_ISREG(second.st_mode)) {
+        return false;
+    }
+    if (!private_dir) {
+        return first.st_uid == second.st_uid;
+    }
+    // The ZIP may already have been assigned to the archive owner. Its enclosing
+    // private directory and marker still belong to the exporter.
+    struct stat parent {};
+    return ::lstat(QFile::encodeName(QFileInfo(partial).absolutePath()).constData(), &parent) == 0 &&
+           S_ISDIR(parent.st_mode) && (parent.st_mode & 0777) == 0700 &&
+           first.st_uid == parent.st_uid && parent.st_uid == ::geteuid();
 #endif
 }
 
@@ -119,7 +160,8 @@ static QByteArray MarkerContents(const QFileInfo& dest) {
     return QByteArrayLiteral("Lichii zip staging v2\n") + name.toUtf8();
 }
 
-static bool IsExportStagingFile(const QString& path, const QString& destAbs) {
+static bool IsExportStagingFile(const QString& path, const QString& destAbs,
+                                bool private_dir = false) {
     if (destAbs.isEmpty()) {
         return false;
     }
@@ -146,7 +188,7 @@ static bool IsExportStagingFile(const QString& path, const QString& destAbs) {
     QFile marker(file.absoluteDir().filePath(name + MarkerSuffix));
     const QFileInfo info(marker);
     if (!info.isFile() || info.isSymLink() || QFileInfo(partial).isSymLink() ||
-        !marker.open(QIODevice::ReadOnly) || !SameStagingOwner(marker, partial)) {
+        !marker.open(QIODevice::ReadOnly) || !SameStagingOwner(marker, partial, private_dir)) {
         return false;
     }
     // Another export may have been writing to a different basename in this tree.
@@ -314,13 +356,13 @@ struct ArchiveTarget {
     }
 };
 
-// Hold this across the identity checks, handle close and rename. No callbacks run under it.
+// Hold this across the identity checks and rename. No callbacks run under it.
 // This coordinates local exporters, not arbitrary writers in other programs.
 struct PublicationGuard {
 #ifdef _WIN32
     HANDLE guard = nullptr;
 
-    bool Acquire(const ArchiveTarget& original, const std::filesystem::path&) {
+    bool Acquire(const ArchiveTarget& original) {
         const auto& id = original.identity;
         const auto name = QStringLiteral("Global\\LichiiExport-%1-%2-%3")
                               .arg(id.dwVolumeSerialNumber)
@@ -336,29 +378,69 @@ struct PublicationGuard {
             CloseHandle(guard);
         }
     }
-#elif defined(LOCK_EX) && defined(LOCK_NB)
-    int directory = -1;
-
-    bool Acquire(const ArchiveTarget&, const std::filesystem::path& parent) {
-        directory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        return directory >= 0 && ::flock(directory, LOCK_EX | LOCK_NB) == 0;
-    }
+#else
+    int guard = -1;
+    QByteArray guard_path;
+    bool held = false;
 
     ~PublicationGuard() {
-        if (directory >= 0) {
-            ::close(directory);
+        // Release the name only once publication is over. A contender that
+        // already opened this inode must revalidate it after taking the lock.
+        if (held) {
+            ::unlink(guard_path.constData());
+        }
+        if (guard >= 0) {
+            ::close(guard);
         }
     }
-#else
-    std::unique_ptr<QLockFile> lock;
 
-    bool Acquire(const ArchiveTarget& original, const std::filesystem::path&) {
-        lock = std::make_unique<QLockFile>(QDir::temp().filePath(
-            QStringLiteral("lichii-export-%1-%2.lock")
-                .arg(static_cast<qulonglong>(original.identity.st_dev))
-                .arg(static_cast<qulonglong>(original.identity.st_ino))));
-        lock->setStaleLockTime(0);
-        return lock->tryLock();
+    bool Acquire(const ArchiveTarget& original) {
+        // Exporters of one account coordinate across HOME and TMPDIR values. Other
+        // accounts must not be able to reserve a lock in shared temporary storage.
+        // Keep the guard independent of the target handle: SMB can require the
+        // target to be closed before rename. Never fall back to a second lock path.
+        const QString home = PublicationHome();
+        if (!QDir::isAbsolutePath(home)) {
+            return false;
+        }
+        const QDir folder(QDir(home).filePath(QStringLiteral(".lichii-locks")));
+        const auto path = QFile::encodeName(folder.path());
+        struct stat info {};
+        if ((::mkdir(path.constData(), 0700) != 0 && errno != EEXIST) ||
+            ::lstat(path.constData(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+            info.st_uid != ::geteuid() || (info.st_mode & 0077) != 0) {
+            return false;
+        }
+        // A restrictive umask can remove owner permissions from mkdir. Repair
+        // only a private directory we own, including after an interrupted start.
+        if ((info.st_mode & 0700) != 0700 && ::chmod(path.constData(), 0700) != 0) {
+            return false;
+        }
+        // The kernel releases this lock on exit. No PID file needs to be read
+        // to recover from a crash, even if the first creator had umask 0777.
+        const auto name = QStringLiteral("export-%1-%2.lock")
+                              .arg(static_cast<qulonglong>(original.identity.st_dev))
+                              .arg(static_cast<qulonglong>(original.identity.st_ino));
+        guard_path = QFile::encodeName(folder.filePath(name));
+        const auto* file = guard_path.constData();
+        const auto private_file = [](const struct stat& item) {
+            return S_ISREG(item.st_mode) && item.st_uid == ::geteuid() && item.st_nlink == 1;
+        };
+        constexpr int flags = O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        guard = ::open(file, flags, 0600);
+        if (guard < 0 && errno == EACCES && ::lstat(file, &info) == 0 && private_file(info) &&
+            ::chmod(file, 0600) == 0) {
+            guard = ::open(file, flags, 0600);
+        }
+        struct stat opened {};
+        if (guard < 0 || ::fstat(guard, &opened) != 0 || !private_file(opened) ||
+            ((opened.st_mode & 0777) != 0600 && ::fchmod(guard, 0600) != 0) ||
+            ::flock(guard, LOCK_EX | LOCK_NB) != 0 || ::lstat(file, &info) != 0 ||
+            info.st_dev != opened.st_dev || info.st_ino != opened.st_ino) {
+            return false;
+        }
+        held = true;
+        return true;
     }
 #endif
 };
@@ -369,22 +451,48 @@ static bool CopyExistingAccess([[maybe_unused]] const ArchiveTarget& from,
 #ifdef _WIN32
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     PACL dacl = nullptr;
-    if (GetSecurityInfo(from.handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+    PSID owner = nullptr;
+    if (GetSecurityInfo(from.handle, SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr,
                         &dacl, nullptr, &descriptor) != ERROR_SUCCESS) {
         return false;
     }
+    // An owner-relative ACE would grant different rights after an ownership change.
+    const HANDLE staged = CreateFileW(to.c_str(), READ_CONTROL | WRITE_OWNER | WRITE_DAC, 0,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (staged == INVALID_HANDLE_VALUE || !owner) {
+        if (staged != INVALID_HANDLE_VALUE) {
+            CloseHandle(staged);
+        }
+        LocalFree(descriptor);
+        return false;
+    }
+    const auto same_owner = [&] {
+        PSID actual = nullptr;
+        PSECURITY_DESCRIPTOR copy = nullptr;
+        const bool same = GetSecurityInfo(staged, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                          &actual, nullptr, nullptr, nullptr, &copy) ==
+                              ERROR_SUCCESS &&
+                          actual && EqualSid(owner, actual);
+        LocalFree(copy);
+        return same;
+    };
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
-    if (!GetSecurityDescriptorControl(descriptor, &control, &revision)) {
+    if (!GetSecurityDescriptorControl(descriptor, &control, &revision) ||
+        (!same_owner() &&
+         (SetSecurityInfo(staged, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, nullptr,
+                          nullptr, nullptr) != ERROR_SUCCESS ||
+          !same_owner()))) {
+        CloseHandle(staged);
         LocalFree(descriptor);
         return false;
     }
     const SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION |
         ((control & SE_DACL_PROTECTED) ? PROTECTED_DACL_SECURITY_INFORMATION
                                       : UNPROTECTED_DACL_SECURITY_INFORMATION);
-    std::wstring dest = to.wstring();
-    const DWORD set =
-        SetNamedSecurityInfoW(dest.data(), SE_FILE_OBJECT, info, nullptr, nullptr, dacl, nullptr);
+    const DWORD set = SetSecurityInfo(staged, SE_FILE_OBJECT, info, nullptr, nullptr, dacl, nullptr);
+    CloseHandle(staged);
     LocalFree(descriptor);
     return set == ERROR_SUCCESS;
 #elif defined(__APPLE__)
@@ -506,7 +614,16 @@ static bool HasEndRecord(const QString& path) {
 }
 
 bool compressDir(QString fileCompressed, QString dir, const Options& options,
-                 QtCommon::QtProgressCallback callback) {
+                 QtCommon::QtProgressCallback callback, ReplacementFailure* failure) {
+    const auto fail = [failure](ReplacementFailure reason) {
+        if (failure) {
+            *failure = reason;
+        }
+        return false;
+    };
+    if (failure) {
+        *failure = ReplacementFailure::Unspecified;
+    }
     if (!QDir(dir).exists()) {
         return false;
     }
@@ -573,13 +690,64 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     if (replacing ? !original.Open(destPath) : initial.type() != fs::file_type::not_found) {
         return false;
     }
-#ifdef _WIN32
-    // Even a delete-sharing handle can prevent another exporter from renaming its file.
+    // An open target can prevent another exporter from renaming its file on Windows
+    // and on SMB mounts. Reopen and compare under the publication guard below.
     original.Close();
-#endif
-    const QString stagingBase = destination.absoluteDir().filePath(StagingBase);
+    QString stagingBase = destination.absoluteDir().filePath(StagingBase);
 #ifndef _WIN32
+    struct PrivateDirectory {
+        QByteArray path;
+        ~PrivateDirectory() {
+            if (!path.isEmpty()) {
+                ::rmdir(path.constData());
+            }
+        }
+    } workspace;
     if (replacing) {
+        // Keep the replacement private even while installing the sampled access list.
+        auto pattern = QFile::encodeName(stagingBase + QStringLiteral(".private.XXXXXX"));
+        bool fallback = false;
+        if (!::mkdtemp(pattern.data())) {
+#ifdef __APPLE__
+            // A macOS ACL can grant add_file but deny add_subdirectory. A private
+            // workspace on the same volume still permits a single rename.
+            if (errno != EACCES && errno != EPERM) {
+                return fail(ReplacementFailure::Workspace);
+            }
+            pattern = QFile::encodeName(
+                QDir::temp().filePath(StagingBase + QStringLiteral(".private.XXXXXX")));
+            fallback = true;
+            if (!::mkdtemp(pattern.data())) {
+                return fail(ReplacementFailure::Workspace);
+            }
+#else
+            return fail(ReplacementFailure::Workspace);
+#endif
+        }
+        workspace.path = pattern;
+#ifdef __APPLE__
+        acl_t empty = acl_init(0);
+        if (!empty) {
+            return fail(ReplacementFailure::Workspace);
+        }
+        const bool cleared = acl_set_file(pattern.constData(), ACL_TYPE_EXTENDED, empty) == 0;
+        const int error = errno;
+        acl_free(empty);
+        if (!cleared && error != ENOTSUP && error != EOPNOTSUPP && error != ENOENT) {
+            return fail(ReplacementFailure::Workspace);
+        }
+#endif
+        // Leave inherited setgid intact so new files inherit the destination
+        // group, even if this user cannot explicitly assign that group.
+        struct stat workspace_info {};
+        if (::lstat(pattern.constData(), &workspace_info) != 0 ||
+            !S_ISDIR(workspace_info.st_mode) ||
+            (fallback && workspace_info.st_dev != original.identity.st_dev) ||
+            ((workspace_info.st_mode & 0777) != 0700 &&
+             ::chmod(pattern.constData(), 0700 | (workspace_info.st_mode & S_ISGID)) != 0)) {
+            return fail(ReplacementFailure::Workspace);
+        }
+        stagingBase = QDir(QFile::decodeName(pattern)).filePath(StagingBase);
         QTemporaryFile partial(stagingBase + QStringLiteral(".XXXXXX.part"));
         if (!partial.open()) {
             return false;
@@ -632,49 +800,48 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
     const std::filesystem::path stagingPath{partialPath.toStdU16String()};
     PublicationGuard publication;
     if (replacing) {
-        if (!publication.Acquire(original, destPath.parent_path())) {
-            return false;
+        if (!publication.Acquire(original)) {
+            return fail(ReplacementFailure::Lock);
         }
-#ifdef _WIN32
         ArchiveTarget current;
         if (!current.Open(destPath) || !original.Matches(current)) {
             return false;
         }
-#else
-        auto& current = original;
-        if (!original.Unchanged(destPath)) {
-            return false;
-        }
-#endif
         bool mode_from_acl = false;
 #ifdef _WIN32
         const auto permissions = initial.permissions();
 #else
         const auto permissions = static_cast<fs::perms>(original.identity.st_mode & 0777);
-        // Do not transfer control of a replacement to a different user. A group writer
-        // may have write access to the archive without permission to preserve its owner.
         struct stat staged {};
-        if (::lstat(stagingPath.c_str(), &staged) != 0 || !S_ISREG(staged.st_mode) ||
-            staged.st_uid != original.identity.st_uid ||
-            (staged.st_gid != original.identity.st_gid &&
-             ::chown(stagingPath.c_str(), static_cast<uid_t>(-1), original.identity.st_gid) != 0)) {
+        if (::lstat(stagingPath.c_str(), &staged) != 0 || !S_ISREG(staged.st_mode)) {
             return false;
+        }
+        const auto& id = original.identity;
+        if ((staged.st_uid != id.st_uid || staged.st_gid != id.st_gid) &&
+            (::chown(stagingPath.c_str(), id.st_uid, id.st_gid) != 0 ||
+             ::lstat(stagingPath.c_str(), &staged) != 0 || staged.st_uid != id.st_uid ||
+             staged.st_gid != id.st_gid)) {
+            return fail(ReplacementFailure::Access);
         }
 #endif
         // Copy the access list while the staging file is still owner-only, so a group reader
         // cannot open it in the gap before the list is installed.
         if (!CopyExistingAccess(current, stagingPath, mode_from_acl)) {
             RestoreStagingWrite(stagingPath);
-            return false;
+            return fail(ReplacementFailure::Access);
         }
         if (!mode_from_acl) {
             fs::permissions(stagingPath, permissions, ec);
         }
-        if (ec || !original.Unchanged(destPath)) {
+        if (ec) {
+            RestoreStagingWrite(stagingPath);
+            return fail(ReplacementFailure::Access);
+        }
+        if (!original.Unchanged(destPath)) {
             RestoreStagingWrite(stagingPath);
             return false;
         }
-        // Do not keep our own handle open across the replacement.
+        // The publication guard survives the close.
         current.Close();
         fs::rename(stagingPath, destPath, ec);
         if (ec) {
@@ -763,6 +930,21 @@ static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const 
     QFileInfoList subfiles =
         directory.entryInfoList(QDir::AllDirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::Dirs);
     for (const auto& file : std::as_const(subfiles)) {
+#ifndef _WIN32
+        const QString prefix = StagingBase + QStringLiteral(".private.");
+        if (!destAbs.isEmpty() && !file.isSymLink() && file.fileName().startsWith(prefix) &&
+            file.fileName().size() == prefix.size() + 6) {
+            const QDir workspace(file.absoluteFilePath());
+            const auto contents = workspace.entryList(QDir::AllEntries | QDir::Hidden |
+                                                      QDir::System | QDir::NoDotAndDotDot,
+                                                      QDir::Name);
+            if (contents.size() == 2 && contents[0].startsWith(StagingBase + QLatin1Char('.')) &&
+                contents[1] == contents[0] + MarkerSuffix &&
+                IsExportStagingFile(workspace.filePath(contents[0]), destAbs, true)) {
+                continue;
+            }
+        }
+#endif
         if (!compressSubDirImpl(zip, file.absoluteFilePath(), origDir, options, total, progress,
                                 callback, skipPaths, destAbs)) {
             return false;
