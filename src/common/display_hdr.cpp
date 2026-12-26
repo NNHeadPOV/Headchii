@@ -170,6 +170,19 @@ void DisplayHdrMonitor::SetPresentingHdr(bool hdr) {
     }
 }
 
+void DisplayHdrMonitor::SetToldGuestHdr(std::optional<bool> hdr) {
+    const auto status = !hdr ? GuestHdr::Unknown : *hdr ? GuestHdr::Hdr : GuestHdr::Sdr;
+    told_guest_hdr.store(status, std::memory_order_release);
+}
+
+std::optional<bool> DisplayHdrMonitor::ToldGuestHdr() const {
+    const auto status = told_guest_hdr.load(std::memory_order_acquire);
+    if (status == GuestHdr::Unknown) {
+        return std::nullopt;
+    }
+    return status == GuestHdr::Hdr;
+}
+
 HdrOutput ResolveHdrOutput(const std::optional<DisplayHdrInfo>& display, Settings::HdrMode mode,
                            u16 peak_setting, u16 reference_white_setting) {
     constexpr u32 DefaultPeak = 300; // the Switch 2 HDR calibration's starting value

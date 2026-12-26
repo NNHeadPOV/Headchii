@@ -28,20 +28,24 @@ void main() {
     if (all(equal(source_size, extent))) {
         color = Clean(texelFetch(dlss_color, pixel, 0).rgb);
     } else if (any(greaterThan(source_size, extent))) {
-        // A 4K result in the 1440p image, which is what the display gets in HDR: average the whole
-        // footprint of the pixel. Each bilinear tap covers two source pixels a side.
-        vec2 ratio = vec2(source_size) / vec2(extent);
-        ivec2 taps = clamp(ivec2(ceil(ratio * 0.5)), ivec2(1), ivec2(4));
-        vec2 step_size = ratio / vec2(taps);
-        vec2 origin = vec2(pixel) * ratio;
+        // A 4K result in the 1440p image: average every source texel that overlaps this pixel.
+        vec2 start = vec2(pixel) * vec2(source_size) / vec2(extent);
+        vec2 end = vec2(pixel + 1) * vec2(source_size) / vec2(extent);
+        ivec2 first = ivec2(floor(start));
+        ivec2 last = ivec2(ceil(end)) - ivec2(1);
         vec3 sum = vec3(0.0);
-        for (int y = 0; y < taps.y; ++y) {
-            for (int x = 0; x < taps.x; ++x) {
-                vec2 position = origin + (vec2(x, y) + 0.5) * step_size;
-                sum += Clean(textureLod(dlss_color, position / vec2(source_size), 0).rgb);
+        float weight_sum = 0.0;
+        for (int y = first.y; y <= last.y; ++y) {
+            for (int x = first.x; x <= last.x; ++x) {
+                ivec2 texel = clamp(ivec2(x, y), ivec2(0), source_size - ivec2(1));
+                float wx = max(0.0, min(end.x, float(x + 1)) - max(start.x, float(x)));
+                float wy = max(0.0, min(end.y, float(y + 1)) - max(start.y, float(y)));
+                float weight = wx * wy;
+                sum += Clean(texelFetch(dlss_color, texel, 0).rgb) * weight;
+                weight_sum += weight;
             }
         }
-        color = sum / float(taps.x * taps.y);
+        color = weight_sum > 0.0 ? sum / weight_sum : vec3(0.0);
     } else {
         color = Clean(textureLod(dlss_color, (vec2(pixel) + 0.5) / vec2(extent), 0).rgb);
     }

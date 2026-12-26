@@ -3431,6 +3431,7 @@ private:
     // MKW's SDK converts these to public formats 0/1 before DefaultDisplay tests for HDR.
     void QueryDisplayHdrStatus(HLERequestContext& ctx) {
         const auto status = m_hdr_notifications.RecordStatus(QueryHostHdrOutput());
+        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(status.enabled);
         TipcReplyWords(ctx, {status.enabled ? 2U : 1U, 0, status.peak_luminance});
     }
 

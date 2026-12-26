@@ -9,6 +9,19 @@ using Common::DisplayHdrInfo;
 using Common::ResolveHdrOutput;
 using Settings::HdrMode;
 
+TEST_CASE("Guest HDR status changes only on a new answer or guest", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+    monitor.SetToldGuestHdr(false);
+    monitor.SetPresentingHdr(true);
+    REQUIRE(monitor.ToldGuestHdr() == false);
+    monitor.SetToldGuestHdr(true);
+    monitor.SetPresentingHdr(false);
+    REQUIRE(monitor.ToldGuestHdr() == true);
+    monitor.SetToldGuestHdr(std::nullopt);
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+}
+
 TEST_CASE("HDR Auto follows the monitor's HDR state", "[display_hdr]") {
     const DisplayHdrInfo hdr{
         .hdr_enabled = true, .max_luminance = 1000.0f, .sdr_white_level = 240.0f};

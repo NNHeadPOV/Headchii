@@ -65,6 +65,10 @@ public:
         return presenting_hdr.load(std::memory_order_acquire);
     }
 
+    /// The last status returned to this guest. Clear it when starting a new guest.
+    void SetToldGuestHdr(std::optional<bool> hdr);
+    [[nodiscard]] std::optional<bool> ToldGuestHdr() const;
+
 private:
     void Run(std::stop_token stop);
 
@@ -73,6 +77,8 @@ private:
     std::atomic<u64> generation{};
     std::atomic<void*> window{};
     std::atomic<bool> presenting_hdr{};
+    enum class GuestHdr : u8 { Unknown, Sdr, Hdr };
+    std::atomic<GuestHdr> told_guest_hdr{GuestHdr::Unknown};
     std::jthread thread;
 };
 

@@ -16,6 +16,7 @@
 
 #include "game_settings.h"
 #include "common/cpu_features.h"
+#include "common/display_hdr.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
 #include "common/literals.h"
@@ -511,6 +512,7 @@ struct System::Impl {
                                          !system.DebuggerEnabled());
 #endif
         Service::FileSystem::ReadTraceScope::ReadSwitch();
+        Common::DisplayHdrMonitor::Instance().SetToldGuestHdr(std::nullopt);
         if (const auto result = kernel.Initialize(); result.IsFailure()) {
             LOG_CRITICAL(Core, "Failed to initialize guest kernel: {:#x}", result.raw);
             NoteMemoryFailure();

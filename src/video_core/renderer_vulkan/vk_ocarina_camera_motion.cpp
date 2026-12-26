@@ -838,8 +838,12 @@ bool OcarinaTakesHdr() {
     if (!enabled || mode == Settings::HdrMode::Off || !StreamlineDlssUpscaler::HdrAllowed()) {
         return false;
     }
-    // As the display service resolves what it tells the game.
+    // The game renders for the answer it was last given. A live swapchain change can arrive
+    // before that answer is updated, so the recorder follows the told state, not the live one.
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
+    if (const auto told = monitor.ToldGuestHdr()) {
+        return *told;
+    }
     return Common::ResolveGuestHdrOutput(monitor.Current(), mode,
                                          Settings::values.hdr_peak_luminance.GetValue(),
                                          Settings::values.hdr_reference_white.GetValue(),
