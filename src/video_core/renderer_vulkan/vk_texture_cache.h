@@ -191,6 +191,10 @@ public:
         return memory_allocator.FailedImages();
     }
 
+    u32 FailedPreparations() const noexcept {
+        return memory_allocator.FailedPreparations();
+    }
+
     /// Device-local bytes placed in host memory since the last call (see MemoryAllocator).
     u64 TakeSpilledBytes() const noexcept {
         return memory_allocator.TakeSpilledBytes();
@@ -203,6 +207,8 @@ public:
 
     /// True when ASTC is re-compressed to BC3 and opaque images may use BC1 instead.
     bool UseOpaqueAstcFormat() const;
+
+    [[nodiscard]] bool CanPrepareTexture(const VideoCommon::ImageInfo& info) const;
 
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
 

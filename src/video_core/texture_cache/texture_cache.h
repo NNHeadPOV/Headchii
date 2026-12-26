@@ -2820,6 +2820,11 @@ bool TextureCache<P>::MakeTextureAhead(u32 index, u64 hash, const TICEntry& head
         return true;
     }
     const ImageInfo info(config);
+    if constexpr (requires { runtime.CanPrepareTexture(info); }) {
+        if (!runtime.CanPrepareTexture(info)) {
+            return true;
+        }
+    }
     const GPUVAddr gpu_addr = config.Address();
     const u64 size = CalculateGuestSizeInBytes(info);
     if (size == 0 || size > TextureAhead::MaxTextureBytes) {
@@ -2849,15 +2854,17 @@ bool TextureCache<P>::MakeTextureAhead(u32 index, u64 hash, const TICEntry& head
         return true;
     }
 
-    const auto failed_images = [&]() -> u32 {
-        if constexpr (requires { runtime.FailedImages(); }) {
+    const auto failed_preparations = [&]() -> u32 {
+        if constexpr (requires { runtime.FailedPreparations(); }) {
+            return runtime.FailedPreparations();
+        } else if constexpr (requires { runtime.FailedImages(); }) {
             return runtime.FailedImages();
         } else {
             return 0;
         }
     };
     const auto start = std::chrono::steady_clock::now();
-    const u32 failed_before = failed_images();
+    const u32 failed_before = failed_preparations();
     // As VisitImageViewPrepared does for a draw. The table's own record of the entry is left alone:
     // the first draw still reads it as changed, and finds this view.
     const auto [pair, is_new] = channel_state->image_views.try_emplace(header);
@@ -2870,7 +2877,7 @@ bool TextureCache<P>::MakeTextureAhead(u32 index, u64 hash, const TICEntry& head
         return CreateImageView(header, retry);
     }();
     pair->second = view_id;
-    const bool alloc_failed = failed_images() != failed_before;
+    const bool alloc_failed = failed_preparations() != failed_before;
     const ImageId image_id =
         view_id != NULL_IMAGE_VIEW_ID ? slot_image_views[view_id].image_id : NULL_IMAGE_ID;
     const bool unbacked =

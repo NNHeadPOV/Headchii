@@ -514,6 +514,8 @@ struct AheadPolicy : Policy {
         u64 device_memory_usage{};
         u64 device_memory_budget{u64{16} << 30};
         u32 failed_images{};
+        bool defer_astc_transcode{};
+        u32 failed_preparations{};
         u32 memory_pressure_events{};
         u64 alloc_extra_bytes{};
         u64 last_limit{};
@@ -539,6 +541,12 @@ struct AheadPolicy : Policy {
         u32 FailedImages() const {
             return failed_images;
         }
+        bool CanPrepareTexture(const VideoCommon::ImageInfo& info) const {
+            return !defer_astc_transcode || !VideoCore::Surface::IsPixelFormatASTC(info.format);
+        }
+        u32 FailedPreparations() const {
+            return failed_preparations;
+        }
         u32 MemoryPressureEvents() const {
             return memory_pressure_events;
         }
@@ -555,7 +563,11 @@ struct AheadPolicy : Policy {
             }
             if (runtime_.fail_next_image) {
                 runtime_.fail_next_image = false;
-                ++runtime_.failed_images;
+                if (preparation_limit) {
+                    ++runtime_.failed_preparations;
+                } else {
+                    ++runtime_.failed_images;
+                }
                 out_of_memory = true;
             } else if (runtime_.unbacked_next_image) {
                 runtime_.unbacked_next_image = false;
@@ -5604,19 +5616,83 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
 
     const u64 used_before = Access::TotalUsedMemory(*f.cache);
     auto& ahead = Access::Ahead(*f.cache);
+    constexpr u64 allocation = 8192;
+    const auto scan = [&] {
+        for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
+            Access::PrepareTexturesAhead(*f.cache);
+            Access::NextFrame(*f.cache);
+        }
+    };
+
+    SECTION("Exhaustion within the allowance pauses preparation and drains held images") {
+        ahead.limit = allocation;
+        scan();
+        REQUIRE(ahead.images.size() == 1);
+        REQUIRE(ahead.held == allocation);
+
+        ahead.limit = 3 * allocation;
+        f.runtime.fail_next_image = true;
+        scan();
+        REQUIRE(f.runtime.failed_preparations == 1);
+        CHECK(f.runtime.last_limit == 2 * allocation);
+        CHECK(f.runtime.failed_images == 0);
+        CHECK(f.runtime.memory_pressure_events == 0);
+        CHECK(ahead.limit == 0);
+        CHECK(ahead.allocation_limit == 0);
+        CHECK(ahead.paused_until > Access::FrameTick(*f.cache));
+        CHECK(ahead.held == allocation);
+
+        Access::TickTexturesAhead(*f.cache, false, 3 * allocation);
+        CHECK(ahead.images.empty());
+        CHECK(ahead.held == 0);
+        CHECK(ahead.limit == 0);
+        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        return;
+    }
+
+    SECTION("ASTC scratch waits for a draw while BC textures prepare") {
+        tics[0].format.Assign(TextureFormat::ASTC_2D_4X4);
+        std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+        f.runtime.defer_astc_transcode = true;
+        ahead.limit = 4 * allocation;
+        scan();
+        CHECK_FALSE(Access::HasCachedView(*f.cache, tics[0]));
+        CHECK(Access::ImagesIn(*f.cache, 0x12000, 0x1000) == 0);
+        REQUIRE(ahead.images.size() == 2);
+        CHECK(ahead.held == 2 * allocation);
+        CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_preparations == 0);
+        CHECK(f.runtime.failed_images == 0);
+
+        std::array views{ImageViewInOut{.index = 0, .id = NULL_IMAGE_VIEW_ID}};
+        f.cache->FillImageViews(views, false, false);
+        REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+        CHECK(f.runtime.last_limit == 0);
+        CHECK(ahead.held == 2 * allocation);
+        return;
+    }
+
+    SECTION("An oversized candidate leaves room for a smaller texture") {
+        tics[0].width_minus_one.Assign(127);
+        std::memcpy(f.bytes + 0xC000, tics.data(), sizeof(tics));
+        ahead.limit = allocation;
+        scan();
+        REQUIRE(ahead.images.size() == 1);
+        CHECK(ahead.images.front().index != 0);
+        CHECK(ahead.held == allocation);
+        CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_preparations == 0);
+        CHECK(f.runtime.failed_images == 0);
+        return;
+    }
+
     SECTION("Allocation must fit the remaining budget, including at the exact boundary") {
-        constexpr u64 allocation = 8192;
         ahead.limit = allocation - 1;
-        const auto scan = [&] {
-            for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
-                Access::PrepareTexturesAhead(*f.cache);
-                Access::NextFrame(*f.cache);
-            }
-        };
         scan();
         CHECK(f.runtime.last_limit == allocation - 1);
         CHECK(ahead.limit == allocation - 1);
         CHECK(ahead.paused_until == 0);
+        CHECK(f.runtime.failed_preparations == 0);
         CHECK(f.runtime.failed_images == 0);
         CHECK(ahead.allocation_limit == 0);
         CHECK(ahead.images.empty());
@@ -5637,10 +5713,7 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
         return;
     }
     ahead.limit = 1ULL << 30;
-    for (u32 frame = 0; frame < VideoCommon::TextureAhead::SettleFrames + 10; ++frame) {
-        Access::PrepareTexturesAhead(*f.cache);
-        Access::NextFrame(*f.cache);
-    }
+    scan();
     REQUIRE(ahead.images.size() == NumTextures);
     const auto first_id = ahead.images[0].image_id;
     const u64 mem_bytes = Access::ImageMemoryBytes(*f.cache, first_id);
@@ -5862,7 +5935,8 @@ TEST_CASE("Textures ahead refuse GPU-written, stale, pending-writeback, and unba
             Access::PrepareTexturesAhead(*f.cache);
             Access::NextFrame(*f.cache);
         }
-        CHECK(f.runtime.failed_images == 1);
+        CHECK(f.runtime.failed_preparations == 1);
+        CHECK(f.runtime.failed_images == 0);
         CHECK(ahead.images.empty());
         CHECK(ahead.held == 0);
         CHECK(ahead.paused_until > Access::FrameTick(*f.cache));

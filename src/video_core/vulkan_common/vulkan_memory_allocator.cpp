@@ -348,9 +348,14 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
         const auto& dld = device.GetDispatchLoader();
         VkImage probe{};
         bytes = ~u64{0};
-        if (dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe) == VK_SUCCESS) {
+        const VkResult probe_result = dld.vkCreateImage(*device.GetLogical(), &ci, nullptr, &probe);
+        if (probe_result == VK_SUCCESS) {
             bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
             dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
+        } else if (preparation_limit && (probe_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                                         probe_result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
+            failed_preparations.fetch_add(1, std::memory_order_relaxed);
+            return probe_result;
         }
     }
     if (preparation_limit && bytes > preparation_limit) {
@@ -401,6 +406,9 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
     // Speculation must not evict demand images, relax the heap budget or count a
     // refused allocation as a draw failure.
     if (preparation_limit && result != VK_SUCCESS) {
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            failed_preparations.fetch_add(1, std::memory_order_relaxed);
+        }
         // No compatible device-local memory type is also an ordinary refusal here.
         return result == VK_ERROR_FEATURE_NOT_PRESENT ? VK_ERROR_OUT_OF_DEVICE_MEMORY : result;
     }

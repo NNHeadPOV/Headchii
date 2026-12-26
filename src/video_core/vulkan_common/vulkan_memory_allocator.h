@@ -145,6 +145,12 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
             return failed_images.load(std::memory_order_relaxed);
         }
 
+        /// Actual host or device exhaustion during preparation. A skipped candidate
+        /// does not count, and a failed preparation is not a failed draw.
+        u32 FailedPreparations() const noexcept {
+            return failed_preparations.load(std::memory_order_relaxed);
+        }
+
         /// Registers a callback that reclaims cached transient images before VMA relaxes
         /// budget enforcement or spills to host memory on VK_ERROR_OUT_OF_DEVICE_MEMORY.
         void SetImageReclaimCallback(std::function<bool()> callback) noexcept {
@@ -227,6 +233,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         u32 valid_memory_types{~0u};
         mutable std::atomic<u32> pressure_events{0};
         mutable std::atomic<u32> failed_images{0};
+        mutable std::atomic<u32> failed_preparations{0};
         /// steady_clock time (ns) of the last host placement logged after the first ones.
         mutable std::atomic<s64> last_spill_log{0};
         mutable std::atomic<u64> spilled_bytes{0};   ///< Since the start of the session

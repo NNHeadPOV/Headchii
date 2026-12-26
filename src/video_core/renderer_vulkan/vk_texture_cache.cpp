@@ -3846,6 +3846,12 @@ u32 TextureCacheRuntime::GetMaxScaledExtent() const noexcept {
                        device.GetMaxFramebufferHeight()});
 }
 
+bool TextureCacheRuntime::CanPrepareTexture(const VideoCommon::ImageInfo& info) const {
+    // Even a fused transcode can fall back to a two-pass upload if its output buffer
+    // is unavailable. Leave the scratch image and its memory recovery to a real draw.
+    return !WillUseGpuBcnTranscode(device, info);
+}
+
 bool TextureCacheRuntime::CanDownloadMsaa(const VideoCommon::ImageInfo& info) const {
     const VkImageAspectFlags aspect_mask = ImageAspectMask(info.format);
     if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
