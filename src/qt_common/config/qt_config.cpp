@@ -74,10 +74,17 @@ void QtConfig::SaveAllValues() {
     static_cast<void>(TrySaveAllValues());
 }
 
-bool QtConfig::TrySaveAllValues() {
+bool QtConfig::TrySaveAllValues(std::string* saved) {
     SaveValues();
     // Both saves write every value set so far, so the second one's file is the complete one.
-    return SaveQtValues();
+    if (!SaveQtValues()) {
+        return false;
+    }
+    if (saved) {
+        saved->clear();
+        return config->Save(*saved, false) >= 0;
+    }
+    return true;
 }
 
 bool QtConfig::IsAutoGraphicsPreset() {

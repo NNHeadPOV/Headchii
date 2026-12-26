@@ -18,7 +18,7 @@ public:
     void ReloadAllValues() override;
     void SaveAllValues() override;
     /// SaveAllValues, and whether the file now holds every value.
-    [[nodiscard]] bool TrySaveAllValues();
+    [[nodiscard]] bool TrySaveAllValues(std::string* saved = nullptr);
     void SaveLastSeenRelease(u32 build);
     /// The answer to the full question.
     void SaveAutomaticReports(bool on);

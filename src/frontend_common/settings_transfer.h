@@ -107,6 +107,12 @@ struct ImportPlan {
 /// false because a current file can't be copied, the earlier copy is the one RestoreBackup takes.
 [[nodiscard]] bool KeepCopy();
 
+/// Use the global INI that this instance saved, even if another writer replaced it on disk.
+[[nodiscard]] bool KeepResetCopy(const std::string& saved);
+
+/// Clear only game files covered by the local snapshot format.
+[[nodiscard]] bool ClearGameSettings();
+
 /// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
 /// and input profiles the file does not carry keep their settings. Returns false, with the
 /// settings as they were, when a current file can't be copied or a write fails.
@@ -121,6 +127,15 @@ bool Apply(const ImportPlan& plan);
 /// changes when the copy or the current files can't be read. Returns false, with the copy still
 /// there to try again, when a file can't be put back or the copy can't be retired.
 bool RestoreBackup();
+
+enum class RestoreResult {
+    Failed,
+    RollbackFailed,
+    CleanupFailed,
+    RetirementFailed,
+    Restored,
+};
+[[nodiscard]] RestoreResult RestoreWithDetails();
 
 /// For the unit tests: called with the name of each step that writes, moves, retires or removes a
 /// copy, before that step; the step fails when the check returns false. Empty by default.

@@ -38,5 +38,5 @@ public:
 
     /// Asks whether to put back the settings from before the last import or reset.
     static bool AskUndo(QWidget* parent);
-    static void ShowUndone(QWidget* parent, bool restored);
+    static void ShowUndone(QWidget* parent, FrontendCommon::SettingsTransfer::RestoreResult result);
 };

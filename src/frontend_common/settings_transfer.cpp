@@ -43,7 +43,9 @@ namespace fs = std::filesystem;
 constexpr char GlobalFile[] = "qt-config.ini";
 constexpr char SwitchesFile[] = "nx2_switches.txt";
 constexpr char ManifestFile[] = "manifest.ini";
-constexpr char BackupDir[] = "settings_import_backup";
+// Pre-marker versions treat anything in settings_import_backup as an import, including
+// its account-wide switches. Leave their folder intact and keep all new copies separate.
+constexpr char BackupDir[] = "settings_undo_backup";
 // Written last into a copy and removed first when the copy is retired: a folder that holds it
 // holds every file of the copy and was not put back yet. Its text is what the copy was made for.
 constexpr char CopyMarker[] = "copy_complete";
@@ -204,10 +206,15 @@ std::optional<bool> Exists(const fs::path& path) {
 
 // The settings files at a location; nullopt when one of them, or a folder of them, can't be read
 // or can't be told absent.
-std::optional<Files> ReadFiles(const Location& location) {
+std::optional<Files> ReadFiles(const Location& location, bool local_reset = false,
+                               const std::string* saved = nullptr) {
     Files files;
     std::error_code ec;
     for (const char* name : {GlobalFile, SwitchesFile}) {
+        if (saved && std::string_view{name} == GlobalFile) {
+            files.emplace(name, *saved);
+            continue;
+        }
         const auto path = location.PathOf(name);
         if (path.empty()) {
             continue;
@@ -235,11 +242,23 @@ std::optional<Files> ReadFiles(const Location& location) {
         if (!*exists) {
             continue;
         }
+        if (local_reset && !fs::is_directory(fs::status(folder, ec))) {
+            return std::nullopt;
+        }
         fs::directory_iterator it{folder, ec};
         for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
             const auto relative =
                 std::string(dir) + "/" + Common::FS::PathToUTF8String(it->path().filename());
-            if (!IsSettingsFile(relative)) {
+            // A game without a title ID can use a hidden ROM basename. Local snapshots
+            // enumerate directory entries directly. Keep the stricter archive filter.
+            if (!IsSettingsFile(relative) &&
+                !(local_reset && relative.starts_with("custom/") && relative.ends_with(".ini"))) {
+                continue;
+            }
+            if (local_reset && !fs::is_regular_file(it->symlink_status(ec))) {
+                if (ec) {
+                    return std::nullopt;
+                }
                 continue;
             }
             auto contents = ReadFile(it->path());
@@ -829,6 +848,22 @@ bool RetirePrevious() {
     if (Allowed("remove-previous")) {
         fs::remove_all(previous, ec);
     }
+    if (!Absent(previous)) {
+        // A retired copy may still contain a locked file. Leave it outside the two
+        // active names. Never replace another leftover or move a marked copy.
+        if (!Absent(previous / CopyMarker)) {
+            return false;
+        }
+        for (int i = 0; i < 100; ++i) {
+            auto retired = previous;
+            retired += ".retired." + std::to_string(i);
+            if (Absent(retired)) {
+                fs::rename(previous, retired, ec);
+                return !ec;
+            }
+        }
+        return false;
+    }
     return true;
 }
 
@@ -871,15 +906,13 @@ bool Publish(const fs::path& staging) {
     return true;
 }
 
-bool KeepCopyOf(const char* kind) {
+bool KeepCopyOf(const char* kind, const std::string* saved = nullptr) {
     Location staging{BackupRoot(".tmp"), {}};
     staging.switches = staging.root / SwitchesFile;
     std::error_code ec;
     fs::remove_all(staging.root, ec);
-    // Every current settings file goes into the copy, or there is none. The copy of a reset
-    // holds nx2_switches.txt too, though putting it back leaves that file alone: a build from
-    // before the marker would take a copy without it for a reason to remove the file.
-    const auto current = ReadFiles(Live());
+    const bool reset = std::string_view{kind} == ResetCopy;
+    const auto current = ReadFiles(reset ? Location{ConfigDir(), {}} : Live(), reset, saved);
     bool copied = current && fs::create_directories(staging.root, ec);
     if (copied) {
         MakePrivate(staging.root, true);
@@ -904,6 +937,33 @@ bool KeepCopy() {
     return KeepCopyOf(ResetCopy);
 }
 
+bool KeepResetCopy(const std::string& saved) {
+    return KeepCopyOf(ResetCopy, &saved);
+}
+
+bool ClearGameSettings() {
+    const auto folder = ConfigDir() / "custom";
+    std::error_code ec;
+    if (Absent(folder)) {
+        return true;
+    }
+    if (!fs::is_directory(fs::status(folder, ec))) {
+        return false;
+    }
+    fs::directory_iterator it{folder, ec};
+    for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
+        const auto& path = it->path();
+        if (Common::FS::PathToUTF8String(path.filename()).ends_with(".ini") &&
+            fs::is_regular_file(it->symlink_status(ec))) {
+            fs::remove(path, ec);
+        }
+        if (ec) {
+            return false;
+        }
+    }
+    return !ec;
+}
+
 bool Apply(const ImportPlan& plan) {
     if (!KeepCopyOf(ImportCopy)) {
         return false;
@@ -922,23 +982,51 @@ bool HasBackup() {
 }
 
 bool RestoreBackup() {
+    return RestoreWithDetails() == RestoreResult::Restored;
+}
+
+RestoreResult RestoreWithDetails() {
     const auto copy = ActiveCopy();
     if (!copy) {
-        return false;
+        return RestoreResult::Failed;
     }
     // A reset leaves nx2_switches.txt, which other installs read too, as it is: undoing one
     // neither writes nor removes it.
     const Location backup{copy->root, copy->switches ? copy->root / SwitchesFile : fs::path{}};
     const Location live{ConfigDir(), copy->switches ? SwitchesPath() : fs::path{}};
-    const auto files = ReadFiles(backup);
-    const auto current = ReadFiles(live);
+    const auto files = ReadFiles(backup, !copy->switches);
+    const auto current = ReadFiles(live, !copy->switches);
     if (!files || !current) {
-        return false;
+        return RestoreResult::Failed;
     }
-    // The copy's files go back first, then the files added since leave, so a failed write leaves
-    // every setting in place.
-    if (!Allowed("put-back") || !WriteFiles(live, *files)) {
-        return false;
+    if (!Allowed("put-back")) {
+        return RestoreResult::Failed;
+    }
+    for (auto it = files->begin(); it != files->end(); ++it) {
+        if (Allowed("restore-file") && WriteFile(live.PathOf(it->first), it->second)) {
+            continue;
+        }
+        LOG_ERROR(Config, "Could not restore {}", it->first);
+        // WriteFile replaces a whole file or leaves it alone. Reverse only earlier writes.
+        bool reversed = true;
+        while (it != files->begin()) {
+            const auto& name = (--it)->first;
+            const auto path = live.PathOf(name);
+            if (const auto old = current->find(name); old != current->end()) {
+                if (!WriteFile(path, old->second)) {
+                    LOG_ERROR(Config, "Could not reverse the restore of {}", name);
+                    reversed = false;
+                }
+            } else {
+                std::error_code ec;
+                fs::remove(path, ec);
+                if (ec) {
+                    LOG_ERROR(Config, "Could not remove restored {}: {}", name, ec.message());
+                    reversed = false;
+                }
+            }
+        }
+        return reversed ? RestoreResult::Failed : RestoreResult::RollbackFailed;
     }
     Files added;
     for (const auto& [name, contents] : *current) {
@@ -947,13 +1035,13 @@ bool RestoreBackup() {
         }
     }
     if (!Allowed("remove-added") || !RemoveSettingsFiles(live, added)) {
-        return false;
+        return RestoreResult::CleanupFailed;
     }
     // Spent from here on: without its marker the copy is never put back again.
     if (!Unmark("unmark-copy", copy->root)) {
         LOG_ERROR(Config, "The settings are back, but their copy in {} could not be retired",
                   Common::FS::PathToUTF8String(copy->root));
-        return false;
+        return RestoreResult::RetirementFailed;
     }
     // What is left of a published copy keeps an older one that was moved aside out of use, so
     // it stays until that one is retired too.
@@ -962,7 +1050,7 @@ bool RestoreBackup() {
         fs::remove_all(Backup().root, ec);
     }
     LOG_INFO(Config, "Restored the {} settings files of the copy", files->size());
-    return true;
+    return RestoreResult::Restored;
 }
 
 } // namespace FrontendCommon::SettingsTransfer

@@ -6233,8 +6233,9 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         // As they were before this dialog, so without controller edits that were not applied.
         configure_dialog.RestoreInputConfiguration();
         // A copy of a file that the save could not write would not be the current settings.
-        const bool copied =
-            config->TrySaveAllValues() && FrontendCommon::SettingsTransfer::KeepCopy();
+        std::string saved;
+        const bool copied = config->TrySaveAllValues(&saved) &&
+                            FrontendCommon::SettingsTransfer::KeepResetCopy(saved);
         UISettings::values.reset_to_defaults =
             copied || SettingsTransferDialog::AskResetWithoutCopy(this);
         if (UISettings::values.reset_to_defaults) {
@@ -6264,8 +6265,7 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         if (!Common::FS::RemoveFile(config->GetConfigFilePath())) {
             LOG_WARNING(Frontend, "Failed to remove configuration file");
         }
-        if (!Common::FS::RemoveDirContentsRecursively(
-                Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "custom")) {
+        if (!FrontendCommon::SettingsTransfer::ClearGameSettings()) {
             LOG_WARNING(Frontend, "Failed to remove custom configuration files");
         }
         UISettings::values.reset_game_list_cache_pending = true;
@@ -7198,8 +7198,13 @@ void MainWindow::OnUndoSettingsImport() {
         emulation_running) {
         return;
     }
-    SettingsTransferDialog::ShowUndone(
-        this, ReplaceSettingsFiles(FrontendCommon::SettingsTransfer::RestoreBackup));
+    namespace ST = FrontendCommon::SettingsTransfer;
+    auto outcome = ST::RestoreResult::Failed;
+    ReplaceSettingsFiles([&] {
+        outcome = ST::RestoreWithDetails();
+        return outcome == ST::RestoreResult::Restored;
+    });
+    SettingsTransferDialog::ShowUndone(this, outcome);
 }
 
 bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {

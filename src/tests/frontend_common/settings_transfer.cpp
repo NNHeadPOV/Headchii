@@ -138,11 +138,11 @@ constexpr char Three[] = "[Renderer]\nvalue=3\n";
 constexpr char Marker[] = "copy_complete";
 
 fs::path Published(const Install& install) {
-    return install.Config() / "settings_import_backup";
+    return install.Config() / "settings_undo_backup";
 }
 
 fs::path Previous(const Install& install) {
-    return install.Config() / "settings_import_backup.prev";
+    return install.Config() / "settings_undo_backup.prev";
 }
 
 // Thrown by a step check where a test takes the process to end.
@@ -379,7 +379,7 @@ TEST_CASE("An earlier settings copy that can't be moved back is still the one pu
         // Nothing in the published place, the earlier copy beside it, no staging left.
         CHECK_FALSE(fs::exists(Published(install)));
         REQUIRE(fs::exists(Previous(install) / Marker));
-        CHECK_FALSE(fs::exists(install.Config() / "settings_import_backup.tmp"));
+        CHECK_FALSE(fs::exists(install.Config() / "settings_undo_backup.tmp"));
         REQUIRE(ST::HasBackup());
         if (keeps_again) {
             // A failed copy leaves it alone; the next complete one replaces it.
@@ -396,6 +396,93 @@ TEST_CASE("An earlier settings copy that can't be moved back is still the one pu
         CHECK_FALSE(ST::HasBackup());
         CHECK_FALSE(fs::exists(Previous(install)));
     }
+}
+
+TEST_CASE("Reset keeps the saving instance's generation and leaves old backups alone",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("settings_import_backup/qt-config.ini", Three);
+    install.Write("qt-config.ini", Two);
+    REQUIRE(ST::KeepResetCopy(One));
+    CHECK(install.Read("settings_import_backup/qt-config.ini") == Three);
+    CHECK_FALSE(install.Has("settings_import_backup/copy_complete"));
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK(install.Read("settings_import_backup/qt-config.ini") == Three);
+}
+
+TEST_CASE("Reset covers hidden games without deleting unrelated files", "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/.hidden.ini", One);
+    install.Write("custom/other.bin", Two);
+    install.Write("custom/subdir/user.ini", Three);
+    REQUIRE(ST::KeepCopy());
+    REQUIRE(ST::ClearGameSettings());
+    CHECK_FALSE(install.Has("custom/.hidden.ini"));
+    CHECK(install.Read("custom/other.bin") == Two);
+    CHECK(install.Read("custom/subdir/user.ini") == Three);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("custom/.hidden.ini") == One);
+    CHECK(install.Read("custom/subdir/user.ini") == Three);
+}
+
+TEST_CASE("A failed later restore write reverses earlier writes", "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/A.ini", One);
+    install.Write("custom/B.ini", Two);
+    install.Write("qt-config.ini", Three);
+    REQUIRE(ST::KeepCopy());
+    install.Write("custom/A.ini", Two);
+    fs::remove(install.Config() / "custom/B.ini");
+    install.Write("qt-config.ini", One);
+    int writes = 0;
+    const StepCheck check{[&](std::string_view step) {
+        return step != "restore-file" || ++writes != 3;
+    }};
+    CHECK(ST::RestoreWithDetails() == ST::RestoreResult::Failed);
+    CHECK(writes == 3);
+    CHECK(install.Read("custom/A.ini") == Two);
+    CHECK_FALSE(install.Has("custom/B.ini"));
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK(ST::HasBackup());
+}
+
+TEST_CASE("Undo distinguishes cleanup and retirement failures", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    install.Write("custom/new.ini", Three);
+    {
+        const StepCheck check{[](std::string_view step) { return step != "remove-added"; }};
+        CHECK(ST::RestoreWithDetails() == ST::RestoreResult::CleanupFailed);
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(install.Has("custom/new.ini"));
+        CHECK(ST::HasBackup());
+    }
+    {
+        const StepCheck check{[](std::string_view step) { return step != "unmark-copy"; }};
+        CHECK(ST::RestoreWithDetails() == ST::RestoreResult::RetirementFailed);
+        CHECK_FALSE(install.Has("custom/new.ini"));
+        CHECK(ST::HasBackup());
+    }
+    REQUIRE(ST::RestoreBackup());
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("An unmarked previous folder can be moved out of the way", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("settings_undo_backup.prev/locked", Two);
+    install.Write("qt-config.ini", Three);
+    {
+        const StepCheck check{[](std::string_view step) { return step != "remove-previous"; }};
+        REQUIRE(ST::KeepCopy());
+    }
+    CHECK(install.Read("settings_undo_backup.prev.retired.0/locked") == Two);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == Three);
 }
 
 TEST_CASE("A settings copy is put back whole and only once", "[settings_transfer]") {
@@ -418,8 +505,8 @@ TEST_CASE("A settings copy is put back whole and only once", "[settings_transfer
             const auto outcome = RunWithFault(n, fault, ST::RestoreBackup);
             if (!outcome.reached) {
                 REQUIRE(outcome.result.value_or(false));
-                // The walk covered all six steps.
-                CHECK(n == std::size_t{7});
+                // The walk covered all eight steps, including both file writes.
+                CHECK(n == std::size_t{9});
                 break;
             }
             CAPTURE(n, outcome.step, fault == Fault::Ends);
@@ -737,9 +824,9 @@ TEST_CASE("Settings import keeps written settings private and refuses an incompl
     REQUIRE(ST::Apply(plan));
     CHECK((fs::status(install.Config() / "qt-config.ini").permissions() & others) ==
           fs::perms::none);
-    CHECK((fs::status(install.Config() / "settings_import_backup").permissions() & others) ==
+    CHECK((fs::status(install.Config() / "settings_undo_backup").permissions() & others) ==
           fs::perms::none);
-    CHECK((fs::status(install.Config() / "settings_import_backup/qt-config.ini").permissions() &
+    CHECK((fs::status(install.Config() / "settings_undo_backup/qt-config.ini").permissions() &
            others) == fs::perms::none);
 }
 
@@ -769,7 +856,7 @@ TEST_CASE("Settings import and undo refuse files they can't tell are absent",
     fs::permissions(switches_dir, fs::perms::owner_all);
 
     REQUIRE(ST::Apply(plan));
-    const auto backup = install.Config() / "settings_import_backup";
+    const auto backup = install.Config() / "settings_undo_backup";
     fs::permissions(backup, fs::perms::none);
     if (unknown(backup / "qt-config.ini")) {
         CHECK_FALSE(ST::RestoreBackup());

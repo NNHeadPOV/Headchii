@@ -470,13 +470,31 @@ bool SettingsTransferDialog::AskUndo(QWidget* parent) {
                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) == QMessageBox::Yes;
 }
 
-void SettingsTransferDialog::ShowUndone(QWidget* parent, bool restored) {
-    if (restored) {
-        QMessageBox::information(parent, tr("Undo settings import or reset"),
-                                 tr("Your previous settings are back."));
-    } else {
-        QMessageBox::warning(parent, tr("Undo settings import or reset"),
-                             tr("The previous settings could not be put back; the log has the "
-                                "details."));
+void SettingsTransferDialog::ShowUndone(QWidget* parent, ST::RestoreResult result) {
+    const auto title = tr("Undo settings import or reset");
+    switch (result) {
+    case ST::RestoreResult::Restored:
+        QMessageBox::information(parent, title, tr("Your previous settings are back."));
+        break;
+    case ST::RestoreResult::RetirementFailed:
+        QMessageBox::warning(parent, title,
+                             tr("Your settings were restored, but the backup is still active. "
+                                "Using Undo again will replace later changes with the same copy."));
+        break;
+    case ST::RestoreResult::CleanupFailed:
+        QMessageBox::warning(parent, title,
+                             tr("The backup files were restored, but some settings added since "
+                                "then may remain. The backup is still available."));
+        break;
+    case ST::RestoreResult::RollbackFailed:
+        QMessageBox::warning(parent, title,
+                             tr("Undo stopped and could not reverse every change. Some settings "
+                                "may have changed. The backup is still available."));
+        break;
+    case ST::RestoreResult::Failed:
+        QMessageBox::warning(parent, title,
+                             tr("The previous settings could not be restored. "
+                                "See the log for details."));
+        break;
     }
 }
