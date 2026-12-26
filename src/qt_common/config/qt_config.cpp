@@ -71,8 +71,13 @@ void QtConfig::ReloadAllValues() {
 }
 
 void QtConfig::SaveAllValues() {
+    static_cast<void>(TrySaveAllValues());
+}
+
+bool QtConfig::TrySaveAllValues() {
     SaveValues();
-    SaveQtValues();
+    // Both saves write every value set so far, so the second one's file is the complete one.
+    return SaveQtValues();
 }
 
 bool QtConfig::IsAutoGraphicsPreset() {
@@ -443,7 +448,7 @@ void QtConfig::ReadMultiplayerValues() {
     EndGroup();
 }
 
-void QtConfig::SaveQtValues() {
+bool QtConfig::SaveQtValues() {
     if (global) {
         LOG_DEBUG(Config, "Saving global Qt configuration values");
         SaveUIValues();
@@ -452,7 +457,7 @@ void QtConfig::SaveQtValues() {
     }
     SaveQtControlValues();
 
-    WriteToIni();
+    return WriteToIni();
 }
 
 void QtConfig::SaveQtPlayerValues(const std::size_t player_index) {

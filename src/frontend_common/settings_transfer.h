@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 /// Moves Lichii's settings to another install through one file: the global settings (controls and
@@ -100,8 +102,9 @@ struct ImportPlan {
 /// this install's tokens, passwords and API keys.
 [[nodiscard]] ImportPlan Plan(const Bundle& bundle);
 
-/// Keeps a copy of the current settings for RestoreBackup, in place of an earlier one. Returns
-/// false, with the earlier copy still there, when a current file can't be copied.
+/// Keeps a copy of the current settings, as they are before a reset, for RestoreBackup. It takes
+/// the place of an earlier copy only once it is complete; until then, and when this returns
+/// false because a current file can't be copied, the earlier copy is the one RestoreBackup takes.
 [[nodiscard]] bool KeepCopy();
 
 /// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
@@ -109,12 +112,18 @@ struct ImportPlan {
 /// settings as they were, when a current file can't be copied or a write fails.
 bool Apply(const ImportPlan& plan);
 
-/// Whether a copy from before the last import or reset exists.
+/// Whether RestoreBackup has a copy to put back: a complete one that was not put back yet.
 [[nodiscard]] bool HasBackup();
 
 /// Puts back the settings from before the last import or reset, exactly as they were (games the
-/// import added lose their settings again), and removes the copy. Nothing changes when the copy or
-/// the current files can't be read.
+/// import added lose their settings again), and retires the copy, so it is never put back twice.
+/// The copy of a reset leaves nx2_switches.txt, which a reset does not change, as it is. Nothing
+/// changes when the copy or the current files can't be read. Returns false, with the copy still
+/// there to try again, when a file can't be put back or the copy can't be retired.
 bool RestoreBackup();
+
+/// For the unit tests: called with the name of each step that writes, moves, retires or removes a
+/// copy, before that step; the step fails when the check returns false. Empty by default.
+void SetStepCheck(std::function<bool(std::string_view)> check);
 
 } // namespace FrontendCommon::SettingsTransfer

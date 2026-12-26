@@ -6232,9 +6232,15 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
     if (result != QDialog::Accepted && UISettings::values.reset_to_defaults) {
         // As they were before this dialog, so without controller edits that were not applied.
         configure_dialog.RestoreInputConfiguration();
-        config->SaveAllValues();
-        UISettings::values.reset_to_defaults = FrontendCommon::SettingsTransfer::KeepCopy() ||
-                                               SettingsTransferDialog::AskResetWithoutCopy(this);
+        // A copy of a file that the save could not write would not be the current settings.
+        const bool copied =
+            config->TrySaveAllValues() && FrontendCommon::SettingsTransfer::KeepCopy();
+        UISettings::values.reset_to_defaults =
+            copied || SettingsTransferDialog::AskResetWithoutCopy(this);
+        if (UISettings::values.reset_to_defaults) {
+            // Only a reset that goes ahead changes what the game list shows.
+            UISettings::values.is_game_list_reload_pending.store(true);
+        }
     }
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied &&
         !UISettings::values.reset_to_defaults) {

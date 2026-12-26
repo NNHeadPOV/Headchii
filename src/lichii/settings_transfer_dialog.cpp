@@ -447,19 +447,26 @@ void SettingsTransferDialog::ShowImportFailed(QWidget* parent) {
 }
 
 bool SettingsTransferDialog::AskResetWithoutCopy(QWidget* parent) {
-    return QMessageBox::warning(
-               parent, tr("Reset all settings?"),
-               tr("Lichii could not keep a copy of your current settings; the log has the details. "
-                  "Reset them all the same? You can't undo that."),
-               QMessageBox::Yes | QMessageBox::Cancel,
-               QMessageBox::Cancel) == QMessageBox::Yes;
+    QString text =
+        tr("Lichii could not keep a copy of your current settings; the log has the details. "
+           "Reset them all the same? You can't undo that.");
+    if (ST::HasBackup()) {
+        // An earlier copy is kept, and Undo keeps offering it.
+        text += QStringLiteral("\n\n") +
+                tr("The copy from an earlier import or reset stays: Tools \u203a Undo Settings "
+                   "Import or Reset would put those older settings back, not the ones you have "
+                   "now.");
+    }
+    return QMessageBox::warning(parent, tr("Reset all settings?"), text,
+                                QMessageBox::Yes | QMessageBox::Cancel,
+                                QMessageBox::Cancel) == QMessageBox::Yes;
 }
 
 bool SettingsTransferDialog::AskUndo(QWidget* parent) {
     return QMessageBox::question(
                parent, tr("Undo settings import or reset"),
-               tr("Put back the settings you had before the last import or reset? Changes made "
-                  "since then are lost."),
+               tr("Put back the settings from the last copy Lichii kept before an import or "
+                  "reset? Changes made since then are lost."),
                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) == QMessageBox::Yes;
 }
 

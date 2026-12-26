@@ -8,6 +8,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -43,6 +44,11 @@ constexpr char GlobalFile[] = "qt-config.ini";
 constexpr char SwitchesFile[] = "nx2_switches.txt";
 constexpr char ManifestFile[] = "manifest.ini";
 constexpr char BackupDir[] = "settings_import_backup";
+// Written last into a copy and removed first when the copy is retired: a folder that holds it
+// holds every file of the copy and was not put back yet. Its text is what the copy was made for.
+constexpr char CopyMarker[] = "copy_complete";
+constexpr char ImportCopy[] = "import";
+constexpr char ResetCopy[] = "reset";
 constexpr std::array FileDirs{"custom", "input"};
 
 #ifdef _WIN32
@@ -742,24 +748,144 @@ ImportPlan Plan(const Bundle& bundle) {
     return plan;
 }
 
-bool KeepCopy() {
-    const auto backup = Backup();
-    Location staging{backup.root, {}};
-    staging.root += ".tmp";
+namespace {
+
+std::function<bool(std::string_view)> step_check;
+
+// False when a test makes this step fail.
+bool Allowed(std::string_view step) {
+    return !step_check || step_check(step);
+}
+
+// The backup folder under another name: ".tmp" while a copy is written, ".prev" for the copy
+// that the next one moves aside.
+fs::path BackupRoot(const char* suffix) {
+    auto root = Backup().root;
+    root += suffix;
+    return root;
+}
+
+// Whether the path is known not to exist.
+bool Absent(const fs::path& path) {
+    const auto exists = Exists(path);
+    return exists && !*exists;
+}
+
+// What the copy in a folder was made for; nullopt when the folder is not a complete copy.
+std::optional<std::string> CopyKind(const fs::path& root) {
+    auto kind = ReadFile(root / CopyMarker);
+    if (kind && *kind != ImportCopy && *kind != ResetCopy) {
+        kind.reset();
+    }
+    return kind;
+}
+
+// A complete copy that was not put back yet.
+struct KeptCopy {
+    fs::path root;
+    // False for the copy of a reset, which leaves nx2_switches.txt as it is.
+    bool switches;
+};
+
+// The copy RestoreBackup takes: the published one, or the one a newer copy moved aside, while
+// nothing is in the published place. Anything there that is not a complete copy (one that was
+// put back, say) is newer than the copy moved aside, so that one stays out of use.
+std::optional<KeptCopy> ActiveCopy() {
+    auto root = Backup().root;
+    auto kind = CopyKind(root);
+    if (!kind && Absent(root)) {
+        root = BackupRoot(".prev");
+        kind = CopyKind(root);
+    }
+    if (!kind) {
+        return std::nullopt;
+    }
+    return KeptCopy{std::move(root), *kind == ImportCopy};
+}
+
+// Takes the marker out of a copy, which retires it for good. False while the marker can't be
+// told gone.
+bool Unmark(std::string_view step, const fs::path& root) {
+    std::error_code ec;
+    if (Allowed(step)) {
+        fs::remove(root / CopyMarker, ec);
+        if (!ec) {
+            return true;
+        }
+    }
+    return Absent(root / CopyMarker);
+}
+
+// Retires the copy that was moved aside and removes its folder. The marker goes first, so what
+// a failed removal leaves is never taken for a copy. False while that copy is still in use.
+bool RetirePrevious() {
+    const auto previous = BackupRoot(".prev");
+    if (!Unmark("unmark-previous", previous)) {
+        LOG_ERROR(Config, "Could not retire the settings copy in {}",
+                  Common::FS::PathToUTF8String(previous));
+        return false;
+    }
+    std::error_code ec;
+    if (Allowed("remove-previous")) {
+        fs::remove_all(previous, ec);
+    }
+    return true;
+}
+
+bool MoveFolder(std::string_view step, const fs::path& from, const fs::path& to) {
+    std::error_code ec;
+    if (!Allowed(step)) {
+        return false;
+    }
+    fs::rename(from, to, ec);
+    if (ec) {
+        LOG_ERROR(Config, "Could not move {}: {}", Common::FS::PathToUTF8String(from),
+                  ec.message());
+    }
+    return !ec;
+}
+
+// Puts a complete copy in the published place. What is there is moved aside first, never
+// removed: an earlier copy stays the one RestoreBackup takes until the new one is in its place.
+bool Publish(const fs::path& staging) {
+    const auto published = Backup().root;
+    const auto previous = BackupRoot(".prev");
+    const auto earlier = Exists(published);
+    if (!earlier) {
+        return false;
+    }
+    // With something in the published place, what was moved aside before is older than that and
+    // already replaced by it. With nothing there, it may be the copy in use and stays.
+    if (*earlier && (!RetirePrevious() || !Absent(previous) ||
+                     !MoveFolder("move-aside", published, previous))) {
+        return false;
+    }
+    if (!MoveFolder("publish", staging, published)) {
+        if (*earlier) {
+            // Should this fail too, the earlier copy is taken from where it is.
+            MoveFolder("move-back", previous, published);
+        }
+        return false;
+    }
+    RetirePrevious();
+    return true;
+}
+
+bool KeepCopyOf(const char* kind) {
+    Location staging{BackupRoot(".tmp"), {}};
     staging.switches = staging.root / SwitchesFile;
     std::error_code ec;
     fs::remove_all(staging.root, ec);
-    // Every current settings file goes into the copy, or there is none.
+    // Every current settings file goes into the copy, or there is none. The copy of a reset
+    // holds nx2_switches.txt too, though putting it back leaves that file alone: a build from
+    // before the marker would take a copy without it for a reason to remove the file.
     const auto current = ReadFiles(Live());
     bool copied = current && fs::create_directories(staging.root, ec);
     if (copied) {
         MakePrivate(staging.root, true);
-        copied = WriteFiles(staging, *current);
-    }
-    if (copied) {
-        fs::remove_all(backup.root, ec);
-        fs::rename(staging.root, backup.root, ec);
-        copied = !ec;
+        // The marker after every file, and into its place only then.
+        copied = Allowed("write-files") && WriteFiles(staging, *current) && Allowed("mark") &&
+                 WriteFile(staging.root / CopyMarker, kind) && Publish(staging.root);
     }
     if (!copied) {
         LOG_ERROR(Config, "Could not keep a copy of the current settings");
@@ -768,8 +894,18 @@ bool KeepCopy() {
     return copied;
 }
 
+} // namespace
+
+void SetStepCheck(std::function<bool(std::string_view)> check) {
+    step_check = std::move(check);
+}
+
+bool KeepCopy() {
+    return KeepCopyOf(ResetCopy);
+}
+
 bool Apply(const ImportPlan& plan) {
-    if (!KeepCopy()) {
+    if (!KeepCopyOf(ImportCopy)) {
         return false;
     }
     if (!WriteFiles(Live(), plan.files)) {
@@ -782,23 +918,26 @@ bool Apply(const ImportPlan& plan) {
 }
 
 bool HasBackup() {
-    std::error_code ec;
-    return fs::is_directory(Backup().root, ec);
+    return ActiveCopy().has_value();
 }
 
 bool RestoreBackup() {
-    if (!HasBackup()) {
+    const auto copy = ActiveCopy();
+    if (!copy) {
         return false;
     }
-    const auto live = Live();
-    const auto files = ReadFiles(Backup());
+    // A reset leaves nx2_switches.txt, which other installs read too, as it is: undoing one
+    // neither writes nor removes it.
+    const Location backup{copy->root, copy->switches ? copy->root / SwitchesFile : fs::path{}};
+    const Location live{ConfigDir(), copy->switches ? SwitchesPath() : fs::path{}};
+    const auto files = ReadFiles(backup);
     const auto current = ReadFiles(live);
     if (!files || !current) {
         return false;
     }
-    // The copy's files go back first, then the files the import added leave, so a failed write
-    // leaves every setting in place.
-    if (!WriteFiles(live, *files)) {
+    // The copy's files go back first, then the files added since leave, so a failed write leaves
+    // every setting in place.
+    if (!Allowed("put-back") || !WriteFiles(live, *files)) {
         return false;
     }
     Files added;
@@ -807,11 +946,21 @@ bool RestoreBackup() {
             added.emplace(name, std::string{});
         }
     }
-    if (!RemoveSettingsFiles(live, added)) {
+    if (!Allowed("remove-added") || !RemoveSettingsFiles(live, added)) {
         return false;
     }
-    std::error_code ec;
-    fs::remove_all(Backup().root, ec);
+    // Spent from here on: without its marker the copy is never put back again.
+    if (!Unmark("unmark-copy", copy->root)) {
+        LOG_ERROR(Config, "The settings are back, but their copy in {} could not be retired",
+                  Common::FS::PathToUTF8String(copy->root));
+        return false;
+    }
+    // What is left of a published copy keeps an older one that was moved aside out of use, so
+    // it stays until that one is retired too.
+    if (RetirePrevious() && Allowed("remove-copy")) {
+        std::error_code ec;
+        fs::remove_all(Backup().root, ec);
+    }
     LOG_INFO(Config, "Restored the {} settings files of the copy", files->size());
     return true;
 }

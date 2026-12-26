@@ -1,14 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
+#include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -128,6 +132,77 @@ ST::Bundle Import(const ST::Files& entries) {
     return std::move(*opened.bundle);
 }
 
+constexpr char One[] = "[Renderer]\nvalue=1\n";
+constexpr char Two[] = "[Renderer]\nvalue=2\n";
+constexpr char Three[] = "[Renderer]\nvalue=3\n";
+constexpr char Marker[] = "copy_complete";
+
+fs::path Published(const Install& install) {
+    return install.Config() / "settings_import_backup";
+}
+
+fs::path Previous(const Install& install) {
+    return install.Config() / "settings_import_backup.prev";
+}
+
+// Thrown by a step check where a test takes the process to end.
+struct Ended {};
+
+// Decides which steps of keeping or putting back a copy run, for as long as it lives.
+class StepCheck {
+public:
+    explicit StepCheck(std::function<bool(std::string_view)> check) {
+        ST::SetStepCheck(std::move(check));
+    }
+    ~StepCheck() {
+        ST::SetStepCheck({});
+    }
+};
+
+enum class Fault {
+    // The step does not happen and reports that.
+    Fails,
+    // The process ends before the step.
+    Ends,
+};
+
+struct Outcome {
+    // Whether the action has that many steps.
+    bool reached = false;
+    std::string step;
+    // The steps that did run, in order.
+    std::vector<std::string> ran;
+    // What the action returned; nullopt when the process ended in it.
+    std::optional<bool> result;
+
+    bool Ran(std::string_view name) const {
+        return std::find(ran.begin(), ran.end(), name) != ran.end();
+    }
+};
+
+// Runs the action with its n-th step failing, or with the process ending before that step.
+Outcome RunWithFault(std::size_t n, Fault fault, const std::function<bool()>& action) {
+    Outcome outcome;
+    std::size_t count = 0;
+    const StepCheck check{[&](std::string_view step) {
+        if (++count != n) {
+            outcome.ran.emplace_back(step);
+            return true;
+        }
+        outcome.reached = true;
+        outcome.step = step;
+        if (fault == Fault::Ends) {
+            throw Ended{};
+        }
+        return false;
+    }};
+    try {
+        outcome.result = action();
+    } catch (const Ended&) {
+    }
+    return outcome;
+}
+
 } // namespace
 
 TEST_CASE("Settings export and import reproduce the settings on another install",
@@ -240,6 +315,249 @@ TEST_CASE("A settings copy that can't be made leaves the earlier one", "[setting
     fs::remove(install.Config() / "custom");
     REQUIRE(ST::RestoreBackup());
     CHECK(install.Read("qt-config.ini") == "[Renderer]\nvalue=1\n");
+}
+
+TEST_CASE("A new settings copy takes over only once it is complete and in its place",
+          "[settings_transfer]") {
+    // Every step of the second copy fails once, and the process ends once before every step.
+    for (const Fault fault : {Fault::Fails, Fault::Ends}) {
+        for (const bool keeps_again : {false, true}) {
+            for (std::size_t n = 1;; ++n) {
+                const Install install;
+                install.Write("qt-config.ini", One);
+                REQUIRE(ST::KeepCopy());
+                install.Write("qt-config.ini", Two);
+                const auto outcome = RunWithFault(n, fault, ST::KeepCopy);
+                if (!outcome.reached) {
+                    REQUIRE(outcome.result.value_or(false));
+                    // The walk covered all eight steps: two write the copy, four put it in the
+                    // earlier one's place, two remove the earlier one.
+                    CHECK(n == std::size_t{9});
+                    break;
+                }
+                CAPTURE(n, outcome.step, fault == Fault::Ends, keeps_again);
+                CHECK(install.Read("qt-config.ini") == Two);
+                // The new copy is the one in use from the moment it is in its place, and the
+                // earlier one until then: there is one at every step.
+                const bool published = outcome.Ran("publish");
+                if (outcome.result) {
+                    CHECK(*outcome.result == published);
+                }
+                REQUIRE(ST::HasBackup());
+                std::string expected = published ? Two : One;
+                if (keeps_again) {
+                    // What the next copy finds is whatever the failed one left.
+                    install.Write("qt-config.ini", Three);
+                    REQUIRE(ST::KeepCopy());
+                    expected = Three;
+                }
+                install.Write("qt-config.ini", "[Renderer]\nvalue=0\n");
+                REQUIRE(ST::RestoreBackup());
+                CHECK(install.Read("qt-config.ini") == expected);
+                // No older copy turns up behind the one that was put back.
+                CHECK_FALSE(ST::HasBackup());
+                CHECK_FALSE(ST::RestoreBackup());
+                CHECK_FALSE(fs::exists(Published(install) / Marker));
+                CHECK_FALSE(fs::exists(Previous(install) / Marker));
+            }
+        }
+    }
+}
+
+TEST_CASE("An earlier settings copy that can't be moved back is still the one put back",
+          "[settings_transfer]") {
+    for (const bool keeps_again : {false, true}) {
+        const Install install;
+        install.Write("qt-config.ini", One);
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        {
+            const StepCheck check{
+                [](std::string_view step) { return step != "publish" && step != "move-back"; }};
+            CHECK_FALSE(ST::KeepCopy());
+        }
+        // Nothing in the published place, the earlier copy beside it, no staging left.
+        CHECK_FALSE(fs::exists(Published(install)));
+        REQUIRE(fs::exists(Previous(install) / Marker));
+        CHECK_FALSE(fs::exists(install.Config() / "settings_import_backup.tmp"));
+        REQUIRE(ST::HasBackup());
+        if (keeps_again) {
+            // A failed copy leaves it alone; the next complete one replaces it.
+            install.Write("custom", "a file");
+            CHECK_FALSE(ST::KeepCopy());
+            fs::remove(install.Config() / "custom");
+            REQUIRE(fs::exists(Previous(install) / Marker));
+            REQUIRE(ST::KeepCopy());
+            CHECK_FALSE(fs::exists(Previous(install)));
+        }
+        install.Write("qt-config.ini", Three);
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == (keeps_again ? Two : One));
+        CHECK_FALSE(ST::HasBackup());
+        CHECK_FALSE(fs::exists(Previous(install)));
+    }
+}
+
+TEST_CASE("A settings copy is put back whole and only once", "[settings_transfer]") {
+    const std::string game = "[Cpu]\nvalue=1\n";
+    // Every step of putting it back fails once, and the process ends once before every step.
+    for (const Fault fault : {Fault::Fails, Fault::Ends}) {
+        for (std::size_t n = 1;; ++n) {
+            const Install install;
+            install.Write("qt-config.ini", One);
+            install.Write("custom/A.ini", game);
+            REQUIRE(ST::KeepCopy());
+            fs::remove(install.Config() / "custom/A.ini");
+            install.Write("qt-config.ini", Two);
+            install.Write("custom/B.ini", "[Cpu]\nvalue=2\n");
+            const auto restored = [&] {
+                return install.Read("qt-config.ini") == One &&
+                       install.Read("custom/A.ini") == game && !install.Has("custom/B.ini");
+            };
+
+            const auto outcome = RunWithFault(n, fault, ST::RestoreBackup);
+            if (!outcome.reached) {
+                REQUIRE(outcome.result.value_or(false));
+                // The walk covered all six steps.
+                CHECK(n == std::size_t{7});
+                break;
+            }
+            CAPTURE(n, outcome.step, fault == Fault::Ends);
+            if (outcome.result.value_or(false)) {
+                // Told that the settings are back: they are, and the copy is spent.
+                CHECK(restored());
+                CHECK_FALSE(ST::HasBackup());
+            } else if (ST::HasBackup()) {
+                // Not finished, or not retired: the same copy is there to put back again.
+                REQUIRE(ST::RestoreBackup());
+                CHECK(restored());
+            } else {
+                // Only a process that ended after the copy was retired leaves none, and every
+                // file was back before that.
+                CHECK_FALSE(outcome.result.has_value());
+                CHECK(outcome.Ran("unmark-copy"));
+                CHECK(restored());
+            }
+            CHECK_FALSE(ST::HasBackup());
+            CHECK_FALSE(fs::exists(Published(install) / Marker));
+            // Changes made after that stay.
+            install.Write("qt-config.ini", Three);
+            CHECK_FALSE(ST::RestoreBackup());
+            CHECK(install.Read("qt-config.ini") == Three);
+        }
+    }
+}
+
+TEST_CASE("An older settings copy never comes back after a newer one", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    {
+        // The older copy can't be retired: not after the new one is in place, not after that
+        // one is put back.
+        const StepCheck check{[](std::string_view step) { return step != "unmark-previous"; }};
+        REQUIRE(ST::KeepCopy());
+        REQUIRE(fs::exists(Published(install) / Marker));
+        REQUIRE(fs::exists(Previous(install) / Marker));
+
+        install.Write("qt-config.ini", Three);
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == Two);
+        // What is left of the newer copy stays in its place and keeps the older one out.
+        CHECK(fs::exists(Published(install)));
+        CHECK_FALSE(fs::exists(Published(install) / Marker));
+        REQUIRE(fs::exists(Previous(install) / Marker));
+        CHECK_FALSE(ST::HasBackup());
+        install.Write("qt-config.ini", Three);
+        CHECK_FALSE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == Three);
+    }
+    // The next copy clears both away.
+    REQUIRE(ST::KeepCopy());
+    CHECK_FALSE(fs::exists(Previous(install)));
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == Three);
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("A folder without the marker of a complete copy is not put back",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", Two);
+    install.Write("custom/A.ini", "[Cpu]\nvalue=1\n");
+    // A folder some files went from, an empty one, or one an older build left: without the
+    // marker nothing says it is whole, and putting it back would remove the files it lacks.
+    for (const bool empty : {false, true}) {
+        fs::create_directories(Published(install));
+        if (!empty) {
+            std::ofstream{Published(install) / "qt-config.ini", std::ios::binary} << One;
+        }
+        CHECK_FALSE(ST::HasBackup());
+        CHECK_FALSE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Has("custom/A.ini"));
+
+        // The next complete copy takes its place.
+        REQUIRE(ST::KeepCopy());
+        CHECK_FALSE(fs::exists(Previous(install)));
+        install.Write("qt-config.ini", Three);
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Has("custom/A.ini"));
+        CHECK_FALSE(fs::exists(Published(install)));
+    }
+}
+
+TEST_CASE("Undoing a reset leaves nx2_switches.txt alone, undoing an import puts it back",
+          "[settings_transfer]") {
+    const auto switches = [](const Install& install) {
+        std::ifstream file{install.Switches(), std::ios::binary};
+        return std::string{std::istreambuf_iterator<char>{file}, {}};
+    };
+    const auto write_switches = [](const Install& install, const char* text) {
+        fs::create_directories(install.Switches().parent_path());
+        std::ofstream{install.Switches(), std::ios::binary} << text;
+    };
+    {
+        // A reset does not change the file, so the changes made to it since are not undone.
+        const Install install;
+        install.Write("qt-config.ini", One);
+        write_switches(install, "before\n");
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        write_switches(install, "after\n");
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(switches(install) == "after\n");
+    }
+    {
+        // Nor is a file removed that was made since.
+        const Install install;
+        install.Write("qt-config.ini", One);
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        write_switches(install, "after\n");
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(switches(install) == "after\n");
+    }
+    {
+        // An import can replace the file, so its undo puts the earlier one back, as before.
+        const Install install;
+        install.Write("qt-config.ini", One);
+        write_switches(install, "mine\n");
+        ST::Bundle bundle;
+        bundle.files = {{"qt-config.ini", Two}, {"nx2_switches.txt", "theirs\n"}};
+        REQUIRE(ST::Apply(ST::Plan(Import(ST::Pack(bundle)))));
+        CHECK(switches(install) == "theirs\n");
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(switches(install) == "mine\n");
+        CHECK_FALSE(ST::HasBackup());
+        CHECK_FALSE(fs::exists(Published(install)));
+    }
 }
 
 TEST_CASE("Settings import moves the source install's folders and drops missing ones",

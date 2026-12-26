@@ -112,7 +112,6 @@ void ConfigureGeneral::ResetDefaults() {
         return;
     }
     UISettings::values.reset_to_defaults = true;
-    UISettings::values.is_game_list_reload_pending.exchange(true);
     reset_callback();
 }
 

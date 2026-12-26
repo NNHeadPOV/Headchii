@@ -17,6 +17,8 @@ public:
 
     void ReloadAllValues() override;
     void SaveAllValues() override;
+    /// SaveAllValues, and whether the file now holds every value.
+    [[nodiscard]] bool TrySaveAllValues();
     void SaveLastSeenRelease(u32 build);
     /// The answer to the full question.
     void SaveAutomaticReports(bool on);
@@ -42,7 +44,8 @@ protected:
     void ReadUILayoutValues() override;
     void ReadMultiplayerValues() override;
 
-    void SaveQtValues();
+    /// Whether the file was written.
+    bool SaveQtValues();
     void SaveQtPlayerValues(std::size_t player_index);
     void SaveQtControlValues();
     void SaveHidbusValues() override;
