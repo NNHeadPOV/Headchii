@@ -14,7 +14,9 @@
 #include <windows.h>
 #include <aclapi.h>
 #else
+#include <algorithm>
 #include <cerrno>
+#include <vector>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -376,6 +378,73 @@ private slots:
 #endif
     }
 
+    void KeepsTheStagedFileOpenThroughValidation() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString folder = directory.filePath(QStringLiteral("save"));
+        const QString archive = directory.filePath(QStringLiteral("backup.zip"));
+        QVERIFY(QDir().mkpath(folder));
+        QVERIFY(WriteFile(folder + QStringLiteral("/file"), "data"));
+        for (bool replacing : {false, true}) {
+            if (replacing) {
+                QVERIFY(WriteFile(archive, "old"));
+            }
+            QString part;
+            bool checked = false;
+            const bool ok = QtCommon::Compress::compressDir(
+                archive, folder, QtCommon::Compress::Options(), [&](std::size_t, std::size_t) {
+                    if (!part.isEmpty()) {
+                        return true;
+                    }
+                    QDir workspace(directory.path());
+#ifndef _WIN32
+                    if (replacing) {
+                        const auto dirs = workspace.entryList(
+                            {QStringLiteral(".lichii-export.private.*")}, QDir::Dirs | QDir::Hidden);
+                        if (dirs.size() != 1 || !workspace.cd(dirs.front())) {
+                            return false;
+                        }
+                    }
+#endif
+                    const auto parts = workspace.entryList({QStringLiteral("*.part")},
+                                                           QDir::Files | QDir::Hidden);
+                    if (parts.size() != 1) {
+                        return false;
+                    }
+                    part = workspace.filePath(parts.front());
+#ifdef _WIN32
+                    QFile reader(part);
+                    const auto moved = directory.filePath(QStringLiteral("moved"));
+                    checked = !reader.open(QIODevice::ReadOnly) &&
+                              !MoveFileW(QDir::toNativeSeparators(part).toStdWString().c_str(),
+                                         QDir::toNativeSeparators(moved).toStdWString().c_str());
+#else
+                    const QByteArray empty_zip = QByteArrayLiteral("PK\x05\x06") + QByteArray(18, 0);
+                    checked = QFile::rename(part, directory.filePath(QStringLiteral("moved"))) &&
+                              WriteFile(part, empty_zip);
+#endif
+                    return checked;
+                });
+            QVERIFY(checked);
+#ifdef _WIN32
+            QVERIFY(ok);
+            QuaZip zip(archive);
+            QVERIFY(zip.open(QuaZip::mdUnzip));
+            QCOMPARE(zip.getFileNameList(), QStringList{QStringLiteral("file")});
+            zip.close();
+#else
+            QVERIFY(!ok);
+            QVERIFY(QFileInfo::exists(part));
+            QVERIFY(QFile::remove(directory.filePath(QStringLiteral("moved"))));
+            if (replacing) {
+                QCOMPARE(ReadFile(archive), QByteArray("old"));
+            } else {
+                QVERIFY(!QFileInfo::exists(archive));
+            }
+#endif
+        }
+    }
+
     void ReplacementStartsWithPrivateAccess() {
 #ifdef _WIN32
         QTemporaryDir directory;
@@ -621,6 +690,12 @@ private slots:
 #endif
     }
 
+    void ReplacementKeepsInheritedDirectoryGroup_data() {
+        QTest::addColumn<bool>("nonmember");
+        QTest::newRow("ordinary") << false;
+        QTest::newRow("nonmember") << true;
+    }
+
     void ReplacementKeepsInheritedDirectoryGroup() {
 #ifndef __linux__
         QSKIP("Linux setgid directory inheritance");
@@ -634,25 +709,50 @@ private slots:
         QVERIFY(WriteFile(archive, "old"));
         const auto root = QFile::encodeName(directory.path());
         struct stat parent {};
-        QVERIFY(::chmod(root.constData(), 02700) == 0);
+        QFETCH(bool, nonmember);
         QVERIFY(::stat(root.constData(), &parent) == 0);
+        if (nonmember) {
+            // Run with TMPDIR under a setgid directory whose group the user cannot assign.
+            const int count = ::getgroups(0, nullptr);
+            QVERIFY(count >= 0);
+            std::vector<gid_t> groups(count);
+            QVERIFY(::getgroups(count, groups.data()) == count);
+            if (::geteuid() == 0 || ::getegid() == parent.st_gid ||
+                std::find(groups.begin(), groups.end(), parent.st_gid) != groups.end()) {
+                QSKIP("Requires a temporary directory inheriting a non-member group");
+            }
+        }
+        if (!(parent.st_mode & S_ISGID)) {
+            QVERIFY(::chmod(root.constData(), 02700) == 0);
+            QVERIFY(::stat(root.constData(), &parent) == 0);
+        }
         if (!(parent.st_mode & S_ISGID)) {
             QSKIP("The filesystem did not retain setgid");
         }
-        bool inherited = false;
-        QVERIFY(QtCommon::Compress::compressDir(
-            archive, folder, QtCommon::Compress::Options(), [&](std::size_t, std::size_t) {
-                const auto dirs = QDir(directory.path()).entryInfoList(
-                    {QStringLiteral(".lichii-export.private.*")}, QDir::Dirs | QDir::Hidden);
-                struct stat workspace {};
-                inherited = dirs.size() == 1 &&
-                            ::stat(QFile::encodeName(dirs.front().filePath()).constData(),
-                                   &workspace) == 0 &&
-                            (workspace.st_mode & 02777) == 02700 &&
-                            workspace.st_gid == parent.st_gid;
-                return true;
-            }));
-        QVERIFY(inherited);
+        for (const auto mask : {0022, 0222}) {
+            bool inherited = false;
+            const auto old = umask(mask);
+            const bool ok = QtCommon::Compress::compressDir(
+                archive, folder, QtCommon::Compress::Options(), [&](std::size_t, std::size_t) {
+                    const auto dirs = QDir(directory.path()).entryInfoList(
+                        {QStringLiteral(".lichii-export.private.*")}, QDir::Dirs | QDir::Hidden);
+                    if (dirs.size() != 1) {
+                        return false;
+                    }
+                    const auto parts = QDir(dirs.front().filePath()).entryInfoList(
+                        {QStringLiteral("*.part")}, QDir::Files | QDir::Hidden);
+                    struct stat workspace {};
+                    const auto path = QFile::encodeName(dirs.front().filePath());
+                    inherited = parts.size() == 1 && parts.front().groupId() == parent.st_gid &&
+                                ::stat(path.constData(), &workspace) == 0 &&
+                                (workspace.st_mode & 0777) == 0700;
+                    return true;
+                });
+            umask(old);
+            QVERIFY(ok);
+            QVERIFY(inherited);
+            QCOMPARE(QFileInfo(archive).groupId(), parent.st_gid);
+        }
 #endif
     }
 
