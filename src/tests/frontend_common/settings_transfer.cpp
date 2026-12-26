@@ -379,7 +379,9 @@ TEST_CASE("An earlier settings copy that can't be moved back is still the one pu
         // Nothing in the published place, the earlier copy beside it, no staging left.
         CHECK_FALSE(fs::exists(Published(install)));
         REQUIRE(fs::exists(Previous(install) / Marker));
-        CHECK_FALSE(fs::exists(install.Config() / "settings_undo_backup.tmp"));
+        for (const auto& entry : fs::directory_iterator(install.Config())) {
+            CHECK_FALSE(entry.path().filename().string().starts_with("settings_undo_backup.tmp."));
+        }
         REQUIRE(ST::HasBackup());
         if (keeps_again) {
             // A failed copy leaves it alone; the next complete one replaces it.
@@ -416,14 +418,124 @@ TEST_CASE("Reset covers hidden games without deleting unrelated files", "[settin
     install.Write("custom/.hidden.ini", One);
     install.Write("custom/other.bin", Two);
     install.Write("custom/subdir/user.ini", Three);
-    REQUIRE(ST::KeepCopy());
-    REQUIRE(ST::ClearGameSettings());
+    {
+        const ST::TransferLock lock;
+        const std::string saved = One;
+        REQUIRE(ST::PrepareReset(lock, &saved, [] { return false; }) == ST::ResetResult::Ready);
+    }
     CHECK_FALSE(install.Has("custom/.hidden.ini"));
     CHECK(install.Read("custom/other.bin") == Two);
     CHECK(install.Read("custom/subdir/user.ini") == Three);
     REQUIRE(ST::RestoreBackup());
     CHECK(install.Read("custom/.hidden.ini") == One);
     CHECK(install.Read("custom/subdir/user.ini") == Three);
+}
+
+TEST_CASE("A second transfer cannot replace or consume the active recovery point",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    install.Write("settings_undo_backup.tmp.0/other", Three);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    {
+        const ST::TransferLock lock;
+        REQUIRE(static_cast<bool>(lock));
+        CHECK_FALSE(static_cast<bool>(ST::TransferLock{true}));
+        CHECK_FALSE(ST::KeepCopy());
+        CHECK_FALSE(ST::Apply(ST::ImportPlan{}));
+        CHECK_FALSE(ST::RestoreBackup());
+    }
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK(install.Read("settings_undo_backup.tmp.0/other") == Three);
+}
+
+TEST_CASE("A reset refuses a changed or newly saved game override", "[settings_transfer]") {
+    for (const bool added : {false, true}) {
+        const Install install;
+        install.Write("custom/A.ini", One);
+        const StepCheck check{[&](std::string_view step) {
+            if (step == "check-games") {
+                install.Write(added ? "custom/B.ini" : "custom/A.ini", Two);
+            }
+            return true;
+        }};
+        const ST::TransferLock lock;
+        const std::string saved = One;
+        CHECK(ST::PrepareReset(lock, &saved, [] { return true; }) == ST::ResetResult::Failed);
+        CHECK(install.Read("custom/A.ini") == (added ? One : Two));
+        if (added) {
+            CHECK(install.Read("custom/B.ini") == Two);
+        }
+    }
+}
+
+TEST_CASE("A linked game override stops reset before any removal", "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/A.ini", One);
+    install.Write("real.ini", Two);
+    std::error_code ec;
+    fs::create_symlink(install.Config() / "real.ini", install.Config() / "custom/B.ini", ec);
+    if (ec) {
+        SKIP("Creating a symbolic link requires permission");
+    }
+    const ST::TransferLock lock;
+    const std::string saved = One;
+    CHECK(ST::PrepareReset(lock, &saved, [] { return true; }) == ST::ResetResult::Failed);
+    CHECK(install.Read("custom/A.ini") == One);
+    CHECK(install.Read("custom/B.ini") == Two);
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("Import reverses only writes which succeeded before a failure", "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/A.ini", One);
+    install.Write("qt-config.ini", One);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/A.ini", Two}, {"custom/B.ini", Three}, {"qt-config.ini", Two}};
+    int writes = 0;
+    const StepCheck check{[&](std::string_view step) {
+        return step != "import-file" || ++writes != 3;
+    }};
+    bool failed = true;
+    CHECK_FALSE(ST::Apply(plan, &failed));
+    CHECK_FALSE(failed);
+    CHECK(writes == 3);
+    CHECK(install.Read("custom/A.ini") == One);
+    CHECK_FALSE(install.Has("custom/B.ini"));
+    CHECK(install.Read("qt-config.ini") == One);
+}
+
+TEST_CASE("Startup reverses an interrupted reset Undo before loading settings",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/A.ini", One);
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("custom/A.ini", Two);
+    install.Write("custom/C.ini", Two);
+    install.Write("custom/D.ini", Three);
+    install.Write("qt-config.ini", Three);
+    {
+        int removals = 0;
+        const StepCheck check{[&](std::string_view step) {
+            if (step == "remove-added" && ++removals == 2) {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
+    }
+    CHECK_FALSE(install.Has("custom/C.ini"));
+    install.Write("custom/D.ini", One);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("custom/C.ini") == Two);
+    CHECK(install.Read("custom/D.ini") == One);
+    CHECK(install.Read("custom/A.ini") == Two);
+    CHECK(install.Read("qt-config.ini") == Three);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
 }
 
 TEST_CASE("A failed later restore write reverses earlier writes", "[settings_transfer]") {
@@ -453,10 +565,16 @@ TEST_CASE("Undo distinguishes cleanup and retirement failures", "[settings_trans
     REQUIRE(ST::KeepCopy());
     install.Write("qt-config.ini", Two);
     install.Write("custom/new.ini", Three);
+    install.Write("custom/second.ini", Two);
     {
-        const StepCheck check{[](std::string_view step) { return step != "remove-added"; }};
+        int removals = 0;
+        const StepCheck check{[&](std::string_view step) {
+            return step != "remove-added" || ++removals != 2;
+        }};
         CHECK(ST::RestoreWithDetails() == ST::RestoreResult::CleanupFailed);
-        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(removals == 2);
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Read("custom/new.ini") == Three);
         CHECK(install.Has("custom/new.ini"));
         CHECK(ST::HasBackup());
     }

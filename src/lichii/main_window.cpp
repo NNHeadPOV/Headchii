@@ -607,6 +607,16 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     QtCommon::Init(this);
 
     Common::FS::CreateEdenPaths();
+    const auto recovery = FrontendCommon::SettingsTransfer::RecoverInterruptedUndo();
+    if (recovery == FrontendCommon::SettingsTransfer::RecoveryResult::Busy) {
+        throw std::runtime_error("Cannot lock settings for Undo recovery. Close other instances "
+                                 "and check configuration permissions.");
+    }
+    if (recovery == FrontendCommon::SettingsTransfer::RecoveryResult::Failed) {
+        QMessageBox::warning(this, tr("Settings recovery"),
+                             tr("Undo was interrupted. Some settings may have changed. "
+                                "The recovery files have been kept."));
+    }
     this->config = std::make_unique<QtConfig>();
     if (!PcTrial::Check(PcTrial::Stage::Global)) {
         throw std::runtime_error("PC trial refused: check the isolated profile and package.");
@@ -6229,15 +6239,31 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
     } else {
         result = configure_dialog.exec();
     }
+    namespace ST = FrontendCommon::SettingsTransfer;
+    std::optional<ST::TransferLock> reset_lock;
     if (result != QDialog::Accepted && UISettings::values.reset_to_defaults) {
         // As they were before this dialog, so without controller edits that were not applied.
         configure_dialog.RestoreInputConfiguration();
         // A copy of a file that the save could not write would not be the current settings.
         std::string saved;
-        const bool copied = config->TrySaveAllValues(&saved) &&
-                            FrontendCommon::SettingsTransfer::KeepResetCopy(saved);
-        UISettings::values.reset_to_defaults =
-            copied || SettingsTransferDialog::AskResetWithoutCopy(this);
+        const auto& lock = reset_lock.emplace();
+        const bool written = lock && config->TrySaveAllValues(&saved);
+        const auto reset = ST::PrepareReset(lock, written ? &saved : nullptr, [this] {
+            return SettingsTransferDialog::AskResetWithoutCopy(this);
+        });
+        UISettings::values.reset_to_defaults = reset == ST::ResetResult::Ready;
+        if (reset == ST::ResetResult::RollbackFailed) {
+            QMessageBox::warning(this, tr("Reset all settings?"),
+                                 tr("Reset stopped and some game settings could not be put back. "
+                                    "See the log for details."));
+        } else if (reset == ST::ResetResult::Failed) {
+            QMessageBox::warning(this, tr("Reset all settings?"),
+                                 tr("Reset stopped. Close other instances and check for linked, "
+                                    "changed or inaccessible settings files."));
+        }
+        if (!UISettings::values.reset_to_defaults) {
+            reset_lock.reset();
+        }
         if (UISettings::values.reset_to_defaults) {
             // Only a reset that goes ahead changes what the game list shows.
             UISettings::values.is_game_list_reload_pending.store(true);
@@ -6264,9 +6290,6 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         LOG_INFO(Frontend, "Resetting all settings to defaults");
         if (!Common::FS::RemoveFile(config->GetConfigFilePath())) {
             LOG_WARNING(Frontend, "Failed to remove configuration file");
-        }
-        if (!FrontendCommon::SettingsTransfer::ClearGameSettings()) {
-            LOG_WARNING(Frontend, "Failed to remove custom configuration files");
         }
         UISettings::values.reset_game_list_cache_pending = true;
 
@@ -6342,6 +6365,7 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
     ResolveUpdateChannel();
 #endif
     config->SaveAllValues();
+    reset_lock.reset();
 #ifdef ENABLE_UPDATE_CHECKER
     // A switch between Stable and Nightly is only offered when asked for, so changing the channel
     // checks it right away.
@@ -7186,10 +7210,11 @@ void MainWindow::OnImportSettings() {
     LOG_INFO(Frontend, "Importing settings from {} ({}): {} files, {} paths moved, {} dropped",
              opened.bundle->manifest.build, opened.bundle->manifest.os, plan.files.size(),
              plan.moved.size(), plan.dropped.size());
-    if (ReplaceSettingsFiles([&] { return ST::Apply(plan); })) {
+    bool rollback_failed = false;
+    if (ReplaceSettingsFiles([&] { return ST::Apply(plan, &rollback_failed); })) {
         SettingsTransferDialog::ShowImported(this, plan);
     } else {
-        SettingsTransferDialog::ShowImportFailed(this);
+        SettingsTransferDialog::ShowImportFailed(this, rollback_failed);
     }
 }
 

@@ -17,6 +17,7 @@
 #include "common/settings_enums.h"
 #include "config.h"
 #include "frontend_common/profile_import.h"
+#include "frontend_common/settings_transfer.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -138,6 +139,12 @@ void Config::SaveGameValue(const std::string& config_name, const Settings::Basic
 }
 
 bool Config::WriteToIni() const {
+    // Do not publish a new override between a reset's snapshot and removal.
+    std::optional<FrontendCommon::SettingsTransfer::TransferLock> transfer;
+    if (type != ConfigType::GlobalConfig && !transfer.emplace(true)) {
+        LOG_ERROR(Config, "Could not obtain the settings transfer lock for a profile save");
+        return false;
+    }
     std::string config_type;
     switch (type) {
     case ConfigType::GlobalConfig:

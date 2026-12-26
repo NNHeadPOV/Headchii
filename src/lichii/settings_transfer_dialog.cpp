@@ -439,11 +439,13 @@ void SettingsTransferDialog::ShowImported(QWidget* parent, const ST::ImportPlan&
          new QDialogButtonBox(QDialogButtonBox::Ok));
 }
 
-void SettingsTransferDialog::ShowImportFailed(QWidget* parent) {
-    QMessageBox::warning(parent, tr("Import settings"),
-                         tr("The settings could not be imported: a current settings file can't be "
-                            "copied, or the new ones can't be written. Your settings are as they "
-                            "were; the log has the details."));
+void SettingsTransferDialog::ShowImportFailed(QWidget* parent, bool rollback_failed) {
+    QMessageBox::warning(
+        parent, tr("Import settings"),
+        rollback_failed ? tr("Import failed and some changes could not be reversed. "
+                             "The backup is still available. See the log for details.")
+                        : tr("Import failed. Check for another instance or files that cannot "
+                             "be read or written. See the log for details."));
 }
 
 bool SettingsTransferDialog::AskResetWithoutCopy(QWidget* parent) {
@@ -466,7 +468,8 @@ bool SettingsTransferDialog::AskUndo(QWidget* parent) {
     return QMessageBox::question(
                parent, tr("Undo settings import or reset"),
                tr("Put back the settings from the last copy Lichii kept before an import or "
-                  "reset? Changes made since then are lost."),
+                  "reset? Changes made since then are lost. Per-game settings and input "
+                  "profiles created since then are deleted."),
                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) == QMessageBox::Yes;
 }
 
@@ -483,8 +486,8 @@ void SettingsTransferDialog::ShowUndone(QWidget* parent, ST::RestoreResult resul
         break;
     case ST::RestoreResult::CleanupFailed:
         QMessageBox::warning(parent, title,
-                             tr("The backup files were restored, but some settings added since "
-                                "then may remain. The backup is still available."));
+                             tr("Undo could not remove all the new settings files. Your changes "
+                                "from before Undo are back. The backup is still available."));
         break;
     case ST::RestoreResult::RollbackFailed:
         QMessageBox::warning(parent, title,

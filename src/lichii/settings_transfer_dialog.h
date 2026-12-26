@@ -31,7 +31,7 @@ public:
 
     static void ShowImported(QWidget* parent,
                              const FrontendCommon::SettingsTransfer::ImportPlan& plan);
-    static void ShowImportFailed(QWidget* parent);
+    static void ShowImportFailed(QWidget* parent, bool rollback_failed);
 
     /// The settings can't be copied before a reset. True when the user resets them all the same.
     static bool AskResetWithoutCopy(QWidget* parent);

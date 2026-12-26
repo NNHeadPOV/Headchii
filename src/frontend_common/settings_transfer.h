@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -110,13 +111,34 @@ struct ImportPlan {
 /// Use the global INI that this instance saved, even if another writer replaced it on disk.
 [[nodiscard]] bool KeepResetCopy(const std::string& saved);
 
-/// Clear only game files covered by the local snapshot format.
-[[nodiscard]] bool ClearGameSettings();
+/// Exclusive across processes using this config directory. The OS releases it on exit.
+class TransferLock {
+public:
+    explicit TransferLock(bool saving_profile = false);
+    ~TransferLock();
+    TransferLock(const TransferLock&) = delete;
+    TransferLock& operator=(const TransferLock&) = delete;
+    explicit operator bool() const {
+        return handle != -1;
+    }
+
+private:
+    std::intptr_t handle = -1;
+};
+
+enum class ResetResult { Ready, Cancelled, Failed, RollbackFailed };
+/// Hold the lock from before saving the global configuration until reset finishes.
+[[nodiscard]] ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
+                                       const std::function<bool()>& confirm_without_copy);
+
+/// Finish reversing an interrupted Undo before loading the configuration.
+enum class RecoveryResult { Ready, Busy, Failed };
+[[nodiscard]] RecoveryResult RecoverInterruptedUndo();
 
 /// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
-/// and input profiles the file does not carry keep their settings. Returns false, with the
-/// settings as they were, when a current file can't be copied or a write fails.
-bool Apply(const ImportPlan& plan);
+/// and input profiles the file does not carry keep their settings. On failure, report whether
+/// any successful writes could not be reversed.
+bool Apply(const ImportPlan& plan, bool* rollback_failed = nullptr);
 
 /// Whether RestoreBackup has a copy to put back: a complete one that was not put back yet.
 [[nodiscard]] bool HasBackup();
