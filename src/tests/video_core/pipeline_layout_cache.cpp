@@ -8,6 +8,29 @@
 
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 
+TEST_CASE("A failed first descriptor pool leaves the bank available for retry",
+          "[descriptor_bank][pipeline_layout_cache]") {
+    Vulkan::DescriptorBankCache cache;
+    const Vulkan::DescriptorBankInfo earlier{.textures = 2, .images = 1, .score = 3};
+    const Vulkan::DescriptorBankInfo output{.textures = 3, .images = 1, .score = 4};
+    int attempts = 0;
+    const auto make = [&] {
+        ++attempts;
+        return Vulkan::vk::DescriptorPool{};
+    };
+    const auto& first = cache.Get(earlier, make);
+    const auto fail = []() -> Vulkan::vk::DescriptorPool {
+        throw std::runtime_error("pool creation failed");
+    };
+    CHECK_THROWS_AS(cache.Get(output, fail), std::runtime_error);
+    CHECK(&cache.Get(earlier, make) == &first);
+    const auto& retry = cache.Get(output, make);
+    CHECK(&retry != &first);
+    CHECK(retry.pools.size() == 1);
+    CHECK(&cache.Get(output, make) == &retry);
+    CHECK(attempts == 2);
+}
+
 // Pipelines with the same bindings share one set and pipeline layout; a failed make leaves no
 // entry, so the next pipeline tries again.
 TEST_CASE("Pipeline layout cache: one make per key, none kept after a throw",

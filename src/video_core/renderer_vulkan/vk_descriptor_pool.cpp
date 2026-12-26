@@ -3,13 +3,12 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
-#include <mutex>
+#include <array>
+#include <cstdlib>
 #include <span>
 #include <vector>
 
 #include "common/common_types.h"
-#include <ranges>
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -21,11 +20,6 @@ namespace Vulkan {
 // Prefer small grow rates to avoid saturating the descriptor pool with barely used pipelines
 constexpr size_t SETS_GROW_RATE = 16;
 constexpr s32 SCORE_THRESHOLD = 3;
-
-struct DescriptorBank {
-    DescriptorBankInfo info;
-    std::vector<vk::DescriptorPool> pools;
-};
 
 bool DescriptorBankInfo::IsSuperset(const DescriptorBankInfo& subset) const noexcept {
     return uniform_buffers >= subset.uniform_buffers && storage_buffers >= subset.storage_buffers &&
@@ -59,7 +53,7 @@ static DescriptorBankInfo MakeBankInfo(std::span<const Shader::Info> infos, bool
     return bank;
 }
 
-static void AllocatePool(const Device& device, DescriptorBank& bank) {
+static vk::DescriptorPool MakePool(const Device& device, const DescriptorBankInfo& info) {
     std::array<VkDescriptorPoolSize, 8> pool_sizes;
     size_t pool_cursor{};
     const u32 sets_per_pool = device.GetSetsPerPool();
@@ -71,7 +65,6 @@ static void AllocatePool(const Device& device, DescriptorBank& bank) {
             };
         }
     };
-    const auto& info{bank.info};
     add(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, info.uniform_buffers);
     add(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, info.storage_buffers);
     add(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, info.texture_buffers);
@@ -80,7 +73,7 @@ static void AllocatePool(const Device& device, DescriptorBank& bank) {
     add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, info.images);
     add(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info.sampled_images);
     add(VK_DESCRIPTOR_TYPE_SAMPLER, info.samplers);
-    bank.pools.push_back(device.GetLogical().CreateDescriptorPool({
+    return device.GetLogical().CreateDescriptorPool({
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .pNext = nullptr,
         .flags = info.update_after_bind
@@ -89,7 +82,7 @@ static void AllocatePool(const Device& device, DescriptorBank& bank) {
         .maxSets = sets_per_pool,
         .poolSizeCount = static_cast<u32>(pool_cursor),
         .pPoolSizes = std::data(pool_sizes),
-    }));
+    });
 }
 
 DescriptorAllocator::DescriptorAllocator(const Device& device_, MasterSemaphore& master_semaphore_,
@@ -120,7 +113,7 @@ vk::DescriptorSets DescriptorAllocator::AllocateDescriptors(size_t count) {
         return new_sets;
     }
     // Our current pool is out of memory. Allocate a new one and retry
-    AllocatePool(*device, *bank);
+    bank->pools.push_back(MakePool(*device, bank->info));
     allocate_info.descriptorPool = *bank->pools.back();
     new_sets = bank->pools.back().Allocate(allocate_info);
     if (!new_sets.IsOutOfPoolMemory()) {
@@ -142,26 +135,18 @@ DescriptorAllocator DescriptorPool::Allocator(const Device& device, Scheduler& s
 }
 
 DescriptorAllocator DescriptorPool::Allocator(const Device& device, Scheduler& scheduler, VkDescriptorSetLayout layout, const DescriptorBankInfo& info) {
-    return DescriptorAllocator(device, scheduler.GetMasterSemaphore(), Bank(device, info), layout);
+    auto& bank = banks.Get(info, [&] { return MakePool(device, info); });
+    return DescriptorAllocator(device, scheduler.GetMasterSemaphore(), bank, layout);
 }
 
-DescriptorBank& DescriptorPool::Bank(const Device& device, const DescriptorBankInfo& reqs) {
-    std::shared_lock read_lock{banks_mutex};
-    const auto it = std::ranges::find_if(bank_infos, [&reqs](const DescriptorBankInfo& bank) {
-        return std::abs(bank.score - reqs.score) < SCORE_THRESHOLD && bank.IsSuperset(reqs);
-    });
-    if (it != bank_infos.end()) {
-        return *banks[std::distance(bank_infos.begin(), it)].get();
+DescriptorBank* DescriptorBankCache::Find(const DescriptorBankInfo& reqs) const {
+    for (const auto& bank : banks) {
+        if (std::abs(bank->info.score - reqs.score) < SCORE_THRESHOLD &&
+            bank->info.IsSuperset(reqs)) {
+            return bank.get();
+        }
     }
-    read_lock.unlock();
-
-    std::unique_lock write_lock{banks_mutex};
-    bank_infos.push_back(reqs);
-
-    auto& bank = *banks.emplace_back(std::make_unique<DescriptorBank>());
-    bank.info = reqs;
-    AllocatePool(device, bank);
-    return bank;
+    return nullptr;
 }
 
 } // namespace Vulkan

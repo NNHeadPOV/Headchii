@@ -11,6 +11,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "common/assert.h"
@@ -22,8 +23,6 @@ namespace Vulkan {
 
 class Device;
 class Scheduler;
-
-struct DescriptorBank;
 
 struct DescriptorBankInfo {
     [[nodiscard]] bool IsSuperset(const DescriptorBankInfo& subset) const noexcept;
@@ -38,6 +37,39 @@ struct DescriptorBankInfo {
     u32 samplers{};        ///< Number of sampler descriptors
     s32 score{};           ///< Number of descriptors in total
     bool update_after_bind{}; ///< Pools for layouts made for update-after-bind pools
+};
+
+struct DescriptorBank {
+    DescriptorBankInfo info;
+    std::vector<vk::DescriptorPool> pools;
+};
+
+class DescriptorBankCache {
+public:
+    template <typename MakePool>
+    DescriptorBank& Get(const DescriptorBankInfo& reqs, MakePool&& make_pool) {
+        {
+            std::shared_lock read_lock{mutex};
+            if (auto* bank = Find(reqs)) {
+                return *bank;
+            }
+        }
+        std::unique_lock write_lock{mutex};
+        if (auto* bank = Find(reqs)) {
+            return *bank;
+        }
+        // Publish the requirements and the first pool together. If creation
+        // throws, a later pass with the same requirements must try again.
+        auto bank = std::make_unique<DescriptorBank>();
+        bank->info = reqs;
+        bank->pools.push_back(make_pool());
+        return *banks.emplace_back(std::move(bank));
+    }
+
+private:
+    DescriptorBank* Find(const DescriptorBankInfo& reqs) const;
+    std::shared_mutex mutex;
+    std::vector<std::unique_ptr<DescriptorBank>> banks;
 };
 
 class DescriptorAllocator final : public ResourcePool {
@@ -145,10 +177,7 @@ public:
 private:
     PipelineLayoutCache layout_cache;
     std::shared_ptr<void> separate_sets;
-    DescriptorBank& Bank(const Device& device, const DescriptorBankInfo& reqs);
-    std::shared_mutex banks_mutex;
-    std::vector<DescriptorBankInfo> bank_infos;
-    std::vector<std::unique_ptr<DescriptorBank>> banks;
+    DescriptorBankCache banks;
 };
 
 } // namespace Vulkan
