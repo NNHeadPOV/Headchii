@@ -665,7 +665,8 @@ struct BufferCacheTestAccess {
     static BufferId InlineIndexBuffer(Cache& cache) {
         return cache.inline_buffer_id;
     }
-    static u64 BufferBytes(Cache& cache) {
+    template <class C>
+    static u64 BufferBytes(C& cache) {
         return cache.buffer_bytes;
     }
     static u64 CachingPageSize() {
@@ -699,8 +700,16 @@ struct BufferCacheTestAccess {
             cache.BindHostGraphicsTextureBuffers(0);
         }
     }
-    static bool GpuModified(TexelCache& cache, DAddr address, u64 size) {
+    template <class C>
+    static bool GpuModified(C& cache, DAddr address, u64 size) {
         return cache.gpu_modified_ranges.Intersects(address, size);
+    }
+    template <class C>
+    static bool DelayedRingEmpty(const C& cache) {
+        return cache.delayed_destruction_ring.Empty();
+    }
+    static size_t DelayedRingTicks() {
+        return Cache::TICKS_TO_DESTROY;
     }
 };
 
@@ -3993,4 +4002,353 @@ TEST_CASE("A DMA clear leaves the device memory between its runs alone", "[buffe
         f.cache->ObtainCPUBuffer(0x30000, page_size, no_sync, no_operation);
     REQUIRE(std::ranges::all_of(std::span{kept->bytes}.subspan(kept_offset, page_size),
                                 [](u8 byte) { return byte == 0x42; }));
+}
+
+namespace {
+
+/// A device whose memory is known, and buffers that count as much larger than they are.
+struct RoomRuntime : Runtime {
+    bool CanReportMemoryUsage() const {
+        return true;
+    }
+    u64 GetDeviceMemoryUsage() const {
+        return used;
+    }
+    u64 GetDeviceMemoryBudget() const {
+        return budget;
+    }
+    u64 MemoryShortages() const noexcept {
+        return shortages;
+    }
+    u64 GetBufferAllocationTail() const {
+        return tail;
+    }
+    template <typename Buffers>
+    void TickFrame(Buffers&) {}
+
+    u64 used{u64{6} << 30};
+    u64 budget{u64{15} << 30};
+    u64 shortages{};
+    u64 tail{};
+};
+
+struct RoomPolicy : Policy {
+    using Runtime = ::RoomRuntime;
+};
+
+/// A Switch 2 title's buffer cache whose buffers occupy distinct caching pages with dedicated
+/// mapped guest storage, unused after frame 0.
+struct RoomFixture : BasicFixture<RoomRuntime, VideoCommon::BufferCache<RoomPolicy>> {
+    static constexpr u64 KiB = u64{1} << 10;
+    static constexpr u64 MiB = u64{1} << 20;
+    static constexpr u64 NoRoom = VideoCommon::BufferKeep::NoRoom;
+    static constexpr u32 Size = 0x1000;
+    static constexpr u64 BaseVirt = 0x100000;
+    static constexpr DAddr BaseDev = 0x100000;
+
+    /// `count` buffers counting as `bytes_per_buffer` bytes each.
+    explicit RoomFixture(u64 bytes_per_buffer, u32 count = 1) : buffer_count{count} {
+        REQUIRE(bytes_per_buffer >= Size);
+        runtime.tail = bytes_per_buffer - Size;
+        const u64 backing_size = u64{count} * Size;
+        Tests::CommitFixtureMemory(physical, BaseVirt + backing_size);
+        u8* const region = physical.GetPointerFromRaw<u8>(BaseVirt);
+        std::memset(region, 0, backing_size);
+        auto& table = process->GetPageTable().GetImpl();
+        const uintptr_t backing_base = reinterpret_cast<uintptr_t>(region) - BaseVirt;
+        for (u32 index = 0; index < count; ++index) {
+            const u64 vaddr = BaseVirt + u64{index} * Size;
+            table.entries.GetAndFault(vaddr >> 12)
+                .Store(false, Common::PageType::Memory, 1, backing_base);
+            device.Map(Address(index), vaddr, Size, asid);
+        }
+        memory->EnableNativeTiling();
+        state.memory_manager = &*memory;
+        state.payload.emplace(system, *memory, state);
+        cache->CreateChannel(state);
+        cache->BindToChannel(0);
+        REQUIRE(Access::BufferBytes(*cache) == 0);
+        ids.reserve(count);
+        for (u32 index = 0; index < count; ++index) {
+            ids.push_back(Access::Add(*cache, Address(index), Size));
+        }
+        REQUIRE(Access::BufferBytes(*cache) == bytes_per_buffer * count);
+    }
+    ~RoomFixture() {
+        cache.reset();
+        for (u32 index = 0; index < buffer_count; ++index) {
+            device.Unmap(Address(index), Size);
+        }
+    }
+    static DAddr Address(u32 index) {
+        return BaseDev + DAddr{index} * Access::CachingPageSize();
+    }
+    [[nodiscard]] std::span<const u8> GuestBytes(u32 index) {
+        return {physical.GetPointerFromRaw<u8>(BaseVirt + u64{index} * Size), Size};
+    }
+    /// The host GPU writes `value` all over a buffer.
+    void Write(u32 index, u8 value) {
+        std::ranges::fill(Access::Get(*cache, ids[index]).bytes, value);
+        Access::MarkWritten(*cache, ids[index], Address(index), Size);
+    }
+    [[nodiscard]] bool Written(u32 index) {
+        return Access::GpuModified(*cache, Address(index), Size);
+    }
+    void Tick(u32 frames) {
+        for (u32 frame = 0; frame < frames; ++frame) {
+            cache->SetTexturesHint(hint);
+            cache->TickFrame();
+        }
+    }
+    [[nodiscard]] u64 Mib() {
+        return Access::BufferBytes(*cache) / MiB;
+    }
+
+    Tegra::Control::ChannelState state{0};
+    std::vector<VideoCommon::BufferId> ids;
+    u32 buffer_count{};
+    /// Textures are collected from 8832 MiB on at a 15 GiB budget.
+    u64 hint{VideoCommon::BufferKeep::PackHint(u64{15} << 30, 8832 * MiB)};
+};
+
+} // namespace
+
+TEST_CASE("Unused buffers stay while the device has room, but not for more than a minute",
+          "[buffer_ports][buffer_keep]") {
+    RoomFixture f{600 * RoomFixture::MiB};
+    f.Tick(3590);
+    REQUIRE(f.Mib() == 600);
+    f.Tick(20);
+    CHECK(f.Mib() == 0);
+}
+
+TEST_CASE("Kept buffers go in the frame the room ends", "[buffer_ports][buffer_keep]") {
+    RoomFixture f{600 * RoomFixture::MiB};
+    f.Tick(307); // no frame a slower look would fall on
+    REQUIRE(f.Mib() == 600);
+    SECTION("Textures fill it") {
+        f.runtime.used = 8832 * RoomFixture::MiB;
+    }
+    SECTION("Another program takes the memory") {
+        f.runtime.budget = u64{12} << 30;
+    }
+    SECTION("The budget falls to 2 GiB") {
+        f.runtime.budget = u64{2} << 30;
+        f.runtime.used = 0;
+    }
+    SECTION("The driver no longer says what it allows") {
+        f.runtime.budget = 0;
+    }
+    SECTION("The texture cache has no threshold any more") {
+        f.hint = RoomFixture::NoRoom;
+    }
+    SECTION("Memory ran short") {
+        ++f.runtime.shortages;
+    }
+    f.Tick(1);
+    CHECK(f.Mib() == 0);
+}
+
+TEST_CASE("No buffers are kept in the ten seconds after memory ran short",
+          "[buffer_ports][buffer_keep]") {
+    RoomFixture f{600 * RoomFixture::MiB};
+    f.Tick(100);
+    ++f.runtime.shortages;
+    f.Tick(1);
+    REQUIRE(f.Mib() == 0);
+    (void)Access::Add(*f.cache, RoomFixture::Address(0), RoomFixture::Size);
+    f.Tick(130);
+    CHECK(f.Mib() == 0);
+    f.Tick(500);
+    (void)Access::Add(*f.cache, RoomFixture::Address(0), RoomFixture::Size);
+    f.Tick(130);
+    CHECK(f.Mib() == 600);
+}
+
+TEST_CASE("Unused buffers go after two seconds without room", "[buffer_ports][buffer_keep]") {
+    RoomFixture f{600 * RoomFixture::MiB};
+    f.hint = RoomFixture::NoRoom;
+    f.Tick(110);
+    REQUIRE(f.Mib() == 600);
+    f.Tick(20);
+    CHECK(f.Mib() == 0);
+}
+
+TEST_CASE("Kept buffers leave a nearly full 32 GiB card before its textures do",
+          "[buffer_ports][buffer_keep]") {
+    RoomFixture f{1200 * RoomFixture::MiB};
+    f.runtime.budget = u64{31} << 30;
+    f.hint = VideoCommon::BufferKeep::PackHint(u64{31} << 30, 29696 * RoomFixture::MiB);
+    // 688 MiB of the 1 GiB are kept: room up to 29696 - 1024 - 336 MiB.
+    f.runtime.used = 28336 * RoomFixture::MiB - 1;
+    f.Tick(300);
+    REQUIRE(f.Mib() == 1200);
+    ++f.runtime.used;
+    f.Tick(1);
+    CHECK(f.Mib() == 0);
+}
+
+TEST_CASE("A budget rebound before texture refresh does not raise buffer limits",
+          "[buffer_ports][buffer_keep]") {
+    RoomFixture f{1200 * RoomFixture::MiB};
+    // Published at 15 GiB / 8832 MiB; budget rebounds to 31 GiB before the texture cache refreshes.
+    f.runtime.budget = u64{31} << 30;
+    f.runtime.used = 9000 * RoomFixture::MiB;
+    f.Tick(70);
+    CHECK(f.Mib() == 0);
+}
+
+TEST_CASE("Aggressive recovery reclaims old written buffers past the 1024-look clean scan",
+          "[buffer_ports][buffer_keep]") {
+    // 1,024 written buffers of 1.25 MiB (1,280 MiB) + 4 clean tail buffers (5 MiB) = 1,285 MiB.
+    // All lie below 1,536 MiB while retained and exceed 1,024 MiB when room ends.
+    constexpr u64 Each = 1280 * RoomFixture::KiB;
+    constexpr u32 WrittenCount = 1024;
+    constexpr u32 CleanCount = 4;
+    RoomFixture f{Each, WrittenCount + CleanCount};
+    for (u32 index = 0; index < WrittenCount; ++index) {
+        f.Write(index, static_cast<u8>(0x20 + (index & 0x3f)));
+    }
+    f.Tick(300);
+    REQUIRE(Access::BufferBytes(*f.cache) == Each * (WrittenCount + CleanCount));
+
+    ++f.runtime.shortages;
+    f.Tick(1);
+    // Clean scan hits 1,024 written entries without refreshing their ages; aggressive GC immediately
+    // downloads and reclaims the first 64 written buffers (80 MiB).
+    CHECK(Access::BufferBytes(*f.cache) == Each * (WrittenCount + CleanCount - 64));
+    for (u32 index = 0; index < 64; ++index) {
+        const u8 expected = static_cast<u8>(0x20 + (index & 0x3f));
+        CHECK_FALSE(f.Written(index));
+        CHECK(std::ranges::all_of(f.GuestBytes(index),
+                                  [expected](u8 byte) { return byte == expected; }));
+    }
+    CHECK(f.Written(64));
+    CHECK(std::ranges::all_of(f.GuestBytes(64), [](u8 byte) { return byte == 0; }));
+
+    // Next tick: only 960 written stand before the 4 clean tail buffers, so all 4 clean buffers go
+    // plus 64 more written buffers (85 MiB total on tick 2).
+    f.Tick(1);
+    CHECK(Access::BufferBytes(*f.cache) == Each * (WrittenCount - 128));
+    // Two more ticks drop total buffer bytes below 1 GiB (768 * 1.25 MiB = 960 MiB).
+    f.Tick(2);
+    CHECK(Access::BufferBytes(*f.cache) == Each * (WrittenCount - 256));
+    CHECK(f.Mib() < 1024);
+    for (u32 index = 64; index < 256; ++index) {
+        const u8 expected = static_cast<u8>(0x20 + (index & 0x3f));
+        CHECK_FALSE(f.Written(index));
+        CHECK(std::ranges::all_of(f.GuestBytes(index),
+                                  [expected](u8 byte) { return byte == expected; }));
+    }
+    for (u32 index = 256; index < WrittenCount; ++index) {
+        CHECK(f.Written(index));
+    }
+}
+
+TEST_CASE("Clean-only release advances past more than 1024 GPU-written buffers",
+          "[buffer_ports][buffer_keep]") {
+    // 1,032 written buffers of 768 KiB (774 MiB) + 8 clean tail buffers (6 MiB) = 780 MiB (< 1 GiB).
+    constexpr u64 Each = 768 * RoomFixture::KiB;
+    constexpr u32 WrittenCount = 1032;
+    constexpr u32 CleanCount = 8;
+    RoomFixture f{Each, WrittenCount + CleanCount};
+    for (u32 index = 0; index < WrittenCount; ++index) {
+        f.Write(index, 0x5a);
+    }
+    f.Tick(300);
+    REQUIRE(Access::BufferBytes(*f.cache) == Each * (WrittenCount + CleanCount));
+
+    ++f.runtime.shortages;
+    // Tick 1 moves the first 1,024 written buffers back; tick 2 skips the remaining 8 and evicts
+    // all 8 clean tail buffers without downloading any written buffer.
+    f.Tick(2);
+    CHECK(Access::BufferBytes(*f.cache) == Each * WrittenCount);
+    for (u32 index = 0; index < WrittenCount; ++index) {
+        CHECK(f.Written(index));
+        CHECK(std::ranges::all_of(f.GuestBytes(index), [](u8 byte) { return byte == 0; }));
+    }
+}
+
+TEST_CASE("What the GPU wrote is never lost when the room ends", "[buffer_ports][buffer_keep]") {
+    SECTION("Below 1 GiB the buffer stays") {
+        RoomFixture f{600 * RoomFixture::MiB};
+        f.Write(0, 0x5a);
+        f.Tick(300);
+        ++f.runtime.shortages;
+        f.Tick(300);
+        CHECK(f.Mib() == 600);
+        CHECK(f.Written(0));
+    }
+    SECTION("From 1 GiB on guest memory gets it first") {
+        RoomFixture f{1200 * RoomFixture::MiB};
+        f.Write(0, 0x5a);
+        f.Tick(300);
+        REQUIRE(f.Mib() == 1200);
+        REQUIRE(std::ranges::all_of(f.GuestBytes(0), [](u8 byte) { return byte == 0; }));
+        ++f.runtime.shortages;
+        f.Tick(1);
+        CHECK(f.Mib() == 0);
+        CHECK_FALSE(f.Written(0));
+        CHECK(std::ranges::all_of(f.GuestBytes(0), [](u8 byte) { return byte == 0x5a; }));
+    }
+}
+
+TEST_CASE("Kept buffers ask for the full frame work only when they must go",
+          "[buffer_ports][buffer_keep]") {
+    RoomFixture f{1200 * RoomFixture::MiB};
+    f.Write(0, 0x5a);
+    f.hint = RoomFixture::NoRoom;
+    f.Tick(1);
+    CHECK(f.cache->NeedsFullFrameTick());
+    f.hint = VideoCommon::BufferKeep::PackHint(u64{15} << 30, 8832 * RoomFixture::MiB);
+    f.Tick(1);
+    CHECK_FALSE(f.cache->NeedsFullFrameTick());
+    SECTION("Memory ran short") {
+        ++f.runtime.shortages;
+        CHECK(f.cache->NeedsFullFrameTick());
+    }
+    SECTION("The texture cache cleared its threshold") {
+        f.cache->SetTexturesHint(RoomFixture::NoRoom);
+        CHECK(f.cache->NeedsFullFrameTick());
+    }
+    SECTION("The texture cache lowered its threshold with a smaller budget") {
+        f.cache->SetTexturesHint(
+            VideoCommon::BufferKeep::PackHint(u64{12} << 30, 6912 * RoomFixture::MiB));
+        CHECK(f.cache->NeedsFullFrameTick());
+    }
+}
+
+TEST_CASE("Releasing kept buffers keeps full ticks until the delayed destruction ring drains",
+          "[buffer_ports][buffer_keep]") {
+    SECTION("While kept written buffers stay above 512 MiB") {
+        RoomFixture f{600 * RoomFixture::MiB};
+        f.Write(0, 0x5a); // It stays, so the limit stays passed.
+        f.Tick(30);
+        REQUIRE_FALSE(f.cache->NeedsFullFrameTick());
+        ++f.runtime.shortages;
+        f.Tick(1);
+        CHECK(f.cache->NeedsFullFrameTick());
+        f.Tick(200);
+        CHECK_FALSE(f.cache->NeedsFullFrameTick());
+    }
+    SECTION("After a large release drops below 512 MiB") {
+        RoomFixture f{1200 * RoomFixture::MiB};
+        f.Tick(300);
+        REQUIRE(f.Mib() == 1200);
+        REQUIRE_FALSE(f.cache->NeedsFullFrameTick());
+        ++f.runtime.shortages;
+        f.Tick(1);
+        REQUIRE(f.Mib() == 0);
+        CHECK_FALSE(Access::DelayedRingEmpty(*f.cache));
+        CHECK(f.cache->NeedsFullFrameTick());
+        const size_t remaining_ticks = Access::DelayedRingTicks() - 1;
+        for (size_t step = 0; step + 1 < remaining_ticks; ++step) {
+            f.Tick(1);
+            CHECK_FALSE(Access::DelayedRingEmpty(*f.cache));
+            CHECK(f.cache->NeedsFullFrameTick());
+        }
+        f.Tick(1);
+        CHECK(Access::DelayedRingEmpty(*f.cache));
+        CHECK_FALSE(f.cache->NeedsFullFrameTick());
+    }
 }

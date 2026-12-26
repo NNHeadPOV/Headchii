@@ -2062,6 +2062,10 @@ void TextureCache<P>::TickFrame() {
             if (native_thresholds_applied && budget_check_frames++ % 30 == 0) {
                 const u64 budget = runtime.GetDeviceMemoryBudget();
                 retention_limit = 0;
+                if (budget <= 2_GiB) {
+                    // The thresholds stay as they were, for a budget there no longer is.
+                    buffers_hint.store(BufferKeep::NoRoom, std::memory_order_relaxed);
+                }
                 if (budget > 2_GiB) {
                     const u64 margin = (std::min)(budget / 8, 1_GiB);
                     if constexpr (requires { runtime.GetDeviceMemorySlack(); }) {
@@ -2109,6 +2113,10 @@ void TextureCache<P>::TickFrame() {
                     retention_limit = (std::min)(retention_budget - room_margin, host_critical);
                     expected_memory = critical_memory - (std::min)(margin, critical_memory / 2);
                     ApplyThresholdOverrides(false);
+                    // Before the raise for an integrated GPU's other memory below: buffers are
+                    // part of that, so kept ones would make their own room.
+                    buffers_hint.store(BufferKeep::PackHint(budget, expected_memory),
+                                       std::memory_order_relaxed);
                     u64 other_memory = 0;
                     if constexpr (requires { runtime.GetDeviceHeapMemoryBudget(); }) {
                         // An integrated GPU's budget is the share of system memory it is capped

@@ -25,6 +25,15 @@ public:
         elements[index].push_back(std::move(object));
     }
 
+    [[nodiscard]] bool Empty() const noexcept {
+        for (const auto& slot : elements) {
+            if (!slot.empty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 private:
     size_t index = 0;
     std::array<std::vector<T>, TICKS_TO_DESTROY> elements;

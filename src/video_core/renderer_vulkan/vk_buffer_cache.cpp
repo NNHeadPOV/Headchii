@@ -825,6 +825,10 @@ bool BufferCacheRuntime::CanReportMemoryUsage() const {
     return device.CanReportMemoryUsage();
 }
 
+u64 BufferCacheRuntime::GetDeviceMemoryBudget() const {
+    return device.GetDeviceMemoryBudget();
+}
+
 u64 BufferCacheRuntime::GetBufferAllocationTail() const {
     return device.IsMoltenVK() ? MOLTENVK_BUFFER_TAIL : 0;
 }

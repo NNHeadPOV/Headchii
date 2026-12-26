@@ -6646,6 +6646,7 @@ void RasterizerVulkan::TickFrameBackFull() {
     pipeline_cache.TickFrame(true);
     {
         std::scoped_lock lock{buffer_cache.mutex};
+        buffer_cache.SetTexturesHint(texture_cache.BuffersHint());
         buffer_cache.TickFrame();
     }
 }
@@ -6657,6 +6658,7 @@ void RasterizerVulkan::TickFrameBackLight() {
     bool need_full = VideoCore::Nx2Debug::HasRequests();
     if (!need_full) {
         std::scoped_lock lock{buffer_cache.mutex};
+        buffer_cache.SetTexturesHint(texture_cache.BuffersHint());
         need_full = buffer_cache.NeedsFullFrameTick();
         if (!need_full) {
             buffer_cache.TickFrameLight();

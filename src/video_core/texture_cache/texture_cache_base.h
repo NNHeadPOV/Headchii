@@ -39,6 +39,7 @@
 #include "video_core/texture_cache/pending_download.h"
 #include "common/thread_worker.h"
 #include "video_core/compatible_formats.h"
+#include "video_core/buffer_cache/buffer_keep.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
@@ -357,6 +358,12 @@ public:
 
     /// Notify the cache that a new frame has been queued
     void TickFrame();
+
+    /// Packed budget and expected_memory threshold for Switch 2 buffer retention, as last
+    /// computed, or BufferKeep::NoRoom. Any thread.
+    [[nodiscard]] u64 BuffersHint() const noexcept {
+        return buffers_hint.load(std::memory_order_relaxed);
+    }
 
     /// Where the guest CPU writes into GPU-written memory that were collected but not applied yet
     /// come from (as BufferCache::SetPendingCpuWrites): the collector's write-backs must not write
@@ -1249,6 +1256,7 @@ private:
     u64 minimum_memory;
     u64 expected_memory;
     u64 critical_memory;
+    std::atomic<u64> buffers_hint{BufferKeep::NoRoom}; ///< BuffersHint
     size_t gpu_unswizzle_maxsize = 0;
     size_t swizzle_chunk_size = 0;
     u32 swizzle_slices_per_batch = 0;

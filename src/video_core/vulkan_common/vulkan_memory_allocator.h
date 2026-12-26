@@ -158,6 +158,14 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
             return spill_pending.exchange(0, std::memory_order_relaxed);
         }
 
+        /// Grows with each of the above: a memory pressure event, an image that could not be
+        /// made, or bytes placed in host memory. Never taken back, so any cache can watch it.
+        u64 MemoryShortages() const noexcept {
+            return u64{pressure_events.load(std::memory_order_relaxed)} +
+                   failed_images.load(std::memory_order_relaxed) +
+                   spilled_bytes.load(std::memory_order_relaxed);
+        }
+
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
 
         /// CreateBuffer, but a null buffer instead of an exception when there is no memory for it.

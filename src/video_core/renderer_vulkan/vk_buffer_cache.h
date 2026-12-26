@@ -337,6 +337,14 @@ public:
 
     bool CanReportMemoryUsage() const;
 
+    /// What the driver allows now, 0 when it does not say.
+    u64 GetDeviceMemoryBudget() const;
+
+    /// Grows each time device memory ran short (see MemoryAllocator).
+    u64 MemoryShortages() const noexcept {
+        return memory_allocator.MemoryShortages();
+    }
+
     /// Bytes each cached buffer allocates past its size.
     u64 GetBufferAllocationTail() const;
 
