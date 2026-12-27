@@ -131,6 +131,13 @@ void BufferCache<P>::TickFrame() {
         return;
     }
     runtime.TickFrame(slot_buffers);
+    for (const DAddr addr : deferred_cuts) {
+        if (const BufferId id = page_table[addr >> CACHING_PAGEBITS]) {
+            DownloadBufferMemory(slot_buffers[id]);
+            DeleteBuffer(id);
+        }
+    }
+    deferred_cuts.clear();
     frame_created_buffers.clear();
     ResetNativeUniformUploadHistory();
     static const bool mem_trace = std::getenv("EDEN_NX2_MEM_TRACE") != nullptr;
@@ -253,7 +260,7 @@ bool BufferCache<P>::NeedsFullFrameTick() const noexcept {
     if (!channel_state) {
         return false;
     }
-    return buffer_bytes >= 1_GiB || (frame_tick % 600 == 0);
+    return !deferred_cuts.empty() || buffer_bytes >= 1_GiB || (frame_tick % 600 == 0);
 }
 
 template <class P>
@@ -3206,12 +3213,12 @@ void BufferCache<P>::BindHostIndexBuffer() {
         const u32 new_offset = offset + draw_state.index_buffer.first * u32(draw_state.index_buffer.FormatSizeInBytes());
         runtime.BindIndexBuffer(buffer, new_offset, size);
     } else {
-        const u64 tick = runtime.CurrentTick();
+        const u64 stamp = UsageStamp();
         if (index_usage_memo.buffer_id != buffer_id || index_usage_memo.offset != offset ||
             index_usage_memo.size != size || index_usage_memo.deletions != buffer_deletions ||
-            index_usage_memo.tick != tick) {
+            index_usage_memo.stamp != stamp) {
             buffer.MarkUsage(offset, size);
-            index_usage_memo = {buffer_id, offset, size, buffer_deletions, runtime.CurrentTick()};
+            index_usage_memo = {buffer_id, offset, size, buffer_deletions, stamp};
         }
         runtime.BindIndexBuffer(draw_state.topology, draw_state.index_buffer.format, draw_state.index_buffer.first, draw_state.index_buffer.count, buffer, offset, size);
     }
@@ -3309,6 +3316,14 @@ void BufferCache<P>::BindHostVertexBuffers() {
         const u64 tracked_write_serial = memory_tracker.TrackedWriteSerial();
         const u64 gpu_serial = memory_tracker.GpuDirtySerial();
         const u64 cur_tick = runtime.CurrentTick();
+        // A draw reads the buffers it keeps bound from an earlier one too.
+        const auto mark_kept = [this](u32 mask) {
+            for (; mask != 0; mask &= mask - 1) {
+                const Binding& binding = VertexBufferSlot(static_cast<u32>(std::countr_zero(mask)));
+                Buffer& buffer = slot_buffers[binding.buffer_id];
+                buffer.MarkUsage(buffer.Offset(binding.device_addr), binding.size);
+            }
+        };
         if ((dirty_vb_mask & enabled_mask) == 0 && !Nx2HasOwed() &&
             vertex_bind_fast_check.valid &&
             vertex_bind_fast_check.engine == maxwell3d &&
@@ -3321,6 +3336,7 @@ void BufferCache<P>::BindHostVertexBuffers() {
             vertex_bind_fast_check.frame_tick == frame_tick &&
             vertex_bind_fast_check.tick == cur_tick) {
             if (vertex_bind_fast_check.tracked_write_serial == tracked_write_serial) [[likely]] {
+                mark_kept(enabled_mask);
                 return;
             }
             bool all_clean = true;
@@ -3335,10 +3351,12 @@ void BufferCache<P>::BindHostVertexBuffers() {
             }
             if (all_clean) [[likely]] {
                 vertex_bind_fast_check.tracked_write_serial = tracked_write_serial;
+                mark_kept(enabled_mask);
                 return;
             }
         }
         HostBindings<Buffer> bindings{};
+        u32 kept_mask = 0;
         u32 last_index = (std::numeric_limits<u32>::max)();
         const auto flush_bindings = [&]() {
             if (bindings.buffers.empty()) {
@@ -3362,6 +3380,7 @@ void BufferCache<P>::BindHostVertexBuffers() {
             TouchBufferOnce(vertex_touches[index], buffer, binding.buffer_id);
             SynchronizeGeometryBuffer(index, binding.buffer_id, binding.device_addr, binding.size);
             if (!flags[Dirty::VertexBuffer0 + index]) {
+                kept_mask |= 1u << index;
                 flush_bindings();
                 continue;
             }
@@ -3382,6 +3401,8 @@ void BufferCache<P>::BindHostVertexBuffers() {
             last_index = index;
         }
         flush_bindings();
+        // After the uploads above: they need not stay in order behind this draw's own reads.
+        mark_kept(kept_mask);
         vertex_bind_fast_check = {
             .engine = maxwell3d,
             .channel_id = current_channel_id,
@@ -3405,6 +3426,7 @@ void BufferCache<P>::BindHostVertexBuffers() {
             TouchBuffer(buffer, binding.buffer_id);
             SynchronizeBuffer(buffer, binding.device_addr, binding.size);
             if (!flags[Dirty::VertexBuffer0 + index]) {
+                buffer.MarkUsage(buffer.Offset(binding.device_addr), binding.size);
                 continue;
             }
             flags[Dirty::VertexBuffer0 + index] = false;
@@ -3964,11 +3986,11 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
     if constexpr (HAS_PERSISTENT_UNIFORM_BUFFER_BINDINGS) {
         channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
     }
-    const u64 cur_tick = runtime.CurrentTick();
-    if (!bind_memo_hit || !bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+    const u64 stamp = UsageStamp();
+    if (!bind_memo_hit || !bind_memo->usage_marked || bind_memo->stamp != stamp) {
         buffer.MarkUsage(offset, size);
         if (bind_memo != nullptr && bind_memo->valid) {
-            bind_memo->tick = cur_tick;
+            bind_memo->stamp = stamp;
             bind_memo->usage_marked = true;
         }
     }
@@ -4122,10 +4144,10 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
             bind_memo != nullptr && !Nx2Owes(binding.device_addr, size) &&
             BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size);
         if (bind_memo_hit) {
-            const u64 cur_tick = runtime.CurrentTick();
-            if (!bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+            const u64 stamp = UsageStamp();
+            if (!bind_memo->usage_marked || bind_memo->stamp != stamp) {
                 buffer.MarkUsage(offset, size);
-                bind_memo->tick = cur_tick;
+                bind_memo->stamp = stamp;
                 bind_memo->usage_marked = true;
             }
         } else {
@@ -4325,10 +4347,10 @@ void BufferCache<P>::BindHostComputeUniformBuffers() {
             bind_memo != nullptr && !Nx2Owes(binding.device_addr, size) &&
             BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size);
         if (bind_memo_hit) {
-            const u64 cur_tick = runtime.CurrentTick();
-            if (!bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+            const u64 stamp = UsageStamp();
+            if (!bind_memo->usage_marked || bind_memo->stamp != stamp) {
                 buffer.MarkUsage(offset, size);
-                bind_memo->tick = cur_tick;
+                bind_memo->stamp = stamp;
                 bind_memo->usage_marked = true;
             }
         } else {
@@ -4381,10 +4403,10 @@ void BufferCache<P>::BindHostComputeStorageBuffers() {
             bind_memo != nullptr && !Nx2Owes(binding.device_addr, size) &&
             BindMemoSyncHit(*bind_memo, binding.buffer_id, binding.device_addr, size);
         if (bind_memo_hit) {
-            const u64 cur_tick = runtime.CurrentTick();
-            if (!bind_memo->usage_marked || bind_memo->tick != cur_tick) {
+            const u64 stamp = UsageStamp();
+            if (!bind_memo->usage_marked || bind_memo->stamp != stamp) {
                 buffer.MarkUsage(offset, size);
-                bind_memo->tick = cur_tick;
+                bind_memo->stamp = stamp;
                 bind_memo->usage_marked = true;
             }
         } else {
@@ -5417,9 +5439,15 @@ typename BufferCache<P>::OverlapResult BufferCache<P>::ResolveOverlaps(DAddr dev
             const DAddr shared_end =
                 (std::min)(overlap_device_addr + overlap.SizeBytes(), wanted_end);
             if (shared_end <= shared_begin + CACHING_PAGESIZE) {
-                overlap.Pick();
-                cut_ids.push_back(overlap_id);
-                continue;
+                if (!VideoCommon::GpuSplit::LendsToRender() ||
+                    !IsRegionGpuModified(overlap_device_addr, overlap.SizeBytes())) {
+                    overlap.Pick();
+                    cut_ids.push_back(overlap_id);
+                    continue;
+                }
+                // GPUBack holds the cache lock and the copy would be in its unfinished packet.
+                // Join on the GPU instead; GPURender downloads and cuts the result at TickFrame.
+                deferred_cuts.push_back(overlap_device_addr);
             }
         }
         overlap_ids.push_back(overlap_id);
@@ -5473,7 +5501,7 @@ void BufferCache<P>::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
     new_buffer.MarkUsage(copies[0].dst_offset, copies[0].size);
     runtime.CopyBuffer(new_buffer, overlap, copies, true);
 #ifdef LICHII_LEGACY
-    if (immediately_free)
+    if (immediately_free && !VideoCommon::GpuSplit::LendsToRender())
         runtime.Finish();
 #endif
     DeleteBuffer(overlap_id, true);
@@ -6226,7 +6254,7 @@ void BufferCache<P>::DeleteBuffer(BufferId buffer_id, bool do_not_mark) {
         }
     }
 #ifdef LICHII_LEGACY
-    if (!do_not_mark || !immediately_free)
+    if (!do_not_mark || !immediately_free || VideoCommon::GpuSplit::LendsToRender())
 #endif
         delayed_destruction_ring.Push(std::move(slot_buffers[buffer_id]));
 

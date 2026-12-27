@@ -8,6 +8,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <optional>
 #include <thread>
 
 #include "common/display_hdr.h"
@@ -221,8 +222,8 @@ PresentManager::PresentManager(const vk::Instance& instance_,
 }
 
 void PresentManager::StartPresentThread() {
-    use_present_thread = true;
     present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
+    use_present_thread = true;
 }
 
 void PresentManager::LogPacing(const Frame* frame, std::chrono::steady_clock::duration took,
@@ -270,22 +271,26 @@ Frame* PresentManager::GetRenderFrame() {
     std::unique_lock lock{free_mutex};
     free_cv.wait(lock, [this] { return !free_queue.empty(); });
 
-    // Take the frame from the queue
     Frame* frame = free_queue.front();
-    free_queue.pop_front();
 
     // Wait for the presentation to be finished so all frame resources are free
-    if (frame->present_done.Wait() == VK_ERROR_DEVICE_LOST) {
+    const VkResult status = frame->present_done.Wait();
+    if (status == VK_ERROR_DEVICE_LOST) {
         device.ReportLoss();
     }
+    vk::Check(status);
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
     Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::FreeFrame, waiting);
     frame->ResetForRender();
+    free_queue.pop_front();
     return frame;
 }
 
 void PresentManager::Present(Frame* frame) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    frame->external_submission = false;
+#endif
     if (!use_present_thread && Settings::values.frame_gen.GetValue()) {
         // Frame generation was turned on from the status bar while a game runs. Earlier frames
         // were presented here, so none are in flight.
@@ -740,7 +745,14 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // keeps timing out) must not hold this frame for ever. The swapchain stays marked outdated,
     // so the next frame recreates it again (RomainROCH, #2626).
     u32 acquire_attempts = 0;
+#ifdef LICHII_ENABLE_VTX_HLE
+    const auto external_frame =
+        frame->external_submission ? std::optional{frame->index} : std::nullopt;
+    while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents,
+                                      external_frame)) {
+#else
     while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents)) {
+#endif
         if (++acquire_attempts >= MAX_PRESENT_ATTEMPTS) {
             DiscardFrame(frame);
             return;

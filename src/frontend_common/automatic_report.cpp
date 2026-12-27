@@ -53,7 +53,7 @@ constexpr auto SettingNames = std::to_array<std::string_view>({
     "cpuopt_unsafe_ignore_standard_fpcr", "cpuopt_unsafe_inaccurate_nan",
     "cpuopt_unsafe_fastmem_check", "cpuopt_unsafe_ignore_global_monitor",
     // Graphics
-    "backend", "resolution_setup", "use_vsync", "fps_limit", "nx2_frame_rate_limit",
+    "backend", "graphics_path", "resolution_setup", "use_vsync", "fps_limit", "nx2_frame_rate_limit",
     "scaling_filter", "anti_aliasing", "oot_anti_aliasing", "aspect_ratio", "fullscreen_mode",
     "hdr_mode", "hdr_swapchain", "game_dlss_network", "nvidia_dlss", "nvidia_dlss_quality",
     "nvidia_dlss_preset", "ocarina_fsr", "amd_fsr4", "post_shader_enabled",
@@ -355,6 +355,11 @@ json Report(const SessionFacts& facts) {
         {"failure", EmptyFailure()},
         {"settings", ChangedSettings()},
     };
+    if (facts.in_game && facts.vtx_hle_active &&
+        (out["settings"].contains("graphics_path") || *facts.vtx_hle_active ||
+         Settings::ResolveNvnHle().hle)) {
+        out["settings"]["vtx_hle_active"] = *facts.vtx_hle_active;
+    }
     // Homebrew has other IDs.
     if (const u64 family = facts.program_id >> 48; family == 0x0100 || family == 0x0400) {
         out["game"] = {{"program_id", fmt::format("{:016X}", facts.program_id)},

@@ -1417,7 +1417,7 @@ std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     TrackDatagram(nullptr, true);
 
     int native_flags = 0;
-#ifdef __unix__
+#ifdef MSG_NOSIGNAL
     native_flags |= MSG_NOSIGNAL; // do not send us SIGPIPE
 #endif
     return Transfer(flags, [&](int host_flags) -> std::pair<s32, Errno> {
@@ -1448,11 +1448,16 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
         to = host_addr_in.Get();
     }
     const int to_len = static_cast<int>(host_addr_in.len);
+    int native_flags = 0;
+#ifdef MSG_NOSIGNAL
+    native_flags |= MSG_NOSIGNAL; // as in Send
+#endif
     TrackDatagram(addr, true);
 
     return Transfer(static_cast<int>(flags), [&](int host_flags) -> std::pair<s32, Errno> {
-        const auto result = sendto(fd, reinterpret_cast<const char*>(message.data()),
-                                   static_cast<int>(message.size()), host_flags, to, to_len);
+        const auto result =
+            sendto(fd, reinterpret_cast<const char*>(message.data()),
+                   static_cast<int>(message.size()), native_flags | host_flags, to, to_len);
         if (result != SOCKET_ERROR) {
             return {static_cast<s32>(result), Errno::SUCCESS};
         }

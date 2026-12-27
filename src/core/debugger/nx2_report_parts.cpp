@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -19,6 +20,7 @@
 #include "common/fs/fs_util.h"
 #include "common/memory_detect.h"
 #include "common/nx2_activity.h"
+#include "common/settings.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/nx2_report_parts.h"
@@ -34,8 +36,12 @@
 #include "core/hle/kernel/k_synchronization_object.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/hle_running.h"
+#endif
 #include "core/hle/service/kernel_helpers.h"
 #include "video_core/nx2_refused_shaders.h"
+#include "video_core/renderer_base.h"
 
 namespace Core::Nx2Debug {
 namespace {
@@ -51,6 +57,33 @@ constexpr size_t MaxModFolderDepth = 32;
 
 double Rounded(double value, double steps) {
     return std::round(value * steps) / steps;
+}
+
+std::string_view VtxFallback(Settings::NvnHleReason reason, bool vulkan) {
+    if (reason == Settings::NvnHleReason::NotSwitch2) {
+        return Settings::NvnHleReasonText(reason);
+    }
+#ifndef LICHII_ENABLE_VTX_HLE
+    return "This build does not include VTX-HLE.";
+#else
+    constexpr auto known = std::to_array<std::string_view>({
+        "This game has no supported NVN graphics entry point.",
+        "VTX-HLE requires Vulkan buffer device addresses and 64-bit shader integers.",
+        "VTX-HLE requires Vulkan timeline semaphores.",
+        "VTX-HLE requires the Vulkan command vkWaitSemaphores.",
+        "VTX-HLE requires the Vulkan command vkGetSemaphoreCounterValue.",
+        "VTX-HLE requires compute subgroups of at least 32 lanes or support for "
+        "requesting a 32-lane compute subgroup.",
+    });
+    const auto failure = Settings::GetNvnFallbackReason();
+    if (const auto found = std::ranges::find(known, failure); found != known.end()) {
+        return *found;
+    }
+    if (failure.starts_with("VTX-HLE initialization failed:")) {
+        return "VTX-HLE initialization failed.";
+    }
+    return vulkan ? "VTX-HLE is inactive." : "VTX-HLE requires Vulkan.";
+#endif
 }
 
 /// Whether folder is a link to a place outside parent, whose files are not the mod's own.
@@ -180,6 +213,31 @@ std::string DescribeWait(const GuestThread& guest) {
 }
 
 } // Anonymous namespace
+
+bool VtxHleActive(VideoCore::RendererBase& renderer) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    return renderer.NvnSink() && NvnHle::HleRenderEntryReady();
+#else
+    return false;
+#endif
+}
+
+json GpuReport(const VideoCore::RendererDeviceInfo& device, bool vulkan,
+               Settings::NvnHleChoice choice, bool vtx_active) {
+    const bool selected = Settings::values.graphics_path.GetValue() == Settings::GraphicsPath::Hle;
+    const bool requested = choice.hle || choice.reason == Settings::NvnHleReason::NotSwitch2;
+    json gpu = {{"renderer", vulkan ? "vulkan" : "other"},
+                {"device", device.model},
+                {"driver", device.driver},
+                {"api", device.api_version.empty() ? device.api : device.api_version},
+                {"graphics_path_setting", selected ? "vtx_hle" : "emulated"},
+                {"graphics_path", vtx_active ? "vtx_hle" : "emulated"},
+                {"vtx_hle_requested", requested}};
+    if (requested && !vtx_active) {
+        gpu["vtx_hle_fallback"] = VtxFallback(choice.reason, vulkan);
+    }
+    return gpu;
+}
 
 std::string_view ReportState(const Liveness& live) {
     if (!live.powered) {

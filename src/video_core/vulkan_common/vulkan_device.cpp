@@ -39,6 +39,10 @@
 #include "common/settings_enums.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_vulkan/line_rasterization.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "shader_recompiler/vtx/bindless_table.h"
+#include "video_core/vulkan_common/vulkan_memory_budget.h"
+#endif
 #include "video_core/vulkan_common/graphics_pipeline_library_policy.h"
 #include "video_core/vulkan_common/integrated_vram_cap.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
@@ -588,6 +592,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                const vk::InstanceDispatch& dld_)
     : instance{instance_}, dld{dld_}, physical{physical_},
     format_properties(GetFormatProperties(physical)) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    vtx_requested = Settings::ResolveNvnHle().hle && Settings::GetNvnFallbackReason().empty();
+#endif
     // Get suitability and device properties.
     const bool is_suitable = GetSuitability(surface != VkSurfaceKHR{});
 
@@ -873,6 +880,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         properties.properties.limits.maxVertexInputBindings = 32;
     }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    const bool vtx_hle = vtx_requested && features.buffer_device_address.bufferDeviceAddress &&
+                         IsShaderInt64Supported();
+    if (vtx_hle && supported_extensions.contains(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        loaded_extensions.insert(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+#else
+    constexpr bool vtx_hle = false;
+#endif
     const auto dyna_state = Settings::values.dyna_state.GetValue();
     switch (dyna_state) {
     case Settings::ExtendedDynamicState::Disabled:
@@ -896,6 +912,11 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         dynamic_state3_enables = false;
         break;
     case Settings::ExtendedDynamicState::EDS2:
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (vtx_hle && Settings::values.nvn_pipeline_library.GetValue()) {
+            break;
+        }
+#endif
         // Level 2: Enable EDS1 + EDS2, disable EDS3
         RemoveExtensionFeature(extensions.extended_dynamic_state3, features.extended_dynamic_state3,
                               VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
@@ -908,8 +929,18 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         break;
     }
 
+    if (vtx_hle && !extensions.extended_dynamic_state3) {
+        dynamic_state3_depth_clamp_enable = false;
+        dynamic_state3_logic_op_enable = false;
+        dynamic_state3_line_raster_mode = false;
+        dynamic_state3_conservative_raster_mode = false;
+        dynamic_state3_line_stipple_enable = false;
+        dynamic_state3_alpha_to_coverage = false;
+        dynamic_state3_alpha_to_one = false;
+    }
+
     // VK_EXT_vertex_input_dynamic_state
-    if (!Settings::values.vertex_input_dynamic_state.GetValue()) {
+    if (!vtx_hle && !Settings::values.vertex_input_dynamic_state.GetValue()) {
         RemoveExtensionFeature(extensions.vertex_input_dynamic_state, features.vertex_input_dynamic_state, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
     }
 
@@ -926,12 +957,14 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
         descriptor_indexing.shaderInputAttachmentArrayNonUniformIndexing = false;
         descriptor_indexing.descriptorBindingUniformBufferUpdateAfterBind = false;
-        descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind = false;
+        descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind =
+            vtx_hle && descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind;
         descriptor_indexing.descriptorBindingStorageImageUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingStorageBufferUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingUniformTexelBufferUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingStorageTexelBufferUpdateAfterBind = false;
-        descriptor_indexing.descriptorBindingUpdateUnusedWhilePending = false;
+        descriptor_indexing.descriptorBindingUpdateUnusedWhilePending =
+            vtx_hle && descriptor_indexing.descriptorBindingUpdateUnusedWhilePending;
         descriptor_indexing.descriptorBindingVariableDescriptorCount = false;
         // The fsr4-vk port's shaders declare runtime descriptor arrays.
         descriptor_indexing.runtimeDescriptorArray =
@@ -949,11 +982,13 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     // it, but leave Eglantine's own buffers as they are without descriptor buffers.
     const bool dlss_wants_device_address =
         streamline_extensions && features.buffer_device_address.bufferDeviceAddress;
-    if (!extensions.descriptor_buffer && dlss_wants_device_address) {
+    if (!vtx_hle && !extensions.descriptor_buffer && dlss_wants_device_address) {
         extensions.buffer_device_address = false;
     } else
 #endif
-    if (!extensions.descriptor_buffer) {
+    if (vtx_hle) {
+        extensions.buffer_device_address = true;
+    } else if (!extensions.descriptor_buffer) {
         RemoveExtensionFeature(extensions.buffer_device_address, features.buffer_device_address,
                                VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     }
@@ -1922,6 +1957,12 @@ bool Device::GetSuitability(bool requires_swapchain) {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
         SetNext(next, properties.descriptor_buffer);
     }
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (extensions.mesh_shader && vtx_requested) {
+        properties.mesh_shader.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+        SetNext(next, properties.mesh_shader);
+    }
+#endif
     if (extensions.graphics_pipeline_library) {
         properties.graphics_pipeline_library.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
@@ -2074,6 +2115,12 @@ void Device::RemoveUnsuitableExtensions() {
     extensions.color_write_enable = features.color_write_enable.colorWriteEnable;
     RemoveExtensionFeatureIfUnsuitable(extensions.color_write_enable, features.color_write_enable,
                                        VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+
+    // VK_EXT_conditional_rendering
+    extensions.conditional_rendering = features.conditional_rendering.conditionalRendering;
+    RemoveExtensionFeatureIfUnsuitable(extensions.conditional_rendering,
+                                       features.conditional_rendering,
+                                       VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
 
     // VK_EXT_custom_border_color
     if (extensions.custom_border_color) {
@@ -2622,6 +2669,54 @@ u64 Device::GetDeviceMemoryUsage() const {
     }
     return result;
 }
+
+#ifdef LICHII_ENABLE_VTX_HLE
+bool Device::IsBindlessTableSupported() const {
+    constexpr u32 images = VtxShader::BINDLESS_TEXTURE_CAPACITY * VtxShader::BINDLESS_CLASS_COUNT *
+                           VtxShader::BINDLESS_TYPE_COUNT;
+    const auto& indexing = features.descriptor_indexing;
+    const auto& limits = properties.descriptor_indexing;
+    return indexing.shaderSampledImageArrayNonUniformIndexing &&
+           indexing.descriptorBindingPartiallyBound &&
+           indexing.descriptorBindingSampledImageUpdateAfterBind &&
+           indexing.descriptorBindingUpdateUnusedWhilePending &&
+           features.features.shaderSampledImageArrayDynamicIndexing &&
+           limits.maxPerStageDescriptorUpdateAfterBindSampledImages >= images &&
+           limits.maxDescriptorSetUpdateAfterBindSampledImages >= images &&
+           limits.maxPerStageDescriptorUpdateAfterBindSamplers >=
+               VtxShader::BINDLESS_SAMPLER_CAPACITY &&
+           limits.maxDescriptorSetUpdateAfterBindSamplers >= VtxShader::BINDLESS_SAMPLER_CAPACITY &&
+           limits.maxPerStageUpdateAfterBindResources >= images + VtxShader::BINDLESS_SAMPLER_CAPACITY;
+}
+
+Device::DeviceMemoryPressure Device::GetDeviceMemoryPressure(VmaAllocator replay_allocator) const {
+    if (!extensions.memory_budget) {
+        return {};
+    }
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    physical.GetMemoryProperties(&budget);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> heap_budgets{};
+    if (allocator != nullptr) {
+        vmaGetHeapBudgets(allocator, heap_budgets.data());
+    }
+    const u64 main_budget = heap_size_limit != 0
+                                ? (std::min)(budget.heapBudget[main_heap], heap_size_limit)
+                                : budget.heapBudget[main_heap];
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> replay_budgets;
+    std::span<const VmaBudget> replay;
+    if (replay_allocator && replay_allocator != allocator) {
+        vmaGetHeapBudgets(replay_allocator, replay_budgets.data());
+        replay = replay_budgets;
+    }
+    auto result = CalculateDeviceMemoryPressure(valid_heap_memory, main_heap, main_budget,
+                                                budget.heapUsage, heap_budgets, replay);
+    if (is_integrated) {
+        result.budget = (std::min)(result.budget, device_access_memory);
+    }
+    return result;
+}
+#endif
 
 u64 Device::GetDeviceMemorySlack() const {
     if (allocator == nullptr) {

@@ -433,9 +433,10 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
         if (probe_result == VK_SUCCESS) {
             bytes = device.GetLogical().GetImageMemoryRequirements(probe).size;
             dld.vkDestroyImage(*device.GetLogical(), probe, nullptr);
-        } else if (preparation_limit && (probe_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
-                                         probe_result == VK_ERROR_OUT_OF_HOST_MEMORY)) {
-            failed_preparations.fetch_add(1, std::memory_order_relaxed);
+        } else if (preparation_limit) {
+            if (vk::IsMemoryError(probe_result)) {
+                failed_preparations.fetch_add(1, std::memory_order_relaxed);
+            }
             return probe_result;
         }
     }

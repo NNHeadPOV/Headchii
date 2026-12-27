@@ -848,6 +848,28 @@ TEST_CASE("A staging buffer the device has no memory for is nothing, or an excep
     }
 }
 
+TEST_CASE("Vulkan defers CPU asynchronous ASTC preparation without native support",
+          "[video_core][vulkan][upload_staging_memory][texture_ahead]") {
+    const auto h = std::make_unique<Harness>(false);
+    REQUIRE_FALSE(h->device->IsOptimalAstcSupported());
+    auto& decode = Settings::values.accelerate_astc;
+    const auto previous = decode.GetValue();
+    SCOPE_EXIT {
+        decode.SetValue(previous);
+    };
+    VideoCommon::ImageInfo info;
+    info.format = VideoCore::Surface::PixelFormat::ASTC_2D_4X4_UNORM;
+    info.type = VideoCommon::ImageType::e2D;
+    info.size = {64, 64, 1};
+    info.resources = {1, 1};
+    decode.SetValue(Settings::AstcDecodeMode::Cpu);
+    CHECK(h->runtime->CanPrepareTexture(info));
+    decode.SetValue(Settings::AstcDecodeMode::CpuAsynchronous);
+    CHECK_FALSE(h->runtime->CanPrepareTexture(info));
+    info.format = VideoCore::Surface::PixelFormat::BC7_UNORM;
+    CHECK(h->runtime->CanPrepareTexture(info));
+}
+
 TEST_CASE("An ASTC array is transcoded in the batches the device has memory for",
           "[video_core][vulkan][upload_staging_memory]") {
     const auto array =

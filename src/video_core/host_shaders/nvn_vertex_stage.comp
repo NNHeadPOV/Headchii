@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 450
+
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Source {
+    uvec4 source[];
+};
+
+layout(std430, binding = 1) writeonly buffer Destination {
+    uvec4 destination[];
+};
+
+layout(std430, binding = 2) readonly buffer Tasks {
+    uvec4 tasks[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint first_task;
+} pc;
+
+void main() {
+    const uvec4 task = tasks[pc.first_task + gl_WorkGroupID.x];
+    for (uint unit = gl_LocalInvocationID.x; unit < task.z; unit += 256u) {
+        destination[task.y + unit] = source[task.x + unit];
+    }
+}

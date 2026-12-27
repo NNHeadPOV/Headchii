@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <vector>
 #include <boost/container/deque.hpp>
 
 #include "common/common_types.h"
@@ -59,6 +60,10 @@ struct Frame {
     vk::Semaphore render_ready;
     vk::Fence present_done;
     bool storage_capable{};
+#ifdef LICHII_ENABLE_VTX_HLE
+    bool external_submission{};
+    VkRect2D submitted_picture{};
+#endif
     /// Time the present thread leaves before presenting the next frame. Frame generation sets it
     /// on generated frames, so they share the screen time evenly with the real ones.
     std::chrono::nanoseconds present_spacing{};
@@ -89,11 +94,16 @@ public:
     /// Enable before handing the presenter to a producer that submits its own Vulkan work.
     void EnablePresentThread();
     [[nodiscard]] bool UsesPresentThread() const { return use_present_thread; }
-    [[nodiscard]] VkFormat FrameFormat() const { return SwapchainImageFormat(); }
+    [[nodiscard]] VkFormat FrameFormat() const {
+        return GetFrameImageFormat(VK_FORMAT_B8G8R8A8_UNORM);
+    }
     [[nodiscard]] Frame* TryGetRenderFrame();
 
     /// The producer has already queued a signal of render_ready.
     void PresentSubmitted(Frame* frame);
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] std::vector<u8> CaptureSubmittedFrame();
+#endif
     /// The producer abandoned the frame without submitting any work for it.
     void ReturnFrame(Frame* frame);
     void DrainForResize();

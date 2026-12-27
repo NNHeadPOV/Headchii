@@ -1238,6 +1238,7 @@ add_library(core STATIC
     loader/xci.h
     memory.cpp
     memory.h
+    nx2_protect_stats.h
     memory/cheat_engine.cpp
     memory/cheat_engine.h
     memory/dmnt_cheat_types.h
@@ -1419,3 +1420,48 @@ if (ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
 endif()
 
 create_target_directory_groups(core)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(core PRIVATE
+        arm/dynarmic/nvn_scalar_svc.h
+        hle/nvn/aapcs64.h
+        hle/nvn/bridge.cpp
+        hle/nvn/bridge.h
+        hle/nvn/config.h
+        hle/nvn/dynsym.cpp
+        hle/nvn/dynsym.h
+        hle/nvn/function_table.cpp
+        hle/nvn/function_table.h
+        hle/nvn/functions_buffer.cpp
+        hle/nvn/functions_cmdbuf.cpp
+        hle/nvn/functions_cmdbuf_bind.cpp
+        hle/nvn/functions_device.cpp
+        hle/nvn/functions_dlss.cpp
+        hle/nvn/functions_event.cpp
+        hle/nvn/functions_native_image.cpp
+        hle/nvn/functions_nv.cpp
+        hle/nvn/functions_pool.cpp
+        hle/nvn/functions_program.cpp
+        hle/nvn/functions_queue.cpp
+        hle/nvn/functions_sampler.cpp
+        hle/nvn/functions_state.cpp
+        hle/nvn/functions_sync.cpp
+        hle/nvn/functions_texture.cpp
+        hle/nvn/functions_window.cpp
+        hle/nvn/hle_call.h
+        hle/nvn/hle_running.h
+        hle/nvn/hle_runtime.cpp
+        hle/nvn/hle_runtime.h
+        hle/nvn/present_pacing.h
+        hle/nvn/sdk_device_info.cpp
+        hle/nvn/sdk_device_info.h
+        hle/nvn/sdk_dlss_layout.cpp
+        hle/nvn/sdk_dlss_layout.h
+        hle/nvn/sdk_impl_table.cpp
+        hle/nvn/sdk_impl_table.h
+        hle/nvn/thunk_encoding.cpp
+        hle/nvn/thunk_encoding.h
+        hle/service/nx2_frame_interval_driver.h
+        hle/service/nx2_native_image_directory.h
+    )
+endif()

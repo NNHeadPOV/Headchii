@@ -85,6 +85,7 @@
 #include "lichii/spotlight/widgets.h"
 #include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/qt_config.h"
+#include "qt_common/config/shared_translation.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 #include "ui_configure.h"
@@ -810,6 +811,8 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                              QStringLiteral("aspect_ratio|%1").arg(tr("Aspect ratio")),
                              QStringLiteral("fullscreen_mode|%1").arg(tr("Fullscreen mode")),
                              QStringLiteral("fullscreen_on_start"),
+                             QStringLiteral("graphics_path|%1|%2")
+                                 .arg(tr("Graphics path"), ConfigurationShared::GraphicsPathDescription()),
                              QStringLiteral("backend|%1").arg(tr("Graphics API")),
                              QStringLiteral("vulkan_device|%1").arg(tr("GPU"))},
                             main},

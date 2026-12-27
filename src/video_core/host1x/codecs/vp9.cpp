@@ -3,7 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm> // for std::copy
+#include <algorithm> // for std::copy, std::clamp
 #include <bit>
 #include <numeric>
 
@@ -813,12 +813,17 @@ VpxBitStreamWriter VP9::ComposeUncompressedHeader() {
     const s32 min_tile_cols_log2 = CalcMinLog2TileCols(current_frame_info.frame_size.width);
     const s32 max_tile_cols_log2 = CalcMaxLog2TileCols(current_frame_info.frame_size.width);
 
-    const s32 tile_cols_log2_diff = current_frame_info.log2_tile_cols - min_tile_cols_log2;
+    // The guest-supplied log2_tile_cols is not validated against the frame width.
+    // Clamp it to the range mandated by section 6.2.14 of the VP9 specification
+    // before it scales the increment-mask shift below (1 << diff is UB otherwise).
+    const s32 log2_tile_cols =
+        std::clamp(current_frame_info.log2_tile_cols, min_tile_cols_log2, max_tile_cols_log2);
+    const s32 tile_cols_log2_diff = log2_tile_cols - min_tile_cols_log2;
     const s32 tile_cols_log2_inc_mask = (1 << tile_cols_log2_diff) - 1;
 
     // If it's less than the maximum, we need to add an extra 0 on the bitstream
     // to indicate that it should stop reading.
-    if (current_frame_info.log2_tile_cols < max_tile_cols_log2) {
+    if (log2_tile_cols < max_tile_cols_log2) {
         uncomp_writer.WriteU(tile_cols_log2_inc_mask << 1, tile_cols_log2_diff + 1);
     } else {
         uncomp_writer.WriteU(tile_cols_log2_inc_mask, tile_cols_log2_diff);

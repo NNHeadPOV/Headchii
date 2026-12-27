@@ -536,6 +536,11 @@ static void A64GetSetElimination(IR::Block& block) {
     const auto do_get = [&block](RegisterInfo& info, bool is_valid, Iterator get_inst, TrackingType tracking_type) {
         if (is_valid && !info.register_value.IsEmpty() && info.tracking_type == tracking_type) {
             get_inst->ReplaceUsesWith(info.register_value);
+        } else if (is_valid && info.set_instruction_present && info.tracking_type == TrackingType::D &&
+                   tracking_type == TrackingType::Q && !info.register_value.IsImmediate() &&
+                   info.register_value.GetInstRecursive()->GetOpcode() == IR::Opcode::VectorZeroUpper) {
+            // The D write already provides all 128 bits, including the cleared upper half.
+            get_inst->ReplaceUsesWith(info.register_value);
         } else if (is_valid && !info.register_value.IsEmpty()
             && tracking_type == TrackingType::W
             && info.tracking_type == TrackingType::X) {
@@ -1260,6 +1265,17 @@ static void DeadCodeElimination(IR::Block& block) {
             it->Invalidate();
 }
 
+/// Points each Identity at the value that its chain ends at. FlagsPass goes from the last instruction
+/// to the first: a read of the carry or of the GE flags is replaced with the read before it, which
+/// only becomes an Identity after that. The passes that follow would walk that chain for each link.
+/// The users of an Identity are left as they are: a pseudo-operation among them would move to the
+/// instruction that makes the value, and constant propagation doesn't fold one that has any.
+static void FlattenIdentities(IR::Block& block) {
+    for (auto& inst : block.instructions)
+        if (inst.GetOpcode() == IR::Opcode::Identity && inst.GetArg(0).IsIdentity())
+            inst.SetArg(0, inst.GetArg(0).ResolveIdentity());
+}
+
 static void IdentityRemovalPass(IR::Block& block) {
     boost::container::small_vector<IR::Inst*, 128> to_invalidate;
     for (auto it = block.instructions.begin(); it != block.instructions.end();) {
@@ -1509,6 +1525,7 @@ void Optimize(IR::Block& block, const A32::UserConfig& conf, const Optimization:
     Optimization::NamingPass(block);
     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
         Optimization::A32GetSetElimination(block, {.convert_nzc_to_nz = true});
+        Optimization::FlattenIdentities(block);
         Optimization::DeadCodeElimination(block);
     }
     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {

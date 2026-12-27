@@ -3,10 +3,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
+#include "core/hle/kernel/k_process.h"
 #include "core/hle/service/am/applet.h"
 #include "core/hle/service/am/event_observer.h"
+#include "core/hle/service/am/process_holder.h"
 #include "core/hle/service/am/window_system.h"
 
 namespace Service::AM {
@@ -59,14 +63,14 @@ EventObserver::~EventObserver() {
     }
 }
 
-void EventObserver::TrackAppletProcess(Applet& applet) {
+void EventObserver::TrackAppletProcess(std::shared_ptr<Applet> applet) {
     // Don't observe dummy processes.
-    if (!applet.process->IsInitialized()) {
+    if (!applet->process->IsInitialized()) {
         return;
     }
 
     // Allocate new holder.
-    auto* holder = new ProcessHolder(applet, *applet.process);
+    auto* holder = new ProcessHolder(m_system.Kernel(), std::move(applet));
     holder->SetUserData(static_cast<uintptr_t>(UserDataTag::AppletProcess));
 
     // Insert into list.
@@ -129,35 +133,32 @@ void EventObserver::OnWakeupEvent() {
 }
 
 void EventObserver::OnProcessEvent(ProcessHolder* holder) {
+    // Freed after the locks: this may be all that is left of the applet, whose lock is one of them.
+    const std::shared_ptr<Applet> applet = holder->GetApplet();
+    std::unique_ptr<ProcessHolder> finished_holder;
+
     // Check process state.
-    auto& applet = holder->GetApplet();
-    auto& process = holder->GetProcess();
     {
-        std::scoped_lock lk{m_lock, applet.lock};
+        std::scoped_lock lk{m_lock, applet->lock};
+        auto& process = holder->GetProcess();
         if (process.IsTerminated()) {
-            // Destroy the holder.
-            this->DestroyAppletProcessHolderLocked(holder);
+            // Remove the holder from the owned list.
+            m_process_holder_list.erase(m_process_holder_list.iterator_to(*holder));
+            finished_holder.reset(holder);
         } else {
             // Reset signaled state.
-            process.ResetSignal();
+            process.Reset(m_system.Kernel());
 
             // Relink wakeup event.
             holder->LinkToMultiWait(std::addressof(m_deferred_wait_list));
         }
 
         // Set running.
-        applet.is_process_running = process.IsRunning();
+        applet->is_process_running = applet->process->IsRunning();
     }
 
     // Perform recalculation.
     m_window_system.Update();
-}
-
-void EventObserver::DestroyAppletProcessHolderLocked(ProcessHolder* holder) {
-    // Remove from owned list.
-    m_process_holder_list.erase(m_process_holder_list.iterator_to(*holder));
-    // Destroy and free.
-    delete holder;
 }
 
 } // namespace Service::AM

@@ -997,6 +997,20 @@ private:
     void InvalidateScale(Image& image);
     bool ScaleUp(Image& image);
     bool ScaleDown(Image& image);
+    /// Refuses the scale of every image that reaches a refused one through aliases. One that is
+    /// scaled already would otherwise keep taking its aliases back up.
+    void RefuseScaleOfAliases() noexcept;
+    struct MarkedRefusals {
+        size_t images = 0;
+        bool any_scaled = false;
+    };
+    /// Marks those images. Returns how many weren't marked, and whether one of them is scaled.
+    MarkedRefusals SpreadScaleRefusals() noexcept;
+    /// Has the next draw look at the bound targets again, a fast one too.
+    void LookAtTargetsAgain() noexcept;
+    /// Lets the images scale again that only a deleted one kept at their own size. Once a frame,
+    /// since it looks at every image, and one frame can delete many.
+    void LiftAliasRefusals() noexcept;
     u64 GetScaledImageSizeBytes(const ImageBase& image);
 
     /// The device memory an image counts for in total_used_memory between two driver readings:
@@ -1027,9 +1041,17 @@ private:
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
     bool has_failed_render_target = false;
-    /// SynchronizeAliases took an image back to its own size because an alias's scaled copy got no
-    /// memory. If it is a render target, the others have to follow (UpdateRenderTargets).
+    /// SynchronizeAliases took an image back to its own size because the scaled copy of an
+    /// image it reaches through aliases got no memory. If it is a render target, the others have
+    /// to follow (UpdateRenderTargets).
     bool alias_refused_scale = false;
+    /// The next draw or clear has to look at the bound targets' scale again (LookAtTargetsAgain).
+    /// Not a dirty flag of the engine: with the render thread on, the end of a frame and posted
+    /// dispatches run there while another thread writes the engine's registers and flags. Only the
+    /// owner of the texture cache uses this one.
+    bool look_at_targets_again = false;
+    /// An image that refused its aliases' scale, or passed that on, was deleted this frame.
+    bool alias_refusals_stale = false;
     Churn churn;
     u64 image_view_removal_serial = 0;
     u64 image_structure_serial = 0;
@@ -1257,6 +1279,7 @@ private:
         u64 budget{};       ///< The driver's, read now and then
         u64 paused_until{}; ///< frame_tick; device memory ran out
         size_t checked{};   ///< The place in `images` last checked for changes
+        u32 usage_revision{}; ///< Changes when driver usage replaces the estimate
         u32 made_by_draws{};
         bool busy{};          ///< The last frame's draws made some themselves
         bool due{};           ///< This frame's step is still to be done

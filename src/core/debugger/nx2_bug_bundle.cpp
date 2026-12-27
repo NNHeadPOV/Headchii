@@ -441,6 +441,9 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
 
     const bool vulkan =
         Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan;
+    auto& renderer = system.GPU().Renderer();
+    const auto& device = renderer.GetDeviceInfo();
+    report["gpu"] = GpuReport(device, vulkan, Settings::ResolveNvnHle(), VtxHleActive(renderer));
     const auto frames_shown = [] {
         return Common::Nx2Activity::g_gpu.presents.load(std::memory_order_relaxed) +
                g_nx2_present_count.load(std::memory_order_relaxed);
@@ -470,11 +473,6 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
         options.on_screenshot(screenshot);
     }
 
-    const auto& device = system.GPU().Renderer().GetDeviceInfo();
-    report["gpu"] = {{"renderer", vulkan ? "vulkan" : "other"},
-                     {"device", device.model},
-                     {"driver", device.driver},
-                     {"api", device.api_version.empty() ? device.api : device.api_version}};
     json features = json::object();
     for (const auto& [feature, supported] : device.features) {
         features[feature] = supported;

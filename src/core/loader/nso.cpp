@@ -33,6 +33,11 @@
 #include "core/hle/kernel/k_page_table.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/bridge.h"
+#include "core/hle/nvn/hle_call.h"
+#include "core/hle/nvn/hle_running.h"
+#endif
 #include "core/loader/nso.h"
 #include "core/memory.h"
 
@@ -578,6 +583,25 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(
     }
 #endif
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    const auto nvn_config = Core::NvnHle::ConfigFromEnvironment();
+    std::optional<Core::NvnHle::StandaloneBootstrap> standalone_nvn;
+    if (name == "main" && nvn_config.hle && Settings::CurrentProgramIsSwitch2()) {
+        standalone_nvn = Core::NvnHle::FindStandaloneBootstrap(
+            codeset.memory, text_segment.location, text_segment.size);
+    }
+    const u32 nvn_offset = image_size;
+    const bool reserve_nvn = (name == "sdk" && nvn_config.AnyEnabled()) || standalone_nvn;
+    if (reserve_nvn) {
+        const u64 extended_size = u64{image_size} + Core::NvnHle::Thunk::RegionBytes;
+        if (extended_size > std::numeric_limits<u32>::max() || extended_size > largest_pool) {
+            LOG_ERROR(Loader, "{}: image with NVN thunks is too large", name);
+            return std::nullopt;
+        }
+        image_size = static_cast<u32>(extended_size);
+    }
+#endif
+
     // If we aren't actually loading (i.e. just computing the process code layout), we are done
     if (!load_into_process) {
 #ifdef HAS_NCE
@@ -620,8 +644,31 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(
                      matching_sdk, matching_sdk ? load_base : 0, session ? session->id : 0);
         }
     }
+#ifdef LICHII_ENABLE_VTX_HLE
+    const bool install_nvn = reserve_nvn && process.IsApplication() &&
+                             !Core::NvnHle::HleRenderEntryReady() &&
+                             (standalone_nvn || nvn_config.census ||
+                              Core::NvnHle::HasRenderEntry(codeset.memory));
+    if (install_nvn) {
+        codeset.memory.resize(image_size);
+        codeset.DataSegment().size += Core::NvnHle::Thunk::RegionBytes;
+        auto& bridge = Core::NvnHle::Bridge::Instance();
+        bridge.SetHle(nvn_config.hle);
+        if (nvn_config.hle) {
+            Core::NvnHle::Hle::RegisterAll(bridge);
+        }
+        bridge.PrepareSdk({codeset.memory, nvn_offset, load_base,
+                           Common::HexToString(nso_header.build_id), standalone_nvn});
+    }
+#endif
     LOG_INFO(Loader, "Module {} loaded at {:#x} (size {:#x})", nso_file.GetName(), load_base, image_size);
     process.LoadModule(system.Kernel(), std::move(codeset), load_base, module, text_segment.size);
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (install_nvn) {
+        Core::NvnHle::Bridge::Instance().Activate(&process, load_base + nvn_offset,
+                                                  process.GetProgramId());
+    }
+#endif
     if (name == "main" && process.GetProgramId() == Settings::MarioKartWorldProgramId) {
         process.SetMkwDynamicFpsPatchApplied(mkw_dynamic_fps_patch_applied);
         process.SetMkwFrameModeAddress(

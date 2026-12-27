@@ -215,9 +215,12 @@ TEST_CASE("MaxContinuousRange and submapped ranges from the mapping runs match t
         case 6:
             memory.MapSparse(address, size, big);
             break;
-        default:
-            memory.Unmap(address, (std::min)(size, 1 + random(16) * small_page + random(2) * 0x10));
+        default: {
+            const u64 pages = random(16);
+            const u64 unmap_size = 1 + pages * small_page + random(2) * 0x10;
+            memory.Unmap(address, (std::min)(size, unmap_size));
             break;
+        }
         }
         for (int query = 0; query < 300; ++query) {
             const GPUVAddr query_address = window - 0x10000 + random(window_size + 0x20000);

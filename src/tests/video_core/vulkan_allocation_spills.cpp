@@ -94,6 +94,49 @@ TEST_CASE("Vulkan keeps secondary allocations out of the device's pools",
     CHECK(allocations(secondary) == 0);
 }
 
+TEST_CASE("Vulkan preserves non-memory errors from a preparation probe",
+          "[vulkan_allocation_spills][texture_ahead]") {
+    VideoCore::Tests::VulkanTestDevice test;
+    auto& device = *test.device;
+    Vulkan::MemoryAllocator allocator{device};
+    VkImageCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {32, 32, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    {
+        auto& dispatch = const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader());
+        const auto create = dispatch.vkCreateImage;
+        SCOPE_EXIT {
+            dispatch.vkCreateImage = create;
+        };
+        static thread_local VkResult failure;
+        dispatch.vkCreateImage = [](VkDevice, const VkImageCreateInfo*,
+                                    const VkAllocationCallbacks*, VkImage*) { return failure; };
+        failure = VK_ERROR_UNKNOWN;
+        try {
+            static_cast<void>(allocator.TryCreateImage(ci, false, 1));
+            FAIL("The preparation probe hid a non-memory error");
+        } catch (const Vulkan::vk::Exception& error) {
+            CHECK(error.GetResult() == failure);
+        }
+        CHECK(allocator.FailedPreparations() == 0);
+        failure = VK_ERROR_OUT_OF_HOST_MEMORY;
+        CHECK_FALSE(allocator.TryCreateImage(ci, false, 1));
+        CHECK(allocator.FailedPreparations() == 1);
+        failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        CHECK_FALSE(allocator.TryCreateImage(ci, false, 1));
+        CHECK(allocator.FailedPreparations() == 2);
+        CHECK(allocator.FailedImages() == 0);
+        CHECK(allocator.MemoryPressureEvents() == 0);
+    }
+    CHECK(allocator.TryCreateImage(ci));
+}
+
 TEST_CASE("Vulkan abandons a prepared image if a later storage view runs out of memory",
           "[vulkan_allocation_spills]") {
     VideoCore::Tests::VulkanTestDevice test;

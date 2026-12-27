@@ -3,6 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/scope_exit.h"
 #include "video_core/texture_cache/texture_ahead.h"
 
 namespace {
@@ -32,14 +33,16 @@ Tegra::Texture::TICEntry MakeHeader() {
 
 } // Anonymous namespace
 
-TEST_CASE("Textures ahead: the override is in MiB and bounded", "[video_core][texture_ahead]") {
-    CHECK_FALSE(ParseOverride(nullptr));
-    CHECK_FALSE(ParseOverride(""));
-    CHECK(ParseOverride("0") == u64{0});
-    CHECK(ParseOverride("-5") == u64{0});
-    CHECK(ParseOverride("nonsense") == u64{0});
-    CHECK(ParseOverride("1024") == GiB);
-    CHECK(ParseOverride("999999") == 8 * GiB);
+TEST_CASE("Textures ahead follow the current setting", "[video_core][texture_ahead]") {
+    auto& setting = Settings::values.prepare_textures;
+    const bool previous = setting.GetValue();
+    SCOPE_EXIT {
+        setting.SetValue(previous);
+    };
+    setting.SetValue(false);
+    CHECK(MostHeld() == 0);
+    setting.SetValue(true);
+    CHECK(MostHeld() == 6 * GiB);
 }
 
 TEST_CASE("Textures ahead hold only what others leave free", "[video_core][texture_ahead]") {

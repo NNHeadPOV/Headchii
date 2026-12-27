@@ -4,14 +4,13 @@
 #pragma once
 
 #include <algorithm>
-#include <cstdlib>
 #include <functional>
-#include <optional>
 #include <utility>
 #include <vector>
 
 #include "common/common_types.h"
 #include "common/settings.h"
+#include "video_core/surface.h"
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/textures/texture.h"
@@ -26,8 +25,6 @@
 /// place in the command stream of the frame's first texture lookup. The image is made by the code a
 /// draw uses and is watched for writes from then on. One whose memory was written since is deleted
 /// and made anew, so a draw never sees anything else than without this.
-///
-/// EDEN_NX2_TEXTURE_AHEAD=<MiB> overrides the setting: 0 is off, at most 8192.
 namespace VideoCommon::TextureAhead {
 
 using Tegra::Texture::TICEntry;
@@ -60,25 +57,17 @@ constexpr size_t DropsPerFrame = 64;
 constexpr u64 RoomStep = u64{64} << 20;
 
 constexpr u64 SettingBytes = u64{6} << 30;
-constexpr long MaxOverrideMiB = 8192;
-
-/// EDEN_NX2_TEXTURE_AHEAD in bytes; nothing if it isn't set.
-[[nodiscard]] inline std::optional<u64> ParseOverride(const char* value) noexcept {
-    if (value == nullptr || value[0] == '\0') {
-        return std::nullopt;
-    }
-    const long mib = (std::clamp)(std::strtol(value, nullptr, 10), 0L, MaxOverrideMiB);
-    return static_cast<u64>(mib) << 20;
-}
 
 /// The most device memory textures made ahead may hold; 0 = off.
 [[nodiscard]] inline u64 MostHeld() {
-    static const std::optional<u64> override_bytes =
-        ParseOverride(std::getenv("EDEN_NX2_TEXTURE_AHEAD"));
-    if (override_bytes) {
-        return *override_bytes;
-    }
     return Settings::values.prepare_textures.GetValue() ? SettingBytes : 0;
+}
+
+/// QueueAsyncDecode records a pending job before it stages the initial zero fill. A staging
+/// failure there cannot be rolled back by the synchronous preparation path.
+[[nodiscard]] inline bool UsesAsyncAstc(const ImageInfo& info, bool native_astc) {
+    return !native_astc && VideoCore::Surface::IsPixelFormatASTC(info.format) &&
+           Settings::values.accelerate_astc.GetValue() == Settings::AstcDecodeMode::CpuAsynchronous;
 }
 
 /// What they may hold now: a quarter of the budget, at least 2 GiB, stays free, and so does what
@@ -330,10 +319,11 @@ struct Prepared {
     ImageId image_id{};
     u32 index{}; ///< Its table entry
     u64 hash{};
-    u64 bytes{};        ///< Device allocation bytes (ImageAllocationBytes)
-    u64 memory_bytes{}; ///< ImageMemoryBytes subtracted from total_used_memory
-    bool drop{};        ///< To be deleted
-    bool written{};     ///< With `drop`: because its memory was written
+    u64 bytes{};          ///< Device allocation bytes (ImageAllocationBytes)
+    u64 memory_bytes{};   ///< ImageMemoryBytes subtracted from total_used_memory
+    u32 usage_revision{}; ///< Driver usage refreshes at preparation
+    bool drop{};          ///< To be deleted
+    bool written{};       ///< With `drop`: because its memory was written
 };
 
 /// Since the last log line.

@@ -234,10 +234,14 @@ TEST_CASE("Turing macro effects cover every write Execute makes on random code",
                 } else if (f.op[lane] == 24 || f.op[lane] == 25) {
                     // Short jumps and branches either way, some stopping the call.
                     const int offset = pick(8) == 0 ? -4096 : static_cast<int>(pick(9)) - 4;
-                    f.imm[lane] = (static_cast<u32>(offset) & 0x1fff) | (pick(2) << 15) |
-                                  (pick(2) << 14);
+                    const u32 bit_15 = pick(2) << 15;
+                    const u32 bit_14 = pick(2) << 14;
+                    f.imm[lane] = (static_cast<u32>(offset) & 0x1fff) | bit_15 | bit_14;
+                } else if (pick(3) == 0) {
+                    const u32 method = 0x100 + pick(8);
+                    f.imm[lane] = method + (pick(3) << 12);
                 } else {
-                    f.imm[lane] = pick(3) == 0 ? 0x100 + pick(8) + (pick(3) << 12) : pick(0x10000);
+                    f.imm[lane] = pick(0x10000);
                 }
                 f.out_method[lane] = pick(3) == 0 ? 0 : (pick(4) == 0 ? 1 + pick(4) : 5 + lane);
                 f.out_emit[lane] = pick(3) == 0 ? 0 : (pick(3) == 0 ? 1 + pick(2) : 3 + lane);

@@ -22,6 +22,15 @@ namespace FileSys {
 struct Patch;
 }
 
+namespace VideoCore {
+class RendererBase;
+struct RendererDeviceInfo;
+}
+
+namespace Settings {
+struct NvnHleChoice;
+}
+
 /// What the emulator was doing when a bug report was made (docs/nx2/bug-bundle.md).
 namespace Core::Nx2Debug {
 
@@ -37,6 +46,10 @@ struct Liveness {
 /// "menu", "loading", "running", "paused" or "stuck": no frame for 5 s, or no first frame and no
 /// step of the loading screen for 60 s.
 [[nodiscard]] std::string_view ReportState(const Liveness& live);
+
+[[nodiscard]] bool VtxHleActive(VideoCore::RendererBase& renderer);
+[[nodiscard]] nlohmann::json GpuReport(const VideoCore::RendererDeviceInfo& device, bool vulkan,
+                                       Settings::NvnHleChoice choice, bool vtx_active);
 
 /// Frames per second and the longest frame of each second up to now_ns, and every frame that took
 /// over 50 ms. present_ns is sorted.

@@ -129,6 +129,10 @@ struct ImageBase {
         return has_scaled;
     }
 
+    [[nodiscard]] bool RefusesScale() const noexcept {
+        return scale_refused || alias_scale_refused;
+    }
+
     ImageInfo info;
 
     u64 guest_size_bytes = 0;
@@ -155,6 +159,9 @@ struct ImageBase {
     bool has_scaled = false;
     /// Its scaled copy got no memory: the image stays at its own size and never asks again.
     bool scale_refused = false;
+    /// That happened to an image it reaches through aliases. It stays until the end of the frame
+    /// in which that one, or one between them, is deleted.
+    bool alias_scale_refused = false;
 
     /// The channel and GPU address space whose page table RegisterImage put the image in.
     size_t channel = 0;
@@ -192,6 +199,8 @@ struct ImageBase {
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
     /// memory keeps it: those bytes stay in this image's GOB order.
     bool gpu_written = false;
+    /// Promotion restored the allocation excluded by a driver usage refresh.
+    bool charged_allocation = false;
     /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;
