@@ -5647,7 +5647,6 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
         CHECK(ahead.held == 0);
         CHECK(ahead.limit == 0);
         CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
-        return;
     }
 
     SECTION("ASTC scratch waits for a draw while BC textures prepare") {
@@ -5669,7 +5668,6 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
         REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
         CHECK(f.runtime.last_limit == 0);
         CHECK(ahead.held == 2 * allocation);
-        return;
     }
 
     SECTION("An oversized candidate leaves room for a smaller texture") {
@@ -5683,7 +5681,6 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
         CHECK(ahead.paused_until == 0);
         CHECK(f.runtime.failed_preparations == 0);
         CHECK(f.runtime.failed_images == 0);
-        return;
     }
 
     SECTION("Allocation must fit the remaining budget, including at the exact boundary") {
@@ -5705,49 +5702,53 @@ TEST_CASE("Textures ahead keep total_used_memory exact when allocation bytes exc
         REQUIRE(ahead.images.size() == 1);
         CHECK(ahead.held == allocation);
         Access::TickTexturesAhead(*f.cache, false, 0);
+        REQUIRE(ahead.images.empty());
+        REQUIRE(ahead.held == 0);
         ahead.table = {};
         ahead.limit = allocation + 1;
         scan();
         REQUIRE(ahead.images.size() == 1);
         CHECK(ahead.held == allocation);
-        return;
-    }
-    ahead.limit = 1ULL << 30;
-    scan();
-    REQUIRE(ahead.images.size() == NumTextures);
-    const auto first_id = ahead.images[0].image_id;
-    const u64 mem_bytes = Access::ImageMemoryBytes(*f.cache, first_id);
-    const u64 alloc_bytes = Access::ImageAllocationBytes(*f.cache, first_id);
-    REQUIRE(alloc_bytes == mem_bytes + 6144);
-    CHECK(ahead.held == NumTextures * alloc_bytes);
-    CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
-
-    SECTION("Dropping prepared images leaves total_used_memory unchanged") {
-        Access::TickTexturesAhead(*f.cache, false, 0);
-        CHECK(ahead.images.empty());
-        CHECK(ahead.held == 0);
-        CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
     }
 
-    SECTION("Promoting a prepared image adds ImageMemoryBytes and deleting restores exact baseline") {
-        const u32 index = ahead.images[0].index;
-        std::array views{ImageViewInOut{.index = index, .id = NULL_IMAGE_VIEW_ID}};
-        f.cache->FillImageViews(views, false, false);
-        REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
-        const auto promoted = f.cache->GetImageView(views[0].id).image_id;
-        CHECK(promoted == first_id);
-        CHECK(ahead.held == (NumTextures - 1) * alloc_bytes);
-        CHECK(Access::TotalUsedMemory(*f.cache) == used_before + mem_bytes);
-
-        Access::TickTexturesAhead(*f.cache, false, 0);
-        CHECK(ahead.images.empty());
-        CHECK(ahead.held == 0);
-        CHECK(Access::TotalUsedMemory(*f.cache) == used_before + mem_bytes);
-
-        const auto cpu_addr = Access::Image(*f.cache, promoted).cpu_addr;
-        Access::DeleteTrackedImage(*f.cache, promoted);
-        CHECK(Access::ImagesIn(*f.cache, cpu_addr, 0x800) == 0);
+    SECTION("All three textures fit within the preparation budget") {
+        ahead.limit = 1ULL << 30;
+        scan();
+        REQUIRE(ahead.images.size() == NumTextures);
+        const auto first_id = ahead.images[0].image_id;
+        const u64 mem_bytes = Access::ImageMemoryBytes(*f.cache, first_id);
+        const u64 alloc_bytes = Access::ImageAllocationBytes(*f.cache, first_id);
+        REQUIRE(alloc_bytes == mem_bytes + 6144);
+        CHECK(ahead.held == NumTextures * alloc_bytes);
         CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+
+        SECTION("Dropping prepared images leaves total_used_memory unchanged") {
+            Access::TickTexturesAhead(*f.cache, false, 0);
+            CHECK(ahead.images.empty());
+            CHECK(ahead.held == 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        }
+
+        SECTION("Promoting a prepared image adds ImageMemoryBytes and deleting restores exact baseline") {
+            const u32 index = ahead.images[0].index;
+            std::array views{ImageViewInOut{.index = index, .id = NULL_IMAGE_VIEW_ID}};
+            f.cache->FillImageViews(views, false, false);
+            REQUIRE(views[0].id != NULL_IMAGE_VIEW_ID);
+            const auto promoted = f.cache->GetImageView(views[0].id).image_id;
+            CHECK(promoted == first_id);
+            CHECK(ahead.held == (NumTextures - 1) * alloc_bytes);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before + mem_bytes);
+
+            Access::TickTexturesAhead(*f.cache, false, 0);
+            CHECK(ahead.images.empty());
+            CHECK(ahead.held == 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before + mem_bytes);
+
+            const auto cpu_addr = Access::Image(*f.cache, promoted).cpu_addr;
+            Access::DeleteTrackedImage(*f.cache, promoted);
+            CHECK(Access::ImagesIn(*f.cache, cpu_addr, 0x800) == 0);
+            CHECK(Access::TotalUsedMemory(*f.cache) == used_before);
+        }
     }
 }
 
