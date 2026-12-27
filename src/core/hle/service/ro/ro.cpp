@@ -312,6 +312,9 @@ public:
     explicit RoContext() = default;
 
     Result RegisterProcess(Kernel::KernelCore& kernel, size_t* out_context_id, Kernel::KProcess* process, u64 process_id) {
+        // The handle can be one the guest made up, which arrives as a null process.
+        R_UNLESS(process != nullptr, RO::ResultInvalidProcess);
+
         // Validate process id.
         R_UNLESS(process->GetProcessId() == process_id, RO::ResultInvalidProcess);
 
@@ -351,6 +354,11 @@ public:
         // Ensure we have a valid process to read from.
         Kernel::KProcess* process = context->GetProcess();
         R_UNLESS(process != nullptr, RO::ResultInvalidProcess);
+
+        // The NRR is memory the guest has mapped. Its size is the guest's word until it is checked
+        // against that, and the hash count below is bounded by it.
+        R_UNLESS(process->GetMemory().IsValidVirtualAddressRange(nrr_address, nrr_size),
+                 RO::ResultInvalidAddress);
 
         // Read NRR.
         NrrHeader header{};

@@ -949,6 +949,9 @@ jobs:
           export OUTPUT="$LDAI_OUTPUT"
           export ARCH="$arch"
           mkdir -p AppDir/usr/bin AppDir/usr/share/licenses
+          if [ "$arch" = x86_64 ]; then
+            cp -r build/release/bin/licenses/vtx-hle AppDir/usr/share/licenses/
+          fi
           if [ -f build/release/bin/librenhdrum.so ]; then
             cp build/release/bin/librenhdrum.so AppDir/usr/bin/
             cp -r build/release/bin/licenses/renhdrum AppDir/usr/share/licenses/
@@ -1018,6 +1021,9 @@ jobs:
         if: startsWith(matrix.platform, 'windows')
         shell: pwsh
         run: |
+          if (-not (Test-Path build/release/bin/licenses/vtx-hle/NOTICE -PathType Leaf)) {
+            throw 'The VTX-HLE notice is missing'
+          }
           foreach ($file in 'lichii.exe', 'eden-cli.exe', 'flyhigh.dll', 'licenses/flyhigh/LICENSE', 'licenses/flyhigh/NOTICE', 'fonts/OFL.txt', 'fonts/noto_sans_jp.ttf', 'fonts/noto_sans_kr.ttf', 'fonts/noto_sans_sc.ttf', 'fonts/noto_sans_tc.ttf') {
             if (-not (Test-Path "build/release/bin/$file" -PathType Leaf)) {
               throw "build/release/bin/$file was not produced"
@@ -1188,6 +1194,9 @@ jobs:
           esac
           if command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then py=python; else py=python3; fi
           id=$("$py" tools/nx2/symbolize.py --match build/release/symbols "$shipped")
+          if [[ '${{ matrix.platform }}' == windows* ]]; then
+            cp "$shipped"/licenses/vtx-hle/{NOTICE,LICENSE.txt,CREDITS.md,README.md} build/release/symbols/
+          fi
           echo "id=${id//[^0-9a-f]/}" >> "$GITHUB_OUTPUT"
           ls -la build/release/symbols
 

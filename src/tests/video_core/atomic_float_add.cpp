@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <iostream>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -16,7 +20,9 @@
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
+#include "tests/video_core/vulkan_test_device.h"
 #include "video_core/vulkan_common/float_atomic_add_policy.h"
+#include "video_core/vulkan_common/vulkan_memory_allocator.h"
 
 namespace {
 using namespace Shader;
@@ -365,7 +371,200 @@ bool BitsAreStored(const std::vector<Instruction>& module, u32 result) {
         });
     });
 }
+
+constexpr u32 GroupSize = 64;
+constexpr u32 Groups = 16384;
+constexpr u32 AddCount = GroupSize * Groups;
+constexpr u32 ArrayBytes = AddCount * sizeof(u32);
+
+// One independent word per invocation. Keep the old value live too, in the second half of
+// the same binding. This exercises the tracked add and the aliasing integer store together.
+Vulkan::vk::Pipeline ReplayPipeline(const Vulkan::Device& device, VkPipelineLayout layout,
+                                    bool native) {
+    ObjectPool<IR::Inst> pool;
+    IR::Block block{pool};
+    IR::IREmitter ir{block};
+    const IR::U32 base = ir.IMul(ir.WorkgroupIdX(), ir.Imm32(GroupSize));
+    const IR::U32 index = ir.IAdd(base, ir.LocalInvocationIdX());
+    const IR::U32 offset = ir.IMul(index, ir.Imm32(4));
+    const IR::U32 output = ir.IAdd(offset, ir.Imm32(ArrayBytes));
+    const IR::F32 previous{&*block.PrependNewInst(block.end(), IR::Opcode::StorageAtomicAddF32,
+                                                 {ir.Imm32(0), offset, ir.Imm32(0.5f)})};
+    block.PrependNewInst(block.end(), IR::Opcode::WriteStorage32,
+                         {ir.Imm32(0), output, ir.BitCast<IR::U32>(previous)});
+    IR::Program program;
+    program.stage = Stage::Compute;
+    program.workgroup_size = {GroupSize, 1, 1};
+    program.blocks = {&block};
+    program.post_order_blocks = {&block};
+    program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
+                           {{}, IR::AbstractSyntaxNode::Type::Return}};
+    program.info.storage_buffers_descriptors = {{0, 0, 1, true}};
+    program.info.used_storage_buffer_types = IR::Type::U32;
+    program.info.uses_atomic_f32_add = true;
+    program.info.uses_workgroup_id = true;
+    program.info.uses_local_invocation_id = true;
+    Profile profile{};
+    profile.supported_spirv = device.SupportedSpirvVersion();
+    profile.unified_descriptor_binding = true;
+    profile.support_descriptor_aliasing = device.IsDescriptorAliasingSupported();
+    profile.support_float32_atomic_add = native;
+    const auto code = Backend::SPIRV::EmitSPIRV(profile, program);
+    const auto module = Parse(code);
+    REQUIRE(Of(module, spv::Op::OpAtomicFAddEXT).size() == (native ? 1U : 0U));
+    REQUIRE(Of(module, spv::Op::OpAtomicCompareExchange).size() == (native ? 0U : 1U));
+    const auto& logical = device.GetLogical();
+    const auto shader = logical.CreateShaderModule(VkShaderModuleCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .codeSize = code.size() * sizeof(u32),
+        .pCode = code.data(),
+    });
+    return logical.CreateComputePipeline(VkComputePipelineCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .stage{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = *shader,
+            .pName = "main",
+            .pSpecializationInfo = nullptr,
+        },
+        .layout = layout,
+        .basePipelineHandle = VK_NULL_HANDLE,
+        .basePipelineIndex = 0,
+    });
+}
 } // Anonymous namespace
+
+TEST_CASE("Time and check a tracked float addition on NVIDIA",
+          "[.][video_core][vulkan][atomic_float_add][atomic_float_replay]") {
+    VideoCore::Tests::VulkanTestDevice test;
+    const auto& device = *test.device;
+    if (device.GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+        !device.IsFloat32AtomicAddSupported()) {
+        SKIP("Requires the NVIDIA driver with native storage float32 addition enabled");
+    }
+    const auto families = device.GetPhysical().GetQueueFamilyProperties();
+    const auto& family = families.at(device.GetGraphicsFamily());
+    if (family.timestampValidBits == 0 || !(family.queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+        SKIP("Requires compute and timestamps on the graphics queue");
+    }
+    const double period_ns = device.GetPhysical().GetProperties().limits.timestampPeriod;
+    const u64 mask = ~u64{0} >> (64 - family.timestampValidBits);
+    const auto& logical = device.GetLogical();
+    Vulkan::MemoryAllocator allocator{device};
+    const auto make_buffer = [&](VkBufferUsageFlags usage, Vulkan::MemoryUsage memory) {
+        return allocator.CreateBuffer(VkBufferCreateInfo{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = 2 * ArrayBytes,
+            .usage = usage,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        }, memory);
+    };
+    const auto storage = make_buffer(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                     Vulkan::MemoryUsage::DeviceLocal);
+    const auto download =
+        make_buffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT, Vulkan::MemoryUsage::Download);
+    REQUIRE(storage);
+    REQUIRE(download.Mapped().size() >= 2 * ArrayBytes);
+    constexpr VkDescriptorSetLayoutBinding binding{
+        0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    const auto set_layout = logical.CreateDescriptorSetLayout(VkDescriptorSetLayoutCreateInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &binding});
+    const VkDescriptorSetLayout set_handle = *set_layout;
+    const auto layout = logical.CreatePipelineLayout(VkPipelineLayoutCreateInfo{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &set_handle, 0, nullptr});
+    constexpr VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    const auto pool = logical.CreateDescriptorPool(VkDescriptorPoolCreateInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr,
+        VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 1, 1, &pool_size});
+    const auto sets = pool.Allocate(VkDescriptorSetAllocateInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, *pool, 1, &set_handle});
+    REQUIRE(sets.size() == 1);
+    const VkDescriptorBufferInfo buffer_info{*storage, 0, VK_WHOLE_SIZE};
+    logical.UpdateDescriptorSets(VkWriteDescriptorSet{
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sets[0], 0, 0, 1,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffer_info, nullptr}, {});
+
+    const auto loop = ReplayPipeline(device, *layout, false);
+    const auto native = ReplayPipeline(device, *layout, true);
+    const auto queries = logical.CreateQueryPool(VkQueryPoolCreateInfo{
+        VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0});
+    const auto commands = logical.CreateCommandPool(VkCommandPoolCreateInfo{
+        VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, device.GetGraphicsFamily()});
+    const auto buffers = commands.Allocate(2);
+    REQUIRE(buffers.size() == 2);
+    for (const u32 arm : {0U, 1U}) {
+        const Vulkan::vk::CommandBuffer cmd{buffers[arm], device.GetDispatchLoader()};
+        cmd.Begin({VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr});
+        cmd.ResetQueryPool(*queries, 0, 2);
+        cmd.FillBuffer(*storage, 0, ArrayBytes, std::bit_cast<u32>(2.0f));
+        cmd.FillBuffer(*storage, ArrayBytes, ArrayBytes, 0);
+        cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, arm == 0 ? *loop : *native);
+        cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, sets[0], {});
+        cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                            VkMemoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                            VK_ACCESS_TRANSFER_WRITE_BIT,
+                                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT});
+        cmd.WriteTimestamp(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, *queries, 0);
+        cmd.Dispatch(Groups, 1, 1);
+        cmd.WriteTimestamp(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, *queries, 1);
+        cmd.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                            VkMemoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT});
+        cmd.CopyBuffer(*storage, *download, VkBufferCopy{0, 0, 2 * ArrayBytes});
+        cmd.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                            VkMemoryBarrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT});
+        cmd.End();
+    }
+
+    std::vector<u32> words(2 * AddCount);
+    std::array<double, 2> total_us{};
+    constexpr u32 Rounds = 4;
+    std::cout << "Tracked float add: " << device.GetModelName() << " " << device.GetDriverName()
+              << " " << device.GetDriverVersion() << ", independent adds per dispatch=" << AddCount
+              << ", timestamp period (ns)=" << period_ns << '\n';
+    for (u32 round = 0; round < Rounds; ++round) {
+        for (const u32 arm : {0U, 1U, 1U, 0U}) {
+            CAPTURE(round, arm);
+            const VkCommandBuffer handle = buffers[arm];
+            const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr,
+                                      1, &handle, 0, nullptr};
+            Vulkan::vk::Check(device.GetGraphicsQueue().Submit(submit));
+            Vulkan::vk::Check(logical.WaitIdle());
+            std::array<u64, 2> ticks{};
+            REQUIRE(logical.GetQueryResults(*queries, 0, 2, sizeof(ticks), ticks.data(), sizeof(u64),
+                                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS);
+            const auto elapsed = (ticks[1] - ticks[0]) & mask;
+            REQUIRE(elapsed > 0);
+            const double us = static_cast<double>(elapsed) * period_ns / 1000.0;
+            download.Invalidate();
+            std::memcpy(words.data(), download.Mapped().data(), 2 * ArrayBytes);
+            const auto middle = words.begin() + AddCount;
+            REQUIRE(std::all_of(words.begin(), middle,
+                                [](u32 word) { return word == std::bit_cast<u32>(2.5f); }));
+            REQUIRE(std::all_of(middle, words.end(),
+                                [](u32 word) { return word == std::bit_cast<u32>(2.0f); }));
+            total_us[arm] += us;
+            std::cout << (arm == 0 ? "CAS" : "native") << " GPU us=" << us
+                      << " all sums and old values correct\n";
+        }
+    }
+    std::cout << "Mean GPU us per dispatch: CAS=" << total_us[0] / (2 * Rounds)
+              << " native=" << total_us[1] / (2 * Rounds) << '\n';
+}
 
 TEST_CASE("SPIR-V storage float adds use the hardware instruction where the device has it",
           "[video_core][spirv][atomic_float_add]") {

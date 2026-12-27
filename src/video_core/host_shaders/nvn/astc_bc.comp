@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#ifdef NVN_ASTC
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#else
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+layout (push_constant) uniform PushConstants {
+#ifdef NVN_ASTC
+    uint base_width;
+    uint base_height;
+    uint base_blocks_x;
+    uint base_blocks_y;
+#else
+    uint width;
+    uint height;
+    uint blocks_x;
+    uint blocks_y;
+#endif
+    uint srgb;
+    uint block_w;
+    uint block_h;
+    uint recip_w;
+    uint recip_h;
+    uint infill_ds;
+    uint infill_dt;
+    uint layer_stride;
+    uint block_size;
+    uint x_shift;
+    uint block_height;
+    uint block_height_mask;
+    uint native_tiling;
+#ifdef NVN_ASTC
+    uint base_out_offset;
+    uint bc_mode;
+    uint mip_count;
+    uvec2 mip_offsets[6];
+#else
+    uint out_offset;
+#endif
+};
+
+#ifdef NVN_ASTC
+uint width, height, blocks_x, blocks_y, out_offset, in_offset;
+uvec2 block_position;
+#endif
+
+layout (binding = 0, std430) readonly restrict buffer InputBlocks {
+    uvec4 astc_data[];
+};
+
+layout (binding = 1, std430) writeonly restrict buffer OutputBlocks {
+    uvec2 out_blocks[];
+};
+
+#define block_dims uvec2(block_w, block_h)
+
+uint astc_block[39];
+#define TILE(field, slot) astc_block[(field) + (slot)]
+#define ASTC_SLOT 0u
+#define SNX_ASTC_NO_MAIN
+
+#include "astc_decode.glsl"
+#include "bcn_encode.glsl"
+#include "astc_bc.glsl"

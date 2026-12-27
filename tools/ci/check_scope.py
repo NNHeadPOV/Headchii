@@ -20,6 +20,7 @@ UNREAD = re.compile(
 # Under a path above, but part of the program or of the build jobs.
 READ = re.compile(
     r"docs/nx2/bug-report-privacy\.md$|\.github/workflows/build-check\.yml$"
+    r"|vtx-hle/(?:CREDITS|README)\.md$"
     r"|tools/ci/(?:cmake_probe_cache\.py|prune-caches\.sh)$"
 )
 ARM = re.compile(r"src/core/arm/|src/core/memory\.(?:cpp|h)$|src/tests/core/arm_cpu_guest")

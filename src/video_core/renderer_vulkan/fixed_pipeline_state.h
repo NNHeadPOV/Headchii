@@ -50,6 +50,12 @@ struct FixedPipelineState {
     static u32 PackCullFace(Maxwell::CullFace cull) noexcept;
     static Maxwell::CullFace UnpackCullFace(u32 packed) noexcept;
 
+    /// The line stipple factor, 1 to 256, of the key's `line_stipple_factor`. The key keeps the
+    /// register's field, which holds the factor minus one (0 to 255).
+    static constexpr u32 UnpackLineStippleFactor(u32 packed) noexcept {
+        return packed + 1;
+    }
+
     static u32 PackFrontFace(Maxwell::FrontFace face) noexcept;
     static Maxwell::FrontFace UnpackFrontFace(u32 packed) noexcept;
 
@@ -258,7 +264,7 @@ struct FixedPipelineState {
     u32 depth_bounds_min;
     u32 depth_bounds_max;
 
-    u32 line_stipple_factor;
+    u32 line_stipple_factor; ///< The register's factor minus one (UnpackLineStippleFactor)
     u32 line_stipple_pattern;
 
     void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features);

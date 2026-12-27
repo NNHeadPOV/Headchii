@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -13,6 +14,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/fs/path_util.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
@@ -22,10 +24,16 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/caps/caps_manager.h"
+#include "core/hle/service/caps/caps_su.h"
+#include "core/hle/service/glue/time/static.h"
 #include "core/hle/service/server_manager.h"
+#include "core/hle/service/sm/sm.h"
 #include "tests/common/host_memory_test_access.h"
+#include "tests/common/restore_eden_path.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/gpu.h"
+#include "video_core/renderer_base.h"
 
 namespace {
 
@@ -62,6 +70,74 @@ std::vector<u8> SleepingNro() {
 }
 
 } // namespace
+
+TEST_CASE("A screenshot readback can finish after caps:su and its game are gone",
+          "[core][caps][screenshot]") {
+    using namespace Service::Capture;
+    using namespace std::chrono_literals;
+    ScopedSystemTestContext environment;
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    const auto sink = Settings::values.sink_id.GetValue();
+    const auto screenshots = Common::FS::GetEdenPath(Common::FS::EdenPath::ScreenshotsDir);
+    SCOPE_EXIT {
+        Settings::values.renderer_backend.SetValue(backend);
+        Settings::values.sink_id.SetValue(sink);
+        Tests::RestoreEdenPath(Common::FS::EdenPath::ScreenshotsDir, screenshots);
+    };
+    const auto output = environment.Directory() / "shots";
+    REQUIRE(std::filesystem::create_directory(output));
+    Common::FS::SetEdenPath(Common::FS::EdenPath::ScreenshotsDir, output);
+    Settings::values.use_multi_core.SetValue(true);
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
+    const auto path = environment.Directory() / "sleep.nro";
+    const auto nro = SleepingNro();
+    std::ofstream{path, std::ios::binary}.write(reinterpret_cast<const char*>(nro.data()),
+                                                static_cast<std::streamsize>(nro.size()));
+
+    HeadlessWindow window;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    Service::AM::FrontendAppletParameters params{
+        .applet_id = Service::AM::AppletId::Application,
+        .applet_type = Service::AM::AppletType::Application,
+    };
+    REQUIRE(system.Load(window, Common::FS::PathToUTF8String(path), params) ==
+            Core::SystemResultStatus::Success);
+    system.GPU().Start();
+    system.GetCpuManager().OnGpuReady();
+    system.Run();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!system.ServiceManager().GetService<Service::Glue::Time::StaticService>("time:u")) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            system.ShutdownMainProcess();
+            FAIL("The guest clock did not start");
+        }
+        std::this_thread::sleep_for(10ms);
+    }
+
+    auto released = std::make_shared<std::promise<void>>();
+    auto done = released->get_future();
+    auto album = std::shared_ptr<AlbumManager>{new AlbumManager{system}, [released](auto* ptr) {
+        delete ptr;
+        released->set_value();
+    }};
+    auto service = std::make_shared<IScreenShotApplicationService>(system, std::move(album));
+    service->CaptureAndSaveScreenshot(AlbumReportOption::Disable);
+    auto& request = system.Renderer().Settings();
+    auto* destination = static_cast<u8*>(request.screenshot_bits);
+    auto complete = request.screenshot_complete_callback;
+    service.reset();
+    system.ShutdownMainProcess();
+    REQUIRE(destination != nullptr);
+    REQUIRE(complete);
+    REQUIRE(done.wait_for(0s) == std::future_status::timeout);
+    std::memset(destination, 0x7f, 1280 * 720 * 4);
+    complete(false);
+    complete = {};
+    REQUIRE(done.wait_for(5s) == std::future_status::ready);
+    REQUIRE_FALSE(std::filesystem::is_empty(output));
+}
 
 // A service cut short keeps its locks and callbacks, which the next game then runs into.
 TEST_CASE("Stopping a game lets the services on the guest cores return", "[core][kernel]") {

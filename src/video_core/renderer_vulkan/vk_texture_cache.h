@@ -277,6 +277,9 @@ public:
                                      std::span<const VideoCommon::SwizzleParameters>,
                                      std::span<const u32> layers);
 
+    /// Whether the two copies below take `image`: ask before scaling it down for them.
+    [[nodiscard]] bool CanCopyComputeStorage(const Image& image) const;
+
     /// Copies an existing GPU-modified texture image into a compute storage buffer before a
     /// dispatch so untouched pixels are preserved when the dispatch performs partial or sparse
     /// writes.
@@ -1039,6 +1042,8 @@ private:
     std::vector<vk::ImageView> storage_layer_views; ///< By host level * layers + layer
     VkImageAspectFlags aspect_mask = 0;
     bool initialized = false;
+    /// Whether scaled_image was given its layout for BlitScaleHelper.
+    bool scaled_has_layout = false;
 
     std::optional<Framebuffer> scale_framebuffer;
     std::optional<Framebuffer> normal_framebuffer;

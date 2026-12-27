@@ -37,6 +37,7 @@ struct SessionFacts {
     std::string gpu;
     std::string gpu_driver;
     std::string gpu_api;
+    std::optional<bool> vtx_hle_active;
     /// QSysInfo's productType, productVersion and kernelVersion
     std::string system;
     std::string system_version;

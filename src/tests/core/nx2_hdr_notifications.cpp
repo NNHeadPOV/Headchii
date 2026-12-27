@@ -3,7 +3,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "core/hle/service/nx2_hdr_notifications.h"
+#include "core/hle/service/nx2_gsv.h"
 
 namespace {
 
@@ -11,6 +11,31 @@ constexpr u32 StatusSlot = 1U << 2;
 constexpr u32 PaperWhiteSlot = 1U << 5;
 
 } // namespace
+
+TEST_CASE("vi2 reports SDR from the first VTX query without masking Vulkan fallback",
+          "[nx2][display_hdr][vtx]") {
+    using Settings::HdrMode;
+    using Settings::RendererBackend;
+    Common::DisplayHdrMonitor monitor;
+    Service::Nx2HdrNotifications notifications;
+    const auto query = [&](bool vtx, HdrMode mode) {
+        return notifications.RecordStatus(Common::ResolveGuestHdrOutput(
+            monitor.Current(), Service::Nx2DisplayHdrMode(RendererBackend::Vulkan, mode, vtx),
+            1000, 200, monitor.PresentingHdr()));
+    };
+
+    monitor.SetPresentingHdr(true);
+    CHECK_FALSE(query(true, HdrMode::On).enabled);
+    monitor.SetPresentingHdr(false);
+    CHECK_FALSE(query(true, HdrMode::On).enabled);
+    monitor.Update(Common::DisplayHdrInfo{.hdr_enabled = true});
+    monitor.SetPresentingHdr(true);
+    CHECK_FALSE(query(true, HdrMode::Auto).enabled);
+    CHECK(query(false, HdrMode::Auto).enabled);
+    CHECK_FALSE(query(false, HdrMode::Off).enabled);
+    CHECK(query(false, HdrMode::On).enabled);
+    CHECK_FALSE(query(true, HdrMode::On).enabled);
+}
 
 TEST_CASE("A paper-white query cannot hide an HDR status change", "[nx2][display_hdr]") {
     Common::DisplayHdrMonitor monitor;

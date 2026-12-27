@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "video_core/renderer_vulkan/nvn/nvn_line_guard.h"
+
+namespace {
+
+using Vulkan::Nvn::LineGuardStats;
+using Vulkan::Nvn::MirrorLineGuard;
+using Run = MirrorLineGuard::Run;
+using Pages = std::vector<std::pair<u64, u64>>;
+using namespace std::chrono_literals;
+
+constexpr u64 PAGE = MirrorLineGuard::PAGE;
+
+std::shared_ptr<MirrorLineGuard> MakeGuard(u64 pages, std::shared_ptr<LineGuardStats>& stats,
+                                           std::thread::id replay = {},
+                                           std::chrono::milliseconds limit = 5000ms) {
+    stats = std::make_shared<LineGuardStats>();
+    return std::make_shared<MirrorLineGuard>(pages * PAGE, stats, replay, limit);
+}
+
+}
+
+TEST_CASE("NVN line guard: new pages stay exact until their first flight completes",
+          "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(16, stats);
+    auto first = guard->Record(PAGE + 8, 4 * PAGE + 100);
+    CHECK(first.runs == std::vector<Run>{{PAGE + 8, 4 * PAGE + 100, false}});
+    CHECK(first.arm == Pages{{1, 4}});
+    REQUIRE(first.token);
+    CHECK_FALSE(first.disarm_all);
+    auto second = guard->Record(PAGE + 8, 4 * PAGE + 100);
+    CHECK(second.arm.empty());
+    CHECK_FALSE(second.token);
+    CHECK_FALSE(second.runs[0].lines);
+    CHECK(guard->Touched(2 * PAGE, 2 * PAGE + 4));
+    CHECK(stats->waits.load() == 0);
+    first.token.reset();
+    auto third = guard->Record(0, 8 * PAGE);
+    CHECK(third.arm == Pages{{0, 0}, {5, 7}});
+    CHECK(third.runs == std::vector<Run>{{0, PAGE, false}, {PAGE, 2 * PAGE, true},
+                                         {2 * PAGE, 3 * PAGE, false}, {3 * PAGE, 5 * PAGE, true},
+                                         {5 * PAGE, 8 * PAGE, false}});
+    CHECK(stats->armed_pages.load() == 4 + 4);
+    CHECK(stats->line_bytes.load() == 3 * PAGE);
+    CHECK(stats->exact_bytes.load() == 2 * (3 * PAGE + 92) + 5 * PAGE);
+}
+
+TEST_CASE("NVN line guard: one token retains all previous ranges of a flight",
+          "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(260, stats, {}, 30ms);
+    guard->Record(0, 260 * PAGE);
+    MirrorLineGuard::Recording flight;
+    guard->RecordInto(flight, 2 * PAGE, 4 * PAGE);
+    const auto* token = flight.token.get();
+    REQUIRE(token);
+    guard->RecordInto(flight, 62 * PAGE, 194 * PAGE);
+    CHECK(flight.token.get() == token);
+    CHECK(flight.runs == std::vector<Run>{{62 * PAGE, 194 * PAGE, true}});
+    CHECK(guard->Touched(5 * PAGE, 6 * PAGE));
+    CHECK_FALSE(guard->Touched(2 * PAGE, 3 * PAGE));
+    CHECK(stats->timeouts.load() == 1);
+    CHECK_FALSE(guard->Record(0, PAGE).disarm_all);
+    flight.token.reset();
+    CHECK(guard->Record(0, PAGE).disarm_all);
+}
+
+TEST_CASE("NVN line guard: a touched page is merged exactly from then on", "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(16, stats);
+    guard->Record(0, 16 * PAGE);
+    CHECK(guard->Touched(5 * PAGE + 64, 5 * PAGE + 128));
+    CHECK(guard->HotPage(5));
+    CHECK_FALSE(guard->HotPage(4));
+    auto plan = guard->Record(2 * PAGE, 9 * PAGE);
+    CHECK(plan.runs == std::vector<Run>{{2 * PAGE, 5 * PAGE, true},
+                                        {5 * PAGE, 6 * PAGE, false},
+                                        {6 * PAGE, 9 * PAGE, true}});
+    CHECK(plan.arm.empty());
+    CHECK(plan.token != nullptr);
+    auto hot_only = guard->Record(5 * PAGE + 16, 5 * PAGE + 256);
+    CHECK(hot_only.runs == std::vector<Run>{{5 * PAGE + 16, 5 * PAGE + 256, false}});
+    CHECK(hot_only.token == nullptr);
+    CHECK(stats->hot_pages.load() == 1);
+    auto off = guard->Record(0, 4 * PAGE, false);
+    CHECK(off.runs == std::vector<Run>{{0, 4 * PAGE, false}});
+    CHECK(off.token == nullptr);
+    CHECK(off.arm.empty());
+}
+
+TEST_CASE("NVN line guard: a touch waits for the line merges in flight on its pages",
+          "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(16, stats);
+    guard->Record(0, 4 * PAGE);
+    auto plan = guard->Record(0, 4 * PAGE);
+    std::shared_ptr<void> token = std::move(plan.token);
+
+    const auto begin = std::chrono::steady_clock::now();
+    CHECK(guard->Touched(10 * PAGE, 10 * PAGE + 4));
+    CHECK(std::chrono::steady_clock::now() - begin < 2000ms);
+    CHECK(stats->waits.load() == 0);
+
+    std::atomic<bool> returned{false};
+    std::atomic<bool> finished_in_time{false};
+    std::thread guest{[&] {
+        finished_in_time = guard->Touched(2 * PAGE + 4, 2 * PAGE + 8);
+        returned = true;
+    }};
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!guard->HotPage(2) && !returned.load() &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    if (!guard->HotPage(2)) {
+        token.reset();
+        guest.join();
+        FAIL("page 2 never became hot");
+    }
+    std::this_thread::sleep_for(50ms);
+    CHECK_FALSE(returned.load());
+    auto during = guard->Record(0, 4 * PAGE);
+    CHECK(during.runs == std::vector<Run>{{0, 2 * PAGE, true},
+                                          {2 * PAGE, 3 * PAGE, false},
+                                          {3 * PAGE, 4 * PAGE, true}});
+    CHECK_FALSE(returned.load());
+    token.reset();
+    guest.join();
+    CHECK(returned.load());
+    CHECK(finished_in_time.load());
+    CHECK(stats->waits.load() == 1);
+    CHECK(stats->timeouts.load() == 0);
+}
+
+TEST_CASE("NVN line guard: the replay thread's touch never waits", "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(4, stats, std::this_thread::get_id());
+    guard->Record(0, 4 * PAGE);
+    auto plan = guard->Record(0, 4 * PAGE);
+    const auto begin = std::chrono::steady_clock::now();
+    CHECK(guard->Touched(0, 4));
+    CHECK(std::chrono::steady_clock::now() - begin < 2000ms);
+    CHECK(guard->HotPage(0));
+}
+
+TEST_CASE("NVN line guard: a wait that times out makes the pool exact for good", "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(8, stats, {}, 40ms);
+    guard->Record(0, 8 * PAGE);
+    auto plan = guard->Record(0, 8 * PAGE);
+    CHECK_FALSE(guard->Touched(PAGE, PAGE + 4));
+    CHECK(stats->timeouts.load() == 1);
+    CHECK(guard->ExactOnly());
+    plan.token.reset();
+    auto next = guard->Record(0, 8 * PAGE);
+    CHECK(next.disarm_all);
+    CHECK(next.runs == std::vector<Run>{{0, 8 * PAGE, false}});
+    CHECK(next.token == nullptr);
+    CHECK(next.arm.empty());
+    CHECK_FALSE(guard->Record(0, 8 * PAGE).disarm_all);
+    CHECK(stats->exact_pools.load() == 1);
+}
+
+TEST_CASE("NVN line guard: too many touched pages make the pool exact for good",
+          "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const u64 pages = MirrorLineGuard::MAX_HOT_PAGES + 8;
+    const auto guard = MakeGuard(pages, stats);
+    guard->Record(0, pages * PAGE);
+    for (u64 page = 0; page < MirrorLineGuard::MAX_HOT_PAGES; ++page) {
+        CHECK(guard->Touched(page * PAGE, page * PAGE + 4));
+    }
+    CHECK_FALSE(guard->ExactOnly());
+    CHECK(guard->Touched(MirrorLineGuard::MAX_HOT_PAGES * PAGE,
+                         (MirrorLineGuard::MAX_HOT_PAGES + 2) * PAGE));
+    CHECK(guard->ExactOnly());
+    auto plan = guard->Record(0, pages * PAGE);
+    CHECK(plan.disarm_all);
+    CHECK(plan.runs == std::vector<Run>{{0, pages * PAGE, false}});
+    CHECK(plan.token == nullptr);
+}
+
+TEST_CASE("NVN line guard: whole untouched words of pages are one run", "[nvn][line_guard]") {
+    std::shared_ptr<LineGuardStats> stats;
+    const auto guard = MakeGuard(300, stats);
+    guard->Record(0, 300 * PAGE);
+    auto plan = guard->Record(0, 300 * PAGE);
+    CHECK(plan.arm.empty());
+    CHECK(plan.runs == std::vector<Run>{{0, 300 * PAGE, true}});
+    plan.token.reset();
+    CHECK(guard->Touched(130 * PAGE, 131 * PAGE));
+    plan = guard->Record(10 * PAGE, 290 * PAGE);
+    CHECK(plan.runs == std::vector<Run>{{10 * PAGE, 130 * PAGE, true},
+                                        {130 * PAGE, 131 * PAGE, false},
+                                        {131 * PAGE, 290 * PAGE, true}});
+}

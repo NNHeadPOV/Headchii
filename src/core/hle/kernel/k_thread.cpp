@@ -1402,11 +1402,10 @@ namespace Kernel {
         ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         ASSERT(this->IsDummyThread());
 
-        // Wake up the waiting thread.
-        {
-            std::scoped_lock lock{m_dummy_thread_mutex};
-            m_dummy_thread_runnable = true;
-        }
+        // Wake up the waiting thread. Notify with the mutex held: once it is released, the thread
+        // can see the flag, end and destroy this object.
+        std::scoped_lock lock{m_dummy_thread_mutex};
+        m_dummy_thread_runnable = true;
         m_dummy_thread_cv.notify_one();
     }
 

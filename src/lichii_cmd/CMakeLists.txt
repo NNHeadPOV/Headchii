@@ -59,6 +59,12 @@ endif()
 
 create_target_directory_groups(lichii-cmd)
 
+if(LICHII_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME cli_shader_cache
+             COMMAND ${CMAKE_COMMAND} -DCLI=$<TARGET_FILE:lichii-cmd>
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/../tests/cli_shader_cache/check.cmake)
+endif()
+
 if (HAS_HYPERVISOR)
     add_custom_command(TARGET lichii-cmd POST_BUILD
         COMMAND /usr/bin/codesign --force --sign -

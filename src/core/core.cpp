@@ -62,6 +62,11 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_system_control.h"
 #include "core/hle/kernel/kernel.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/bridge.h"
+#include "core/hle/nvn/hle_running.h"
+#include "core/hle/nvn/hle_runtime.h"
+#endif
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/service/acc/profile_manager.h"
@@ -617,6 +622,9 @@ struct System::Impl {
         Nx2Debug::NoteSettings();
         Kernel::KSystemControl::SetApplicationProgramId(switch2_program_id.value_or(0));
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
+#ifdef LICHII_ENABLE_VTX_HLE
+        Settings::SetNvnFallbackReason({});
+#endif
         Settings::SetAstcRecompressionOverride(std::nullopt);
         Network::LocalRedirect::Configure();
 
@@ -710,6 +718,13 @@ struct System::Impl {
         }
 
         kernel.SetApplicationProcess(process->GetHandle());
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (Settings::ResolveNvnHle().hle && !NvnHle::HleRenderEntryReady()) {
+            const char* reason = "This game has no supported NVN graphics entry point.";
+            Settings::SetNvnFallbackReason(reason);
+            LOG_WARNING(Core, "[nvn] Using the emulated GPU: {}", reason);
+        }
+#endif
 #ifdef HAS_HYPERVISOR
         const bool has_hypervisor = static_cast<bool>(process->GetHandle()->GetMemory().GetHypervisor());
         if (has_hypervisor && !cpu_manager.Initialize(process->GetHandle())) {
@@ -762,6 +777,11 @@ struct System::Impl {
             ShutdownMainProcess();
             return init_result;
         }
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (NvnHle::HleRenderEntryReady() && gpu_core->Renderer().NvnSink()) {
+            process->GetHandle()->GetMemory().EnablePageTracker();
+        }
+#endif
         // Waiting for GPU before initializing CPU
 #ifdef HAS_HYPERVISOR
         if (!has_hypervisor)
@@ -842,6 +862,12 @@ struct System::Impl {
         // every stop). Keep guest threads from running again first; the wait for running ones
         // comes after the GPU has released any that it holds in host code.
         kernel.RequestSuspendEmulation();
+#ifdef LICHII_ENABLE_VTX_HLE
+        const bool nvn_active = NvnHle::Bridge::Shutdown();
+        if (nvn_active) {
+            NvnHle::Hle::Runtime::Instance().Shutdown();
+        }
+#endif
         is_powered_on = false;
         exit_locked = false;
         exit_requested = false;
@@ -899,6 +925,11 @@ struct System::Impl {
         audio_core.reset();
         Common::NoteShutdownProgress();
         gpu_core.reset();
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (nvn_active) {
+            NvnHle::Hle::Runtime::Instance().Release();
+        }
+#endif
         Common::NoteShutdownProgress();
         host1x_core.reset();
         perf_stats.reset();

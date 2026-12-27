@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -26,7 +28,7 @@ public:
     explicit EventObserver(Core::System& system, WindowSystem& window_system);
     ~EventObserver();
 
-    void TrackAppletProcess(Applet& applet);
+    void TrackAppletProcess(std::shared_ptr<Applet> applet);
     void RequestUpdate();
 
 private:
@@ -37,7 +39,6 @@ private:
     void LoopProcess();
     void OnWakeupEvent();
     void OnProcessEvent(ProcessHolder* holder);
-    void DestroyAppletProcessHolderLocked(ProcessHolder* holder);
 
     // System reference and context.
     Core::System& m_system;

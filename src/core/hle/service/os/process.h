@@ -44,7 +44,6 @@ public:
     bool Run();
     void Terminate();
     void Suspend(bool suspended);
-    void ResetSignal();
 
     bool IsInitialized() const {
         return m_process != nullptr;
