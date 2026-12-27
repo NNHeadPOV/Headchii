@@ -6,11 +6,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <queue>
 #include <span>
 #include <type_traits>
+#include <utility>
 
 #include "common/nx2_activity.h"
 #include "common/swap.h"
@@ -99,12 +101,30 @@ protected:
     void PushInteractiveOutData(std::shared_ptr<IStorage> storage);
     void Exit();
 
+    /// Wraps the reply of a host window. The window can reply late, twice, or after the applet is
+    /// gone, so the reply only gets through while the applet lives and still waits for it.
+    template <typename Handler>
+    auto WindowReply(Handler handler) {
+        return [this, owner = applet, expected = reply_generation.load(),
+                handler = std::move(handler)](auto&&... args) {
+            const auto alive = owner.lock();
+            if (alive && reply_generation == expected) {
+                handler(std::forward<decltype(args)>(args)...);
+            }
+        };
+    }
+
+    void IgnoreWindowReplies() {
+        ++reply_generation;
+    }
+
 protected:
     Core::System& system;
     CommonArguments common_args{};
     std::weak_ptr<Applet> applet{};
     LibraryAppletMode applet_mode{};
     bool initialized{false};
+    std::atomic<u32> reply_generation{};
     Common::Nx2Activity::PictureHold picture_hold;
 };
 

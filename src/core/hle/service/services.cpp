@@ -14,6 +14,7 @@
 #include "core/hle/service/apm/apm.h"
 #include "core/hle/service/audio/audio.h"
 #include "core/hle/service/bcat/bcat.h"
+#include "core/hle/service/bcat/news/builtin_news.h"
 #include "core/hle/service/bpc/bpc.h"
 #include "core/hle/service/btdrv/btdrv.h"
 #include "core/hle/service/btm/btm.h"
@@ -174,6 +175,10 @@ Services::Services(std::shared_ptr<SM::ServiceManager>& sm, Core::System& system
     })
         kernel.RunOnGuestCoreProcess(std::string(name),
                                      [&system, loop = std::move(run)] { loop(system); });
+}
+
+Services::~Services() {
+    News::StopBuiltinNewsRefresh();
 }
 
 } // namespace Service

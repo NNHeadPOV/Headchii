@@ -28,6 +28,7 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
 #include "tests/common/committed_guest_memory.h"
+#include "tests/common/test_log.h"
 #include "tests/core/system_test_context.h"
 #include "shader_recompiler/storage_write_extent.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -447,6 +448,55 @@ struct UnlentPolicy : Policy {
 
 using UnlentCache = VideoCommon::BufferCache<UnlentPolicy>;
 
+struct UsageRuntime;
+
+/// Keeps the ranges marked as used, each with the stamp at that time.
+struct UsageBuffer : Buffer {
+    UsageBuffer(UsageRuntime& runtime_, VideoCommon::NullBufferParams params);
+    UsageBuffer(UsageRuntime& runtime_, DAddr address, u32 size, bool mapped);
+    void MarkUsage(u64 offset, u64 size);
+
+    UsageRuntime* runtime;
+    std::vector<std::array<u64, 3>> marks; ///< Stamp, offset and size
+};
+
+/// Draws posted to GPURender each have a stamp, while its tick stays what it was.
+struct UsageRuntime : Runtime {
+    u64 UsageStamp() const {
+        return stamp;
+    }
+    void BindVertexBuffers(const VideoCommon::HostBindings<UsageBuffer>& bindings) {
+        vertex_binds += static_cast<u32>(bindings.buffers.size());
+    }
+    template <typename... Args>
+    void BindIndexBuffer(Args&&...) {}
+    using Runtime::CopyBuffer;
+    void CopyBuffer(UsageBuffer& dst, Buffer* src, std::span<const VideoCommon::BufferCopy> copies,
+                    bool) {
+        Runtime::CopyBuffer(dst, src, copies, true, true);
+    }
+    void BindUniformBuffer(UsageBuffer&, u32, u32) {}
+    void BindStorageBuffer(UsageBuffer&, u32, u32, bool) {}
+
+    u64 stamp{1};
+    u32 vertex_binds{};
+};
+
+UsageBuffer::UsageBuffer(UsageRuntime& runtime_, VideoCommon::NullBufferParams params)
+    : Buffer{runtime_, params}, runtime{&runtime_} {}
+UsageBuffer::UsageBuffer(UsageRuntime& runtime_, DAddr address, u32 size, bool mapped)
+    : Buffer{runtime_, address, size, mapped}, runtime{&runtime_} {}
+void UsageBuffer::MarkUsage(u64 offset, u64 size) {
+    marks.push_back({runtime->stamp, offset, size});
+}
+
+struct UsagePolicy : Policy {
+    using Runtime = ::UsageRuntime;
+    using Buffer = ::UsageBuffer;
+};
+
+using UsageCache = VideoCommon::BufferCache<UsagePolicy>;
+
 } // namespace
 
 namespace VideoCommon {
@@ -671,6 +721,23 @@ struct BufferCacheTestAccess {
     static u64 CachingPageSize() {
         return Cache::CACHING_PAGESIZE;
     }
+    /// Vertex stream 0 is `vertices`, bound anew by the next draw.
+    static void SetVertices(UsageCache& cache, const Binding& vertices) {
+        cache.UpdateVertexBufferSlot(0, vertices);
+        cache.maxwell3d->dirty.flags[Dirty::VertexBuffer0] = true;
+    }
+    static void DrawVertices(UsageCache& cache) {
+        cache.BindHostVertexBuffers();
+    }
+    static void DrawIndices(UsageCache& cache) {
+        cache.BindHostIndexBuffer();
+    }
+    static void DrawStorage(UsageCache& cache) {
+        cache.BindHostGraphicsStorageBuffers(0);
+    }
+    static void DispatchStorage(UsageCache& cache) {
+        cache.BindHostComputeStorageBuffers();
+    }
     static void UpdateUniforms(Cache& cache, size_t stage) {
         cache.UpdateUniformBuffers(stage);
     }
@@ -879,6 +946,7 @@ public:
     explicit ReadRasterizer(C& cache_) : cache{cache_} {}
 
     std::function<void(DAddr, u64)> on_shader_invalidation;
+    std::function<void()> on_signal;
 
     void FinishRead(DAddr addr, u64 size) override {
         cache.FinishReadDownloads(addr, size);
@@ -892,7 +960,11 @@ public:
                u32) override {}
     void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
     void DisableGraphicsUniformBuffer(size_t, u32) override {}
-    void SignalFence(std::function<void()>&&) override {}
+    void SignalFence(std::function<void()>&&) override {
+        if (on_signal) {
+            on_signal();
+        }
+    }
     void SyncOperation(std::function<void()>&&) override {}
     void SignalSyncPoint(u32) override {}
     void SignalReference() override {}
@@ -1171,6 +1243,49 @@ TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[bu
     REQUIRE(f.memory->MapSerial() == serial);
     REQUIRE(f.memory->GetID() != owner);
     REQUIRE(f.Bind(true).device_addr == 0x30000);
+}
+
+TEST_CASE("A query semi-flush skips an unbacked device page", "[buffer_ports][query_cache]") {
+    using Flags = VideoCommon::QueryPropertiesFlags;
+    const bool wide = GENERATE(false, true);
+    CAPTURE(wide);
+    Fixture f;
+    ReadRasterizer reads{*f.cache};
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    PayloadRuntime runtime;
+    VideoCommon::QueryCacheBase<PayloadRuntime> queries{f.gpu, reads, f.device, runtime};
+    queries.CreateChannel(state);
+    queries.BindToChannel(state.bind_id);
+
+    constexpr DAddr base = PayloadRuntime::Base;
+    const auto unmap = [&] { f.device.Unmap(base, Core::DEVICE_PAGESIZE); };
+    SECTION("The device page has no backing when the report is issued") {
+        unmap();
+    }
+    SECTION("The device page loses its backing during fence submission") {
+        reads.on_signal = unmap;
+    }
+    const auto flags = wide ? Flags::IsAFence | Flags::HasTimeout : Flags::IsAFence;
+    queries.CounterReport(0x100000, VideoCommon::QueryType::Payload, flags, 42, 0);
+    REQUIRE(queries.HoldsQueries(base, 4));
+    REQUIRE(f.device.GetPointer<u8>(base) == nullptr);
+
+    Tests::InitializeTestLog();
+    Common::Log::SetGlobalFilter(Common::Log::Filter{Common::Log::Level::Warning});
+    Common::Log::SetRingCapacity(16);
+    SCOPE_EXIT {
+        Common::Log::SetRingCapacity(0);
+        Common::Log::Filter filter;
+        filter.ParseFilterString(Settings::values.log_filter.GetValue());
+        Common::Log::SetGlobalFilter(filter);
+    };
+    CHECK_FALSE(queries.SemiFlushRegion(base, wide ? 8 : 4));
+    CHECK_FALSE(queries.SemiFlushRegion(base, wide ? 8 : 4));
+    CHECK(std::ranges::count_if(Common::Log::ReadRing(0), [](const auto& line) {
+              return line.text.find("Skipping query write to unmapped") != std::string::npos;
+          }) == 1);
 }
 
 TEST_CASE("Inline writes supersede pending payload timestamps before or after handoff",
@@ -3215,6 +3330,80 @@ TEST_CASE("A second reader queues its own copy over a speculative download",
     REQUIRE(f.bytes[0x11080] == (cpu_write ? 0x93 : 0));
 }
 
+TEST_CASE("A guest write after a speculative copy landed outlives the copies still on their way",
+          "[buffer_ports][read_runs]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    GuestCpuWrites writes{*f.cache};
+    // As Core::Memory::WriteToRasterizer: only a write into GPU-written memory is collected.
+    const auto guest_writes = [&](DAddr address) {
+        if (f.cache->OnCPUWrite(address, NewGuestValue.size())) {
+            writes.Write(f.bytes + (address - 0x10000), address, NewGuestValue);
+        } else {
+            std::ranges::copy(NewGuestValue, f.bytes + (address - 0x10000));
+        }
+    };
+    for (u32 page = 0; page < 3; ++page) {
+        WriteByDispatch(f, id, 0x20000 + page * 0x1000, 0x800, 1);
+    }
+    SECTION("a copy for a read of the page itself") {
+        f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+        REQUIRE(Access::HasSpeculativeRead(*f.cache, 0x21100));
+        f.cache->DownloadMemoryForRead(0x21000, 0x1000);
+        f.cache->FinishReadDownloads(0x20000, 0x1000);
+        REQUIRE(f.bytes[0x11100] == 1);
+        guest_writes(0x21100);
+        writes.Apply();
+        f.cache->FinishReadDownloads(0x21000, 0x1000);
+    }
+    SECTION("another speculative copy, on a page the GPU wrote elsewhere since") {
+        f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+        f.cache->DownloadMemoryForRead(0x22000, 0x1000);
+        REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+        f.runtime.Complete(f.runtime.submitted_tick);
+        f.cache->FinishReadDownloads(0x20000, 0x1000);
+        REQUIRE(f.bytes[0x11100] == 1);
+        REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+        guest_writes(0x21100);
+        writes.Apply();
+        Access::Upload(*f.cache, id, 0x21000, 0x1000);
+        WriteByDispatch(f, id, 0x21c00, 0x100, 2);
+        f.cache->FinishReadDownloads(0x22000, 0x1000);
+    }
+    CHECK(GuestHolds(f, 0x21100, NewGuestValue));
+    CHECK(f.bytes[0x110ff] == 1);
+    CHECK(f.bytes[0x11110] == 1);
+}
+
+TEST_CASE("Posted read downloads leave a guest write after a speculative copy landed",
+          "[buffer_ports][read_runs]") {
+    BasicFixture<UnlentRuntime, UnlentCache> f;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x2000);
+    const auto first = f.cache->PrepareUnlentReadDownload<Buffer*>(0x20000, 0x1000);
+    REQUIRE(first.copies.size() == 2);
+    const auto second = f.cache->PrepareUnlentReadDownload<Buffer*>(0x21000, 0x1000);
+    REQUIRE(second.copies.size() == 1);
+    f.cache->PlayUnlentReadDownload(first);
+    f.cache->PlayUnlentReadDownload(second);
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(f.bytes[0x11100] == 0x12);
+
+    const std::array<std::pair<DAddr, u64>, 1> write{{{0x21100, 0x100}}};
+    if (f.cache->OnCPUWrite(write[0].first, write[0].second)) {
+        f.cache->ClaimCpuWrites(write);
+    }
+    std::memset(f.bytes + 0x11100, 0xee, 0x100);
+    f.cache->FinishReadDownloads(0x21000, 0x1000);
+    CHECK(std::all_of(f.bytes + 0x11100, f.bytes + 0x11200, [](u8 b) { return b == 0xee; }));
+    CHECK(f.bytes[0x110ff] == 0x12);
+    CHECK(f.bytes[0x11200] == 0x12);
+}
+
 TEST_CASE("A new GPU write supersedes an adjacent staged copy",
           "[buffer_ports][read_runs]") {
     Fixture f;
@@ -3993,4 +4182,46 @@ TEST_CASE("A DMA clear leaves the device memory between its runs alone", "[buffe
         f.cache->ObtainCPUBuffer(0x30000, page_size, no_sync, no_operation);
     REQUIRE(std::ranges::all_of(std::span{kept->bytes}.subspan(kept_offset, page_size),
                                 [](u8 byte) { return byte == 0x42; }));
+}
+
+TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as used",
+          "[buffer_ports]") {
+    BasicFixture<UsageRuntime, UsageCache> f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    Access::UseChannel(*f.cache, channel);
+    const auto id = Access::Add(*f.cache, 0x10000, 0x10000);
+    auto& buffer = static_cast<UsageBuffer&>(Access::Get(*f.cache, id));
+    const VideoCommon::Binding range{.device_addr = 0x10800, .size = 0x100, .buffer_id = id};
+    const auto expect_marks = [&](auto&& draw) {
+        for (u64 stamp = 1; stamp <= 4; ++stamp) {
+            // The third draw is in another submission: the back may see that late, or never.
+            f.runtime.submitted_tick = stamp >= 3 ? 1 : 0;
+            f.runtime.stamp = stamp;
+            draw();
+            REQUIRE(!buffer.marks.empty());
+            CHECK(buffer.marks.back() == std::array<u64, 3>{stamp, 0x800, 0x100});
+        }
+    };
+    SECTION("vertices") {
+        Access::SetVertices(*f.cache, range);
+        expect_marks([&] { Access::DrawVertices(*f.cache); });
+        CHECK(f.runtime.vertex_binds == 1);
+    }
+    SECTION("indices") {
+        channel.index_buffer = range;
+        expect_marks([&] { Access::DrawIndices(*f.cache); });
+    }
+    SECTION("storage") {
+        channel.enabled_storage_buffers[0] = 1;
+        channel.storage_buffers[0][0] = range;
+        expect_marks([&] { Access::DrawStorage(*f.cache); });
+    }
+    SECTION("compute storage") {
+        channel.enabled_compute_storage_buffers = 1;
+        channel.compute_storage_buffers[0] = range;
+        expect_marks([&] { Access::DispatchStorage(*f.cache); });
+    }
 }

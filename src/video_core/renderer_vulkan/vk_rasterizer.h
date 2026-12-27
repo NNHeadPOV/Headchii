@@ -27,6 +27,7 @@
 #include "video_core/oot_network.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
@@ -89,6 +90,10 @@ private:
     bool DmaBufferImageCopy(const Tegra::DMA::ImageCopy& copy_info,
                             const Tegra::DMA::BufferOperand& src,
                             const Tegra::DMA::ImageOperand& dst);
+
+    /// Has the images forget what stray writes may have taken from the buffers. For before a fill
+    /// or a copy is noted: a later dispatch that took them would have the images forget that too.
+    void ApplyStrayWrites();
 
     BufferCache& buffer_cache;
     TextureCache& texture_cache;
@@ -604,7 +609,10 @@ private:
     void ReadMeshEmulationProbe();
     MeshBuffers mesh_buffers;
     bool mesh_chunking_logged{};
-    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, bool is_indexed);
+    /// Any thread: how PrepareMeshEmulation splits the draw, nothing if it can't be drawn.
+    [[nodiscard]] std::optional<MeshFallbackPlan> PlanMeshEmulation(
+        const GraphicsPipeline& pipeline, u32 groups) const;
+    bool PrepareMeshEmulation(GraphicsPipeline& pipeline, u32 groups);
 
     /// Fast draw (nx2_fast_draw.h): what the last recorded draw left bound.
     struct ReusableDraw {
@@ -702,17 +710,20 @@ private:
 
     void InvalidateCachedWrites(std::span<const std::pair<DAddr, std::size_t>> sequences,
                                 bool constant_buffer_data, bool buffer_half_only,
-                                bool allow_skip = true);
+                                bool skips_buffers);
     /// The back (EDEN_NX2_RENDER_INVAL_E): whether it applies these writes' buffer half itself.
     /// No range is on a page a shader was registered on, nor a page holding GPU-written buffer
     /// data. A range on an image or query page lends the call, or with
     /// EDEN_NX2_RENDER_POST_INVAL posts GPURender's half (the caches in rest); otherwise the
     /// writes are stamped for GPURender's uploads. With gpu_written (EDEN_NX2_RENDER_GATHER_E), a
     /// range on GPU-written buffer data stays when the buffer cache uploads it into its buffer.
+    /// With skips_buffers the buffers aren't told of these writes (skip_cpu_inner_invalidation),
+    /// so where GPURender's half reaches the images, they forget what the buffers had of them.
     template <typename Size>
     bool BackTakesInvalidation(std::span<const std::pair<DAddr, Size>> ranges,
                                VideoCommon::GpuSplit::InvalSite site, VideoCommon::CacheType rest,
-                               bool gpu_written = false, bool already_stamped = false);
+                               bool gpu_written = false, bool already_stamped = false,
+                               bool skips_buffers = false);
     /// The back (EDEN_NX2_RENDER_GATHER_E): a gather's uploads into GPU-written buffer data.
     VideoCommon::CommandArena gather_commands;
     /// The back (EDEN_NX2_RENDER_LIST_WORDS_E): whether it records a list word snapshot or owed

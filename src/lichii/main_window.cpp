@@ -1034,19 +1034,23 @@ void MainWindow::AmiiboSettingsRequestExit() {
 }
 
 void MainWindow::ControllerSelectorReconfigureControllers(
-    const Core::Frontend::ControllerParameters& parameters) {
-    controller_applet =
+    const Core::Frontend::ControllerParameters& parameters,
+    const std::function<void(bool)>& callback) {
+    // A game that replaces the applet can open the next dialog from this one's event loop.
+    auto* const dialog =
         new QtControllerSelectorDialog(this, parameters, input_subsystem.get(), *QtCommon::system);
+    controller_applet = dialog;
     SCOPE_EXIT {
-        controller_applet->deleteLater();
-        controller_applet = nullptr;
+        dialog->deleteLater();
+        if (controller_applet == dialog) {
+            controller_applet = nullptr;
+        }
     };
 
-    controller_applet->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint |
-                                      Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
-                                      Qt::WindowSystemMenuHint);
-    controller_applet->setWindowModality(Qt::WindowModal);
-    bool is_success = controller_applet->exec() != QDialog::Rejected;
+    dialog->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowStaysOnTopHint |
+                           Qt::WindowTitleHint | Qt::WindowSystemMenuHint);
+    dialog->setWindowModality(Qt::WindowModal);
+    const bool is_success = dialog->exec() != QDialog::Rejected;
 
     // Don't forget to apply settings.
     QtCommon::system->HIDCore().DisableAllControllerConfiguration();
@@ -1055,7 +1059,7 @@ void MainWindow::ControllerSelectorReconfigureControllers(
 
     UpdateStatusButtons();
 
-    emit ControllerSelectorReconfigureFinished(is_success);
+    callback(is_success);
 }
 
 void MainWindow::ControllerSelectorRequestExit() {
@@ -3651,6 +3655,11 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
 
+    if (const auto reason = ConfigurationShared::NvnFallbackMessage(); !reason.isEmpty()) {
+        Spotlight::StartupPrompt::Notify(this, Spotlight::StartupPrompt::Tone::Warning,
+                                         tr("Using Emulated GPU instead"), reason);
+    }
+
     const auto report_program_id = QtCommon::system->GetApplicationProcessProgramID();
     booted_program_id = report_program_id != 0 ? report_program_id : title_id;
     if (Settings::CurrentProgramIsSwitch2() && report_program_id != 0) {
@@ -4732,7 +4741,7 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         }
     } else if (loader->GetFileType() == Loader::FileType::NUP) {
         // A NUP is never installed either: its loader gives the RomFS with the newest update
-        // already merged over the base.
+        // left on in Add-Ons already merged over the base.
         title_id = program_id;
         if (loader->ReadRomFS(romfs) != Loader::ResultStatus::Success || romfs == nullptr) {
             failed();
@@ -4760,6 +4769,10 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         const FileSys::PatchManager pm{title_id, QtCommon::system->GetFileSystemController(),
                                        installed};
         romfs = pm.PatchRomFS(base_nca.get(), base_nca->GetRomFS(), type, packed_update_raw, false);
+    }
+    if (romfs == nullptr) {
+        failed();
+        return;
     }
 
     const auto dump_dir =
@@ -5785,9 +5798,10 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
             loading_screen->SetBigPictureMode(true);
         }
         game_list->SetBigPictureViewOverride(true);
-        ui->action_Grid_View->setChecked(true);
-        ui->action_Tree_View->setChecked(false);
-        ui->action_Carousel_View->setChecked(true);
+        const auto view = game_list->EffectiveViewMode();
+        ui->action_Grid_View->setChecked(view != Settings::GameListMode::TreeView);
+        ui->action_Tree_View->setChecked(view == Settings::GameListMode::TreeView);
+        ui->action_Carousel_View->setChecked(view == Settings::GameListMode::CarouselView);
         CheckIconSize();
         launcher->SetBigPictureMode(true);
         if (big_picture_nav != nullptr) {
@@ -6762,8 +6776,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
 
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied) {
         // Artwork saved before a failed save of the rest stays saved after Cancel: show it.
-        Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-        if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+        const bool is_powered_on = QtCommon::system->IsPoweredOn();
+        Settings::RestoreGlobalState(is_powered_on);
+        if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
             game_list->PopulateAsync(UISettings::values.game_dirs);
         }
         return;
@@ -6780,7 +6795,7 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     const bool is_powered_on = QtCommon::system->IsPoweredOn();
     Settings::RestoreGlobalState(is_powered_on);
     QtCommon::system->HIDCore().ReloadInputDevices();
-    if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+    if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
         game_list->PopulateAsync(UISettings::values.game_dirs);
     }
 

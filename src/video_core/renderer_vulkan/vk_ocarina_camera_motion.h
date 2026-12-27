@@ -32,8 +32,8 @@ class StagingBufferPool;
 
 /// While DLSS upscales Ocarina: whether the game's glows and particles are marked for it
 /// (VideoCommon::OcarinaDlssGlowWanted), with the preset read now. Only with preset M, and not
-/// while DLSS Frame Generation is requested in an available session. EDEN_NX2_DLSS_GLOW=0 turns
-/// it off. failed: the upscaler's EvaluationFailed(). The fog draw asks this to skip the work
+/// while DLSS Frame Generation is requested in an available session.
+/// failed: the upscaler's EvaluationFailed(). The fog draw asks this to skip the work
 /// early; OcarinaUpscaler::Record decides again with the preset the frame is evaluated with.
 [[nodiscard]] bool OcarinaDlssGlow(bool failed);
 

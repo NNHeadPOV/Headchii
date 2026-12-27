@@ -95,20 +95,14 @@ constexpr OcarinaUpscaleBackend SelectOcarinaUpscaler(bool fsr_enabled, bool dls
                                         : OcarinaUpscaleBackend::Native;
 }
 
-/// EDEN_NX2_DLSS_GLOW: exactly "0" turns the glow repair below off. Not set (empty here) and any
-/// other value leave it to the preset.
-constexpr bool OcarinaDlssGlowAllowed(std::string_view value) {
-    return value != "0";
-}
-
 /// Whether DLSS is handed motion that points outside the picture where the game's glows and
 /// particles changed it, which is meant to keep it from reusing its last picture there. Square
-/// blocks in them were observed with preset M, so only with that preset. allowed:
-/// OcarinaDlssGlowAllowed. frame_gen: DLSS Frame Generation is requested in an available session
+/// blocks in them were observed with preset M, so only with that preset.
+/// frame_gen: DLSS Frame Generation is requested in an available session
 /// (Streamline::FrameGenActive); it would move pixels by the same motion, so never then. failed:
 /// the upscaler failed and records no more frames.
-constexpr bool OcarinaDlssGlowWanted(bool allowed, bool preset_m, bool frame_gen, bool failed) {
-    return allowed && preset_m && !frame_gen && !failed;
+constexpr bool OcarinaDlssGlowWanted(bool preset_m, bool frame_gen, bool failed) {
+    return preset_m && !frame_gen && !failed;
 }
 
 /// Whether the scene the fog was drawn into can be marked for an upscaler that works at

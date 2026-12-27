@@ -743,17 +743,12 @@ struct OcarinaEffectsPasses {
 /// OcarinaDlssGlowWanted for a preset: at the fog draw the one read then, in Record the one the
 /// frame is evaluated with.
 bool DlssGlowWanted(Settings::NvidiaDlssPreset preset, bool failed) {
-    static const bool allowed = [] {
-        const char* const value = std::getenv("EDEN_NX2_DLSS_GLOW");
-        return VideoCommon::OcarinaDlssGlowAllowed(value ? std::string_view{value}
-                                                         : std::string_view{});
-    }();
     // FrameGenActive(), not FrameGenSession(): a session also exists with frame generation
     // off, when DLSS-G was the type chosen at the game's start. Frames evaluated before it
     // turns true can be presented after it: the upscaler is told of each frame whether its
     // motion was cut (Inputs::motion_cut) and withholds that frame's depth and motion tags
     // from DLSS-G.
-    return VideoCommon::OcarinaDlssGlowWanted(allowed, preset == Settings::NvidiaDlssPreset::M,
+    return VideoCommon::OcarinaDlssGlowWanted(preset == Settings::NvidiaDlssPreset::M,
                                               Streamline::FrameGenActive(), failed);
 }
 #endif
@@ -1108,6 +1103,8 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
         active_overlay = resources.overlay.get();
     }
 
+    // Keep one input color mode for the whole evaluation, including history decisions.
+    [[maybe_unused]] bool hdr = false;
     state.scheduler.RequestOutsideRenderPassOperationContext();
     state.queue.Acquire(state.scheduler, 2);
     state.queue.AddSampledImage(depth, sampler);
@@ -1138,11 +1135,10 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             dlss_settings ? *dlss_settings : Settings::GetNvidiaDlssRuntimeSettings();
         dlss_mode = {settings.quality, settings.preset};
         use_effects = DlssGlowWanted(dlss_mode.preset, false);
-        // The input is not HDR: the .hdr handed to Upscale below.
         history_kept = !reset && state.effects && state.effects->frames.ConsumedBefore(frame) &&
                        !state.dlss->OptionsChanged({{extent.width, extent.height},
                                                     {output_extent.width, output_extent.height},
-                                                    false, dlss_mode.quality, dlss_mode.preset});
+                                                    hdr, dlss_mode.quality, dlss_mode.preset});
     }
 #endif
     const bool effects_size_matches = state.effects &&
@@ -1189,7 +1185,7 @@ bool OcarinaUpscaler::Record(VkImageView color, VkImageView depth, VkImageView t
             .motion_vector_scale = {1.0f, 1.0f},
             .reset = reset,
             .depth_inverted = false,
-            .hdr = false,
+            .hdr = hdr,
             .depth_size = depth_extent,
             .camera = StreamlineDlssUpscaler::Inputs::Camera{current, *transform},
             .mode = dlss_mode,

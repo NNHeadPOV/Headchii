@@ -3,6 +3,12 @@
 
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+# Optimizing the tests' own files takes longer than running them faster saves. The code they test
+# keeps its flags, apart from what sits in headers and the sources a test program compiles itself.
+if (NOT MSVC)
+    add_compile_options($<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release,RelWithDebInfo>>:-O1>)
+endif()
+
 add_executable(tests
     common/addon_config.cpp
     common/atomic_ref.cpp
@@ -44,6 +50,7 @@ add_executable(tests
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
     video_core/list_macro_trace.cpp
+    video_core/line_stipple_factor.cpp
     video_core/host_mip_limits.cpp
     video_core/writeback_ranges.cpp
     video_core/writeback_switches.cpp
@@ -53,10 +60,12 @@ add_executable(tests
     video_core/host_vsync.cpp
     video_core/wait_stall.cpp
     video_core/present_recovery.cpp
+    video_core/present_submitted.cpp
     core/mii_model.cpp
     core/news_msgpack.cpp
     core/mii_ver3_tables.cpp
     core/address_space.cpp
+    core/am_event_observer.cpp
     core/nx2_streamplay.cpp
     core/steady_clock_base_time.cpp
     core/nx2_gpu_only_regions.cpp
@@ -64,13 +73,16 @@ add_executable(tests
     core/nx2_hdr_notifications.cpp
     core/nx2_video_ready.cpp
     core/general_channel.cpp
+    core/hle_reply_address.cpp
     core/home_menu.cpp
     core/window_system.cpp
     core/applet_system_data.cpp
+    core/applet_window_replies.cpp
     core/native_home_bootstrap.cpp
     core/guest_memory_commit.cpp
     core/kernel_core_threads.cpp
     core/kernel_finish_termination.cpp
+    core/debugger_connection.cpp
     core/kernel_starved_worker.cpp
     core/ldn_ssid.cpp
     core/nx2_thread_stats.cpp
@@ -84,10 +96,12 @@ add_executable(tests
     core/nx2_present_pacer.cpp
     core/nx2_present_queue.cpp
     core/nx2_syncpoint_allocator.cpp
+    core/nvdrv_file_descriptors.cpp
     core/nvdrv_syncpoint_complete.cpp
     core/nvhost_ctrl_escalated_wait.cpp
     core/nvmap_device_share.cpp
     core/nx2_closed_session_mappings.cpp
+    core/nx2_copyright_picture.cpp
     core/nx2_queued_release_teardown.cpp
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
@@ -122,6 +136,7 @@ add_executable(tests
     video_core/vulkan_address_map.cpp
     video_core/texture_rect_descriptor.cpp
     video_core/compute_handle_banks.cpp
+    video_core/compute_storage_images.cpp
     video_core/join_whole_copy.cpp
     video_core/padded_square.cpp
     audio_core/command_generator_bounds.cpp
@@ -146,6 +161,7 @@ add_executable(tests
     core/memory_acquire.cpp
     core/kip_load.cpp
     core/memory_read_traps.cpp
+    core/nx2_protect_stats.cpp
     core/kip_sections.cpp
     core/memory_span.cpp
     core/kip_blz.cpp
@@ -156,10 +172,12 @@ add_executable(tests
     core/parser_regressions.cpp
     core/error_applet_code.cpp
     core/applet_argument_sizes.cpp
+    core/async_ipc_buffer.cpp
     core/frontend_applet_launch.cpp
     core/guest_service_stop.cpp
     core/nx2_web_applet.cpp
     core/swkbd_config_140010.cpp
+    core/scoped_system_test_context.cpp
     core/system_test_context.cpp
     core/kernel_start_commits.h
     core/system_test_context.h
@@ -169,6 +187,7 @@ add_executable(tests
     video_core/fast_fusion_surface_store.cpp
     video_core/native_local_memory.cpp
     video_core/fast_fusion_byte_store.cpp
+    video_core/transform_feedback.cpp
     video_core/typeless_read_format.cpp
     video_core/vk_byte_addressed_shadow.cpp
     video_core/global_memory_coherence.cpp
@@ -197,6 +216,7 @@ add_executable(tests
     core/lm_log_reader.cpp
     core/placeholder_cache_write.cpp
     core/vfs_file_flush.cpp
+    core/parcel_bounds.cpp
     core/kip_ini.cpp
     core/sf_path_terminated.cpp
     core/add_on_application_id.cpp
@@ -285,6 +305,7 @@ add_executable(tests
     video_core/nx2_render_view.cpp
     video_core/gpu_written_pages.cpp
     video_core/nx2_semaphore_mirror.cpp
+    video_core/bad_commands_report.cpp
     video_core/command_writer.cpp
     video_core/kepler_memory_methods.cpp
     video_core/split_fence_wait.cpp
@@ -297,10 +318,12 @@ add_executable(tests
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
     video_core/maxwell_fast_method.cpp
+    video_core/dma_copy_split.cpp
     video_core/dma_line_tail.cpp
     video_core/minecraft_visual_fixes.cpp
     video_core/maxwell_dma_const_a.cpp
     video_core/nx2_fast_draw_landing.cpp
+    hid_core/capture_button.cpp
     hid_core/emulated_controller_config.cpp
     hid_core/emulated_controller_devices.cpp
     hid_core/gesture_sampling.cpp
@@ -309,6 +332,7 @@ add_executable(tests
     hid_core/jcms.cpp
     hid_core/nmouse.cpp
     hid_core/npad_assignment.cpp
+    hid_core/npad_system_ext_style.cpp
     hid_core/second_button_binding.cpp
     hid_core/sensor_info.cpp
     hid_core/joycon2link_reconnect_replay.cpp
@@ -319,6 +343,7 @@ add_executable(tests
     common/range_set_move.cpp
     common/range_set_subtract.cpp
     video_core/uniform_cache_history.cpp
+    video_core/format_lookup_table.cpp
     video_core/x8d24_conversion.cpp
     video_core/vulkan_depth_stencil_download.cpp
     video_core/ampere_ported_half_compare.cpp
@@ -338,20 +363,24 @@ add_executable(tests
     video_core/evicted_pointer_slots.cpp
     video_core/shader_cache_v2_programs.cpp
     video_core/shader_cache_v2_driver.cpp
+    video_core/vk_scale_draw.cpp
     video_core/vulkan_physical_device_enumeration.cpp
     video_core/vulkan_pipeline_binaries.cpp
     video_core/vulkan_push_descriptor_limit.cpp
     video_core/vulkan_queue_families.cpp
+    video_core/vulkan_allocation_spills.cpp
     video_core/vulkan_buffer_oom.cpp
     video_core/vulkan_instance_extensions.cpp
     video_core/vk_opaque_astc_usage.cpp
     video_core/vk_staging_buffer_entries.cpp
     video_core/vk_staging_buffer_pool.cpp
     video_core/vk_mesh_buffers.cpp
+    video_core/vk_msaa_alias_copy.cpp
     video_core/vk_msaa_storage_usage.cpp
     video_core/vk_typeless_storage_view.cpp
     video_core/vk_depth_stencil_transfer.cpp
     video_core/vk_framebuffer_clear.cpp
+    video_core/vk_alpha_coverage_state.cpp
     video_core/window_filters.cpp
     video_core/vk_depth_reinterpret.cpp
     video_core/line_rasterization.cpp
@@ -385,6 +414,7 @@ add_executable(tests
     video_core/virtual_range_cache.cpp
     video_core/ocarina_upscale.cpp
     video_core/ocarina_camera.cpp
+    video_core/front_sleep.cpp
     video_core/fsr4_support.cpp
     common/bit_field.cpp
     common/bit_util.cpp
@@ -456,6 +486,7 @@ add_executable(tests
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
     core/bsd_nosf_nomem_ipc.cpp
+    core/bsd_sockets_stop.cpp
     core/ipv6_sockets.cpp
     core/numeric_name_info.cpp
     core/numeric_name_info_ipc.cpp
@@ -525,6 +556,10 @@ add_executable(tests
     input_common/joycon2link_direct_senders.cpp
 )
 
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(tests PRIVATE core/page_tracker.cpp)
+endif()
+
 create_target_directory_groups(tests)
 
 target_link_libraries(tests PRIVATE common core audio_core input_common video_core frontend_common tz ZLIB::ZLIB)
@@ -541,6 +576,17 @@ add_test(NAME room_enet_tests COMMAND room_enet_tests)
 add_executable(network_tests network/packet.cpp ../network/packet.cpp)
 target_link_libraries(network_tests PRIVATE Catch2::Catch2WithMain ${PLATFORM_LIBRARIES})
 add_test(NAME network_tests COMMAND network_tests)
+
+add_executable(room_packet_tests network/room_packets.cpp)
+target_link_libraries(room_packet_tests PRIVATE common network enet::enet Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+if (ENABLE_WEB_SERVICE)
+    target_sources(room_packet_tests PRIVATE web_service/player_token.cpp
+        web_service/room_announcement.cpp)
+    target_link_libraries(room_packet_tests PRIVATE web_service OpenSSL::SSL OpenSSL::Crypto
+        nlohmann_json::nlohmann_json httplib::httplib cpp-jwt::cpp-jwt)
+endif()
+add_test(NAME room_packet_tests COMMAND room_packet_tests)
 
 add_executable(ncz_tests
     core/ncz_cache.cpp
@@ -584,7 +630,7 @@ target_link_libraries(texture_conversion_oom_tests PRIVATE common stb Catch2::Ca
     ${PLATFORM_LIBRARIES} Threads::Threads)
 add_test(NAME texture_conversion_oom_tests COMMAND texture_conversion_oom_tests)
 
-add_executable(web_service_tests web_service/room_list_parse.cpp
+add_executable(web_service_tests web_service/room_list_parse.cpp web_service/server_origin.cpp
     ../web_service/announce_room_json.cpp ../web_service/web_backend.cpp
     ../web_service/verify_login.cpp)
 target_link_libraries(web_service_tests PRIVATE common OpenSSL::SSL nlohmann_json::nlohmann_json
@@ -596,10 +642,12 @@ if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/host_cpu_features.cpp core/jit_block_links.cpp
         core/jit_codegen_options.cpp
         core/jit_recip_estimate.cpp
+        core/jit_vector_fp_arith.cpp
         core/jit_fp_memory.cpp
         core/jit_fp_to_fixed.cpp
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_scalar_ops.cpp
         core/jit_vector_round_int16.cpp
+        core/jit_vector_forwarding.cpp
         core/window_trace.cpp)
     target_sources(tests PRIVATE core/jit_vector_insert.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
@@ -639,11 +687,11 @@ target_compile_definitions(tests PRIVATE
     LICHII_NEXTENDO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/common/nextendo_fixtures"
     LICHII_TESTS_LOG_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-log")
 
-# Shard the Catch2 test binary across 4 CTest jobs so `ctest --parallel` uses all runner cores
-# instead of running the full suite serially in one process. All shards share a fixed RNG seed
-# so every process partitions the exact same shuffled test order without skipping or duplicating
-# cases while keeping slow suites spread evenly across shards.
-set(LICHII_TEST_SHARDS 4 CACHE STRING "Number of parallel Catch2 shards for the tests target")
+# Shard the Catch2 test binary across 16 CTest jobs instead of running the full suite serially in one
+# process. Many tests wait rather than work, so CI runs twice as many jobs as it has CPUs. All shards
+# share a fixed RNG seed so every process partitions the exact same shuffled test order without
+# skipping or duplicating cases while keeping slow suites spread evenly across shards.
+set(LICHII_TEST_SHARDS 16 CACHE STRING "Number of parallel Catch2 shards for the tests target")
 if (LICHII_TEST_SHARDS GREATER 1)
     math(EXPR _last_shard "${LICHII_TEST_SHARDS} - 1")
     foreach(_shard RANGE 0 ${_last_shard})
@@ -788,6 +836,17 @@ add_executable(update_checker_tests
 target_link_libraries(update_checker_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME update_checker_tests COMMAND update_checker_tests)
 
+# Has its own Common::Net::GetReleasesBody, so the refresh can be held without a network.
+add_executable(news_refresh_tests
+    core/news_refresh.cpp
+    ../core/hle/service/bcat/news/builtin_news.cpp
+    ../core/hle/service/bcat/news/msgpack.cpp
+    ../core/hle/service/bcat/news/news_storage.cpp)
+target_link_libraries(news_refresh_tests PRIVATE common fmt::fmt
+    nlohmann_json::nlohmann_json Catch2::Catch2WithMain
+    ${PLATFORM_LIBRARIES} Threads::Threads)
+add_test(NAME news_refresh_tests COMMAND news_refresh_tests)
+
 # A libFuzzer target for the shader cache v2 reader, where the compiler has libFuzzer. Built on
 # request: ninja shader_cache_v2_fuzzer, then shader_cache_v2_fuzzer <corpus directory>
 include(CheckCXXSourceCompiles)
@@ -858,6 +917,13 @@ target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
 target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)
 add_test(NAME shader_translation_tests COMMAND shader_translation_tests)
+
+if (TARGET vtx_shader_recompiler)
+    add_executable(vtx_shader_tests video_core/vtx_shader.cpp)
+    target_link_libraries(vtx_shader_tests PRIVATE vtx_shader_recompiler Catch2::Catch2WithMain)
+    add_test(NAME vtx_shader_tests COMMAND vtx_shader_tests)
+endif()
+
 target_sources(shader_translation_tests PRIVATE video_core/shader_brx_track.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/shared_memory_outside_compute.cpp)
 
@@ -870,6 +936,11 @@ if (NOT ANDROID)
                                  input_common/switch2_protocol.cpp)
     target_link_libraries(tests PRIVATE SDL3::SDL3)
 
+    if (ENABLE_CUBEB AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_sources(tests PRIVATE audio_core/cubeb_alsa.cpp)
+        target_link_libraries(tests PRIVATE cubeb::cubeb)
+    endif()
+
     if (ENABLE_RENHDRUM)
         add_executable(renhdrum_tests input_common/renhdrum.cpp)
         target_link_libraries(renhdrum_tests PRIVATE input_common common renhdrum SDL3::SDL3
@@ -879,6 +950,7 @@ if (NOT ANDROID)
 
     # Its own program, because it starts and stops SDL's joysticks.
     add_executable(two_controllers_tests
+        core/scoped_system_test_context.cpp
         input_common/two_controllers.cpp
         ../lichii/util/controller_auto_assign.cpp)
     target_link_libraries(two_controllers_tests PRIVATE common core frontend_common hid_core
@@ -956,3 +1028,67 @@ endif()
 target_sources(shader_translation_tests PRIVATE video_core/membar_cta_scope.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/texture_track_loop.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/texture_track_failure_cache.cpp)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(tests PRIVATE
+        nvn/ampere_direct_exec.cpp
+        nvn/ampere_exec.cpp
+        nvn/ampere_exec.h
+        nvn/astc_gpu.cpp
+        nvn/barrier_track.cpp
+        nvn/bc_copy.cpp
+        nvn/binding_repeats.cpp
+        nvn/bridge.cpp
+        nvn/command_stream.cpp
+        nvn/compile_claims.cpp
+        nvn/completion.cpp
+        nvn/compute.cpp
+        nvn/compute_legacy.cpp
+        nvn/condition_lookahead.cpp
+        nvn/condition_prefetch.cpp
+        nvn/draw.cpp
+        nvn/gpu_conversions.cpp
+        nvn/gpu_writes.cpp
+        nvn/handle_storage_memo.cpp
+        nvn/hle_cmdbuf.cpp
+        nvn/hle_cmdbuf_bind.cpp
+        nvn/hle_core.cpp
+        nvn/hle_device.cpp
+        nvn/hle_dlss.cpp
+        nvn/hle_native_image.cpp
+        nvn/hle_queue.cpp
+        nvn/hle_resources.cpp
+        nvn/hle_rig.h
+        nvn/hle_state.cpp
+        nvn/hle_texture.cpp
+        nvn/hle_window.cpp
+        nvn/input_use.cpp
+        nvn/lifecycle.cpp
+        nvn/line_guard.cpp
+        nvn/pass_state.cpp
+        nvn/pending_write_index.cpp
+        nvn/pipeline_cache.cpp
+        nvn/pool_mirror.cpp
+        nvn/present_pacing.cpp
+        nvn/queue_sync.cpp
+        nvn/recorder.cpp
+        nvn/sampler_aniso.cpp
+        nvn/screenshot.cpp
+        nvn/sdk_device_info.cpp
+        nvn/sdk_dlss_layout.cpp
+        nvn/sdk_impl_table.cpp
+        nvn/shaders.cpp
+        nvn/shaders_position.cpp
+        nvn/sparse_layout.cpp
+        nvn/sparse_writes.cpp
+        nvn/timestamps.cpp
+        nvn/types.cpp
+        nvn/uniform_snapshot.cpp
+        nvn/untile_gpu.cpp
+        nvn/upscale.cpp
+        nvn/vulkan_fixture.h
+        nvn/write_back.cpp
+        video_core/vtx_device.cpp
+    )
+    target_link_libraries(tests PRIVATE vtx_shader_recompiler)
+endif()

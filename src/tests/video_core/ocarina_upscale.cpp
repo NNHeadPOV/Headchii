@@ -43,34 +43,13 @@ TEST_CASE("OoT temporal backend selection is opt-in and vendor neutral", "[video
 }
 
 TEST_CASE("OoT's DLSS glow repair is eligible with preset M alone", "[video_core][ocarina]") {
-    using VideoCommon::OcarinaDlssGlowAllowed;
     using VideoCommon::OcarinaDlssGlowWanted;
-    // EDEN_NX2_DLSS_GLOW: only exactly "0" turns it off. Not set is the empty string here.
-    CHECK(OcarinaDlssGlowAllowed(""));
-    CHECK_FALSE(OcarinaDlssGlowAllowed("0"));
-    CHECK(OcarinaDlssGlowAllowed("1"));
-    CHECK(OcarinaDlssGlowAllowed("00"));
-    CHECK(OcarinaDlssGlowAllowed("0x"));
-    CHECK(OcarinaDlssGlowAllowed(" 0"));
-    CHECK(OcarinaDlssGlowAllowed("-1"));
-    CHECK(OcarinaDlssGlowAllowed("99999999999999999999"));
-    CHECK(OcarinaDlssGlowAllowed("garbage"));
-
-    // allowed, preset M, frame generation requested in an available session, upscaler failed.
-    CHECK(OcarinaDlssGlowWanted(true, true, false, false));
-    // No other preset gets it, whatever the switch says. The first version of this rule,
-    // !generating && (set < 0 ? preset_m : set != 0), gave true for a set switch here.
-    CHECK_FALSE(OcarinaDlssGlowWanted(true, false, false, false));
-    // Switched off.
-    CHECK_FALSE(OcarinaDlssGlowWanted(false, true, false, false));
-    CHECK_FALSE(OcarinaDlssGlowWanted(false, false, false, false));
-    // Not while frame generation is requested in an available session; an idle session (frame
-    // generation off) is the false above.
-    CHECK_FALSE(OcarinaDlssGlowWanted(true, true, true, false));
-    CHECK_FALSE(OcarinaDlssGlowWanted(true, false, true, false));
-    // Not for an upscaler that failed: it records no more frames.
-    CHECK_FALSE(OcarinaDlssGlowWanted(true, true, false, true));
-    CHECK_FALSE(OcarinaDlssGlowWanted(true, true, true, true));
+    // Preset M, frame generation active, upscaler failed.
+    CHECK(OcarinaDlssGlowWanted(true, false, false));
+    CHECK_FALSE(OcarinaDlssGlowWanted(false, false, false));
+    CHECK_FALSE(OcarinaDlssGlowWanted(true, true, false));
+    CHECK_FALSE(OcarinaDlssGlowWanted(true, false, true));
+    CHECK_FALSE(OcarinaDlssGlowWanted(true, true, true));
 }
 
 TEST_CASE("OoT's glow motion is chosen with the preset the frame is evaluated with",
@@ -94,7 +73,7 @@ TEST_CASE("OoT's glow motion is chosen with the preset the frame is evaluated wi
         bool same_size = true;
     };
     const auto handed = [&](const Frame& frame) {
-        const bool wanted = OcarinaDlssGlowWanted(true, frame.preset_m, frame.frame_gen, false);
+        const bool wanted = OcarinaDlssGlowWanted(frame.preset_m, frame.frame_gen, false);
         const bool made =
             OcarinaEffectsConsumed(wanted, frame.failed, frame.marked, frame.same_size);
         return SelectOcarinaDlssMotion(made, glow_view, glow_image, scene_view, scene_image);
@@ -336,6 +315,14 @@ TEST_CASE("OoT's previous marks count only while DLSS keeps the picture they bel
     marks.Mark(11);
     REQUIRE(marks.ConsumedBefore(11));
     CHECK(marks.HasPrevious(11, marks.ConsumedBefore(11)));
+    auto hdr_options = last_options;
+    hdr_options.hdr = true;
+    const auto previous_marks = [&](const auto& previous, const auto& current) {
+        return marks.HasPrevious(11, marks.ConsumedBefore(11) && KeepsHistory(previous, current));
+    };
+    CHECK(previous_marks(hdr_options, hdr_options));
+    CHECK_FALSE(previous_marks(hdr_options, last_options));
+    CHECK_FALSE(previous_marks(last_options, hdr_options));
     // Frame 11 is marked and bypassed.
     marks.Save(12, true);
     marks.Mark(12);
