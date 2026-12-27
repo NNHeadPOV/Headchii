@@ -12,6 +12,8 @@ It holds:
 - the game's ID and version, and the Lichii build
 - the Lichii settings that affect games, if you changed them
 - your processor, memory size, graphics card, driver and system
+- how much memory your PC and graphics card have, how much was left, and how much Lichii used. If a request for more memory was refused, also its size
+- if graphics can't start, the name of the Vulkan error and the number of graphics cards
 - the date, without the time. The server also keeps when the report arrived
 
 It never holds your name, your PC's user name, file paths, screenshots, logs, save files or accounts, and it has no ID of you or your PC.
@@ -31,7 +33,8 @@ Lichii sends a report you make only after you press **Send**. When the panel ope
 - Lichii's logs, also from the last time you used it, with the names of folders, game files and mods
 - the names and sizes of the files in the mods you turned on. People choose these names, so they can say anything. The files themselves are not included
 - your settings, and your PC's hardware and system
-- what Lichii was doing, how busy your graphics card was, how long frames waited for your screen, and recent crashes
+- what Lichii was doing, how long frames waited for your screen, and recent crashes
+- how busy your graphics card was in the 10 seconds before you opened the report. If Lichii has no measurements, it checks for up to a second after capturing the frame instead
 
 ## A report is not anonymous
 

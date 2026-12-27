@@ -27,6 +27,8 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "tests/common/committed_guest_memory.h"
+#include "tests/common/test_log.h"
 #include "tests/core/system_test_context.h"
 #include "shader_recompiler/storage_write_extent.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -182,7 +184,13 @@ struct Runtime {
         }
         completed_tick = (std::max)(completed_tick, tick);
     }
-    void Wait(u64 tick) {
+    u64 WriteStamp() const {
+        return CurrentTick();
+    }
+    void WaitForWrite(u64 tick) {
+        if (IsFree(tick)) {
+            return;
+        }
         if (before_completion) {
             before_completion();
         }
@@ -254,6 +262,72 @@ struct MultiRangePolicy : Policy {
 };
 
 using MultiRangeCache = VideoCommon::BufferCache<MultiRangePolicy>;
+
+/// Keeps the bytes a shader would read through the texture buffer bound last. Reads past them
+/// return zero, as robust buffer access does.
+struct TexelRuntime : Runtime {
+    void BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
+                           VideoCore::Surface::PixelFormat format_) {
+        ++plain_binds;
+        format = format_;
+        texels.clear();
+        if (buffer.SizeBytes() > offset) {
+            const size_t bytes = (std::min<size_t>)(size, buffer.SizeBytes() - offset);
+            const auto first = buffer.bytes.begin() + offset;
+            texels.assign(first, first + bytes);
+        }
+    }
+    void BindImageBuffer(Buffer& buffer, u32 offset, u32 size,
+                         VideoCore::Surface::PixelFormat format_) {
+        BindTextureBuffer(buffer, offset, size, format_);
+    }
+    bool PrefersSparseSources() const noexcept {
+        return false;
+    }
+    u32 MultiRangeBlockSize() const noexcept {
+        return block_size;
+    }
+    void ResetMultiRange() {
+        joined.clear();
+    }
+    void PushMultiRangeSource(Buffer& buffer, u32 offset, u32 size) {
+        const auto first = buffer.bytes.begin() + offset;
+        joined.insert(joined.end(), first, first + size);
+    }
+    void PushMultiRangeHole(u32 size) {
+        joined.resize(joined.size() + size);
+    }
+    void InvalidateMultiRange(u64) {}
+    bool BindMultiRangeStorageBuffer(u64, bool) {
+        return true;
+    }
+    bool BindMultiRangeTextureBuffer(u64, u32 offset, u32 size,
+                                     VideoCore::Surface::PixelFormat format_, bool) {
+        ++joined_binds;
+        format = format_;
+        REQUIRE(u64{offset} + size <= joined.size());
+        texels.assign(joined.begin() + offset, joined.begin() + offset + size);
+        return true;
+    }
+    u32 Read(u32 offset) const {
+        u32 value{};
+        if (offset + sizeof(value) <= texels.size()) {
+            std::memcpy(&value, texels.data() + offset, sizeof(value));
+        }
+        return value;
+    }
+
+    u32 block_size{1};
+    u32 plain_binds{}, joined_binds{};
+    VideoCore::Surface::PixelFormat format{};
+    std::vector<u8> joined, texels;
+};
+
+struct TexelPolicy : Policy {
+    using Runtime = ::TexelRuntime;
+};
+
+using TexelCache = VideoCommon::BufferCache<TexelPolicy>;
 
 /// Streams small uniform buffers as the Vulkan runtime does (StreamUniformReusable).
 struct KeepRuntime : Runtime {
@@ -430,6 +504,13 @@ struct BufferCacheTestAccess {
         cache.Register(id);
         return id;
     }
+    /// A dispatch's write, and a later lookup of its range.
+    static void ShaderWrite(Cache& cache, BufferId id, DAddr address, u32 size) {
+        cache.MarkWrittenBuffer(id, address, size, true);
+    }
+    static BufferId Find(Cache& cache, DAddr address, u32 size) {
+        return cache.FindBuffer(address, size, false);
+    }
     static void Dirty(Cache& cache, DAddr address, u64 size) {
         cache.memory_tracker.MarkRegionAsGpuModified(address, size);
         cache.gpu_modified_ranges.Add(address, size);
@@ -602,6 +683,26 @@ struct BufferCacheTestAccess {
         cache.ResolveMultiRangeStorage(binding, false, cache.graphics_segments);
         return binding;
     }
+    /// A draw or dispatch that binds one texture buffer.
+    static void TextureBuffer(TexelCache& cache, BufferCacheChannelInfo& channel, bool compute,
+                              GPUVAddr gpu_addr, u32 size, bool written = false) {
+        constexpr auto format = VideoCore::Surface::PixelFormat::R32_UINT;
+        UseChannel(cache, channel);
+        if (compute) {
+            cache.UnbindComputeTextureBuffers();
+            cache.BindComputeTextureBuffer(0, gpu_addr, size, format, written, written);
+            cache.UpdateComputeBuffers();
+            cache.BindHostComputeTextureBuffers();
+        } else {
+            cache.UnbindGraphicsTextureBuffers(0);
+            cache.BindGraphicsTextureBuffer(0, 0, gpu_addr, size, format, written, written);
+            cache.UpdateGraphicsBuffers(false);
+            cache.BindHostGraphicsTextureBuffers(0);
+        }
+    }
+    static bool GpuModified(TexelCache& cache, DAddr address, u64 size) {
+        return cache.gpu_modified_ranges.Intersects(address, size);
+    }
 };
 
 } // namespace VideoCommon
@@ -637,6 +738,7 @@ struct BasicFixture {
 
     BasicFixture() {
         system.Initialize();
+        Tests::CommitFixtureMemory(physical);
         process = std::make_unique<Kernel::KProcess>(system.Kernel());
         auto& table = process->GetPageTable().GetImpl();
         table.Resize(24, 12);
@@ -778,6 +880,7 @@ public:
     explicit ReadRasterizer(C& cache_) : cache{cache_} {}
 
     std::function<void(DAddr, u64)> on_shader_invalidation;
+    std::function<void()> on_signal;
 
     void FinishRead(DAddr addr, u64 size) override {
         cache.FinishReadDownloads(addr, size);
@@ -791,7 +894,11 @@ public:
                u32) override {}
     void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
     void DisableGraphicsUniformBuffer(size_t, u32) override {}
-    void SignalFence(std::function<void()>&&) override {}
+    void SignalFence(std::function<void()>&&) override {
+        if (on_signal) {
+            on_signal();
+        }
+    }
     void SyncOperation(std::function<void()>&&) override {}
     void SignalSyncPoint(u32) override {}
     void SignalReference() override {}
@@ -882,6 +989,113 @@ TEST_CASE("Storage ranges with a gap are not remembered as one segment", "[buffe
     REQUIRE(Access::ResolveSegments(*f.cache, *f.memory, base, 0x800).segment_count == 0);
 }
 
+namespace {
+
+/// Texture buffers over GPU pages that are mapped one by one. The first word of a device page is
+/// the page's address.
+struct TexelFixture : BasicFixture<TexelRuntime, TexelCache> {
+    static constexpr GPUVAddr Base = 0x200000;
+    static constexpr u32 Page = 0x1000;
+
+    TexelFixture() {
+        state.memory_manager = &*memory;
+        state.payload.emplace(system, *memory, state);
+        channel.emplace(state);
+        for (u32 page = 0x10000; page < 0x50000; page += Page) {
+            std::memcpy(bytes + (page - 0x10000), &page, sizeof(page));
+        }
+    }
+    /// Maps the pages from Base on to `pages`, a zero leaving a hole.
+    void Map(std::span<const u32> pages) {
+        for (size_t index = 0; index < pages.size(); ++index) {
+            if (pages[index] != 0) {
+                memory->Map(Base + index * Page, pages[index], Page, Tegra::PTEKind::PITCH, false);
+            }
+        }
+    }
+    void Bind(bool compute, u32 size, bool written = false, u32 offset = 0) {
+        Access::TextureBuffer(*cache, *channel, compute, Base + offset, size, written);
+    }
+
+    Tegra::Control::ChannelState state{0};
+    std::optional<VideoCommon::BufferCacheChannelInfo> channel;
+};
+
+} // namespace
+
+TEST_CASE("A texture buffer reads zero from unmapped pages and keeps the mapped ones",
+          "[buffer_ports][texture_buffer_holes]") {
+    const bool compute = GENERATE(false, true);
+    const std::vector<u32> pages = GENERATE(
+        std::vector<u32>{0, 0x20000, 0x21000, 0x22000},       // A hole at the start
+        std::vector<u32>{0x20000, 0, 0x30000, 0x31000},       // In the middle
+        std::vector<u32>{0x20000, 0, 0x22000, 0x23000},       // The same, with its device page kept
+        std::vector<u32>{0x20000, 0x21000, 0, 0},             // At the end
+        std::vector<u32>{0, 0x20000, 0, 0, 0x30000, 0, 0},    // In all three
+        std::vector<u32>{0x20000, 0x30000, 0x28000, 0x40000}, // Split without a hole
+        std::vector<u32>{0, 0, 0, 0});
+    TexelFixture f;
+    f.Map(pages);
+    f.Bind(compute, static_cast<u32>(pages.size()) * TexelFixture::Page);
+    for (u32 index = 0; index < pages.size(); ++index) {
+        CAPTURE(compute, pages, index);
+        CHECK(f.runtime.Read(index * TexelFixture::Page) == pages[index]);
+        if (pages[index] != 0) {
+            CHECK(f.runtime.format == VideoCore::Surface::PixelFormat::R32_UINT);
+        }
+    }
+}
+
+TEST_CASE("A texture buffer without holes is bound in place",
+          "[buffer_ports][texture_buffer_holes]") {
+    const bool compute = GENERATE(false, true);
+    const bool written = GENERATE(false, true);
+    TexelFixture f;
+    f.Map(std::vector<u32>{0x20000, 0x21000, 0x22000, 0x23000});
+    f.Bind(compute, 0x3800, written);
+    REQUIRE(f.runtime.plain_binds == 1);
+    REQUIRE(f.runtime.joined_binds == 0);
+    REQUIRE(f.runtime.texels.size() == 0x3800);
+    REQUIRE(f.runtime.Read(0x3000) == 0x23000);
+}
+
+TEST_CASE("A split texture buffer may start inside a sparse block",
+          "[buffer_ports][texture_buffer_holes]") {
+    const bool compute = GENERATE(false, true);
+    TexelFixture f;
+    f.runtime.block_size = 0x10000;
+    f.Map(std::vector<u32>{0x40000, 0x20000, 0, 0x30000, 0x41000});
+    f.Bind(compute, 3 * TexelFixture::Page, false, TexelFixture::Page);
+    CHECK(f.runtime.Read(0) == 0x20000);
+    CHECK(f.runtime.Read(TexelFixture::Page) == 0);
+    CHECK(f.runtime.Read(2 * TexelFixture::Page) == 0x30000);
+    CHECK(f.runtime.Read(3 * TexelFixture::Page) == 0);
+}
+
+TEST_CASE("A split texture buffer follows map changes", "[buffer_ports][texture_buffer_holes]") {
+    const bool compute = GENERATE(false, true);
+    TexelFixture f;
+    f.Map(std::vector<u32>{0, 0x20000, 0});
+    f.Bind(compute, 3 * TexelFixture::Page);
+    CHECK(f.runtime.Read(0) == 0);
+    CHECK(f.runtime.Read(TexelFixture::Page) == 0x20000);
+    f.Map(std::vector<u32>{0x30000, 0x28000, 0x40000});
+    f.Bind(compute, 3 * TexelFixture::Page);
+    CHECK(f.runtime.Read(0) == 0x30000);
+    CHECK(f.runtime.Read(TexelFixture::Page) == 0x28000);
+    CHECK(f.runtime.Read(2 * TexelFixture::Page) == 0x40000);
+}
+
+TEST_CASE("A written texture buffer stops at the end of its mapping",
+          "[buffer_ports][texture_buffer_holes]") {
+    const bool compute = GENERATE(false, true);
+    TexelFixture f;
+    f.Map(std::vector<u32>{0x20000, 0, 0x30000});
+    f.Bind(compute, 3 * TexelFixture::Page, true);
+    CHECK(Access::GpuModified(*f.cache, 0x20000, TexelFixture::Page));
+    CHECK_FALSE(Access::GpuModified(*f.cache, 0x21000, 2 * TexelFixture::Page));
+}
+
 TEST_CASE("Storage binding cache tracks map changes and descriptor dependencies",
           "[buffer_ports]") {
     Fixture f;
@@ -963,6 +1177,49 @@ TEST_CASE("Storage binding cache does not reuse a destroyed address space", "[bu
     REQUIRE(f.memory->MapSerial() == serial);
     REQUIRE(f.memory->GetID() != owner);
     REQUIRE(f.Bind(true).device_addr == 0x30000);
+}
+
+TEST_CASE("A query semi-flush skips an unbacked device page", "[buffer_ports][query_cache]") {
+    using Flags = VideoCommon::QueryPropertiesFlags;
+    const bool wide = GENERATE(false, true);
+    CAPTURE(wide);
+    Fixture f;
+    ReadRasterizer reads{*f.cache};
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    PayloadRuntime runtime;
+    VideoCommon::QueryCacheBase<PayloadRuntime> queries{f.gpu, reads, f.device, runtime};
+    queries.CreateChannel(state);
+    queries.BindToChannel(state.bind_id);
+
+    constexpr DAddr base = PayloadRuntime::Base;
+    const auto unmap = [&] { f.device.Unmap(base, Core::DEVICE_PAGESIZE); };
+    SECTION("The device page has no backing when the report is issued") {
+        unmap();
+    }
+    SECTION("The device page loses its backing during fence submission") {
+        reads.on_signal = unmap;
+    }
+    const auto flags = wide ? Flags::IsAFence | Flags::HasTimeout : Flags::IsAFence;
+    queries.CounterReport(0x100000, VideoCommon::QueryType::Payload, flags, 42, 0);
+    REQUIRE(queries.HoldsQueries(base, 4));
+    REQUIRE(f.device.GetPointer<u8>(base) == nullptr);
+
+    Tests::InitializeTestLog();
+    Common::Log::SetGlobalFilter(Common::Log::Filter{Common::Log::Level::Warning});
+    Common::Log::SetRingCapacity(16);
+    SCOPE_EXIT {
+        Common::Log::SetRingCapacity(0);
+        Common::Log::Filter filter;
+        filter.ParseFilterString(Settings::values.log_filter.GetValue());
+        Common::Log::SetGlobalFilter(filter);
+    };
+    CHECK_FALSE(queries.SemiFlushRegion(base, wide ? 8 : 4));
+    CHECK_FALSE(queries.SemiFlushRegion(base, wide ? 8 : 4));
+    CHECK(std::ranges::count_if(Common::Log::ReadRing(0), [](const auto& line) {
+              return line.text.find("Skipping query write to unmapped") != std::string::npos;
+          }) == 1);
 }
 
 TEST_CASE("Inline writes supersede pending payload timestamps before or after handoff",
@@ -1274,6 +1531,7 @@ TEST_CASE("Command page readers remain ordered during batch completion", "[buffe
         Runtime runtime;
         std::unique_ptr<Cache> cache = std::make_unique<Cache>(device, runtime);
     } f;
+    Tests::CommitFixtureMemory(f.physical);
     Access::Add(*f.cache, 0x20000, 0x10000);
     Access::Dirty(*f.cache, 0x20000, 0x1000);
     Access::DrawWrite(*f.cache, 0x20000);
@@ -3006,6 +3264,80 @@ TEST_CASE("A second reader queues its own copy over a speculative download",
     REQUIRE(f.bytes[0x11080] == (cpu_write ? 0x93 : 0));
 }
 
+TEST_CASE("A guest write after a speculative copy landed outlives the copies still on their way",
+          "[buffer_ports][read_runs]") {
+    Fixture f;
+    const Nx2TitleScope nx2_title;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    GuestCpuWrites writes{*f.cache};
+    // As Core::Memory::WriteToRasterizer: only a write into GPU-written memory is collected.
+    const auto guest_writes = [&](DAddr address) {
+        if (f.cache->OnCPUWrite(address, NewGuestValue.size())) {
+            writes.Write(f.bytes + (address - 0x10000), address, NewGuestValue);
+        } else {
+            std::ranges::copy(NewGuestValue, f.bytes + (address - 0x10000));
+        }
+    };
+    for (u32 page = 0; page < 3; ++page) {
+        WriteByDispatch(f, id, 0x20000 + page * 0x1000, 0x800, 1);
+    }
+    SECTION("a copy for a read of the page itself") {
+        f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+        REQUIRE(Access::HasSpeculativeRead(*f.cache, 0x21100));
+        f.cache->DownloadMemoryForRead(0x21000, 0x1000);
+        f.cache->FinishReadDownloads(0x20000, 0x1000);
+        REQUIRE(f.bytes[0x11100] == 1);
+        guest_writes(0x21100);
+        writes.Apply();
+        f.cache->FinishReadDownloads(0x21000, 0x1000);
+    }
+    SECTION("another speculative copy, on a page the GPU wrote elsewhere since") {
+        f.cache->DownloadMemoryForRead(0x20000, 0x1000);
+        f.cache->DownloadMemoryForRead(0x22000, 0x1000);
+        REQUIRE(Access::ReadDownloads(*f.cache) == 2);
+        f.runtime.Complete(f.runtime.submitted_tick);
+        f.cache->FinishReadDownloads(0x20000, 0x1000);
+        REQUIRE(f.bytes[0x11100] == 1);
+        REQUIRE(Access::ReadDownloads(*f.cache) == 1);
+        guest_writes(0x21100);
+        writes.Apply();
+        Access::Upload(*f.cache, id, 0x21000, 0x1000);
+        WriteByDispatch(f, id, 0x21c00, 0x100, 2);
+        f.cache->FinishReadDownloads(0x22000, 0x1000);
+    }
+    CHECK(GuestHolds(f, 0x21100, NewGuestValue));
+    CHECK(f.bytes[0x110ff] == 1);
+    CHECK(f.bytes[0x11110] == 1);
+}
+
+TEST_CASE("Posted read downloads leave a guest write after a speculative copy landed",
+          "[buffer_ports][read_runs]") {
+    BasicFixture<UnlentRuntime, UnlentCache> f;
+    f.cache->SetReadRunPageFilter([](DAddr, u64) { return true; });
+    const auto id = Access::Add(*f.cache, 0x20000, 0x10000);
+    std::ranges::fill(Access::Get(*f.cache, id).bytes, 0x12);
+    Access::MarkWritten(*f.cache, id, 0x20000, 0x2000);
+    const auto first = f.cache->PrepareUnlentReadDownload<Buffer*>(0x20000, 0x1000);
+    REQUIRE(first.copies.size() == 2);
+    const auto second = f.cache->PrepareUnlentReadDownload<Buffer*>(0x21000, 0x1000);
+    REQUIRE(second.copies.size() == 1);
+    f.cache->PlayUnlentReadDownload(first);
+    f.cache->PlayUnlentReadDownload(second);
+    f.cache->FinishReadDownloads(0x20000, 0x1000);
+    REQUIRE(f.bytes[0x11100] == 0x12);
+
+    const std::array<std::pair<DAddr, u64>, 1> write{{{0x21100, 0x100}}};
+    if (f.cache->OnCPUWrite(write[0].first, write[0].second)) {
+        f.cache->ClaimCpuWrites(write);
+    }
+    std::memset(f.bytes + 0x11100, 0xee, 0x100);
+    f.cache->FinishReadDownloads(0x21000, 0x1000);
+    CHECK(std::all_of(f.bytes + 0x11100, f.bytes + 0x11200, [](u8 b) { return b == 0xee; }));
+    CHECK(f.bytes[0x110ff] == 0x12);
+    CHECK(f.bytes[0x11200] == 0x12);
+}
+
 TEST_CASE("A new GPU write supersedes an adjacent staged copy",
           "[buffer_ports][read_runs]") {
     Fixture f;
@@ -3708,6 +4040,36 @@ TEST_CASE("A DMA copy names the destination ranges whose GPU-written bytes guest
     REQUIRE(invalidated);
     REQUIRE(gpu_written.empty());
     REQUIRE(std::all_of(f.bytes + 0x7000, f.bytes + 0x7020, [](u8 b) { return b == 7; }));
+}
+
+TEST_CASE("Only accurate fences wait for a buffer's last shader write in a lookup",
+          "[video_core][buffer_cache]") {
+    const auto fences = Settings::values.gpu_fence_behavior.GetValue();
+    SCOPE_EXIT {
+        Settings::values.gpu_fence_behavior.SetValue(fences);
+    };
+    Fixture f;
+    const auto id = Access::Add(*f.cache, 0x10000, 0x10000);
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+    REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    CHECK(f.runtime.waits == 0);
+    Access::ShaderWrite(*f.cache, id, 0x10000, 0x100);
+    const u64 stamp = f.runtime.WriteStamp();
+    f.runtime.submitted_tick = 5;
+    for (const auto behavior :
+         {Settings::GpuFenceBehavior::Default, Settings::GpuFenceBehavior::Immediate,
+          Settings::GpuFenceBehavior::Balanced}) {
+        Settings::values.gpu_fence_behavior.SetValue(behavior);
+        REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    }
+    CHECK(f.runtime.waits == 0);
+    Settings::values.gpu_fence_behavior.SetValue(Settings::GpuFenceBehavior::Accurate);
+    REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    CHECK(f.runtime.waits == 1);
+    CHECK(f.runtime.waited_tick == stamp);
+    f.runtime.Complete(stamp);
+    REQUIRE(Access::Find(*f.cache, 0x10000, 0x100) == id);
+    CHECK(f.runtime.waits == 1);
 }
 
 TEST_CASE("A DMA clear reaches a tracked buffer in a discontiguous device run",

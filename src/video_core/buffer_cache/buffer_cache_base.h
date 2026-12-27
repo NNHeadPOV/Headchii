@@ -33,7 +33,6 @@
 #include "common/lru_cache.h"
 #include "common/range_sets.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "common/slot_vector.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
@@ -192,6 +191,9 @@ struct MultiRangeSegment {
 
 struct TextureBufferBinding : Binding {
     PixelFormat format;
+    /// For a range in several pieces, the bytes from gpu_addr to the end of the last one.
+    /// device_addr and size then cover only the piece at gpu_addr.
+    u32 split_size{};
 };
 
 static constexpr Binding NULL_BINDING{
@@ -695,6 +697,10 @@ public:
     template <typename Func>
     void ForEachWrittenComputeStorageBuffer(Func&& func) const;
 
+    /// Calls func(device_addr, size) for each range of stray_writes, and empties it.
+    template <typename Func>
+    void TakeStrayWrites(Func&& func);
+
     void UnbindComputeTextureBuffers();
 
     void BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_addr, u32 size, PixelFormat format,
@@ -748,7 +754,10 @@ public:
                  boost::container::small_vector<std::pair<DAddr, size_t>, 4>* gpu_written_dest =
                      nullptr);
 
-    bool DMAClear(GPUVAddr src_address, u64 amount, u32 value);
+    /// Fills `amount` words with `value` in the buffers over them. `dst_address` must be a multiple
+    /// of four. Returns false if there are none, the words are too many for the host, or the range
+    /// leaves the GPU's address space, which guest memory writes refuse too.
+    bool DMAClear(GPUVAddr dst_address, u64 amount, u32 value);
 
     /// Switch 2 GPU-written command lists (nx2.h, g_nx2_command_list_pages). While collecting (a
     /// compute dispatch or a DMA copy being recorded), writes to command list pages are noted;
@@ -1114,6 +1123,10 @@ private:
 
     void MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u32 size, bool needs_sync = false);
 
+    /// Notes the part of a GPU write that may miss its pages: it goes to one span of device memory
+    /// from device_addr, whether or not the pages at gpu_addr are together there.
+    void NoteStrayWrite(GPUVAddr gpu_addr, DAddr device_addr, u32 size);
+
     /// Counts a GPU write to the command list pages in the range (invalidating their copies) and,
     /// while collecting, asks for new copies.
     void Nx2NoteListWrite(BufferId buffer_id, DAddr device_addr, u64 size);
@@ -1311,7 +1324,15 @@ private:
                            const Binding& binding);
 
     [[nodiscard]] TextureBufferBinding GetTextureBufferBinding(GPUVAddr gpu_addr, u32 size,
-                                                               PixelFormat format);
+                                                               PixelFormat format, bool is_written);
+
+    /// Finds the buffers of a texture buffer range in several pieces.
+    void ResolveSplitTextureBuffer(TextureBufferBinding& binding,
+                                   std::vector<MultiRangeSegment>& pool);
+
+    /// Binds the pieces as one range, with zeros in the holes. False if the binding has one piece.
+    bool BindSplitTextureBuffer(const TextureBufferBinding& binding, bool is_image,
+                                std::span<const MultiRangeSegment> pool);
 
     [[nodiscard]] std::span<const u8> ImmediateBufferWithData(DAddr device_addr, size_t size);
 
@@ -1493,6 +1514,11 @@ private:
         u32 size{};
     };
     std::array<SingleRangeMemo, 1024> single_ranges{};
+    /// Texture buffer ranges found in one piece (GetTextureBufferBinding).
+    struct TextureRangeMemo : SingleRangeMemo {
+        DAddr device_addr{};
+    };
+    std::array<TextureRangeMemo, 1024> texture_ranges{};
     /// Ranges proven clean by UploadModifiedMemory at `(ext_cpu_serial, tracked_write_serial)`.
     struct CleanUploadMemo {
         u64 ext_cpu_serial{};
@@ -1756,6 +1782,10 @@ private:
     Common::RangeSet<DAddr> cpu_read_ranges;
     std::atomic<bool> download_cpu_read_ranges{};
     Common::RangeSet<DAddr> gpu_modified_ranges;
+    /// Where buffers may have lost bytes to GPU writes meant for other pages (NoteStrayWrite),
+    /// since a dispatch, DMA fill or DMA copy last took them (TakeStrayWrites). Only those empty
+    /// it, but it merges ranges that touch: writing to the same pages again doesn't make it grow.
+    Common::RangeSet<DAddr> stray_writes;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 
     // Async Buffers
@@ -1960,6 +1990,7 @@ private:
     Common::LeastRecentlyUsedCache<LRUItemParams> lru_cache;
     VirtualRangeCache virtual_ranges;
     std::vector<MultiRangeSegment> graphics_segments;
+    std::vector<MultiRangeSegment> graphics_texture_segments;
     std::vector<MultiRangeSegment> compute_segments;
     u64 frame_tick = 0;
     /// Buffers created since the last TickFrame; ResolveOverlaps does not cut these

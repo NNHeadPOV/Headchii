@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -19,7 +23,6 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "video_core/fsr4_support.h"
 #include "video_core/vulkan_common/descriptor_limits.h"
 #include "video_core/vulkan_common/device_buffer_pool.h"
@@ -50,6 +53,7 @@ struct PortabilitySubsetFeatures {
 
 VK_DEFINE_HANDLE(VmaAllocator)
 VK_DEFINE_HANDLE(VmaPool)
+struct VmaBudget;
 
 // Define all features which may be used by the implementation here.
 // Vulkan version in the macro describes the minimum version required for feature availability.
@@ -387,6 +391,8 @@ public:
         return allocator;
     }
 
+    [[nodiscard]] VmaAllocator CreateThreadSafeAllocator() const;
+
     /// Allocations kept out of the default blocks, which then hold images only: churned buffers
     /// and long-lived sparse pages left holes the texture cache's collector couldn't drain.
     enum class SeparatePool : u32 {
@@ -483,6 +489,12 @@ public:
     /// 2D images whose memory can be bound in parts, on the graphics queue.
     bool IsSparseResidencyImage2DSupported() const {
         return IsSparseBindingSupported() && features.features.sparseResidencyImage2D;
+    }
+
+    bool IsSparseResidencyImageSupported(VkImageType type) const {
+        return type == VK_IMAGE_TYPE_2D ? IsSparseResidencyImage2DSupported()
+                                        : type == VK_IMAGE_TYPE_3D && IsSparseBindingSupported() &&
+                                              features.features.sparseResidencyImage3D;
     }
 
     /// Whether a sparse image may bind the same memory to several of its blocks.
@@ -631,6 +643,10 @@ FN_MAX_LIMIT_LIST
 
     bool IsSampledImageArrayNonUniformIndexingSupported() const {
         return features.descriptor_indexing.shaderSampledImageArrayNonUniformIndexing;
+    }
+
+    bool IsStorageBufferArrayNonUniformIndexingSupported() const {
+        return features.descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing;
     }
 
     bool IsStorageImageArrayNonUniformIndexingSupported() const {
@@ -1593,6 +1609,9 @@ private:
     void SaveStaticPipelineCache() const;
 
 private:
+    u64 HeapMemoryBudget(const VkPhysicalDeviceMemoryBudgetPropertiesEXT& budget,
+                         std::span<const VmaBudget> heap_budgets) const;
+
     VkInstance instance;         ///< Vulkan instance.
     VmaAllocator allocator{};    ///< VMA allocator.
     mutable std::mutex separate_pools_mutex;

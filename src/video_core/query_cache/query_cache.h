@@ -208,6 +208,7 @@ struct QueryCacheBase<Traits>::QueryCacheBaseImpl {
         unregister_scratch;
     GPUVAddr sem_watch{};
     bool query_trace{};
+    bool warned_unmapped_write{};
 };
 
 template <typename Traits>
@@ -432,6 +433,8 @@ void QueryCacheBase<Traits>::CounterReport(GPUVAddr addr, QueryType counter_type
             impl->pending_unregister.push_back(op_location);
             return;
         }
+        Tegra::Nx2AcquiredWords::Get().OnGpuWrite(
+            op_cpu_addr, True(query_base->flags & QueryFlagBits::HasTimestamp) ? 16 : 4);
         if (op_pointer == nullptr) {
             // Unmapped since the report: nothing to write.
         } else if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
@@ -521,6 +524,7 @@ void QueryCacheBase<Traits>::WriteImmediate(GPUVAddr addr, DAddr cpu_addr, u32 p
         // The word got a direct release since the puller sent this one.
         return;
     }
+    Tegra::Nx2AcquiredWords::Get().OnGpuWrite(cpu_addr, has_timestamp ? 16 : 4);
     if (pointer == nullptr) {
         // Unmapped: nothing to write.
     } else if (has_timestamp) {
@@ -854,6 +858,13 @@ bool QueryCacheBase<Traits>::SemiFlushQueryDirty(QueryCacheBase<Traits>::QueryLo
         FinishReads(query_base->guest_address,
                     True(query_base->flags & QueryFlagBits::HasTimestamp) ? 8 : 4);
         auto* ptr = impl->device_memory.template GetPointer<u8>(query_base->guest_address);
+        if (ptr == nullptr) {
+            if (!std::exchange(impl->warned_unmapped_write, true)) {
+                LOG_WARNING(HW_GPU, "Skipping query write to unmapped device address {:#x}",
+                            query_base->guest_address);
+            }
+            return false;
+        }
         if (True(query_base->flags & QueryFlagBits::HasTimestamp)) {
             std::memcpy(ptr, &query_base->value, sizeof(query_base->value));
         } else {

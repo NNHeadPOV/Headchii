@@ -66,7 +66,7 @@ struct Counters {
 static_assert(std::atomic<u64>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 inline constinit Counters g_counters{};
-/// A report and a reset do not overlap. Only taken by a report with the switch on and by a reset.
+/// Record a complete call in one interval, even when a report or reset runs concurrently.
 inline std::mutex g_report_mutex;
 
 inline Counters& Get() {
@@ -97,6 +97,7 @@ inline Counters& Get() {
 /// One logical RasterizerMarkRegionCached. host_calls is the number of host Protect
 /// invocations that call issued, including native runs and read-trap runs.
 inline void RecordCall(Role role, bool cached, u64 pages, u64 host_calls) {
+    std::scoped_lock lock{g_report_mutex};
     auto& counts = Get().by_role[static_cast<std::size_t>(role)];
     auto& calls = cached ? counts.protect_calls : counts.unprotect_calls;
     auto& page_count = cached ? counts.protect_pages : counts.unprotect_pages;
@@ -162,15 +163,17 @@ inline void SetEnabledForTest(bool enabled) {
 }
 
 /// One line at the first Vulkan composite at or after each 600-guest-present interval.
-/// `present` was read before the lock: a new session can start in between, and a count of another
-/// session than the interval's must not become its start.
-inline void MaybeReport(Core::GuestPresents present) {
+/// A queued report must not consume a replacement session's counters. Sample the current
+/// present count while writers are excluded so it covers the same interval as the calls.
+inline void MaybeReport(u64 expected_session) {
     constexpr u64 report_frames = 600;
-    const u64 frame = present.count;
     Counters& counters = Get();
     std::unique_lock lock{g_report_mutex};
+    const auto present = Core::ReadGuestPresents();
+    const u64 frame = present.count;
     const u64 last = counters.last_report_frame.load(std::memory_order_relaxed);
-    if (present.session != counters.report_session.load(std::memory_order_relaxed) ||
+    if (present.session != expected_session ||
+        present.session != counters.report_session.load(std::memory_order_relaxed) ||
         frame < last || frame - last < report_frames) {
         return;
     }
@@ -236,7 +239,7 @@ inline void MaybeReport(Core::GuestPresents present) {
 /// Called by the Vulkan renderer after each composite.
 inline void ReportIfEnabled() {
     if (Enabled()) [[unlikely]] {
-        MaybeReport(Core::ReadGuestPresents());
+        MaybeReport(Get().report_session.load(std::memory_order_relaxed));
     }
 }
 

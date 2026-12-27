@@ -405,6 +405,13 @@ bool PlaceholderCache::Create(const NcaID& id, u64 size) const {
     return file->Resize(size);
 }
 
+bool PlaceholderCache::Prepare(const NcaID& id, u64 size) const {
+    if (!Exists(id))
+        return Create(id, size);
+
+    return Size(id) >= size || SetSize(id, size);
+}
+
 bool PlaceholderCache::Delete(const NcaID& id) const {
     const auto path = GetRelativePathFromNcaID(id, false, true, false);
 
@@ -438,6 +445,12 @@ bool PlaceholderCache::Write(const NcaID& id, u64 offset, const std::vector<u8>&
     const auto file = dir->GetFileRelative(path);
 
     if (file == nullptr)
+        return false;
+
+    // A placeholder is as large as it was created or resized to, and a write stays inside it. A
+    // guest offset must not grow the backing file on its own.
+    const u64 size = file->GetSize();
+    if (offset > size || data.size() > size - offset)
         return false;
 
     return file->WriteBytes(data, offset) == data.size();

@@ -330,6 +330,14 @@ Result ILibraryAppletCreator::CreateTransferMemoryStorage(
         R_THROW(ResultUnknown);
     }
 
+    // The storage reads and writes the guest memory behind the handle at offsets up to size.
+    // A size past the transfer memory would reach whatever is mapped after it.
+    if (static_cast<u64>(size) > transfer_memory_handle->GetSize()) {
+        LOG_ERROR(Service_AM, "size {:#x} is larger than the transfer memory ({:#x})", size,
+                  static_cast<u64>(transfer_memory_handle->GetSize()));
+        R_THROW(ResultUnknown);
+    }
+
     *out_storage = std::make_shared<IStorage>(
         system, AM::CreateTransferMemoryStorage(system.Kernel(), transfer_memory_handle->GetOwner()->GetMemory(),
                                                 transfer_memory_handle.Get(), is_writable, size));
@@ -348,6 +356,14 @@ Result ILibraryAppletCreator::CreateHandleStorage(
 
     if (!transfer_memory_handle) {
         LOG_ERROR(Service_AM, "transfer_memory_handle is null");
+        R_THROW(ResultUnknown);
+    }
+
+    // The storage reads and writes the guest memory behind the handle at offsets up to size.
+    // A size past the transfer memory would reach whatever is mapped after it.
+    if (static_cast<u64>(size) > transfer_memory_handle->GetSize()) {
+        LOG_ERROR(Service_AM, "size {:#x} is larger than the transfer memory ({:#x})", size,
+                  static_cast<u64>(transfer_memory_handle->GetSize()));
         R_THROW(ResultUnknown);
     }
 

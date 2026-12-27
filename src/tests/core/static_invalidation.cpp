@@ -165,6 +165,19 @@ TEST_CASE("Static: shared code follows invalidation on another core", "[static_i
     CHECK(stats.cache_clears == 1);
 }
 
+TEST_CASE("Static: compiling a block updates cache usage before execution",
+          "[static_invalidation][jit_code_bytes]") {
+    Text text;
+    Cpu cpu{text};
+    cpu.Run(Base + 4, 2);
+    const auto before = cpu.counters.code_bytes;
+    REQUIRE(before > 0);
+
+    REQUIRE(cpu.jit.CompileStatic(Base, text.words, 1).compiled == 1);
+    CHECK(cpu.counters.code_bytes > before);
+    CHECK(cpu.counters.blocks_compiled == 1);
+}
+
 TEST_CASE("Static: a runtime replacement cannot earn credit for unentered code",
           "[static_invalidation]") {
     Text text;

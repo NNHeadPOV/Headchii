@@ -92,6 +92,8 @@ TEST_CASE("OoT upscale passes are recognised by native program key", "[video_cor
     CHECK(FindOcarinaUpscalePass(0xe4cda162ff6009e2ULL, 0x0123456789abcdefULL) == Scaled);
     CHECK(FindOcarinaUpscalePass(0xd8efd9f0c95abd80ULL, 0x03bf0ffc7d2d0bedULL) == Scaled);
     CHECK(FindOcarinaUpscalePass(0xd8efd9f0c95abd80ULL, 0x0123456789abcdefULL) == Scaled);
+    CHECK(FindOcarinaUpscalePass(0x6093c9143ba0904dULL, 0x4fc573c197e2879cULL) == Scaled);
+    CHECK(FindOcarinaUpscalePass(0x6093c9143ba0904dULL, 0x0123456789abcdefULL) == Scaled);
     CHECK(VideoCommon::OcarinaDepthReaderKey == 0x20ab4117f4db5bdbULL);
     // A shader hash alone no longer identifies a pass whose native key is known.
     CHECK(FindOcarinaUpscalePass(0x0123456789abcdefULL, 0xe40f5efb5480e692ULL) == None);

@@ -22,8 +22,8 @@ FORMAT = "lichii-bug-bundle"
 MAX_ENTRIES = 20000
 MAX_UNPACKED = 2 * 2**30
 SHADER_LISTS = ("frame/shaders/shaders.jsonl", "shaders/shaders.jsonl")
-FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "events.txt", "memory.json",
-         "refused_shaders.json", "settings.txt", "system.json", "mods.json", "mod_files.json", "frame_times.json",
+FILES = ("activity.json", "threads-host.txt", "threads-guest.txt", "stalls.txt", "events.txt",
+         "memory.json", "refused_shaders.json", "settings.txt", "system.json", "mods.json", "mod_files.json", "frame_times.json",
          "frame_history.json", "README.md")
 
 
@@ -163,7 +163,10 @@ def summary_rows(manifest, frame_times):
                                 f"{esc(times.get('seconds'))} s · longest {longest if isinstance(longest, str) else number(longest)} ms"))
     load = times.get("gpu_load_percent")
     if load is not None:
-        rows.append(("graphics load", esc(load) if isinstance(load, str) else f"{number(load)} %"))
+        label = "graphics load"
+        if times.get("gpu_load_window") == "after_report":
+            label += " after report request"
+        rows.append((label, esc(load) if isinstance(load, str) else f"{number(load)} %"))
     wait = frame_times.get("display_wait") if isinstance(frame_times, dict) else None
     if wait is not None:
         mean = wait.get("mean") if isinstance(wait, dict) else None

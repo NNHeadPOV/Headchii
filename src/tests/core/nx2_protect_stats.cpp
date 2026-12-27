@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
@@ -16,6 +17,9 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/memory/page_tracker.h"
+#endif
 #include "core/nx2_protect_stats.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/gpu_split.h"
@@ -32,6 +36,10 @@ public:
     }
     ~StatsScope() {
         ForEach([](std::atomic<u64>& value, u64& saved) { value.store(saved); });
+        // Guest session IDs only advance. Preserve a matching baseline across a test restart.
+        if (session_matched) {
+            Stats::Get().report_session.store(Core::ReadGuestPresents().session);
+        }
         Stats::SetEnabledForTest(enabled);
     }
     StatsScope(const StatsScope&) = delete;
@@ -55,6 +63,8 @@ private:
     }
 
     const bool enabled = Stats::Enabled();
+    const bool session_matched =
+        Stats::Get().report_session.load() == Core::ReadGuestPresents().session;
     std::array<u64, Stats::Roles * 8 + 3> values{};
 };
 
@@ -156,6 +166,37 @@ TEST_CASE("Protect stats count cache, uncache and a repeated cache", "[core]") {
     REQUIRE(gpu.protect_calls.load() == 0);
 }
 
+TEST_CASE("Protect stats keep each call together across reporting intervals", "[core]") {
+    const StatsScope stats_scope;
+    Stats::ResetForTest();
+    Stats::SetEnabledForTest(true);
+    auto& counts = Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)];
+    constexpr u64 requests = 4096;
+    u64 total{};
+    bool consistent = true;
+    const auto drain = [&] {
+        // Take the same interval snapshot as MaybeReport without logging every interval.
+        std::scoped_lock lock{Stats::g_report_mutex};
+        const u64 calls = Stats::Take(counts.protect_calls);
+        const u64 pages = Stats::Take(counts.protect_pages);
+        const u64 no_host = Stats::Take(counts.no_host_protect);
+        total += calls;
+        consistent &= pages == 2 * calls && no_host == calls;
+    };
+    std::thread writer{[] {
+        for (u64 i = 0; i < requests; ++i) {
+            Stats::RecordCall(Stats::Role::Other, true, 2, 0);
+        }
+    }};
+    for (u64 i = 0; i < requests; ++i) {
+        drain();
+    }
+    writer.join();
+    drain();
+    CHECK(consistent);
+    CHECK(total == requests);
+}
+
 TEST_CASE("Protect stats report a second session from its own first present", "[core]") {
     const StatsScope stats_scope;
     const auto& last_report = Stats::Get().last_report_frame;
@@ -193,6 +234,19 @@ TEST_CASE("Protect stats report a second session from its own first present", "[
         Stats::ReportIfEnabled();
         CHECK(last_report.load() == 1200);
     }
+
+    // An inner test that restarts the guest must leave the outer interval usable.
+    Stats::RecordCall(Stats::Role::Other, true, 1, 1);
+    {
+        const StatsScope inner;
+        Stats::RestartPresentCount();
+    }
+    CHECK(Core::ReadGuestPresents().count == 1200);
+    CHECK(counts.protect_calls.load() == 1);
+    Core::g_nx2_present_count = 1800;
+    Stats::ReportIfEnabled();
+    CHECK(last_report.load() == 1800);
+    CHECK(counts.protect_calls.load() == 0);
 }
 
 TEST_CASE("Protect stats drop a report that a session restart overtakes", "[core]") {
@@ -207,10 +261,10 @@ TEST_CASE("Protect stats drop a report that a session restart overtakes", "[core
         Core::g_nx2_present_count = first_game;
         const Core::GuestPresents overtaken = Core::ReadGuestPresents();
 
-        // The composite read its count, then the next game starts before it reports.
+        // The composite observed its session, then the next game starts before it reports.
         Stats::RestartPresentCount();
         Stats::RecordCall(Stats::Role::Other, true, 1, 1);
-        Stats::MaybeReport(overtaken);
+        Stats::MaybeReport(overtaken.session);
         CHECK(last_report.load() == 0);
         CHECK(counts.protect_calls.load() == 1);
 
@@ -220,6 +274,15 @@ TEST_CASE("Protect stats drop a report that a session restart overtakes", "[core
         CHECK(last_report.load() == 600);
         CHECK(counts.protect_calls.load() == 0);
     }
+
+    // Within one session the rate uses the count at the drain, even for a delayed report.
+    Core::g_nx2_present_count = 1200;
+    const auto delayed = Core::ReadGuestPresents();
+    Stats::RecordCall(Stats::Role::Other, true, 2, 0);
+    Core::g_nx2_present_count = 1800;
+    Stats::MaybeReport(delayed.session);
+    CHECK(last_report.load() == 1800);
+    CHECK(counts.protect_calls.load() == 0);
 
     // The other way round: the count has restarted, the statistics have not yet.
     Stats::RestartPresentCount();
@@ -294,3 +357,39 @@ TEST_CASE("Protect stats name a call with no kernel thread as other", "[core]") 
     REQUIRE(Stats::Get().by_role[static_cast<std::size_t>(Stats::Role::Other)].no_host_protect.load(
                 std::memory_order_relaxed) == 0);
 }
+
+#ifdef LICHII_ENABLE_VTX_HLE
+TEST_CASE("Protect stats count one rasterizer request across split tracker claims",
+          "[core][page_tracker]") {
+    const StatsScope stats_scope;
+    ScopedSystemTestContext context;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    Kernel::KProcess process{system.Kernel()};
+    SCOPE_EXIT { system.Kernel().UnregisterKernelObject(&process); };
+
+    constexpr u64 base = 0x4000;
+    constexpr u64 page = Core::Memory::LICHII_PAGESIZE;
+    SetupProcessMemory(system, process, base, 3 * page, 0x50000, true);
+    REQUIRE(process.GetPageTable().GetImpl().fastmem_arena != nullptr);
+    auto& memory = process.GetMemory();
+    memory.EnablePageTracker();
+    auto& tracker = memory.PageTracker();
+    Stats::ResetForTest();
+    Stats::SetEnabledForTest(true);
+    const u64 id = tracker.Register(base + page, page);
+    REQUIRE(id != 0);
+    const auto role = Stats::CurrentRole(&system.Kernel());
+    const auto& counts = Stats::Get().by_role[static_cast<std::size_t>(role)];
+    CHECK(counts.protect_calls.load() == 0);
+    memory.RasterizerMarkRegionCached(base, 3 * page, true);
+    memory.RasterizerMarkRegionCached(base, 3 * page, false);
+    tracker.Unregister(id);
+    CHECK(counts.protect_calls.load() == 1);
+    CHECK(counts.protect_pages.load() == 3);
+    CHECK(counts.host_protect_calls.load() == 3);
+    CHECK(counts.unprotect_calls.load() == 1);
+    CHECK(counts.unprotect_pages.load() == 3);
+    CHECK(counts.host_unprotect_calls.load() == 3);
+}
+#endif

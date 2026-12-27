@@ -25,6 +25,7 @@
 #include "video_core/host_shaders/queries_prefix_scan_sum_comp_spv.h"
 #include "video_core/host_shaders/queries_prefix_scan_sum_nosubgroups_comp_spv.h"
 #include "video_core/host_shaders/resolve_conditional_render_comp_spv.h"
+#include "video_core/host_shaders/vulkan_depth_stencil_interleave_comp_spv.h"
 #include "video_core/host_shaders/vulkan_depth_stencil_pack_comp_spv.h"
 #include "video_core/host_shaders/vulkan_depth_stencil_reinterpret_comp_spv.h"
 #include "video_core/host_shaders/vulkan_quad_indexed_comp_spv.h"
@@ -33,6 +34,7 @@
 #include "video_core/host_shaders/vulkan_block_linear_swizzle_2d_comp_spv.h"
 #include "video_core/host_shaders/block_linear_unswizzle_2d_comp_spv.h"
 #include "video_core/host_shaders/block_linear_unswizzle_3d_bcn_comp_spv.h"
+#include "video_core/renderer_vulkan/quad_index_table.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
 #include "video_core/surface.h"
@@ -509,6 +511,47 @@ void DepthStencilReinterpretPass::Stage(VkBuffer buffer, VkDeviceSize input_offs
     }
 }
 
+DepthStencilInterleavePass::DepthStencilInterleavePass(const Device& device_,
+                                                       Scheduler& scheduler_,
+                                                       DescriptorPool& descriptor_pool,
+                                                       ComputePassDescriptorQueue& queue)
+    : ComputePass(device_, scheduler_, descriptor_pool, QUERIES_SCAN_DESCRIPTOR_SET_BINDINGS,
+                  QUERIES_SCAN_DESCRIPTOR_UPDATE_TEMPLATE, QUERIES_SCAN_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<8>, VULKAN_DEPTH_STENCIL_INTERLEAVE_COMP_SPV),
+      scheduler{scheduler_}, descriptor_queue{queue} {}
+
+void DepthStencilInterleavePass::Convert(VkBuffer buffer, VkDeviceSize guest_offset,
+                                         VkDeviceSize depth_offset, VkDeviceSize stencil_offset,
+                                         VkDeviceSize texels, bool split,
+                                         VkDeviceSize max_texels) {
+    constexpr VkDeviceSize texels_per_group = 64 * 4;
+    const auto alignment = (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{4});
+    const auto limit = Common::AlignDown(
+        (std::min)({device.GetMaxStorageBufferRange() / 8,
+                    device.GetMaxComputeWorkGroupCount()[0] * texels_per_group, max_texels}),
+        alignment);
+    ASSERT(limit != 0);
+    for (VkDeviceSize base = 0; base < texels; base += limit) {
+        const auto count = (std::min)(texels - base, limit);
+        descriptor_queue.Acquire(scheduler, 3);
+        descriptor_queue.AddBuffer(buffer, guest_offset + base * 8, count * 8);
+        descriptor_queue.AddBuffer(buffer, depth_offset + base * 4, count * 4);
+        descriptor_queue.AddBuffer(buffer, stencil_offset + base,
+                                   Common::AlignUp(count, VkDeviceSize{4}));
+        const void* data = descriptor_queue.UpdateData();
+        const std::array constants{static_cast<u32>(count), static_cast<u32>(split)};
+        const auto groups = static_cast<u32>(Common::DivCeil(count, texels_per_group));
+        scheduler.Record([this, data, constants, groups](vk::CommandBuffer cmdbuf) {
+            const VkDescriptorSet set = descriptor_allocator.Commit();
+            device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, data);
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+            cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
+            cmdbuf.Dispatch(groups, 1, 1);
+        });
+    }
+}
+
 Uint8Pass::Uint8Pass(const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool,
                      StagingBufferPool& staging_buffer_pool_,
                      ComputePassDescriptorQueue& compute_pass_descriptor_queue_)
@@ -578,7 +621,10 @@ std::pair<VkBuffer, VkDeviceSize> QuadIndexedPass::Assemble(
         return 2;
     }();
     const u32 input_size = num_vertices << index_shift;
-    const u32 num_tri_vertices = (is_strip ? (num_vertices - 2) / 2 : num_vertices / 4) * 6;
+    const u32 num_tri_vertices = QuadCount(num_vertices, is_strip) * 6;
+    if (num_tri_vertices == 0) {
+        return {VK_NULL_HANDLE, 0};
+    }
 
     const std::size_t staging_size = num_tri_vertices * sizeof(u32);
     const auto staging = staging_buffer_pool.Request(staging_size, MemoryUsage::DeviceLocal);
