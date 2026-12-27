@@ -58,7 +58,7 @@ signals:
     void BrowseModsRequested();
 
 public slots:
-    void InstallMods(const QStringList& mods);
+    void InstallMods(const QStringList& mods, const QString& name = {});
     void InstallModPath(const QString& path, const QString& fallbackName = {});
 
     void InstallModFolder();
@@ -90,6 +90,7 @@ private:
     std::vector<QList<QStandardItem*>> list_items;
     std::vector<QStandardItem*> update_items;
     bool show_installed_updates = true;
+    std::vector<u32> container_update_versions;
 
     Core::System& system;
 };

@@ -14,6 +14,8 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include <algorithm>
+#include <exception>
 #include <system_error>
 #include "common/logging.h"
 #include "web_service/verify_user_jwt.h"
@@ -39,7 +41,15 @@ std::string GetPublicKey(const std::string& host) {
 VerifyUserJWT::VerifyUserJWT(const std::string& host) : pub_key(GetPublicKey(host)) {}
 
 Network::VerifyUser::UserData VerifyUserJWT::LoadUserData(const std::string& verify_uid,
-                                                          const std::string& token) {
+                                                          const std::string& token) try {
+    // cpp-jwt expects ASCII and does not check it. It also copies the JSON recursively, and the
+    // size limits how deep that goes.
+    constexpr std::size_t MaxTokenSize = 4096;
+    if (token.size() > MaxTokenSize ||
+        std::ranges::any_of(token, [](char c) { return static_cast<unsigned char>(c) > 0x7F; })) {
+        LOG_INFO(WebService, "Verification failed: the token is too long or not ASCII");
+        return {};
+    }
     const std::string audience = fmt::format("external-{}", verify_uid);
     using namespace jwt::params;
     std::error_code error;
@@ -68,6 +78,10 @@ Network::VerifyUser::UserData VerifyUserJWT::LoadUserData(const std::string& ver
         user_data.moderator = std::find(roles.begin(), roles.end(), "moderator") != roles.end();
     }
     return user_data;
+} catch (const std::exception&) {
+    // cpp-jwt throws when a field has another type, even when it is given an error code
+    LOG_INFO(WebService, "Verification failed: the token has unexpected contents");
+    return {};
 }
 
 } // namespace WebService

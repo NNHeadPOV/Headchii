@@ -234,7 +234,7 @@ struct UserConfig {
         std::uint64_t invalidated_bytes = 0; ///< Code space they keep until a clear (arm64 only)
         std::uint64_t fastmem_recompiles = 0; ///< Fastmem faults that request block invalidation
         std::uint64_t fastmem_faults = 0; ///< Faults matched to a fastmem access (x64 only)
-        std::uint64_t code_bytes = 0; ///< Code cache in use at the last update (arm64 only)
+        std::uint64_t code_bytes = 0; ///< Code cache in use at the last update (arm64 and x64)
     };
     Counters* counters = nullptr;
 
@@ -321,6 +321,10 @@ struct UserConfig {
     /// x64 only, with unchecked 64-bit fastmem. A base + immediate address whose only use is one
     /// load or store is folded into that access's addressing mode instead of computed with LEA.
     bool fold_address_offsets = false;
+
+    /// x64 only. Scalar floating-point loads and stores (S and D) move between memory and an XMM
+    /// register directly instead of through a GPR.
+    bool fp_memory_in_xmm = false;
 
     /// x64 only. A 32-bit value known to be zero-extended in its host register (written by a
     /// 32-bit instruction) is not zero-extended again by SetW / ZeroExtendWordToLong.

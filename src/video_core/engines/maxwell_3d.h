@@ -495,8 +495,12 @@ public:
             static_assert(sizeof(Buffer) == 0x20);
 
             struct Control {
-                u32 stream;
-                u32 varying_count;
+                union {
+                    BitField<0, 2, u32> stream;
+                };
+                union {
+                    BitField<0, 8, u32> varying_count;
+                };
                 u32 stride;
                 INSERT_PADDING_BYTES_NOINIT(0x4);
             };
@@ -3139,7 +3143,7 @@ public:
         void DrawIndex(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count, u32 base_index, u32 base_instance, u32 num_instances);
         void DrawArrayIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology);
         void DrawIndexedIndirect(Maxwell3D& maxwell3d, Maxwell3D::Regs::PrimitiveTopology topology, u32 index_first, u32 index_count);
-        void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 index);
+        void SetInlineIndexBuffer(u32 index);
         void SetInlineIndexBuffer(Maxwell3D& maxwell3d, u32 method, const u32* base_start, u32 amount);
         void DrawBegin(Maxwell3D& maxwell3d);
         void DrawEnd(Maxwell3D& maxwell3d, u32 instance_count = 1, bool force_draw = false);

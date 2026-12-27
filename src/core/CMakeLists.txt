@@ -55,6 +55,17 @@ add_library(core STATIC
     debugger/nx2_debug_server.h
     debugger/nx2_debug_tools.cpp
     debugger/nx2_debug_tools.h
+    debugger/nx2_freeze_watch.cpp
+    debugger/nx2_freeze_watch.h
+    debugger/nx2_stall_watch.cpp
+    debugger/nx2_stall_watch.h
+    debugger/nx2_report_parts.cpp
+    debugger/nx2_report_parts.h
+    debugger/nx2_report_text.cpp
+    debugger/nx2_report_text.h
+    debugger/nx2_session_use.cpp
+    debugger/nx2_session_use.h
+    debugger/nx2_timed_part.h
     debugger/nx2_zip.cpp
     debugger/nx2_zip.h
     device_memory.cpp
@@ -161,10 +172,6 @@ add_library(core STATIC
     file_sys/sdmc_factory.h
     file_sys/submission_package.cpp
     file_sys/submission_package.h
-    file_sys/system_archive/data/font_chinese_simplified.cpp
-    file_sys/system_archive/data/font_chinese_simplified.h
-    file_sys/system_archive/data/font_chinese_traditional.cpp
-    file_sys/system_archive/data/font_chinese_traditional.h
     file_sys/system_archive/data/font_extended_chinese_simplified.cpp
     file_sys/system_archive/data/font_extended_chinese_simplified.h
     file_sys/system_archive/data/font_korean.cpp
@@ -173,6 +180,7 @@ add_library(core STATIC
     file_sys/system_archive/data/font_nintendo_extended.h
     file_sys/system_archive/data/font_standard.cpp
     file_sys/system_archive/data/font_standard.h
+    file_sys/system_archive/data/noto_sans_cjk.h
     file_sys/system_archive/mii_model.cpp
     file_sys/system_archive/mii_model.h
     file_sys/system_archive/ng_word.cpp
@@ -751,6 +759,7 @@ add_library(core STATIC
     hle/service/hle_ipc.cpp
     hle/service/hle_ipc.h
     hle/service/ipc_helpers.h
+    hle/service/ipc_latency.h
     hle/service/kernel_helpers.cpp
     hle/service/kernel_helpers.h
     hle/service/lbl/lbl.cpp
@@ -781,6 +790,7 @@ add_library(core STATIC
     hle/service/ldr/ldr.h
     hle/service/lm/lm.cpp
     hle/service/lm/lm.h
+    hle/service/lm/lm_log_reader.h
     hle/service/mig/mig.cpp
     hle/service/mig/mig.h
     hle/service/mii/mii.cpp
@@ -1228,6 +1238,7 @@ add_library(core STATIC
     loader/xci.h
     memory.cpp
     memory.h
+    nx2_protect_stats.h
     memory/cheat_engine.cpp
     memory/cheat_engine.h
     memory/dmnt_cheat_types.h
@@ -1241,6 +1252,14 @@ add_library(core STATIC
     tools/freezer.h
     tools/renderdoc.cpp
     tools/renderdoc.h)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(core PRIVATE
+        memory/page_tracker.h
+        memory/page_tracker_state.cpp
+        memory/page_tracker_state.h
+        memory/read_traps.h)
+endif()
 
 if (ENABLE_WIFI_SCAN)
     target_sources(core PRIVATE internal_network/wifi_scanner.cpp)
@@ -1361,9 +1380,88 @@ else()
     target_sources(core PRIVATE hle/service/ssl/ssl_backend_none.cpp)
 endif()
 
+set(NOTO_SANS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/file_sys/system_archive/data")
+if (ANDROID)
+    foreach (script JP SC TC KR)
+        string(TOLOWER "noto_sans_${script}" font)
+        set(font_source "${CMAKE_CURRENT_BINARY_DIR}/${font}.cpp")
+        add_custom_command(OUTPUT "${font_source}"
+            COMMAND ${CMAKE_COMMAND} -DSCRIPT=${script} "-DFONT=${NOTO_SANS_DIR}/${font}.ttf"
+                "-DOUT=${font_source}" -P "${NOTO_SANS_DIR}/EmbedNotoSans.cmake"
+            DEPENDS "${NOTO_SANS_DIR}/${font}.ttf" "${NOTO_SANS_DIR}/EmbedNotoSans.cmake"
+            VERBATIM)
+        target_sources(core PRIVATE "${font_source}")
+    endforeach()
+else()
+    # The programs in a package share one copy of these files, with the text of their license.
+    target_sources(core PRIVATE file_sys/system_archive/data/noto_sans_cjk.cpp)
+    set(NOTO_SANS_FILES
+        "${NOTO_SANS_DIR}/noto_sans_jp.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_kr.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_sc.ttf"
+        "${NOTO_SANS_DIR}/noto_sans_tc.ttf"
+        "${PROJECT_SOURCE_DIR}/dist/licenses/noto-sans-cjk/OFL.txt")
+    set_property(GLOBAL PROPERTY LICHII_NOTO_SANS_FILES ${NOTO_SANS_FILES})
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    set(font_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}$<$<BOOL:${multi_config}>:/$<CONFIG>>/fonts")
+    add_custom_target(noto-sans-files
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${font_dir}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${NOTO_SANS_FILES} "${font_dir}"
+        VERBATIM)
+    add_dependencies(core noto-sans-files)
+    if (UNIX AND NOT APPLE)
+        install(FILES ${NOTO_SANS_FILES} DESTINATION share/lichii/fonts)
+    endif()
+endif()
+
 if (ENABLE_LTO AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
     # Fibers can migrate between host threads; keep kernel TLS lookups outside LTO callers.
     set_source_files_properties(hle/kernel/kernel.cpp PROPERTIES COMPILE_OPTIONS -fno-lto)
 endif()
 
 create_target_directory_groups(core)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(core PRIVATE
+        arm/dynarmic/nvn_scalar_svc.h
+        hle/nvn/aapcs64.h
+        hle/nvn/bridge.cpp
+        hle/nvn/bridge.h
+        hle/nvn/config.h
+        hle/nvn/dynsym.cpp
+        hle/nvn/dynsym.h
+        hle/nvn/function_table.cpp
+        hle/nvn/function_table.h
+        hle/nvn/functions_buffer.cpp
+        hle/nvn/functions_cmdbuf.cpp
+        hle/nvn/functions_cmdbuf_bind.cpp
+        hle/nvn/functions_device.cpp
+        hle/nvn/functions_dlss.cpp
+        hle/nvn/functions_event.cpp
+        hle/nvn/functions_native_image.cpp
+        hle/nvn/functions_nv.cpp
+        hle/nvn/functions_pool.cpp
+        hle/nvn/functions_program.cpp
+        hle/nvn/functions_queue.cpp
+        hle/nvn/functions_sampler.cpp
+        hle/nvn/functions_state.cpp
+        hle/nvn/functions_sync.cpp
+        hle/nvn/functions_texture.cpp
+        hle/nvn/functions_window.cpp
+        hle/nvn/hle_call.h
+        hle/nvn/hle_running.h
+        hle/nvn/hle_runtime.cpp
+        hle/nvn/hle_runtime.h
+        hle/nvn/present_pacing.h
+        hle/nvn/sdk_device_info.cpp
+        hle/nvn/sdk_device_info.h
+        hle/nvn/sdk_dlss_layout.cpp
+        hle/nvn/sdk_dlss_layout.h
+        hle/nvn/sdk_impl_table.cpp
+        hle/nvn/sdk_impl_table.h
+        hle/nvn/thunk_encoding.cpp
+        hle/nvn/thunk_encoding.h
+        hle/service/nx2_frame_interval_driver.h
+        hle/service/nx2_native_image_directory.h
+    )
+endif()

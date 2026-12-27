@@ -5,9 +5,16 @@
 
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <memory>
 #include <queue>
+#include <span>
+#include <type_traits>
+#include <utility>
 
+#include "common/nx2_activity.h"
 #include "common/swap.h"
 #include "core/hle/service/am/applet.h"
 #include "core/frontend/applets/net_connect.h"
@@ -47,6 +54,17 @@ class IStorage;
 
 namespace Frontend {
 
+/// Reads an argument from what the game stored, starting at offset. The game picks the size of the
+/// storage: what it left out reads as the argument's default, and what it added is not read.
+template <typename T>
+void ReadArgument(T& argument, std::span<const u8> data, std::size_t offset = 0) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    argument = T{};
+    if (offset < data.size()) {
+        std::memcpy(&argument, data.data() + offset, (std::min)(data.size() - offset, sizeof(T)));
+    }
+}
+
 class FrontendApplet {
 public:
     explicit FrontendApplet(Core::System& system_, std::shared_ptr<Applet> applet_,
@@ -64,6 +82,14 @@ public:
         return applet_mode;
     }
 
+    /// Until Exit, the game may show nothing new while the applet waits for the player. It goes on
+    /// beside the other modes, such as an inline keyboard, which can also stay hidden for long.
+    void HoldPicture() {
+        if (applet_mode == LibraryAppletMode::AllForeground) {
+            picture_hold.Begin();
+        }
+    }
+
     bool IsInitialized() const {
         return initialized;
     }
@@ -75,12 +101,31 @@ protected:
     void PushInteractiveOutData(std::shared_ptr<IStorage> storage);
     void Exit();
 
+    /// Wraps the reply of a host window. The window can reply late, twice, or after the applet is
+    /// gone, so the reply only gets through while the applet lives and still waits for it.
+    template <typename Handler>
+    auto WindowReply(Handler handler) {
+        return [this, owner = applet, expected = reply_generation.load(),
+                handler = std::move(handler)](auto&&... args) {
+            const auto alive = owner.lock();
+            if (alive && reply_generation == expected) {
+                handler(std::forward<decltype(args)>(args)...);
+            }
+        };
+    }
+
+    void IgnoreWindowReplies() {
+        ++reply_generation;
+    }
+
 protected:
     Core::System& system;
     CommonArguments common_args{};
     std::weak_ptr<Applet> applet{};
     LibraryAppletMode applet_mode{};
     bool initialized{false};
+    std::atomic<u32> reply_generation{};
+    Common::Nx2Activity::PictureHold picture_hold;
 };
 
 struct FrontendAppletSet {

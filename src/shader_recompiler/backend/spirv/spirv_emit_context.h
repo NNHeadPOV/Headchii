@@ -301,7 +301,9 @@ public:
     Id image_u32{};
 
     std::array<UniformDefinitions, Info::MAX_CBUFS> cbufs{};
+    /// Read through StorageBuffer: with storage_buffer_array every entry is the array's variable
     std::array<StorageDefinitions, Info::MAX_SSBOS> ssbos{};
+    bool storage_buffer_array{};
     std::vector<TextureBufferDefinition> texture_buffers;
     std::vector<ImageBufferDefinition> image_buffers;
     std::vector<TextureDefinition> textures;
@@ -333,6 +335,8 @@ public:
     Id layer{};
     Id viewport_index{};
     Id viewport_mask{};
+    /// The shader writes no layer of its own to add the viewport to.
+    bool clear_viewport_relative_layer{};
     Id primitive_id{};
 
     Id fswzadd_lut_a{};
@@ -406,6 +410,9 @@ public:
     std::vector<GlobalMemoryFunctions> global_memory_functions;
     std::unordered_map<const IR::Inst*, u32> global_memory_route;
     [[nodiscard]] const GlobalMemoryFunctions& GlobalMemoryFunctionsOf(const IR::Inst& inst) const;
+    /// The storage buffer at `index`, as a pointer to its struct
+    Id StorageBuffer(u32 index, const StorageTypeDefinition& type_def,
+                     Id StorageDefinitions::*member);
 
     bool need_input_position_indirect{};
     Id input_position{};

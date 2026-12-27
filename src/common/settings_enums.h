@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -133,7 +136,31 @@ ENUM(AstcRecompression, Uncompressed, Bc1, Bc3);
 ENUM(FramePacingMode, Target_Auto, Target_30, Target_60, Target_90, Target_120);
 ENUM(VSyncMode, Immediate, Mailbox, Fifo, FifoRelaxed);
 ENUM(VramUsageMode, Conservative, Aggressive);
-ENUM(RendererBackend, OpenGL_GLSL, Vulkan, Null, OpenGL_GLASM, OpenGL_SPIRV);
+// Explicit values preserve legacy INI encodings (0/3/4 were removed OpenGL backends).
+enum class RendererBackend : u32 {
+    Vulkan = 1,
+    Null = 2,
+};
+template <>
+inline std::vector<std::pair<std::string_view, RendererBackend>>
+EnumMetadata<RendererBackend>::Canonicalizations() {
+    return {
+        {"Vulkan", RendererBackend::Vulkan},
+        {"Null", RendererBackend::Null},
+    };
+}
+template <>
+inline u32 EnumMetadata<RendererBackend>::Index() {
+    return __COUNTER__;
+}
+template <>
+inline RendererBackend EnumMetadata<RendererBackend>::GetFirst() {
+    return RendererBackend::Vulkan;
+}
+template <>
+inline RendererBackend EnumMetadata<RendererBackend>::GetLast() {
+    return RendererBackend::Null;
+}
 ENUM(GpuAccuracy, Low, High);
 ENUM(DmaAccuracy, Default, Unsafe, Safe);
 ENUM(GpuFenceBehavior, Default, Immediate, Balanced, Accurate);
@@ -175,6 +202,7 @@ ENUM(GameListMode, TreeView, GridView, CarouselView);
 ENUM(SpeedMode, Standard, Turbo, Slow);
 ENUM(FrameGenType, Lsfg, OpticalFlow, NvidiaDlssG, FlyHigh);
 ENUM(UpdateChannel, Unset, Stable, Nightly);
+ENUM(GraphicsPath, Hle, Emulated);
 
 template <typename Type>
 inline std::string_view CanonicalizeEnum(Type id) {
@@ -191,7 +219,7 @@ inline Type ToEnum(const std::string& canonicalization) {
     for (auto& [name, value] : group)
         if (name == canonicalization)
             return value;
-    return {};
+    return EnumMetadata<Type>::GetFirst();
 }
 } // namespace Settings
 

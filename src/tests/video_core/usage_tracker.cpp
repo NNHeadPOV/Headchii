@@ -178,7 +178,8 @@ TEST_CASE("Usage tracker resets leave every word as a fresh tracker's",
     // that saw only the tracks since then, over buffers up to 1.2 MiB and every range kind.
     for (u64 seed = 1; seed <= 40; ++seed) {
         std::mt19937_64 rng{seed};
-        const u64 buffer_size = 4096 * (1 + rng() % 300) + rng() % 4096;
+        const u64 pages = 1 + rng() % 300;
+        const u64 buffer_size = 4096 * pages + rng() % 4096;
         VideoCommon::UsageTracker tracker{buffer_size};
         VideoCommon::UsageTracker reference{buffer_size};
         const auto range = [&] {

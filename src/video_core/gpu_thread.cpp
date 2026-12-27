@@ -12,6 +12,7 @@
 
 #include "common/assert.h"
 #include "common/dkb_cpu_trace.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -38,6 +39,9 @@ namespace {
 // Tells a CPU thread waiting in PushCommand that its command ran.
 void SignalCommand(SynchState& state, u64 fence, bool block) {
     state.signaled_fence.store(fence);
+    auto& activity = Common::Nx2Activity::g_gpu;
+    activity.commands_done.store(fence, std::memory_order_relaxed);
+    activity.command_done_ns.store(Common::Nx2Activity::NowNs(), std::memory_order_relaxed);
     if (block) {
         // We have to lock the write_lock to ensure that the condition_variable wait not get a
         // race between the check and the lock itself.
@@ -96,6 +100,7 @@ void ThreadManager::StartThread(VideoCore::RendererBase& renderer, Core::Fronten
         while (!stop_token.stop_requested()) {
             Profile::Report();
             split.MaybeStart(system);
+            split.ReportLendStats();
             if (VideoCommon::g_acquire_counting) {
                 split.ReportAcquire();
             }
@@ -325,6 +330,9 @@ u64 ThreadManager::PushCommand(CommandData&& command_data, bool block, bool is_a
 
     std::unique_lock lk(state.write_lock);
     const u64 fence{++state.last_fence};
+    auto& activity = Common::Nx2Activity::g_gpu;
+    activity.commands_queued.store(fence, std::memory_order_relaxed);
+    activity.command_queued_ns.store(Common::Nx2Activity::NowNs(), std::memory_order_relaxed);
     state.queue.EmplaceWait(std::move(command_data), fence, block);
     Tegra::Nx2PendingWake::Get().Notify();
 
@@ -345,6 +353,12 @@ void ThreadManager::NotifyShutdown() {
     // Queued snapshot copies read the channels' memory managers, which services free next.
     Tegra::DmaPusher::WaitForSnapshotCopies();
     VideoCommon::GpuSplit::Get().Stop();
+}
+
+void ThreadManager::DropQueuedCommands() {
+    CommandDataContainer command;
+    while (state.queue.TryPop(command)) {
+    }
 }
 
 } // namespace VideoCommon::GPUThread

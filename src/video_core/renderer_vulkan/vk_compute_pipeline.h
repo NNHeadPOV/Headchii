@@ -77,7 +77,8 @@ public:
         Ready,
         Failed,
         /// The pipeline is still building and the dispatch is skipped
-        /// (PipelineCache::SkipUnbuiltDispatch); nothing was bound or marked written.
+        /// (PipelineCache::SkipUnbuiltDispatch), or there is no memory for the R32 copy of an R16
+        /// image it stores into; nothing was bound or marked written.
         Skipped,
     };
 
@@ -114,6 +115,10 @@ public:
     }
     [[nodiscard]] bool HasStorageImages() const noexcept {
         return !info.image_descriptors.empty();
+    }
+    [[nodiscard]] bool HasWrittenStorageBuffers() const noexcept {
+        return std::ranges::any_of(info.storage_buffers_descriptors,
+                                   [](const auto& desc) { return desc.is_written; });
     }
     struct HandleCbufRange {
         u32 cbuf_index;

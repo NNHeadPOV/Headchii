@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -10,6 +14,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/crash_record.h"
 #include "common/logging.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vma.h"
@@ -118,6 +123,14 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdDrawIndirectCount);
     X(vkCmdDrawIndexedIndirectCount);
     X(vkCmdDrawIndirectByteCountEXT);
+#ifdef LICHII_ENABLE_VTX_HLE
+    X(vkCmdDrawMeshTasksIndirectEXT);
+    X(vkCmdDrawMeshTasksIndirectCountEXT);
+    X(vkCmdPushDescriptorSetKHR);
+    X(vkCmdSetPolygonModeEXT);
+    X(vkCmdSetProvokingVertexModeEXT);
+    X(vkResetDescriptorPool);
+#endif
     X(vkCmdDrawMeshTasksEXT);
     X(vkCmdEndConditionalRenderingEXT);
     X(vkCmdEndQuery);
@@ -253,6 +266,11 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkUpdateDescriptorSetWithTemplate);
     X(vkUpdateDescriptorSets);
     X(vkGetBufferDeviceAddress);
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (!dld.vkGetBufferDeviceAddress) {
+        Proc(dld.vkGetBufferDeviceAddress, dld, "vkGetBufferDeviceAddressKHR", device);
+    }
+#endif
     X(vkGetDescriptorSetLayoutSizeEXT);
     X(vkGetDescriptorSetLayoutBindingOffsetEXT);
     X(vkGetDescriptorEXT);
@@ -350,6 +368,19 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
            X(vkGetPhysicalDeviceProperties) && X(vkGetPhysicalDeviceQueueFamilyProperties) &&
            X(vkGetPhysicalDeviceSparseImageFormatProperties);
 #undef X
+}
+
+Exception::Exception(VkResult result_, Common::MemoryNumbers::Refused refused) : result{result_} {
+    if (IsMemoryError(result)) {
+        Common::CrashRecord::SetOutOfMemory(refused);
+        Common::MemoryNumbers::NoteRefused(refused);
+    }
+}
+
+Exception::~Exception() {
+    if (IsMemoryError(result)) {
+        Common::CrashRecord::SetOutOfMemory(std::nullopt);
+    }
 }
 
 const char* Exception::what() const noexcept {
@@ -513,10 +544,36 @@ Instance Instance::Create(u32 version, Span<const char*> layers, Span<const char
 }
 
 std::vector<VkPhysicalDevice> Instance::EnumeratePhysicalDevices() const {
-    u32 num;
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, nullptr));
-    std::vector<VkPhysicalDevice> physical_devices(num);
-    Check(dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data()));
+    // VK_INCOMPLETE is a success code: some devices weren't returned. The list can change between
+    // the two calls, so ask again, with room to spare in case the count is short. An implicit layer
+    // can leave the list incomplete every time; the devices it did return are valid.
+    constexpr u32 MaxAttempts = 4;
+    constexpr u32 SpareRoom = 8;
+    std::vector<VkPhysicalDevice> physical_devices;
+    VkResult result = VK_INCOMPLETE;
+    for (u32 attempt = 0; attempt < MaxAttempts && result == VK_INCOMPLETE; ++attempt) {
+        u32 num = 0;
+        if (const VkResult count_result = dld->vkEnumeratePhysicalDevices(handle, &num, nullptr);
+            count_result != VK_INCOMPLETE) {
+            Check(count_result);
+        }
+        num += attempt == 0 ? 0 : SpareRoom;
+        physical_devices.assign(num, VkPhysicalDevice{});
+        result = dld->vkEnumeratePhysicalDevices(handle, &num, physical_devices.data());
+        if (result != VK_INCOMPLETE) {
+            Check(result);
+        }
+        physical_devices.resize(std::min<size_t>(num, physical_devices.size()));
+        std::erase(physical_devices, VkPhysicalDevice{});
+    }
+    if (result == VK_INCOMPLETE) {
+        if (physical_devices.empty()) {
+            throw Exception(result);
+        }
+        LOG_WARNING(Render_Vulkan,
+                    "The Vulkan device list stayed incomplete, using the {} device(s) it returned",
+                    physical_devices.size());
+    }
     SortPhysicalDevices(physical_devices, *dld);
     return physical_devices;
 }
@@ -534,6 +591,17 @@ DebugReportCallback Instance::CreateDebugReportCallback(
     Check(dld->vkCreateDebugReportCallbackEXT(handle, &create_info, nullptr, &object));
     return DebugReportCallback(object, handle, *dld);
 }
+
+#ifdef LICHII_ENABLE_VTX_HLE
+bool Image::IsDeviceLocal() const noexcept {
+    if (!handle || !allocation) {
+        return false;
+    }
+    VkMemoryPropertyFlags flags{};
+    vmaGetAllocationMemoryProperties(allocator, allocation, &flags);
+    return (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+}
+#endif
 
 void Image::SetObjectNameEXT(const char* name) const {
     SetObjectName(dld, owner, handle, VK_OBJECT_TYPE_IMAGE, name);

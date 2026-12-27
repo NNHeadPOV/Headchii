@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <new>
 #include <utility>
 
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
@@ -13,7 +14,8 @@ namespace Vulkan {
 
 MultiRangeBufferCache::MultiRangeBufferCache(const Device& device) {
     sparse_usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+                   VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
     if (device.IsBufferDeviceAddressSupported()) {
         sparse_usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
@@ -168,6 +170,7 @@ void MultiRangeBufferCache::RetireEntry(Scheduler& scheduler, Entry& entry) {
     Retired& slot = retired.emplace_back();
     slot.handle = std::move(entry.sparse_handle);
     slot.gathered = std::move(entry.gathered);
+    slot.views = std::move(entry.views);
     slot.tick = sparse || scheduler.RenderRecordersEnabled()
                     ? std::nullopt
                     : std::optional{scheduler.CurrentTick()};
@@ -193,11 +196,23 @@ void MultiRangeBufferCache::DrainRetired(u64 completed_tick) {
 
 void MultiRangeBufferCache::TickFrame(Scheduler& scheduler, u64 tick, u64 completed_tick) {
     ++frame;
+    // Reuse completed retirement slots before growing the list under memory pressure.
+    DrainRetired(completed_tick);
+    bool allocation_failed = false;
     erase_if(entries, [&](auto& item) {
         if (frame - item.second.last_used <= MAX_UNUSED_FRAMES) {
             return false;
         }
-        RetireEntry(scheduler, item.second);
+        if (allocation_failed) {
+            return false;
+        }
+        try {
+            RetireEntry(scheduler, item.second);
+        } catch (const std::bad_alloc&) {
+            // RetireEntry secures its slot before moving ownership. Keep the entry for a retry.
+            allocation_failed = true;
+            return false;
+        }
         return true;
     });
     for (Retired& entry : retired) {
@@ -243,6 +258,7 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
             .size = entry.size,
             .sparse = true,
             .needs_gather = false,
+            .views = &entry.views,
         };
         if (!entry.sparse_handle) {
             ref.handle = *entry.gathered;
@@ -265,18 +281,12 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
         entry.sparse_handle = CreateSparse(device, scheduler, sources, total);
     }
     if (!entry.sparse_handle) {
-        VkBufferUsageFlags flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        if (device.IsBufferDeviceAddressSupported()) {
-            flags |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-        }
         const VkBufferCreateInfo gather_ci{
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .pNext = nullptr,
             .flags = 0,
             .size = total,
-            .usage = flags,
+            .usage = sparse_usage,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
@@ -304,7 +314,7 @@ MultiRangeRef MultiRangeBufferCache::Get(const Device& device, Scheduler& schedu
         ref.sparse = false;
         ref.needs_gather = true;
     }
-    entries.emplace(key, std::move(entry));
+    ref.views = &entries.emplace(key, std::move(entry)).first->second.views;
     return ref;
 }
 

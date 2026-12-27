@@ -22,7 +22,7 @@ add_library(lichii-android SHARED
 set_property(TARGET lichii-android PROPERTY IMPORTED_LOCATION ${FFmpeg_LIBRARY_DIR})
 
 target_link_libraries(lichii-android PRIVATE audio_core common core input_common frontend_common video_core)
-target_link_libraries(lichii-android PRIVATE android camera2ndk EGL glad jnigraphics log GLESv2)
+target_link_libraries(lichii-android PRIVATE android camera2ndk jnigraphics log)
 if (ARCHITECTURE_arm64)
     target_link_libraries(lichii-android PRIVATE adrenotools)
 endif()

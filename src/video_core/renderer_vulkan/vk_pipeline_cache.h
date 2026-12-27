@@ -307,6 +307,13 @@ private:
 
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
 
+    /// CurrentGraphicsPipeline by the key alone.
+    [[nodiscard]] GraphicsPipeline* LookupGraphicsPipeline(bool key_unchanged);
+
+    /// The translation of a SamplesRectTextures pipeline for the textures bound now, made when
+    /// there is none. Null when its build is pending and the draw is skipped.
+    [[nodiscard]] GraphicsPipeline* PipelineForRectTextures(GraphicsPipeline* pipeline);
+
     [[nodiscard]] bool SkipPendingMeshDraw() const;
 
     /// Evaluates whether the current draw waits, timed-waits, or skips when its pipeline is
@@ -517,6 +524,9 @@ private:
     bool vertex_input_lent{};
     u64 graphics_lookups{};
     bool last_lookup_kept{};
+
+    /// See RoomForUnusedPipeline. Called from the workers.
+    bool HasRoomForUnusedPipeline() const;
 
     /// Destroys graphics pipelines unused for a while, once the GPU is done with them.
     void EvictUnusedPipelines();

@@ -104,6 +104,10 @@ constexpr size_t EponaCaveOffset = sizeof(Loader::NSOHeader) + 0x3C46FB4;
 constexpr u32 EponaOriginalInstruction = 0x54000145;
 constexpr u32 EponaHookInstruction = 0x14403065;
 constexpr size_t EponaRoutineSize = 72;
+constexpr size_t MenuVisibilityHookOffset = sizeof(Loader::NSOHeader) + 0x154FF48;
+constexpr size_t MenuVisibilityRoutineOffset = sizeof(Loader::NSOHeader) + 0x177F1E4;
+constexpr u32 MenuVisibilityOriginalInstruction = 0xA9003FF0; // stp x16, x15, [sp]
+constexpr u32 MenuVisibilityHookInstruction = 0x1408BCA7;     // b main+0x177F1E4
 constexpr size_t TurnSpeedHookOffset = sizeof(Loader::NSOHeader) + 0x261EB18;
 constexpr u32 TurnSpeedOriginalInstruction = 0x1E210801;
 constexpr u32 TurnSpeedHookInstruction = 0x1458A021;
@@ -558,6 +562,8 @@ std::vector<u8> MakeDynamicMain() {
     std::memcpy(nso.data() + DynamicCallOffset, &DynamicOriginalInstruction,
                 sizeof(DynamicOriginalInstruction));
     std::memcpy(nso.data() + EponaHookOffset, &EponaOriginalInstruction, sizeof(u32));
+    std::memcpy(nso.data() + MenuVisibilityHookOffset, &MenuVisibilityOriginalInstruction,
+                sizeof(u32));
     std::memcpy(nso.data() + WaterHookOffset, &WaterOriginalInstruction,
                 sizeof(WaterOriginalInstruction));
     std::memcpy(nso.data() + WaterMulOffset, &WaterMulOriginalInstruction,
@@ -823,6 +829,38 @@ TEST_CASE("FPS Unlock fixes Epona's jump only when its hook and cave are free",
         REQUIRE(std::equal(nso.begin() + EponaCaveOffset,
                            nso.begin() + EponaCaveOffset + EponaRoutineSize,
                            patched.begin() + EponaCaveOffset));
+    }
+}
+
+TEST_CASE("FPS Unlock rounds the frame of a menu's on/off curves up", "[patch_manager]") {
+    auto nso = MakeDynamicMain();
+    bool applies = true;
+    PatchManagerTestContext context{std::nullopt, 0};
+    SECTION("Unmodified main") {}
+    SECTION("Unknown hook word") {
+        std::memcpy(nso.data() + MenuVisibilityHookOffset, &NopInstruction, sizeof(u32));
+        applies = false;
+    }
+    SECTION("The slot is in use") {
+        nso[MenuVisibilityRoutineOffset] = 1;
+        applies = false;
+    }
+    SECTION("Only Dark's Dynamic FPS is enabled") {
+        Settings::values.disabled_addons[OcarinaTitleId] = {std::string{FpsUnlock}};
+        applies = false;
+    }
+
+    const auto patched = context.Manager().PatchNSO(nso, "main");
+    if (applies) {
+        REQUIRE(WordAt(patched, SoundEntryOffset) == SoundEntryBranchInstruction);
+        REQUIRE(WordAt(patched, MenuVisibilityHookOffset) == MenuVisibilityHookInstruction);
+        REQUIRE(Common::HexToString(std::span{patched}.subspan(MenuVisibilityRoutineOffset, 16)) ==
+                "4B00003508C1241EF03F00A95743F717");
+    } else {
+        REQUIRE(WordAt(patched, MenuVisibilityHookOffset) == WordAt(nso, MenuVisibilityHookOffset));
+        REQUIRE(std::equal(nso.begin() + MenuVisibilityRoutineOffset,
+                           nso.begin() + MenuVisibilityRoutineOffset + 16,
+                           patched.begin() + MenuVisibilityRoutineOffset));
     }
 }
 
@@ -1840,6 +1878,40 @@ TEST_CASE("Built-in FPS Unlock still applies beside a cheat that writes its cave
     const auto patched = context.Manager().PatchNSO(MakeDynamicMain(), "main");
     REQUIRE(WordAt(patched, HudHookOffset) == HudHookInstruction);
     REQUIRE(WordAt(patched, AmbientHookOffset) == AmbientHookInstruction);
+}
+
+TEST_CASE("What a mod install leaves behind is not loaded as a mod", "[patch_manager]") {
+    PatchManagerTestContext context;
+    constexpr FileSys::PatchManager::BuildID TestBuildId{
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA,
+        0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A,
+    };
+    const auto title_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) /
+                           fmt::format("{:016X}", OtherTitleId);
+    // The layout of FrontendCommon::InstallMod.
+    const auto staging = title_dir / ".lichii-mod-install-0123456789abcdef";
+    for (const char* const mod : {"new", "previous"}) {
+        for (const char* const kind : {"exefs", "romfs", "romfslite", "romfs_ext", "cheats"}) {
+            std::filesystem::create_directories(staging / mod / kind);
+            std::ofstream{staging / mod / kind / "1122334455667788.txt"} << StoresCheat(
+                "Leftover", 0x1000, 0x1000);
+        }
+        WriteIps(staging / mod / "exefs" / fmt::format("{}.ips", Common::HexToString(TestBuildId)),
+                 BranchInstruction);
+    }
+    const auto is_listed = [&context](std::string_view name) {
+        const auto patches = context.Manager(OtherTitleId).GetPatches();
+        return std::ranges::find(patches, name, &FileSys::Patch::name) != patches.end();
+    };
+    CHECK_FALSE(is_listed(".lichii-mod-install-0123456789abcdef"));
+    CHECK(PatchMain(context, TestBuildId, NopInstruction, "main", OtherTitleId) == NopInstruction);
+    CHECK(context.Manager(OtherTitleId).CreateCheatList(TestBuildId).empty());
+
+    std::filesystem::rename(staging / "previous", title_dir / "Mod");
+    CHECK(is_listed("Mod"));
+    CHECK(PatchMain(context, TestBuildId, NopInstruction, "main", OtherTitleId) ==
+          BranchInstruction);
+    CHECK_FALSE(context.Manager(OtherTitleId).CreateCheatList(TestBuildId).empty());
 }
 
 TEST_CASE("Host redirect mods load only while the redirect is on", "[patch_manager]") {

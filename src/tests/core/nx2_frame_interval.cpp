@@ -33,6 +33,27 @@ std::chrono::nanoseconds Until(Controller& controller, Controller::Clock::time_p
 }
 } // namespace
 
+TEST_CASE("Mario Kart World writes the fallback mode only on transitions", "[core][mkw]") {
+    Service::Nx2FrameInterval::MkwFrameMode mode;
+    Controller::Clock::time_point now{10s};
+    const auto present = [&](auto elapsed) { return mode.Update(now += elapsed); };
+    REQUIRE_FALSE(present(16ms));
+    REQUIRE_FALSE(present(16ms));
+    REQUIRE_FALSE(present(20ms));
+    REQUIRE_FALSE(present(20ms));
+    REQUIRE_FALSE(present(19ms));
+    REQUIRE_FALSE(present(20ms));
+    REQUIRE_FALSE(present(20ms));
+    REQUIRE(present(20ms) == 2);
+    REQUIRE_FALSE(present(1999ms));
+    REQUIRE(present(1ms) == 1);
+    REQUIRE_FALSE(present(20ms));
+    REQUIRE_FALSE(present(20ms));
+    REQUIRE(present(20ms) == 2);
+    REQUIRE_FALSE(present(3999ms));
+    REQUIRE(present(1ms) == 1);
+}
+
 TEST_CASE("NX2 frame interval follows whether 60 fps holds", "[core][nx2_frame_interval]") {
     Controller controller;
     Controller::Clock::time_point now{1s};

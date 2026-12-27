@@ -8,8 +8,8 @@
 #include <cstdlib>
 #include <thread>
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "common/thread.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"
@@ -19,6 +19,9 @@
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/kernel/svc.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/bridge.h"
+#endif
 
 namespace Kernel {
 
@@ -98,6 +101,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 return;
             }
 
+            Common::Nx2Activity::NoteGuestCode(m_core_index, true);
             if (thread->GetStepState() == StepState::StepPending) {
                 hr = interface->StepThread(thread);
 
@@ -107,6 +111,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             } else {
                 hr = interface->RunThread(thread);
             }
+            Common::Nx2Activity::NoteGuestCode(m_core_index, false);
 
             ExitContext();
         }
@@ -165,7 +170,14 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 Nx2ThreadStats::DumpStacks(kernel, process);
             }
             // Perform call.
-            Svc::Call(system, interface->GetSvcNumber());
+            const u32 svc = interface->GetSvcNumber();
+#ifdef LICHII_ENABLE_VTX_HLE
+            if (svc >= Core::NvnHle::Thunk::SvcBase &&
+                Core::NvnHle::Bridge::Handle(system, thread, *interface, svc)) {
+                return;
+            }
+#endif
+            Svc::Call(system, svc);
             if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
                 &kernel.CurrentPhysicalCore() == this) {
                 continue;

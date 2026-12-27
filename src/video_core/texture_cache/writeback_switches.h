@@ -15,9 +15,8 @@ inline constexpr u64 FireEmblemFortunesWeaveProgramId = 0x04007EF01F8AE000ULL;
 /// Titles whose collector and join write-backs and stale-page uploads are on: they sample
 /// GPU-written images the collector would drop, which otherwise show recycled host memory
 /// (The Duskbloods' rainbow-noise characters, Kirby's garbled loading text, #2422, Fortune's
-/// Weave's striped sky and white bloom after menus, #1951). OpenGL gets no write-backs (its
-/// staging maps cannot wait for the GPU); Fortune's Weave is off there entirely, stale-page
-/// uploads included.
+/// Weave's striped sky and white bloom after menus, #1951). Fortune's Weave write-backs are
+/// enabled on Vulkan only.
 [[nodiscard]] constexpr bool WritebackDefault(u64 program_id, Settings::RendererBackend backend) {
     return program_id == DuskbloodsNetworkTestProgramId ||
            program_id == KirbyForgottenLandNs2eProgramId ||
@@ -28,6 +27,14 @@ inline constexpr u64 FireEmblemFortunesWeaveProgramId = 0x04007EF01F8AE000ULL;
 [[nodiscard]] inline bool WritebackDefault() {
     return WritebackDefault(Settings::GetCurrentProgramID(),
                             Settings::values.renderer_backend.GetValue());
+}
+
+/// Titles whose render targets go without the write-back of the old one they are made over at
+/// another size. Kirby changes its resolution during play, with up to 22 waits for old targets in
+/// one frame, and draws the new ones whole but for the channels ReplacesResizedTarget checks. The
+/// others have not been checked for that.
+[[nodiscard]] constexpr bool SkipsResizedTargets(u64 program_id) {
+    return program_id == KirbyForgottenLandNs2eProgramId;
 }
 
 [[nodiscard]] inline bool AnyWritebackOn() {

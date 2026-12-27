@@ -42,6 +42,7 @@ class ServerManager;
 
 namespace Kernel {
 class KAutoObject;
+class KClientSession;
 class KernelCore;
 class KHandleTable;
 class KProcess;
@@ -192,6 +193,11 @@ private:
     Service::ServerManager& server_manager;
 };
 
+/// Creates a session served by `manager`. The caller owns the reference to its client end. Fails
+/// with the kernel's error when no session is left.
+Result CreateSession(Kernel::KClientSession** out_client, Kernel::KernelCore& kernel,
+                     ServerManager& server_manager, std::shared_ptr<SessionRequestManager> manager);
+
 /**
  * Class containing information about an in-flight IPC request being handled by an HLE service
  * implementation.
@@ -199,10 +205,13 @@ private:
 class HLERequestContext {
 public:
     /// Takes a reference to the requesting thread, which keeps the thread and its process from
-    /// being destroyed for as long as the context, deferred or not: the thread's TLS, where the
-    /// reply goes, and the process' memory stay valid. It does not keep the process from
-    /// terminating, which finalizes its handle table.
-    explicit HLERequestContext(Kernel::KernelCore& kernel, Core::Memory::Memory& memory, Kernel::KServerSession* session, Kernel::KThread* thread);
+    /// being destroyed for as long as the context, deferred or not: the thread's TLS and the
+    /// process' memory stay valid. It does not keep the process from terminating, which finalizes
+    /// its handle table. The reply goes to message_address, where the request came from, or to the
+    /// thread's TLS if that is 0.
+    explicit HLERequestContext(Kernel::KernelCore& kernel, Core::Memory::Memory& memory,
+                               Kernel::KServerSession* session, Kernel::KThread* thread,
+                               u64 message_address = 0);
     ~HLERequestContext();
 
     HLERequestContext(const HLERequestContext&) = delete;
@@ -224,8 +233,14 @@ public:
     /// Populates this context with data from the requesting process/thread.
     Result PopulateFromIncomingCommandBuffer(u32_le* src_cmdbuf);
 
-    /// Writes data from this context back to the requesting process/thread.
+    /// Writes data from this context back to the requesting process/thread. Fails, and leaves the
+    /// caller's message as it is, when the caller has no room for the handles.
     Result WriteToOutgoingCommandBuffer();
+
+    /// The result of the last WriteToOutgoingCommandBuffer. The caller's request ends with it.
+    [[nodiscard]] Result GetDeliveryResult() const {
+        return delivery_result;
+    }
 
     [[nodiscard]] u32_le GetHipcCommand() const {
         return command;
@@ -426,6 +441,7 @@ private:
     Kernel::KServerSession* server_session{};
     Kernel::KHandleTable* client_handle_table{};
     Kernel::KThread* thread{};
+    u64 message_address{};
 
     boost::container::static_vector<IPC::BufferDescriptorX, IPC::MAX_BUFFER_DESCRIPTORS> buffer_x_descriptors;
     boost::container::static_vector<IPC::BufferDescriptorABW, IPC::MAX_BUFFER_DESCRIPTORS> buffer_a_descriptors;
@@ -454,6 +470,8 @@ private:
     u32 write_size{};
     u32 data_payload_offset{};
     u32 handles_offset{};
+    bool out_of_sessions{};
+    Result delivery_result{ResultSuccess};
     u32 domain_offset{};
     bool is_deferred = false;
 };

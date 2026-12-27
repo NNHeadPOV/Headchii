@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <sstream>
+#include <utility>
 
 #include <boost/range/algorithm_ext/erase.hpp>
 
@@ -18,12 +19,16 @@
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_handle_table.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_scoped_resource_reservation.h"
 #include "core/hle/kernel/k_server_port.h"
 #include "core/hle/kernel/k_server_session.h"
+#include "core/hle/kernel/k_session.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/hle_ipc.h"
 #include "core/hle/service/ipc_helpers.h"
+#include "core/hle/service/server_manager.h"
 #include "core/memory.h"
 
 namespace Service {
@@ -127,9 +132,31 @@ Result SessionRequestManager::HandleDomainSyncRequest(Kernel::KServerSession* se
     return ResultSuccess;
 }
 
-HLERequestContext::HLERequestContext(Kernel::KernelCore& kernel_, Core::Memory::Memory& memory_, Kernel::KServerSession* server_session_, Kernel::KThread* thread_)
+Result CreateSession(Kernel::KClientSession** out_client, Kernel::KernelCore& kernel,
+                     ServerManager& server_manager,
+                     std::shared_ptr<SessionRequestManager> manager) {
+    Kernel::KScopedResourceReservation reservation{kernel, Kernel::GetCurrentProcessPointer(kernel),
+                                                   Kernel::LimitableResource::SessionCountMax};
+    R_UNLESS(reservation.Succeeded(), Kernel::ResultLimitReached);
+
+    auto* session = Kernel::KSession::Create(kernel);
+    R_UNLESS(session != nullptr, Kernel::ResultOutOfResource);
+
+    session->Initialize(kernel, nullptr, 0);
+    reservation.Commit();
+    Kernel::KSession::Register(kernel, session);
+    server_manager.RegisterSession(&session->GetServerSession(), std::move(manager));
+
+    *out_client = &session->GetClientSession();
+    R_SUCCEED();
+}
+
+HLERequestContext::HLERequestContext(Kernel::KernelCore& kernel_, Core::Memory::Memory& memory_,
+                                     Kernel::KServerSession* server_session_,
+                                     Kernel::KThread* thread_, u64 message_address_)
     : server_session(server_session_)
     , thread(thread_)
+    , message_address(message_address_)
     , kernel{kernel_}
     , memory{memory_}
 {
@@ -282,22 +309,44 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer() {
     auto& owner_process = *thread->GetOwnerProcess();
     auto& handle_table = owner_process.GetHandleTable();
 
-    for (auto& object : outgoing_copy_objects) {
+    if (out_of_sessions) {
+        // The failed reply carries no handle. An object to copy may have been freed with the
+        // interface that got no session.
+        std::ranges::fill(outgoing_copy_objects, nullptr);
+        for (auto& object : outgoing_move_objects) {
+            if (object) {
+                std::exchange(object, nullptr)->Close(kernel);
+            }
+        }
+    }
+
+    delivery_result = ResultSuccess;
+    const auto add_handle = [&](Kernel::KAutoObject* object) {
         Handle handle{};
-        if (object) {
-            R_TRY(handle_table.Add(kernel, &handle, object));
+        if (object && R_SUCCEEDED(delivery_result)) {
+            delivery_result = handle_table.Add(kernel, &handle, object);
         }
         cmd_buf[current_offset++] = handle;
+    };
+    for (auto* const object : outgoing_copy_objects) {
+        add_handle(object);
     }
     for (auto& object : outgoing_move_objects) {
-        Handle handle{};
+        add_handle(object);
         if (object) {
-            R_TRY(handle_table.Add(kernel, &handle, object));
-
-            // Close our reference to the object, as it is being moved to the caller.
-            object->Close(kernel);
+            // Close our reference to the object. It has been moved to the caller, or there was no
+            // room for it.
+            std::exchange(object, nullptr)->Close(kernel);
         }
-        cmd_buf[current_offset++] = handle;
+    }
+    if (R_FAILED(delivery_result)) {
+        // As the kernel does with a reply it can't deliver: the caller keeps none of its handles.
+        for (u32 offset = handles_offset; offset < current_offset; ++offset) {
+            if (cmd_buf[offset] != 0) {
+                handle_table.Remove(kernel, cmd_buf[offset]);
+            }
+        }
+        return delivery_result;
     }
 
     // Write the domain objects to the command buffer, these go after the raw untranslated data.
@@ -315,8 +364,10 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer() {
         }
     }
 
-    // Copy the translated command buffer back into the thread's command buffer area.
-    memory.WriteBlock(thread->GetTlsAddress(), cmd_buf.data(), write_size * sizeof(u32));
+    // Copy the translated command buffer back to where the request's message was.
+    const u64 address =
+        message_address != 0 ? message_address : GetInteger(thread->GetTlsAddress());
+    memory.WriteBlock(address, cmd_buf.data(), write_size * sizeof(u32));
 
     return ResultSuccess;
 }
@@ -530,18 +581,22 @@ bool HLERequestContext::CanWriteBuffer(std::size_t buffer_index) const {
 }
 
 void HLERequestContext::AddMoveInterface(SessionRequestHandlerPtr s) {
-    ASSERT(Kernel::GetCurrentProcess(kernel).GetResourceLimit()->Reserve(kernel, Kernel::LimitableResource::SessionCountMax, 1));
-
-    auto* session = Kernel::KSession::Create(kernel);
-    session->Initialize(kernel, nullptr, 0);
-    Kernel::KSession::Register(kernel, session);
+    // The client takes no handle from a failed reply, so a session would never be closed.
+    u32& reply_result = cmd_buf[data_payload_offset];
+    if (reply_result != ResultSuccess.raw) {
+        AddMoveObject(nullptr);
+        return;
+    }
 
     auto& server = manager.lock()->GetServerManager();
     auto next_manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
     next_manager->SetSessionHandler(std::move(s));
-    server.RegisterSession(&session->GetServerSession(), next_manager);
 
-    AddMoveObject(&session->GetClientSession());
+    Kernel::KClientSession* client{};
+    const Result result = CreateSession(&client, kernel, server, std::move(next_manager));
+    reply_result = result.raw;
+    out_of_sessions = result.IsError();
+    AddMoveObject(client);
 }
 
 std::string HLERequestContext::Description() const {

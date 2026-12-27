@@ -851,3 +851,179 @@ TEST_CASE("Desktop game configs keep Quick settings but ignore the hidden backgr
         Settings::RestoreGlobalState(false);
     }
 }
+
+TEST_CASE("VTX-HLE is opt-in and a game's graphics path overrides the global config",
+          "[config][renderer][vtxhle]") {
+    using Settings::GraphicsPath;
+    ConfigDirectory directory;
+    auto& path = Settings::values.graphics_path;
+    SCOPE_EXIT {
+        Settings::RestoreGlobalState(false);
+        path.SetValue(path.GetDefault());
+    };
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK_FALSE(path.RuntimeModifiable());
+        path.SetValue(GraphicsPath::Hle);
+        global.SaveValues();
+    }
+    path.SetValue(GraphicsPath::Emulated);
+    FileConfig global{std::string{"qt-config"}};
+    REQUIRE(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Hle);
+        path.SetGlobal(false);
+        path.SetValue(GraphicsPath::Emulated);
+        game.SaveValues();
+    }
+    Settings::RestoreGlobalState(false);
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK_FALSE(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK(path.GetValue(true) == GraphicsPath::Hle);
+    }
+    Settings::RestoreGlobalState(false);
+    path.SetValue(GraphicsPath::Emulated);
+    directory.Write("custom/other.ini",
+                    "[Renderer]\ngraphics_path\\use_global=false\n"
+                    "graphics_path\\default=false\ngraphics_path=0\n");
+    FileConfig other{std::string{"other"}, Config::ConfigType::PerGameConfig, true};
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    CHECK(path.GetValue(true) == GraphicsPath::Emulated);
+}
+
+TEST_CASE("VTX-HLE resolves the environment, graphics path and title at boot",
+          "[config][renderer][vtxhle]") {
+    using Settings::ChooseNvnHle;
+    using Settings::GraphicsPath;
+    using Settings::NvnHleReason;
+    CHECK_FALSE(ChooseNvnHle(nullptr, GraphicsPath::Emulated, true).hle);
+    CHECK(ChooseNvnHle(nullptr, GraphicsPath::Hle, true).hle);
+    for (const char* value : {"", "false", "2"}) {
+        CHECK_FALSE(ChooseNvnHle(value, GraphicsPath::Emulated, true).hle);
+        CHECK(ChooseNvnHle(value, GraphicsPath::Hle, true).reason == NvnHleReason::SettingHle);
+    }
+    const auto unsupported = ChooseNvnHle(nullptr, GraphicsPath::Hle, false);
+    CHECK_FALSE(unsupported.hle);
+    CHECK(unsupported.reason == NvnHleReason::NotSwitch2);
+    const auto disabled = ChooseNvnHle("0", GraphicsPath::Hle, true);
+    CHECK_FALSE(disabled.hle);
+    CHECK(disabled.reason == NvnHleReason::EnvironmentOff);
+    const auto enabled = ChooseNvnHle("1", GraphicsPath::Emulated, true);
+    CHECK(enabled.hle);
+    CHECK(enabled.reason == NvnHleReason::EnvironmentOn);
+    const auto forced_switch1 = ChooseNvnHle("1", GraphicsPath::Emulated, false);
+    CHECK_FALSE(forced_switch1.hle);
+    CHECK(forced_switch1.reason == NvnHleReason::NotSwitch2);
+}
+
+TEST_CASE("Legacy OpenGL renderer_backend configs fall back to Vulkan without shifting enum values",
+          "[config][renderer]") {
+    using Settings::RendererBackend;
+    static_assert(static_cast<u32>(RendererBackend::Vulkan) == 1);
+    static_assert(static_cast<u32>(RendererBackend::Null) == 2);
+
+    // Direct setter, operator=, and ToEnum sanitization
+    {
+        auto& backend = Settings::values.renderer_backend;
+        const auto saved_global = backend.GetValue(true);
+        backend.SetGlobal(true);
+        for (const u32 legacy : {0U, 3U, 4U, 99U}) {
+            backend.SetValue(static_cast<RendererBackend>(legacy));
+            CHECK(backend.GetValue() == RendererBackend::Vulkan);
+            backend = static_cast<RendererBackend>(legacy);
+            CHECK(backend.GetValue() == RendererBackend::Vulkan);
+        }
+        backend.SetValue(RendererBackend::Null);
+        CHECK(backend.GetValue() == RendererBackend::Null);
+        backend.SetValue(RendererBackend::Vulkan);
+        CHECK(backend.GetValue() == RendererBackend::Vulkan);
+        CHECK(Settings::ToEnum<RendererBackend>("Vulkan") == RendererBackend::Vulkan);
+        CHECK(Settings::ToEnum<RendererBackend>("Null") == RendererBackend::Null);
+        CHECK(Settings::ToEnum<RendererBackend>("OpenGL_GLSL") == RendererBackend::Vulkan);
+        backend.SetValue(saved_global);
+    }
+
+    // Legacy global configs: 0 (OpenGL_GLSL), 3 (OpenGL_GLASM), 4 (OpenGL_SPIRV), invalid -> Vulkan
+    for (const std::string_view raw : {"0", "3", "4", "99", "-1", "OpenGL"}) {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini",
+                        fmt::format("[Renderer]\nbackend={}\nbackend\\default=false\n"
+                                    "vulkan_device=2\nvulkan_device\\default=false\n"
+                                    "use_asynchronous_shaders=false\n"
+                                    "use_asynchronous_shaders\\default=false\n",
+                                    raw));
+        FileConfig config{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+        CHECK(Settings::values.vulkan_device.GetValue() == 2);
+        CHECK_FALSE(Settings::values.use_asynchronous_shaders.GetValue());
+        config.SaveValues();
+        CSimpleIniA saved;
+        REQUIRE(saved.LoadFile((directory.path / "qt-config.ini").string().c_str()) == SI_OK);
+        CHECK(std::string_view{saved.GetValue("Renderer", "backend", "")} == "1");
+        CHECK(saved.GetBoolValue("Renderer", "backend\\default", false));
+    }
+
+    // Existing explicit Vulkan (1) and Null (2) global configs preserve their meaning
+    {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini",
+                        "[Renderer]\nbackend=1\nbackend\\default=false\n"
+                        "vulkan_device=1\nvulkan_device\\default=false\n");
+        FileConfig config{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+        CHECK(Settings::values.vulkan_device.GetValue() == 1);
+    }
+    {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini", "[Renderer]\nbackend=2\nbackend\\default=false\n");
+        FileConfig config{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Null);
+    }
+
+    // Per-game overrides: legacy OpenGL overrides fall back to Vulkan even when global is Null;
+    // explicit Vulkan (1), Null (2), and use_global=true remain intact.
+    {
+        ConfigDirectory directory;
+        directory.Write("qt-config.ini", "[Renderer]\nbackend=2\nbackend\\default=false\n");
+        FileConfig global{std::string{"qt-config"}, Config::ConfigType::GlobalConfig};
+        REQUIRE(Settings::values.renderer_backend.GetValue() == RendererBackend::Null);
+
+        for (const std::string_view raw : {"0", "3", "4"}) {
+            directory.Write("custom/0100000000000010.ini",
+                            fmt::format("[Renderer]\nbackend\\use_global=false\n"
+                                        "backend\\default=false\nbackend={}\n",
+                                        raw));
+            FileConfig game{std::string{"0100000000000010"}, Config::ConfigType::PerGameConfig};
+            CHECK_FALSE(Settings::values.renderer_backend.UsingGlobal());
+            CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+            CHECK(Settings::values.renderer_backend.GetValue(true) == RendererBackend::Null);
+            Settings::RestoreGlobalState(false);
+        }
+
+        directory.Write("custom/0100000000000011.ini",
+                        "[Renderer]\nbackend\\use_global=false\nbackend\\default=false\nbackend=1\n");
+        {
+            FileConfig game{std::string{"0100000000000011"}, Config::ConfigType::PerGameConfig};
+            CHECK_FALSE(Settings::values.renderer_backend.UsingGlobal());
+            CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Vulkan);
+            Settings::RestoreGlobalState(false);
+        }
+
+        directory.Write("custom/0100000000000012.ini",
+                        "[Renderer]\nbackend\\use_global=true\nbackend\\default=false\nbackend=0\n");
+        {
+            FileConfig game{std::string{"0100000000000012"}, Config::ConfigType::PerGameConfig};
+            CHECK(Settings::values.renderer_backend.UsingGlobal());
+            CHECK(Settings::values.renderer_backend.GetValue() == RendererBackend::Null);
+            Settings::RestoreGlobalState(false);
+        }
+
+        Settings::values.renderer_backend.SetValue(RendererBackend::Vulkan);
+    }
+}

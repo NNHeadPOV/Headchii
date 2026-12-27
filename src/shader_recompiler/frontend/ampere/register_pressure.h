@@ -151,11 +151,34 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(32);
         operand(64);
         break;
+    case 0xf60: { // TEX with a uniform handle. Shadow the complete packed register tuples.
+        constexpr std::array<u32, 8> coordinates{1, 2, 3, 3, 2, 3, 0, 4};
+        const u32 coords = coordinates[input.Bits(61, 3)];
+        const u32 lod = input.Bits(87, 3);
+        const bool has_lod = lod == 2 || lod == 3 || lod == 6 || lod == 7;
+        const u32 count = coords + has_lod + input.Bits(76, 1) + input.Bits(78, 1);
+        const u32 in_a = count <= 4 ? (count + 1) / 2 : coords;
+        const u32 channels = static_cast<u32>(std::popcount(input.Bits(72, 4)));
+        const bool half = input.Bits(79, 1) != 0;
+        const u32 width = half ? 1 : 2;
+        const u32 results = half ? (channels + 1) / 2 : channels;
+        const bool split = input.Bits(64, 8) != 255;
+        if (channels == 0 || coords == 0) {
+            result.valid = false;
+            return result;
+        }
+        operand(16, split ? (std::min)(results, width) : results);
+        operand(24, in_a);
+        if (count > in_a) operand(32, count - in_a);
+        if (split && results > width) operand(64, results - width);
+        break;
+    }
+    case 0x36d: // TXD.B prefixes the coordinates with a GPR handle.
     case 0xb6c:
     case 0xf6c: // TXD: results in Rd/Rd+1 and the second pair, coordinates in Ra (Ra+2 is the layer
                 // of ARRAY_2D), gradients in Rb..Rb+3.
         operand(16, 2);
-        operand(24, input.Bits(61, 3) == 5 ? 3 : 2);
+        operand(24, (input.Bits(61, 3) == 5 ? 3 : 2) + (opcode == 0x36d));
         operand(32, 4);
         operand(64, 2);
         break;
@@ -234,6 +257,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(64, 2);
         break;
     case 0x21a:
+    case 0x21b:
         operand(16);
         operand(24);
         operand(32);
@@ -279,6 +303,7 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(64);
         break;
     case 0x419:
+    case 0x619:
     case 0x819:
     case 0xc19: // SHF with a uniform shift amount: Rd and the low and high words are registers
         operand(16);
@@ -316,6 +341,11 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         if (opcode == 0x825)
             operand(64, 2);
         break;
+    case 0xe25: // IMAD.WIDE with a uniform addend pair: Rd:Rd+1, Ra, Rb
+        operand(16, 2);
+        operand(24);
+        operand(64);
+        break;
     case 0x83b:
         operand(16, 1U << input.Bits(72, 2));
         operand(24);
@@ -344,11 +374,13 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
     }
     case 0x381:
     case 0x386:
+    case 0x980:
     case 0x981:
     case 0x986: {
         const u32 width = input.Bits(73, 3), count = width == 6 ? 4 : width == 5 ? 2 : 1;
         operand(opcode == 0x386 || opcode == 0x986 ? 32 : 16, count);
-        operand(24, opcode == 0x381 || opcode == 0x386 || input.Bits(90, 1) ? 2 : 1);
+        operand(24, opcode == 0x381 || opcode == 0x386 || input.Bits(90, 1) ||
+                            (opcode == 0x980 && !input.Bits(91, 1)) ? 2 : 1);
         break;
     }
     default:

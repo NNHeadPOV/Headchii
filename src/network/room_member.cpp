@@ -13,6 +13,7 @@
 #include "common/polyfill_thread.h"
 #include "common/socket_types.h"
 #include "network/packet.h"
+#include "network/room.h"
 #include "network/room_enet.h"
 #include "network/room_member.h"
 
@@ -193,6 +194,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             if (enet_host_service(client, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    // ENet delivers packets without data, which have no message id
+                    if (event.packet->dataLength == 0) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     switch (event.packet->data[0]) {
                     case IdProxyPacket:
                         HandleProxyPackets(&event);
@@ -339,6 +345,12 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
 
     u32 num_members;
     packet.Read(num_members);
+    if (num_members > MaxConcurrentConnections) {
+        // A room holds at most MaxConcurrentConnections members. A host claiming more would have
+        // the client allocate on its word alone.
+        LOG_ERROR(Network, "Room information packet claims {} members; dropping it", num_members);
+        return;
+    }
     std::unique_lock members_lock{member_information_mutex};
     member_information.resize(num_members);
 

@@ -1164,8 +1164,8 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
         }
         Core::Memory::Memory& memory{client_thread->GetOwnerProcess()->GetMemory()};
         u32* cmd_buf{reinterpret_cast<u32*>(memory.GetPointer(client_message))};
-        *out_context =
-            std::make_shared<Service::HLERequestContext>(kernel, memory, this, client_thread);
+        *out_context = std::make_shared<Service::HLERequestContext>(kernel, memory, this,
+                                                                    client_thread, client_message);
         (*out_context)->SetSessionRequestManager(manager);
         (*out_context)->PopulateFromIncomingCommandBuffer(cmd_buf);
         // We succeeded.
@@ -1279,8 +1279,10 @@ void HoldHleReply(KernelCore& kernel, KThread* client_thread) {
 }
 } // namespace
 
-Result KServerSession::SendReply(KernelCore& kernel, uintptr_t server_message, uintptr_t server_buffer_size,
-                                 KPhysicalAddress server_message_paddr, bool is_hle, bool session_closed) {
+Result KServerSession::SendReply(KernelCore& kernel, uintptr_t server_message,
+                                 uintptr_t server_buffer_size,
+                                 KPhysicalAddress server_message_paddr, bool is_hle,
+                                 bool session_closed, Result hle_result) {
     // Lock the session.
     KScopedLightLock lk{m_lock};
 
@@ -1318,8 +1320,9 @@ Result KServerSession::SendReply(KernelCore& kernel, uintptr_t server_message, u
     if (!closed) {
         // If we're not closed, send the reply.
         if (is_hle) {
-            // HLE servers write directly to a pointer to the thread command buffer. Therefore
-            // the reply has already been written in this case.
+            // HLE servers write directly to where the request's message was. Therefore the reply
+            // has already been written in this case, unless its handles didn't fit.
+            result = hle_result;
         } else {
             result = SendMessage(kernel, server_message, server_buffer_size, server_message_paddr,
                                  *client_thread, client_message, client_buffer_size, this, request);
@@ -1419,8 +1422,8 @@ Result KServerSession::OnRequest(KernelCore& kernel, KSessionRequest* request) {
         R_SUCCEED_IF(request->GetEvent() != nullptr);
 
         // This is a synchronous request, so we should wait for our request to complete.
-        GetCurrentThread(kernel).SetWaitReasonForDebugging(ThreadWaitReasonForDebugging::IPC);
         GetCurrentThread(kernel).BeginWait(kernel, std::addressof(wait_queue));
+        GetCurrentThread(kernel).SetWaitReasonForDebugging(ThreadWaitReasonForDebugging::IPC);
     }
 
     return GetCurrentThread(kernel).GetWaitResult();

@@ -46,7 +46,7 @@ class WindowsWindowFrame {
 public:
     bool HandleMessage(QWidget& window, void* message, qintptr* result);
     /// Call from the window's event(): a new native window has its frame computed again, now
-    /// that HandleMessage sees its messages.
+    /// that HandleMessage sees its messages, and a window that leaves fullscreen takes input again.
     static void HandleEvent(QWidget& window, QEvent* event);
 
 private:
@@ -55,6 +55,8 @@ private:
 
     QPointer<WindowButton> hovered_maximize;
     bool geometry_sync_pending = false;
+    /// While WS_CAPTION is off the window for a title or icon change.
+    bool caption_hidden = false;
 };
 #else
 inline constexpr bool NativeMainWindowFrame = false;
@@ -132,6 +134,8 @@ public:
     void SetFormFactor(BigPictureFormFactor factor, qreal tv_scale = 1.0);
     void SetPlatform(Lichii::LibraryPlatform platform);
     void CyclePlatform(int delta);
+    /// There is something new in the settings.
+    void SetSettingsDot(bool on);
     void SetPhoneViews(QWidget* views, QAction* search);
     QRect BrandMarkRectIn(const QWidget* target) const;
     QRect BrandWordmarkRectIn(const QWidget* target) const;

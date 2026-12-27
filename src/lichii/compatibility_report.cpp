@@ -436,14 +436,12 @@ Dialog::Dialog(const Session& session, QNetworkAccessManager* network_, QWidget*
          Known(session.game_version));
     line(setup, QStringLiteral("cpu"), tr("CPU"), 2, 0, 1, Known(session.cpu));
     line(setup, QStringLiteral("gpu"), tr("GPU"), 2, 1, 1, Known(session.gpu));
-    line(setup, QStringLiteral("driver"), tr("GPU driver / OpenGL version"), 3, 0, 1,
-         Known(session.driver));
+    line(setup, QStringLiteral("driver"), tr("GPU driver"), 3, 0, 1, Known(session.driver));
     line(setup, QStringLiteral("os"), tr("Operating system"), 3, 1, 1, Known(session.os));
     line(setup, QStringLiteral("ram"), tr("RAM (optional)"), 4, 0, 1, session.ram);
     graphics_api = new QComboBox(this);
     graphics_api->setObjectName(QStringLiteral("graphicsApi"));
-    graphics_api->addItems(
-        {QStringLiteral("Unknown"), QStringLiteral("Vulkan"), QStringLiteral("OpenGL")});
+    graphics_api->addItems({QStringLiteral("Unknown"), QStringLiteral("Vulkan")});
     graphics_api->setCurrentText(Known(session.graphics_api));
     choice(graphics_api);
     place(setup, graphics_api, tr("Graphics API"), 4, 1, 1);

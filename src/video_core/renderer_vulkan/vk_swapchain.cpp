@@ -19,6 +19,7 @@
 
 #include "common/display_hdr.h"
 #include "common/logging.h"
+#include "common/nx2_activity.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/thread.h"
@@ -294,14 +295,26 @@ std::unique_lock<std::mutex> Swapchain::LockForUse() {
     return lock;
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents,
+                                 std::optional<u32> external_frame) {
+    acquire = PlanSwapchainAcquire(frame_index, image_count, external_frame);
+    // The copy waits on this semaphore and signals the same frame's present_done fence.
+    // GetRenderFrame waits for that fence before the frame can acquire again.
+    while (present_semaphores.size() <= acquire.semaphore) {
+        present_semaphores.push_back(device.GetLogical().CreateSemaphore());
+    }
+#else
 bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
+#endif
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = [this] {
         const auto use_lock = LockForUse();
         return device.GetLogical().AcquireNextImageKHR(*swapchain, ACQUIRE_TIMEOUT_NS,
-                                                       *present_semaphores[frame_index],
+                                                       CurrentPresentSemaphore(),
                                                        VK_NULL_HANDLE, &image_index);
     }();
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, began);
     switch (ClassifyAcquire(result)) {
     case AcquireAction::Present:
         is_suboptimal |= result == VK_SUBOPTIMAL_KHR;
@@ -320,6 +333,12 @@ bool Swapchain::AcquireNextImage(bool may_flush, u32 game_frame_presents) {
         throw vk::Exception(result);
     }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (!acquire.wait_for_scheduler) {
+        resource_ticks[image_index] = 0;
+        return false;
+    }
+#endif
     const WaitScope waiting{*this, "scheduler wait for the image's last use", image_index,
                             resource_ticks[image_index]};
     const auto wait_with_frame_pacing = [this, may_flush, game_frame_presents] {
@@ -376,11 +395,13 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         .pResults = nullptr,
     };
     const WaitScope waiting{*this, "vkQueuePresentKHR", image_index, scheduler.CurrentTick()};
+    const Common::Nx2Activity::WorkScope presenting{Common::Nx2Activity::Work::Present};
     const auto use_lock = LockForUse();
     std::scoped_lock lock{scheduler.submit_mutex};
     bool accepted = false;
     const auto began = std::chrono::steady_clock::now();
     const VkResult result = present_queue.Present(present_info);
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Present, began);
     const PresentResult outcome = ClassifyPresent(result);
     is_outdated |= RecreateAfterPresent(outcome);
     switch (outcome) {
@@ -389,6 +410,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
             LOG_DEBUG(Render_Vulkan, "Suboptimal swapchain");
         }
         accepted = true;
+        Common::Nx2Activity::NoteHostPresent();
         break;
     case PresentResult::OutOfDate:
     case PresentResult::NotQueued:
@@ -415,6 +437,11 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
                         string_VkResult(recovered->first_result));
         }
     }
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (!acquire.wait_for_scheduler) {
+        return accepted;
+    }
+#endif
     ++frame_index;
     if (frame_index >= image_count) {
         frame_index = 0;

@@ -19,6 +19,7 @@
 #include <thread>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <boost/crc.hpp>
@@ -731,6 +732,10 @@ TEST_CASE("Shader cache v2: two writers on one file lose no record",
             });
         }
         std::this_thread::sleep_for(100ms);
+        // On a busy machine the writer may not have tried the lock yet.
+        for (int tries = 0; tries < 1000 && first.Stats().busy == 0; ++tries) {
+            std::this_thread::sleep_for(10ms);
+        }
         REQUIRE(first.Stats().written_records == 0);
         other.reset();
         producers.clear();
@@ -1028,6 +1033,39 @@ TEST_CASE("Shader cache v2: a program of this build's lowering keeps its code",
     V2::ProgramRecord migrated = program;
     migrated.native.clear();
     REQUIRE_FALSE(V2::RelowerProgramRecord(migrated).has_value());
+}
+
+TEST_CASE("Shader cache v2: a stale capture serves its live key in the same session",
+          "[video_core][shader_cache_v2]") {
+    const std::array old_capture{
+        Instruction{{0x7947, 0x22, 0x03800000, 0}},
+        EXIT,
+        Instruction{{0x7918, 0, 0, 0}},
+        EXIT,
+    };
+    V2::ProgramRecord old = LowerTestProgram(old_capture, false, 0);
+    old.lowering_stamp ^= 1;
+    const auto live = LowerTestProgram(std::span{old_capture}.first(2), false, 0);
+    const auto old_key = V2::ProgramKey(old);
+    const auto live_key = V2::ProgramKey(live);
+    REQUIRE(old_key != live_key);
+    TempDir temp;
+    V2::Cache cache{temp.path / "cache.bin"};
+    const auto payload = V2::EncodeProgram(old);
+    const std::array records{
+        V2::LogRecord{.kind = V2::RecordKind::Program, .key = old_key, .payload = payload},
+    };
+    cache.LoadPrograms(records);
+    REQUIRE(cache.FindProgram(V2::ProgramKeyInputsOf(old)).lookup == V2::ProgramLookup::Stale);
+    REQUIRE(cache.FindProgram(V2::ProgramKeyInputsOf(live)).lookup == V2::ProgramLookup::Miss);
+
+    auto rebuilt = Vulkan::RevalidateProgramRecords({old});
+    REQUIRE(rebuilt.unchanged.size() == 1);
+    cache.LoadRelowered(std::move(rebuilt.unchanged));
+    const auto found = cache.FindProgram(V2::ProgramKeyInputsOf(live));
+    REQUIRE(found.lookup == V2::ProgramLookup::Hit);
+    REQUIRE(found.code);
+    CHECK(found.code->code == live.lowered_code);
 }
 
 TEST_CASE("Shader cache v2: carried native captures move to their live Program keys",

@@ -56,6 +56,8 @@ namespace {
 
 QString GetKeyName(int key_code) {
     switch (key_code) {
+    case 0:
+        return QObject::tr("[not set]");
     case Qt::Key_Shift:
         return QObject::tr("Shift");
     case Qt::Key_Control:
@@ -757,19 +759,17 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             continue;
         }
 
+        const auto bind = [=, this](const Common::ParamPackage& params) {
+            // Rebinding the button keeps its second binding.
+            const auto old_param = emulated_controller->GetButtonParam(button_id);
+            Common::ParamPackage new_param = params;
+            if (old_param.Has("alt")) {
+                new_param.Set("alt", old_param.Get("alt", ""));
+            }
+            emulated_controller->SetButtonParam(button_id, new_param);
+        };
         connect(button, &QPushButton::clicked, [=, this] {
-            HandleClick(
-                button, button_id,
-                [=, this](const Common::ParamPackage& params) {
-                    // Rebinding the button keeps its second binding.
-                    const auto old_param = emulated_controller->GetButtonParam(button_id);
-                    Common::ParamPackage new_param = params;
-                    if (old_param.Has("alt")) {
-                        new_param.Set("alt", old_param.Get("alt", ""));
-                    }
-                    emulated_controller->SetButtonParam(button_id, new_param);
-                },
-                InputCommon::Polling::InputType::Button);
+            HandleClick(button, button_id, bind, InputCommon::Polling::InputType::Button);
         });
 
         button->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -781,6 +781,15 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                         emulated_controller->SetButtonParam(button_id, {});
                         button_map[button_id]->setText(tr("[not set]"));
                     });
+                    // Escape cancels a mapping, so it can't be chosen by pressing it.
+                    const Common::ParamPackage escape{
+                        InputCommon::GenerateKeyboardParam(Qt::Key_Escape)};
+                    if (IsInputAcceptable(escape)) {
+                        context_menu.addAction(MenuIcon("keyboard"), tr("Set to Escape"), [&] {
+                            bind(escape);
+                            UpdateUI();
+                        });
+                    }
                     if (param.Has("engine")) {
                         context_menu.addAction(tr("Set second binding"), [&] {
                             HandleClick(
@@ -2482,7 +2491,7 @@ void ConfigureInputPlayer::keyPressEvent(QKeyEvent* event) {
     if (!input_setter || !event) {
         return;
     }
-    if (Spotlight::IsBigPictureActive() && event->key() == Qt::Key_Escape) {
+    if (event->key() == Qt::Key_Escape) {
         SetPollingResult({}, true);
         event->accept();
         return;
@@ -2492,9 +2501,7 @@ void ConfigureInputPlayer::keyPressEvent(QKeyEvent* event) {
         // Accepted so that the dialog doesn't move the focus instead.
         event->accept();
     }
-    if (event->key() != Qt::Key_Escape) {
-        input_subsystem->GetKeyboard()->PressKey(event->key());
-    }
+    input_subsystem->GetKeyboard()->PressKey(event->key());
 }
 
 bool ConfigureInputPlayer::focusNextPrevChild(bool next) {

@@ -23,6 +23,7 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/dkb_cpu_trace.h"
+#include "common/nx2_activity.h"
 #include "common/thread.h"
 #include "video_core/gpu_logging/gpu_logging.h"
 #include "video_core/nx2_profile.h"
@@ -190,7 +191,7 @@ Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
                  trace_timestamp_bits, trace_timestamp_period);
     }
 
-    AcquireNewChunk();
+    chunk = AcquireNewChunk();
     AllocateWorkerCommandBuffer();
     worker_thread = std::jthread([this](std::stop_token token) { WorkerThread(token); });
 }
@@ -389,9 +390,11 @@ Scheduler::FrameMark Scheduler::NextFrameMark() {
 
 void Scheduler::MarkFrameEnd(u64 frame, FrameMark mark) {
     JoinRecorders();
-    Record([this, frame, mark](vk::CommandBuffer) {
+    // The worker submits late frames back to back, so its own clock can't tell how long one took.
+    Record([this, frame, mark, now_ns = Common::Nx2Activity::NowNs()](vk::CommandBuffer) {
         trace_frame_end = frame;
         trace_frame_mark = mark;
+        trace_frame_end_ns = now_ns;
     });
 }
 
@@ -462,18 +465,20 @@ void Scheduler::DispatchWork() {
         FlushUploads();
     }
     if (chunk && !chunk->Empty()) {
+        // Keep the recorded chunk owned if allocating its replacement fails.
+        auto next_chunk = AcquireNewChunk();
         // Waking the worker is a system call (~2% of the GPU thread at one dispatch per 8
         // draws): skip it while the worker is still busy, it pops the queue before waiting.
         bool wake;
         {
             std::scoped_lock ql{queue_mutex};
             work_queue.push(std::move(chunk));
+            chunk = std::move(next_chunk);
             wake = worker_waiting;
         }
         if (wake) {
             work_cv.notify_one();
         }
-        AcquireNewChunk();
     }
 }
 
@@ -1242,7 +1247,10 @@ void Scheduler::TraceGpuSubmission() {
         }
         busy_ticks += busy_end - busy_start;
         const double busy_ms = static_cast<double>(busy_ticks) * trace_timestamp_period / 1e6;
-        if (trace_gpu_publish && trace_gpu_skipped == 0) {
+        // Timestamps that are all equal measured nothing.
+        if (trace_gpu_publish && trace_gpu_skipped == 0 && busy_ticks != 0) {
+            Common::Nx2Activity::NoteGpuSample({trace_sample_begin_ns, trace_sample_end_ns,
+                                                static_cast<s64>(busy_ms * 1e6)});
             std::scoped_lock lock{gpu_busy_mutex};
             gpu_busy = GpuBusySample{busy_ms, std::chrono::steady_clock::now()};
         }
@@ -1398,14 +1406,17 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
             if (trace_gpu_sampling) {
                 trace_gpu_pending = true;
                 trace_gpu_sampling = false;
+                trace_sample_end_ns = trace_frame_end_ns;
                 // A start mark while sampling means the end mark was lost: the sample spans
                 // more than one frame.
                 trace_gpu_publish = trace_frame_mark != FrameMark::Start;
             }
             if (trace_query_pool && !trace_gpu_failed && !trace_gpu_pending &&
                 trace_frame_mark != FrameMark::End &&
-                trace_gpu_rate.Ready(std::chrono::steady_clock::now())) {
+                (trace_frame_mark == FrameMark::Start ||
+                 trace_gpu_rate.Ready(std::chrono::steady_clock::now()))) {
                 trace_sample_frame = trace_frame_end + 1;
+                trace_sample_begin_ns = trace_frame_end_ns;
                 trace_gpu_sampling = true;
             }
             trace_frame_end = 0;
@@ -1537,18 +1548,16 @@ void Scheduler::EndRenderPass()
     }
 
 
-void Scheduler::AcquireNewChunk() {
+std::unique_ptr<Scheduler::CommandChunk> Scheduler::AcquireNewChunk() {
     std::scoped_lock rl{reserve_mutex};
     ++recording_chunk;
 
     if (chunk_reserve.empty()) {
-        // If we don't have anything reserved, we need to make a new chunk.
-        chunk = std::make_unique<CommandChunk>();
-    } else {
-        // Otherwise, we can just take from the reserve.
-        chunk = std::move(chunk_reserve.back());
-        chunk_reserve.pop_back();
+        return std::make_unique<CommandChunk>();
     }
+    auto next_chunk = std::move(chunk_reserve.back());
+    chunk_reserve.pop_back();
+    return next_chunk;
 }
 
 } // namespace Vulkan

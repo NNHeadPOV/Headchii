@@ -82,6 +82,11 @@ static void from_json(const nlohmann::json& json, Room& room) {
 
 namespace WebService {
 
+// Players choose the name of their game, which may not be UTF-8: dump() alone throws then
+static std::string Dump(const nlohmann::json& json) {
+    return json.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 void RoomJson::SetRoomInformation(const std::string& name, const std::string& description,
                                   const u16 port, const u32 max_player, const u32 net_version,
                                   const bool has_password,
@@ -105,18 +110,24 @@ WebService::WebResult RoomJson::Update() {
                                      "Room is not registered", ""};
     }
     nlohmann::json json{{"players", room.members}};
-    return client.PostJson(fmt::format("/lobby/{}", room_id), json.dump(), false);
+    return client.PostJson(fmt::format("/lobby/{}", room_id), Dump(json), false);
 }
 
 WebService::WebResult RoomJson::Register() {
     nlohmann::json json = room;
-    auto result = client.PostJson("/lobby", json.dump(), false);
+    auto result = client.PostJson("/lobby", Dump(json), false);
     if (result.result_code != WebService::WebResult::Code::Success) {
         return result;
     }
-    auto reply_json = nlohmann::json::parse(result.returned_data);
-    room = reply_json.get<AnnounceMultiplayerRoom::Room>();
-    room_id = reply_json.at("id").get<std::string>();
+    try {
+        auto reply_json = nlohmann::json::parse(result.returned_data);
+        room = reply_json.get<AnnounceMultiplayerRoom::Room>();
+        room_id = reply_json.at("id").get<std::string>();
+    } catch (const nlohmann::json::exception& e) {
+        LOG_ERROR(WebService, "Couldn't parse the lobby register reply: {}", e.what());
+        return WebService::WebResult{WebService::WebResult::Code::LibError,
+                                     "Couldn't parse the lobby reply", ""};
+    }
     return WebService::WebResult{WebService::WebResult::Code::Success, "", room.verify_uid};
 }
 
@@ -129,7 +140,16 @@ AnnounceMultiplayerRoom::RoomList RoomJson::GetRoomList() {
     if (reply.empty()) {
         return {};
     }
-    return nlohmann::json::parse(reply).at("rooms").get<AnnounceMultiplayerRoom::RoomList>();
+    return ParseRoomListReply(reply);
+}
+
+AnnounceMultiplayerRoom::RoomList ParseRoomListReply(const std::string& reply) {
+    try {
+        return nlohmann::json::parse(reply).at("rooms").get<AnnounceMultiplayerRoom::RoomList>();
+    } catch (const nlohmann::json::exception& e) {
+        LOG_ERROR(WebService, "Couldn't parse the room list reply: {}", e.what());
+        return {};
+    }
 }
 
 void RoomJson::Delete() {

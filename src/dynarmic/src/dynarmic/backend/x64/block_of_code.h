@@ -58,6 +58,9 @@ public:
 
     /// Clears this block of code and resets code pointer to beginning.
     void ClearCache();
+    /// Bytes emitted since the last clear, excluding the prelude and the gap between regions.
+    size_t CodeBytesUsed() const;
+
     /// Calculates how much space is remaining to use.
     size_t SpaceRemaining() const;
     /// Ensure at least codesize bytes of code cache memory are committed at the current code_ptr.
@@ -185,6 +188,9 @@ public:
     // only use is the address of a fastmem access. The Add is not emitted (its value is the base);
     // the access adds disp in its addressing mode.
     std::vector<std::pair<const void*, s32>> folded_address_adds;
+
+    /// A64 fp_memory_in_xmm.
+    bool fp_memory_in_xmm = false;
 
     /// A64 elide_redundant_zext.
     bool elide_redundant_zext = false;

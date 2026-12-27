@@ -5,10 +5,20 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace WebService {
 
 struct WebResult;
+
+/**
+ * A web service address as requests take it. One without a scheme gets https: requests carry the
+ * account's token.
+ * @param address the address in the settings or the command line
+ * @return the address with its scheme and without a slash at the end; empty when it names no HTTP
+ * server
+ */
+std::string ServerOrigin(std::string_view address);
 
 class Client {
 public:

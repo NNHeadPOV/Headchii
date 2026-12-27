@@ -88,6 +88,7 @@
 #include "lichii/configuration/configure_system.h"
 #include "lichii/configuration/iidb_artwork_dialog.h"
 #include "lichii/configuration/iidb_key_dialog.h"
+#include "lichii/configuration/per_game_artwork_policy.h"
 #include "lichii/configuration/settings_dialog.h"
 #include "lichii/configuration/steamgriddb_match_dialog.h"
 #include "lichii/game/artwork_image.h"
@@ -105,6 +106,7 @@
 #include "lichii/util/steamgriddb.h"
 #include "lichii/util/util.h"
 #include "qt_common/abstract/frontend.h"
+#include "qt_common/config/shared_translation.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/qt_common.h"
 #include "qt_common/util/game.h"
@@ -114,6 +116,11 @@
 namespace {
 
 constexpr auto MaxIconBytes = ArtworkImage::MaxBytes;
+#ifdef LICHII_NX_TOOLS
+constexpr bool kNxToolsEnabled = true;
+#else
+constexpr bool kNxToolsEnabled = false;
+#endif
 
 QImage ReadIconFile(const QString& path) {
     const QFileInfo info(path);
@@ -588,6 +595,15 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     connect(ui->button_browse_iidb, &QPushButton::clicked, this,
             &ConfigurePerGame::OnBrowseIiDB);
     // Where a picked icon goes, and for NUP and NX files the editor of what the file stores.
+    save_icon_locally = new QCheckBox(
+        tr("Save icon for this PC only (do not modify the game file)"), ui->nup_icon_widget);
+    save_icon_locally->setObjectName(QStringLiteral("saveIconLocally"));
+    save_icon_locally->setToolTip(
+        tr("Stores the custom icon in Lichii's artwork folder instead of rewriting the archive. "
+           "Uses no extra disk space for the game file."));
+    save_icon_locally->hide();
+    connect(save_icon_locally, &QCheckBox::toggled, this,
+            &ConfigurePerGame::UpdateIconDestinationText);
     icon_destination = new QLabel(ui->nup_icon_widget);
     icon_destination->setWordWrap(true);
     Spotlight::SetTextColor(icon_destination, Spotlight::Color::TextMuted());
@@ -612,6 +628,9 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
         ui->button_browse_iidb->setEnabled(true);
         ui->display_name->setEnabled(true);
         ui->allow_online_detection->setEnabled(true);
+        if (save_icon_locally != nullptr) {
+            save_icon_locally->setEnabled(true);
+        }
         if (artwork_detecting != nullptr) {
             artwork_detecting->hide();
         }
@@ -634,9 +653,6 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     });
 
     ui->footer->setVisible(system.IsPoweredOn());
-    BuildSettings();
-    UpdateIconPreview({});
-    ConfigurationShared::FitSettingsToScreen(this);
 }
 
 void ConfigurePerGame::BuildSettings() {
@@ -655,15 +671,13 @@ void ConfigurePerGame::BuildSettings() {
     settings_page->SetFooter(ui->footer);
     connect(settings_page, &SettingsPage::BackRequested, this, &QDialog::accept);
 
-    const auto archive_suffix = QString::fromStdString(file_path.extension().string()).toLower();
+    const bool initial_nup =
+        loader != nullptr && loader->GetFileType() == Loader::FileType::NUP;
+    const bool initial_nx =
+        loader != nullptr && loader->GetFileType() == Loader::FileType::NX;
     const bool archive_icon_file =
-        archive_suffix == QStringLiteral(".nup") || archive_suffix == QStringLiteral(".nx");
-    const bool is_switch_2 =
-        Core::FindSwitch2Program(system,
-                                 Core::GetGameFileFromPath(system.GetFilesystem(),
-                                                           Common::FS::PathToUTF8String(file_path)),
-                                 title_id, 0)
-            .has_value();
+        PerGameArtworkPolicy::IsArchiveIconFormat(initial_nup, initial_nx, kNxToolsEnabled);
+    const bool is_switch_2 = Core::FindSwitch2Program(system, file, title_id, 0).has_value();
     const QString global_subtitle = tr("Only what you change here differs from global.");
     const int quick = settings_page->AddQuickCategory();
     const int graphics = settings_page->AddCategory(tr("Graphics"), global_subtitle,
@@ -688,8 +702,10 @@ void ConfigurePerGame::BuildSettings() {
                                    QStringLiteral("info"), Tints::Lavender());
     artwork_category = settings_page->AddCategory(
         tr("Artwork"),
-        archive_icon_file ? tr("How this game looks in your library. Icons go into the game file.")
-                          : tr("How this game looks in your library. Stays on this PC."),
+        archive_icon_file
+            ? tr("How this game looks in your library. Icons can go into the game file or stay "
+                 "on this PC.")
+            : tr("How this game looks in your library. Stays on this PC."),
         QStringLiteral("image"), Tints::Gold());
     const int addons = settings_page->AddCategory(
         tr("Add-ons"),
@@ -919,7 +935,9 @@ void ConfigurePerGame::BuildSettings() {
           row("scaling_filter", tr("Scaling filter")),
           row(">fsr_sharpening_slider", tr("RCAS sharpness")),
           row("anti_aliasing", tr("Anti-aliasing")), row("aspect_ratio", tr("Aspect ratio")),
-          row("fullscreen_mode", tr("Fullscreen mode")), row("backend", tr("Graphics API")),
+          row("fullscreen_mode", tr("Fullscreen mode")),
+          row("graphics_path", tr("Graphics path"), ConfigurationShared::GraphicsPathDescription()),
+          row("backend", tr("Graphics API")),
           row("vulkan_device", tr("GPU"))},
          graphics_chip},
         {{},
@@ -1141,6 +1159,7 @@ void ConfigurePerGame::BuildSettings() {
     }
     update_count();
     settings_page->SetCategory(quick);
+    ConfigurationShared::FitSettingsToScreen(this);
 }
 
 void ConfigurePerGame::BuildInfoPage(int category) {
@@ -1323,6 +1342,10 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
                               Color::AccentLight()));
     actions->addStretch();
     icon_layout->addLayout(actions);
+    if (save_icon_locally != nullptr) {
+        save_icon_locally->setFont(Spotlight::Font(14, 500));
+        icon_layout->addWidget(save_icon_locally, 0, Qt::AlignLeft);
+    }
     if (auto* edit_in_file = findChild<QWidget*>(QStringLiteral("editInFile"))) {
         icon_layout->addWidget(edit_in_file, 0, Qt::AlignLeft);
     }
@@ -1874,6 +1897,9 @@ void ConfigurePerGame::RebuildAddons() {
 }
 
 void ConfigurePerGame::UpdateSpotlightIdentity() {
+    if (settings_page == nullptr) {
+        return;
+    }
     const QString name = ui->display_name->text().simplified();
     const auto fallback = QString::fromStdString(Common::FS::PathToUTF8String(file_path.stem()));
     const QString title = name.isEmpty() ? ui->display_name->placeholderText().isEmpty()
@@ -1957,10 +1983,25 @@ bool ConfigurePerGame::nativeEvent(const QByteArray& event_type, void* message, 
 void ConfigurePerGame::RetranslateUI() {
     ui->retranslateUi(this);
     setWindowTitle(tr("Game Settings"));
+    if (save_icon_locally != nullptr) {
+        save_icon_locally->setText(
+            tr("Save icon for this PC only (do not modify the game file)"));
+        save_icon_locally->setToolTip(
+            tr("Stores the custom icon in Lichii's artwork folder instead of rewriting the "
+               "archive. Uses no extra disk space for the game file."));
+    }
+    UpdateIconDestinationText();
 }
 
 void ConfigurePerGame::LoadFromFile(FileSys::VirtualFile file_) {
     file = std::move(file_);
+    loader = file != nullptr ? Loader::GetLoader(system, file, title_id) : nullptr;
+    if (settings_page == nullptr) {
+        BuildSettings();
+        if (file == nullptr) {
+            UpdateIconPreview({});
+        }
+    }
     LoadConfiguration();
 }
 
@@ -1981,25 +2022,22 @@ void ConfigurePerGame::LoadConfiguration() {
     const FileSys::PatchManager pm{title_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};
     const auto control = pm.GetControlMetadata();
-    const auto loader = Loader::GetLoader(system, file, title_id);
 
     is_nup_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NUP;
 #ifdef LICHII_NX_TOOLS
-    const bool is_nx_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NX;
+    is_nx_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NX;
 #else
-    const bool is_nx_file = false;
+    is_nx_file = false;
 #endif
-    icon_in_file = is_nup_file || is_nx_file;
-    icon_destination->setText(
-        is_nup_file  ? tr("Icons you pick are written into the NUP file when you close Game "
-                          "Settings, so they show on every PC.")
-        : is_nx_file ? tr("Icons you pick are written into the NX archive when you close Game "
-                          "Settings, so they show on every PC.")
-                     : tr("Icons you pick are saved for this PC only: %1 files are never "
-                          "changed.")
-                           .arg(loader != nullptr ? QString::fromStdString(Loader::GetFileTypeString(
-                                                        loader->GetFileType()))
-                                                  : tr("game")));
+    file_type_label =
+        loader != nullptr
+            ? QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType()))
+            : QString{};
+    icon_in_file =
+        PerGameArtworkPolicy::IsArchiveIconFormat(is_nup_file, is_nx_file, kNxToolsEnabled);
+    if (save_icon_locally != nullptr) {
+        save_icon_locally->setVisible(icon_in_file && title_id != 0);
+    }
     if (auto* edit_in_file = findChild<QWidget*>(QStringLiteral("editInFile"))) {
         edit_in_file->setVisible(icon_in_file && title_id != 0);
     }
@@ -2039,10 +2077,13 @@ void ConfigurePerGame::LoadConfiguration() {
     }
     initial_title = ui->display_name->text().simplified().toStdString();
     pending_custom_icon = {};
+    archive_icon.reset();
     remove_custom_icon = false;
 
     file_icon = QPixmap{};
-    if (!is_nup_file && control.second != nullptr) {
+    const auto file_type = loader != nullptr ? loader->GetFileType() : Loader::FileType::Unknown;
+    if (PerGameArtworkPolicy::ShouldUseControlMetadataFallbackIcon(file_type) &&
+        control.second != nullptr) {
         // A package's icon entry can claim far more than its NCA holds.
         const auto bytes = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
         file_icon.loadFromData(bytes.data(), static_cast<u32>(bytes.size()));
@@ -2057,6 +2098,12 @@ void ConfigurePerGame::LoadConfiguration() {
         custom_icon.loadFromData(custom.data(), static_cast<u32>(custom.size()));
     }
     has_custom_icon = !custom_icon.isNull();
+    if (save_icon_locally != nullptr) {
+        const QSignalBlocker blocker(save_icon_locally);
+        save_icon_locally->setChecked(
+            PerGameArtworkPolicy::DefaultSaveIconLocally(icon_in_file, has_custom_icon));
+    }
+    UpdateIconDestinationText();
     UpdateIconPreview(has_custom_icon ? custom_icon : file_icon);
     UpdateRemoveIconButton();
 
@@ -2088,6 +2135,7 @@ void ConfigurePerGame::StageCustomIcon(QImage icon) {
         return;
     }
     pending_custom_icon = std::move(icon);
+    archive_icon.reset();
     remove_custom_icon = false;
     UpdateIconPreview(QPixmap::fromImage(pending_custom_icon));
     UpdateRemoveIconButton();
@@ -2149,6 +2197,34 @@ void ConfigurePerGame::UpdateRemoveIconButton() {
                                        (has_custom_icon && !remove_custom_icon));
 }
 
+bool ConfigurePerGame::ShouldWriteIconToArchive() const {
+    return PerGameArtworkPolicy::ShouldWriteIconToArchive(
+        icon_in_file, save_icon_locally != nullptr && save_icon_locally->isChecked());
+}
+
+void ConfigurePerGame::UpdateIconDestinationText() {
+    if (icon_destination == nullptr) {
+        return;
+    }
+    if (is_nup_file) {
+        icon_destination->setText(
+            ShouldWriteIconToArchive()
+                ? tr("Icons you pick are written into the NUP file when you close Game "
+                     "Settings, so they show on every PC.")
+                : tr("Icons you pick are saved for this PC only: the NUP file is not changed."));
+    } else if (is_nx_file) {
+        icon_destination->setText(
+            ShouldWriteIconToArchive()
+                ? tr("Icons you pick are written into the NX archive when you close Game "
+                     "Settings, so they show on every PC.")
+                : tr("Icons you pick are saved for this PC only: the NX archive is not changed."));
+    } else {
+        icon_destination->setText(
+            tr("Icons you pick are saved for this PC only: %1 files are never changed.")
+                .arg(file_type_label.isEmpty() ? tr("game") : file_type_label));
+    }
+}
+
 void ConfigurePerGame::OnDetectNupIcon() {
     if (title_id == 0 || detect_watcher.isRunning()) {
         return;
@@ -2177,6 +2253,9 @@ void ConfigurePerGame::OnDetectNupIcon() {
     ui->button_remove_icon->setEnabled(false);
     ui->display_name->setEnabled(false);
     ui->allow_online_detection->setEnabled(false);
+    if (save_icon_locally != nullptr) {
+        save_icon_locally->setEnabled(false);
+    }
 
     if (artwork_detecting != nullptr) {
         artwork_detecting->show();
@@ -2373,64 +2452,64 @@ void ConfigurePerGame::OnDetectNupIcon() {
 }
 
 bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
-    if (remove_custom_icon) {
-        if (!QtCommon::Game::RemoveCustomArtwork(title_id)) {
-            if (show_error) {
-                ShowArtworkProblem(tr("The artwork could not be removed. Game Settings remains "
-                                      "open so you can try again."),
-                                   true);
-            }
-            return false;
-        }
-        remove_custom_icon = false;
-        has_custom_icon = false;
-        UpdateRemoveIconButton();
-        UISettings::values.is_game_list_reload_pending.exchange(true);
-        emit CustomArtworkChanged(title_id);
-    }
-    if (!pending_custom_icon.isNull() && icon_in_file) {
-        // Written into the NUP or NX file once this dialog has released it. The local artwork,
-        // which would hide it, is removed when the write succeeds.
-        archive_icon = EncodeArchiveIcon(pending_custom_icon, pending_custom_icon.rect());
-        pending_custom_icon = {};
-    } else if (!pending_custom_icon.isNull()) {
-        if (!QtCommon::Game::SaveCustomArtwork(title_id, pending_custom_icon)) {
-            if (show_error) {
-                ShowArtworkProblem(tr("The artwork could not be saved. Game Settings remains "
-                                      "open so you can try again."),
-                                   true);
-            }
-            return false;
-        }
-        pending_custom_icon = {};
-        has_custom_icon = true;
-        UpdateRemoveIconButton();
-        UISettings::values.is_game_list_reload_pending.exchange(true);
-        emit CustomArtworkChanged(title_id);
-    }
-    const std::string new_title = ui->display_name->text().simplified().toStdString();
-    if (title_id == 0 || new_title == initial_title) {
+    const PerGameArtworkPolicy::MetadataSaveState state{
+        .title_id = title_id,
+        .icon_in_file = icon_in_file,
+        .save_icon_locally_checked = save_icon_locally != nullptr && save_icon_locally->isChecked(),
+        .original_title = original_title,
+        .initial_title = initial_title,
+        .new_title = ui->display_name->text().simplified().toStdString(),
+        .remove_custom_icon = remove_custom_icon,
+        .has_custom_icon = has_custom_icon,
+        .pending_custom_icon = pending_custom_icon,
+        .archive_icon = archive_icon,
+        .title_changed = title_changed,
+        .renamed_title = renamed_title,
+    };
+    const PerGameArtworkPolicy::MetadataSaveCallbacks callbacks{
+        .remove_artwork = [](u64 id) { return QtCommon::Game::RemoveCustomArtwork(id); },
+        .save_title = [](u64 id, const std::string& custom_title) {
+            return QtCommon::Game::SaveCustomTitle(id, custom_title);
+        },
+        .save_artwork = [](u64 id, const QImage& image) {
+            return QtCommon::Game::SaveCustomArtwork(id, image);
+        },
+        .encode_archive_icon = [](const QImage& image) -> std::optional<QByteArray> {
+            return EncodeArchiveIcon(image, image.rect());
+        },
+        .on_artwork_changed =
+            [this] {
+                UpdateRemoveIconButton();
+                UISettings::values.is_game_list_reload_pending.exchange(true);
+                emit CustomArtworkChanged(title_id);
+            },
+        .on_reload_needed =
+            [] { UISettings::values.is_game_list_reload_pending.exchange(true); },
+    };
+    switch (PerGameArtworkPolicy::CommitCustomMetadata(state, callbacks)) {
+    case PerGameArtworkPolicy::SaveFailure::None:
         return true;
-    }
-    // Stored next to the custom artwork; the game file is never rewritten for a rename. The game's
-    // own name, or an empty field, removes the custom name.
-    const std::string custom_title = new_title == original_title ? std::string{} : new_title;
-    if (!QtCommon::Game::SaveCustomTitle(title_id, custom_title)) {
+    case PerGameArtworkPolicy::SaveFailure::RemoveArtwork:
+        if (show_error) {
+            ShowArtworkProblem(tr("The artwork could not be removed. Game Settings remains open "
+                                  "so you can try again."),
+                               true);
+        }
+        return false;
+    case PerGameArtworkPolicy::SaveFailure::SaveTitle:
         if (show_error) {
             ShowArtworkProblem(tr("The game name could not be saved. Game Settings remains open "
                                   "so you can try again."),
                                true);
         }
         return false;
+    case PerGameArtworkPolicy::SaveFailure::SaveArtwork:
+        if (show_error) {
+            ShowArtworkProblem(tr("The artwork could not be saved. Game Settings remains open so "
+                                  "you can try again."),
+                               true);
+        }
+        return false;
     }
-    initial_title = new_title;
-    title_changed = true;
-    const std::string shown = custom_title.empty() ? original_title : custom_title;
-    if (shown.empty()) {
-        // No name to show in place: let the library read it again.
-        UISettings::values.is_game_list_reload_pending.exchange(true);
-    } else {
-        renamed_title = QString::fromStdString(shown);
-    }
-    return true;
+    return false;
 }
