@@ -206,7 +206,8 @@ TEST_CASE("Nx2Perf draw-binds: UsageTracker run matches the old Track", "[video_
     OldUsageTracker old{buffer_size};
     const auto random_range = [&]() -> std::pair<u64, u64> {
         static constexpr u64 sizes[] = {16, 64, 100, 256, 4096, 6000, 65536, 1ULL << 20, 8ULL << 20};
-        const u64 size = sizes[rng() % std::size(sizes)] + (rng() % 2 == 0 ? 0 : rng() % 8192);
+        const u64 base_size = sizes[rng() % std::size(sizes)];
+        const u64 size = base_size + (rng() % 2 == 0 ? 0 : rng() % 8192);
         const u64 offset = rng() % 2 == 0 ? (rng() % (buffer_size / 4096)) * 4096 : rng() % buffer_size;
         return {offset, size};
     };

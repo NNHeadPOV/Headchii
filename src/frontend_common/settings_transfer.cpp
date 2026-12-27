@@ -20,6 +20,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -30,6 +31,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
@@ -54,6 +56,7 @@
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/scm_rev.h"
+#include "common/scope_exit.h"
 #include "frontend_common/settings_transfer.h"
 
 namespace FrontendCommon::SettingsTransfer {
@@ -68,8 +71,7 @@ constexpr char ManifestFile[] = "manifest.ini";
 // Pre-marker versions treat anything in settings_import_backup as an import, including
 // its account-wide switches. Leave their folder intact and keep all new copies separate.
 constexpr char BackupDir[] = "settings_undo_backup";
-// Written last into a copy and removed first when the copy is retired: a folder that holds it
-// holds every file of the copy and was not put back yet. Its text is what the copy was made for.
+// Written last into a copy. Only an unspent marker identifies a complete, restorable copy.
 constexpr char CopyMarker[] = "copy_complete";
 constexpr char ImportCopy[] = "import";
 constexpr char ResetCopy[] = "reset";
@@ -152,10 +154,58 @@ void MakePrivate([[maybe_unused]] const fs::path& path, [[maybe_unused]] bool di
 #endif
 }
 
-// Replaces the file only after the whole of it is written.
-bool WriteFile(const fs::path& path, const std::string& contents, bool replace = true) {
+// A synced file does not make its name durable. On POSIX flush child directories before
+// publishing their parent. On Windows use write-through moves for the names themselves.
+bool SyncDirectory([[maybe_unused]] const fs::path& path) {
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    const bool synced = ::fsync(fd) == 0;
+    return ::close(fd) == 0 && synced;
+#else
+    return true;
+#endif
+}
+
+bool Rename(const fs::path& from, const fs::path& to, bool replace) {
+#ifdef _WIN32
+    return MoveFileExW(from.c_str(), to.c_str(),
+                       MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)) != 0;
+#else
+    static_cast<void>(replace);
     std::error_code ec;
+    fs::rename(from, to, ec);
+    return !ec;
+#endif
+}
+
+// Replaces the file only after the whole of it is written. Callers sync the directories
+// of the whole batch before committing it, including on rollback.
+bool WriteFile(const fs::path& path, const std::string& contents, bool replace = true,
+               bool* sync_failed = nullptr, std::vector<fs::path>* new_parents = nullptr) {
+    std::error_code ec;
+    // The account-wide switches can live outside the portable configuration tree.
+    // Remember each missing directory's parent, starting with the deepest one.
+    std::vector<fs::path> missing;
+    if (new_parents) {
+        auto folder = path.parent_path();
+        while (!folder.empty() && !fs::exists(folder, ec)) {
+            if (ec || folder == folder.root_path()) {
+                return false;
+            }
+            folder = folder.parent_path();
+            missing.push_back(folder);
+        }
+    }
     fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+    if (new_parents) {
+        new_parents->insert(new_parents->end(), missing.begin(), missing.end());
+    }
     fs::path temporary = path;
     temporary += ".import.tmp";
     fs::remove(temporary, ec);
@@ -178,11 +228,16 @@ bool WriteFile(const fs::path& path, const std::string& contents, bool replace =
     if (file) {
         written = std::fwrite(contents.data(), 1, contents.size(), file) == contents.size() &&
                   std::fflush(file) == 0;
+        if (written) {
 #ifdef _WIN32
-        written = written && _commit(_fileno(file)) == 0;
+            written = _commit(_fileno(file)) == 0;
 #else
-        written = written && ::fsync(::fileno(file)) == 0;
+            written = ::fsync(::fileno(file)) == 0;
 #endif
+            if (!written && sync_failed) {
+                *sync_failed = true;
+            }
+        }
         written = std::fclose(file) == 0 && written;
     }
     if (!written) {
@@ -218,8 +273,7 @@ bool WriteFile(const fs::path& path, const std::string& contents, bool replace =
         fs::remove(temporary, ec);
         return false;
     }
-    fs::rename(temporary, path, ec);
-    if (ec) {
+    if (!Rename(temporary, path, true)) {
         fs::remove(temporary, ec);
         return false;
     }
@@ -236,6 +290,30 @@ struct Location {
         return name == SwitchesFile ? switches : root / U8Path(name);
     }
 };
+
+bool Allowed(std::string_view step);
+
+bool SyncFiles(const Location& location, const Files& files,
+               const std::vector<fs::path>& new_parents = {}) {
+    std::set<fs::path> folders;
+    for (const auto& [name, unused] : files) {
+        const auto folder = location.PathOf(name).parent_path();
+        if (folder != location.root) {
+            folders.insert(folder);
+        }
+    }
+    for (const auto& folder : folders) {
+        if (!SyncDirectory(folder)) {
+            return false;
+        }
+    }
+    for (const auto& parent : new_parents) {
+        if (parent != location.root && (!Allowed("sync-parent") || !SyncDirectory(parent))) {
+            return false;
+        }
+    }
+    return SyncDirectory(location.root);
+}
 
 // The user's nx2_switches.txt, where LoadNx2Switches (lichii/nx2_switches.h) reads it: beside the
 // config on Linux, in %APPDATA%\lichii on Windows, outside a portable install's folder in both.
@@ -272,7 +350,8 @@ std::optional<bool> Exists(const fs::path& path) {
 // The settings files at a location; nullopt when one of them, or a folder of them, can't be read
 // or can't be told absent.
 std::optional<Files> ReadFiles(const Location& location, bool local_reset = false,
-                               const std::string* saved = nullptr) {
+                               const std::string* saved = nullptr,
+                               std::set<std::string>* protected_edits = nullptr) {
     Files files;
     std::error_code ec;
     for (const char* name : {GlobalFile, SwitchesFile}) {
@@ -283,6 +362,16 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
         const auto path = location.PathOf(name);
         if (path.empty()) {
             continue;
+        }
+        if (local_reset) {
+            const auto status = fs::symlink_status(path, ec);
+            if (!ec && fs::exists(status) && !fs::is_regular_file(status)) {
+                if (!protected_edits) {
+                    return std::nullopt;
+                }
+                protected_edits->insert(name);
+                continue;
+            }
         }
         const auto exists = Exists(path);
         if (!exists) {
@@ -300,6 +389,13 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
     }
     for (const char* dir : FileDirs) {
         const auto folder = location.root / dir;
+        if (local_reset && fs::is_symlink(fs::symlink_status(folder, ec))) {
+            if (!protected_edits) {
+                return std::nullopt;
+            }
+            protected_edits->insert(dir);
+            continue;
+        }
         const auto exists = Exists(folder);
         if (!exists) {
             return std::nullopt;
@@ -308,6 +404,10 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
             continue;
         }
         if (local_reset && !fs::is_directory(fs::status(folder, ec))) {
+            if (!ec && protected_edits) {
+                protected_edits->insert(dir);
+                continue;
+            }
             return std::nullopt;
         }
         fs::directory_iterator it{folder, ec};
@@ -321,6 +421,10 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
                 continue;
             }
             const auto status = it->symlink_status(ec);
+            if (!ec && protected_edits && !fs::is_regular_file(status)) {
+                protected_edits->insert(relative);
+                continue;
+            }
             if (ec || (local_reset && fs::is_symlink(status))) {
                 LOG_ERROR(Config, "Cannot snapshot linked or unreadable {}", relative);
                 return std::nullopt;
@@ -343,10 +447,10 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
     return files;
 }
 
-bool WriteFiles(const Location& location, const Files& files) {
+bool WriteFiles(const Location& location, const Files& files, bool* sync_failed = nullptr) {
     for (const auto& [name, contents] : files) {
         const auto path = location.PathOf(name);
-        if (path.empty() || !WriteFile(path, contents)) {
+        if (path.empty() || !WriteFile(path, contents, true, sync_failed)) {
             LOG_ERROR(Config, "Could not write {}", name);
             return false;
         }
@@ -856,9 +960,35 @@ bool Absent(const fs::path& path) {
     return exists && !*exists;
 }
 
+// A directory or device in place of a marker must not be opened as a file.
+std::optional<std::string> ReadMarker(const fs::path& marker, bool* absent = nullptr) {
+    std::error_code ec;
+    const auto status = fs::symlink_status(marker, ec);
+    if (absent) {
+        *absent = status.type() == fs::file_type::not_found &&
+                  (!ec || ec == std::errc::no_such_file_or_directory);
+    }
+    if (ec || !fs::is_regular_file(status)) {
+        return std::nullopt;
+    }
+    try {
+        return ReadFile(marker);
+    } catch (const std::ios_base::failure&) {
+        return std::nullopt;
+    }
+}
+
+// A crash can leave the durable retirement record in place before unlink.
+// Unknown or unreadable markers must still stop recovery and ordinary saves.
+bool MarkerAbsent(const fs::path& marker) {
+    bool absent = false;
+    const auto contents = ReadMarker(marker, &absent);
+    return absent || contents == "reset!" || contents == "import!";
+}
+
 // What the copy in a folder was made for; nullopt when the folder is not a complete copy.
 std::optional<std::string> CopyKind(const fs::path& root) {
-    auto kind = ReadFile(root / CopyMarker);
+    auto kind = ReadMarker(root / CopyMarker);
     if (kind && *kind != ImportCopy && *kind != ResetCopy) {
         kind.reset();
     }
@@ -878,7 +1008,7 @@ struct KeptCopy {
 std::optional<KeptCopy> ActiveCopy() {
     auto root = Backup().root;
     auto kind = CopyKind(root);
-    if (!Absent(root / PendingReset) || (!kind && Absent(root))) {
+    if (!MarkerAbsent(root / PendingReset) || (!kind && Absent(root))) {
         root = BackupRoot(".prev");
         kind = CopyKind(root);
     }
@@ -888,24 +1018,83 @@ std::optional<KeptCopy> ActiveCopy() {
     return KeptCopy{std::move(root), *kind == ImportCopy};
 }
 
-// Takes the marker out of a copy, which retires it for good. False while the marker can't be
-// told gone.
-bool Unmark(std::string_view step, const fs::path& root) {
+// An unconfirmed marker must neither trigger reversal nor authorize
+// deletion of the recovery tree.
+enum class Retirement { Active, ActiveUnconfirmed, Spent, SpentUnconfirmed };
+
+Retirement RetireMarker(const fs::path& marker) {
+    if (!Allowed("sync-retirement") || !SyncDirectory(marker.parent_path())) {
+        return Retirement::Active;
+    }
     std::error_code ec;
-    if (Allowed(step)) {
-        fs::remove(root / CopyMarker, ec);
-        if (!ec) {
-            return true;
+#ifdef _WIN32
+    auto retired = marker;
+    retired += ".retired";
+    if (!Rename(marker, retired, true)) {
+        return Retirement::Active;
+    }
+    fs::remove(retired, ec);
+    return Retirement::Spent;
+#else
+    // Commit in the existing file. Unlinking first would require recreating the
+    // marker on a failed directory sync, precisely when writes may be failing.
+    const int fd = ::open(marker.c_str(),
+                          O_WRONLY | O_APPEND | O_SYNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return Retirement::Active;
+    }
+    SCOPE_EXIT { ::close(fd); };
+    // Never append to a file that is also reachable through another name.
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1) {
+        return Retirement::Active;
+    }
+    if (::write(fd, "!", 1) != 1 || !Allowed("sync-marker-append")) {
+        // O_SYNC can report a writeback error after the byte and new size
+        // are visible. Restore this inode before the caller reverses its work.
+        const auto repair = [](std::string_view step, auto action) {
+            if (!Allowed(step)) {
+                return false;
+            }
+            int result;
+            do {
+                result = action();
+            } while (result != 0 && errno == EINTR);
+            return result == 0;
+        };
+        const bool truncated =
+            repair("truncate-marker", [&] { return ::ftruncate(fd, info.st_size); });
+        const bool synced = repair("sync-marker-repair", [&] { return ::fsync(fd); });
+        if (!truncated || !synced) {
+            LOG_ERROR(Config, "Could not confirm recovery of the marker at {}",
+                      Common::FS::PathToUTF8String(marker));
+        }
+        if (truncated || !MarkerAbsent(marker)) {
+            return synced ? Retirement::Active : Retirement::ActiveUnconfirmed;
+        }
+        // If truncation itself failed, follow the visible spent marker.
+        if (!synced) {
+            return Retirement::SpentUnconfirmed;
         }
     }
-    return Absent(root / CopyMarker);
+    fs::remove(marker, ec);
+    return Retirement::Spent;
+#endif
+}
+
+Retirement Unmark(std::string_view step, const fs::path& root) {
+    const bool allowed = Allowed(step);
+    if (MarkerAbsent(root / CopyMarker)) {
+        return Retirement::Spent;
+    }
+    return allowed ? RetireMarker(root / CopyMarker) : Retirement::Active;
 }
 
 // Retires the copy that was moved aside and removes its folder. The marker goes first, so what
 // a failed removal leaves is never taken for a copy. False while that copy is still in use.
 bool RetirePrevious() {
     const auto previous = BackupRoot(".prev");
-    if (!Unmark("unmark-previous", previous)) {
+    if (Unmark("unmark-previous", previous) != Retirement::Spent) {
         LOG_ERROR(Config, "Could not retire the settings copy in {}",
                   Common::FS::PathToUTF8String(previous));
         return false;
@@ -917,15 +1106,14 @@ bool RetirePrevious() {
     if (!Absent(previous)) {
         // A retired copy may still contain a locked file. Leave it outside the two
         // active names. Never replace another leftover or move a marked copy.
-        if (!Absent(previous / CopyMarker)) {
+        if (!MarkerAbsent(previous / CopyMarker)) {
             return false;
         }
         for (int i = 0; i < 100; ++i) {
             auto retired = previous;
             retired += ".retired." + std::to_string(i);
             if (Absent(retired)) {
-                fs::rename(previous, retired, ec);
-                return !ec;
+                return Rename(previous, retired, false) && SyncDirectory(previous.parent_path());
             }
         }
         return false;
@@ -934,16 +1122,24 @@ bool RetirePrevious() {
 }
 
 bool MoveFolder(std::string_view step, const fs::path& from, const fs::path& to) {
-    std::error_code ec;
     if (!Allowed(step)) {
         return false;
     }
-    fs::rename(from, to, ec);
-    if (ec) {
-        LOG_ERROR(Config, "Could not move {}: {}", Common::FS::PathToUTF8String(from),
-                  ec.message());
+    if (!Rename(from, to, false)) {
+        LOG_ERROR(Config, "Could not move {}", Common::FS::PathToUTF8String(from));
+        return false;
     }
-    return !ec;
+    const auto sync_parents = [&] {
+        return SyncDirectory(to.parent_path()) &&
+               (to.parent_path() == from.parent_path() || SyncDirectory(from.parent_path()));
+    };
+    if ((step != "publish" || Allowed("sync-publish")) && sync_parents()) {
+        return true;
+    }
+    if (Rename(to, from, false)) {
+        sync_parents();
+    }
+    return false;
 }
 
 // Puts a complete copy in the published place. What is there is moved aside first, never
@@ -974,7 +1170,8 @@ bool Publish(const fs::path& staging, bool keep_previous) {
     return true;
 }
 
-bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = false) {
+bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = false,
+                bool* publication_failed = nullptr) {
     static std::atomic<unsigned> serial{};
     for (int attempt = 0; attempt < 128; ++attempt) {
         auto root = BackupRoot(".tmp.");
@@ -988,10 +1185,17 @@ bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = fal
         }
         MakePrivate(root, true);
         const Location staging{root, root / SwitchesFile};
-        if (Allowed("write-files") && WriteFiles(staging, current) && Allowed("mark") &&
-            (!keep_previous || WriteFile(root / PendingReset, ResetCopy)) &&
-            WriteFile(root / CopyMarker, kind) && Publish(root, keep_previous)) {
-            return true;
+        if (Allowed("write-files") && WriteFiles(staging, current, publication_failed) &&
+            (!keep_previous || std::string_view{kind} != ResetCopy ||
+             WriteFile(root / PendingReset, ResetCopy, true, publication_failed))) {
+            if (Allowed("sync-snapshot") && SyncFiles(staging, current) && Allowed("mark") &&
+                WriteFile(root / CopyMarker, kind) && SyncDirectory(root) &&
+                Publish(root, keep_previous)) {
+                return true;
+            }
+            if (publication_failed) {
+                *publication_failed = true;
+            }
         }
         fs::remove_all(root, ec);
         break;
@@ -1002,7 +1206,8 @@ bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = fal
 
 // Reverse only changes made by this operation. In particular, a failed import must
 // never take the half-imported live files as its recovery point.
-bool Reverse(const Location& live, const Files& before, const Files& changed) {
+bool Reverse(const Location& live, const Files& before, const Files& changed,
+             const std::vector<fs::path>& new_parents = {}) {
     bool complete = true;
     for (const auto& [name, unused] : changed) {
         const auto path = live.PathOf(name);
@@ -1019,32 +1224,32 @@ bool Reverse(const Location& live, const Files& before, const Files& changed) {
         LOG_ERROR(Config, "Could not reverse the change to {}", name);
         complete = false;
     }
-    return complete;
+    // A later import may reuse directories this attempt created.
+    return complete && SyncFiles(live, changed, new_parents);
 }
 
 constexpr char Journal[] = "undo_in_progress";
 
 bool ClearJournal(const fs::path& root) {
-    std::error_code ec;
-    fs::remove(root / CopyMarker, ec);
-    if (ec) {
-        return false;
+    const auto result = RetireMarker(root / CopyMarker);
+    if (result != Retirement::Spent) {
+        return result == Retirement::SpentUnconfirmed;
     }
+    std::error_code ec;
     fs::remove_all(root, ec);
     return true;
 }
 
-// A reset is provisional until both the overrides and the global INI are gone.
-// Leave any file recreated by an outside writer alone. Keep the before-images
-// separately when its contents differ.
-bool CancelReset(bool preserve) {
+// After reversing a reset or import, make the earlier Undo point active again.
+// Keep the reset before-images separately if an outside writer recreated a file.
+bool CancelCopy(std::string_view step, bool preserve) {
     for (int i = 0; i < 100; ++i) {
         auto cancelled = BackupRoot(".cancelled.");
         cancelled += std::to_string(i);
         if (!Absent(cancelled)) {
             continue;
         }
-        if (!MoveFolder("cancel-reset", Backup().root, cancelled)) {
+        if (!MoveFolder(step, Backup().root, cancelled)) {
             return false;
         }
         if (!Absent(BackupRoot(".prev"))) {
@@ -1063,29 +1268,59 @@ bool CancelReset(bool preserve) {
     return false;
 }
 
+// A failed append can leave a visible truncation whose sync failed. Confirm
+// the marker itself before reversing live changes and discarding the journal.
+bool ConfirmResetMarker(const fs::path& path) {
+    if (ReadMarker(path) != ResetCopy) {
+        return false;
+    }
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        return false;
+    }
+    const bool synced = ::fsync(fd) == 0;
+    return ::close(fd) == 0 && synced;
+#else
+    return true;
+#endif
+}
+
 bool RecoverReset() {
     const auto root = Backup().root;
-    if (Absent(root / PendingReset)) {
+    if (MarkerAbsent(root / PendingReset)) {
         return true;
     }
     const auto before = ReadFiles({root, {}}, true);
-    if (!before || CopyKind(root) != ResetCopy || ReadFile(root / PendingReset) != ResetCopy ||
+    if (!before || CopyKind(root) != ResetCopy || !ConfirmResetMarker(root / PendingReset) ||
         !before->contains(GlobalFile)) {
         return false;
     }
     bool preserve = false;
+    Files restored;
     for (const auto& [name, contents] : *before) {
         if (name != GlobalFile && !name.starts_with("custom/")) {
             continue;
         }
         const auto path = Live().PathOf(name);
         std::error_code ec;
+        if (name.starts_with("custom/")) {
+            const auto parent = fs::symlink_status(path.parent_path(), ec);
+            if (ec && ec != std::errc::no_such_file_or_directory) {
+                return false;
+            }
+            if (fs::exists(parent) && !fs::is_directory(parent)) {
+                preserve = true;
+                continue;
+            }
+        }
         // Test the entry itself. Even a dangling link is a newer edit, and a
         // writer can also recreate the name during the no-replace write.
         auto status = fs::symlink_status(path, ec);
         if (status.type() == fs::file_type::not_found &&
             (!ec || ec == std::errc::no_such_file_or_directory)) {
             if (WriteFile(path, contents, false)) {
+                restored.emplace(name, std::string{});
                 continue;
             }
             status = fs::symlink_status(path, ec);
@@ -1096,9 +1331,22 @@ bool RecoverReset() {
         if (!fs::is_regular_file(status) || ReadFile(path) != contents) {
             LOG_WARNING(Config, "Leaving the newer or unreadable {} in place", name);
             preserve = true;
+        } else {
+            restored.emplace(name, std::string{});
         }
     }
-    return CancelReset(preserve);
+    return SyncFiles(Live(), restored) && CancelCopy("cancel-reset", preserve);
+}
+
+// Use the same check during startup and under a shared save lock. A new save,
+// even one byte-identical to an Undo target, must not join an interrupted Undo.
+bool RecoveryPending() {
+    const auto root = Backup().root;
+    if (!MarkerAbsent(root / PendingReset)) {
+        return true;
+    }
+    const auto active = Absent(root) ? BackupRoot(".prev") : root;
+    return !MarkerAbsent(active / CopyMarker) && !MarkerAbsent(active / Journal / CopyMarker);
 }
 
 // An interrupted reset Undo retains its before-image inside that exact recovery point.
@@ -1109,17 +1357,23 @@ bool RecoverLocked() {
     }
     const auto copy = ActiveCopy();
     if (!copy || copy->switches) {
-        return true;
+        // An unreadable or invalid marker cannot identify the journal's target.
+        // Keep both in place and fail startup if a save would still be blocked.
+        return !RecoveryPending();
     }
     const auto journal = copy->root / Journal;
-    if (Absent(journal / CopyMarker)) {
+    if (MarkerAbsent(journal / CopyMarker)) {
         return true;
     }
     const Location live{ConfigDir(), {}};
     const auto before = ReadFiles({journal, {}}, true);
     const auto target = ReadFiles({copy->root, {}}, true);
-    const auto current = ReadFiles(live, true);
-    if (CopyKind(journal) != ResetCopy || !before || !target || !current) {
+    // A link, directory or other non-file replacing a setting is a later edit.
+    // Never follow it or recreate the previous file over it.
+    std::set<std::string> protected_edits;
+    const auto current = ReadFiles(live, true, nullptr, &protected_edits);
+    if (!before || !target || !current || !ConfirmResetMarker(copy->root / CopyMarker) ||
+        !ConfirmResetMarker(journal / CopyMarker)) {
         return false;
     }
     Files changed;
@@ -1130,7 +1384,9 @@ bool RecoverLocked() {
         }
     }
     for (const auto& [name, text] : *before) {
-        if (!target->contains(name) && !current->contains(name)) {
+        if (!target->contains(name) && !current->contains(name) &&
+            !protected_edits.contains(name) &&
+            !protected_edits.contains(name.substr(0, name.find('/')))) {
             changed.emplace(name, std::string{});
         }
     }
@@ -1158,17 +1414,6 @@ bool RecoverLocked() {
 }
 
 thread_local bool owns_transfer = false;
-
-// Called under a shared lock. A new save, even one byte-identical to an Undo
-// target, must never become part of the interrupted operation.
-bool RecoveryPending() {
-    const auto root = Backup().root;
-    if (!Absent(root / PendingReset)) {
-        return true;
-    }
-    const auto active = Absent(root) ? BackupRoot(".prev") : root;
-    return !Absent(active / CopyMarker) && !Absent(active / Journal / CopyMarker);
-}
 
 } // namespace
 
@@ -1294,7 +1539,11 @@ ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
     if (!files) {
         return ResetResult::Failed;
     }
-    const bool copied = saved && KeepCopyOf(ResetCopy, *files, true);
+    bool publication_failed = false;
+    const bool copied = saved && KeepCopyOf(ResetCopy, *files, true, &publication_failed);
+    if (publication_failed) {
+        return ResetResult::Failed;
+    }
     if (!copied && !confirm_without_copy()) {
         return ResetResult::Cancelled;
     }
@@ -1310,10 +1559,10 @@ ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
                 restored = false;
             }
         }
-        if (!restored) {
+        if (!restored || !SyncFiles(live, removed)) {
             return ResetResult::RollbackFailed;
         }
-        if (copied && !CancelReset(false)) {
+        if (copied && !CancelCopy("cancel-reset", false)) {
             return ResetResult::RollbackFailed;
         }
         return ResetResult::Failed;
@@ -1346,10 +1595,19 @@ ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
         removed.emplace(*it);
     }
     if (copied) {
-        if (!Allowed("commit-reset") || !fs::remove(Backup().root / PendingReset, ec)) {
+        if (!SyncFiles(live, removed) || !Allowed("commit-reset")) {
             return abort_reset();
         }
-        RetirePrevious();
+        const auto result = RetireMarker(Backup().root / PendingReset);
+        if (result == Retirement::ActiveUnconfirmed) {
+            return ResetResult::RollbackFailed;
+        }
+        if (result == Retirement::Active) {
+            return abort_reset();
+        }
+        if (result == Retirement::Spent) {
+            RetirePrevious();
+        }
     }
     return ResetResult::Ready;
 }
@@ -1368,21 +1626,35 @@ bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_fail
     }
     const auto live = Live();
     const auto before = ReadFiles(live);
-    if (!before || !KeepCopyOf(ImportCopy, *before)) {
+    // Keep the prior Undo point beside the import snapshot until all writes succeed.
+    // After incomplete reversal, Undo targets the pre-import snapshot. The
+    // earlier copy remains in .prev until this snapshot is restored or replaced.
+    if (!before || !KeepCopyOf(ImportCopy, *before, true)) {
         return false;
     }
     Files written;
+    std::vector<fs::path> new_parents;
+    const auto abort_import = [&] {
+        if ((!Reverse(live, *before, written, new_parents) ||
+             !CancelCopy("cancel-import", false)) &&
+            rollback_failed) {
+            *rollback_failed = true;
+        }
+        return false;
+    };
     for (const auto& [name, contents] : plan.files) {
         const auto path = live.PathOf(name);
-        if (path.empty() || !Allowed("import-file") || !WriteFile(path, contents)) {
+        if (path.empty() || !Allowed("import-file") ||
+            !WriteFile(path, contents, true, nullptr, &new_parents)) {
             LOG_ERROR(Config, "Could not import {}", name);
-            if (!Reverse(live, *before, written) && rollback_failed) {
-                *rollback_failed = true;
-            }
-            return false;
+            return abort_import();
         }
         written.emplace(name, std::string{});
     }
+    if (!SyncFiles(live, written, new_parents)) {
+        return abort_import();
+    }
+    RetirePrevious();
     LOG_INFO(Config, "Imported {} settings files; the previous ones are in {}", plan.files.size(),
              Common::FS::PathToUTF8String(Backup().root));
     return true;
@@ -1431,19 +1703,25 @@ RestoreResult RestoreWithDetails(const TransferLock& lock) {
             return RestoreResult::Failed;
         }
         MakePrivate(journal, true);
-        if (!WriteFiles({journal, {}}, *current) || !WriteFile(journal / CopyMarker, ResetCopy)) {
+        const Location staging{journal, {}};
+        if (!WriteFiles(staging, *current) || !SyncFiles(staging, *current) ||
+            !WriteFile(journal / CopyMarker, ResetCopy) || !Allowed("sync-journal") ||
+            !SyncDirectory(journal) || !SyncDirectory(copy->root)) {
             return RestoreResult::Failed;
         }
     }
     Files changed;
+    std::vector<fs::path> new_parents;
     const auto rollback = [&](RestoreResult failure) {
-        if (!Reverse(live, *current, changed) || (!copy->switches && !ClearJournal(journal))) {
+        if (!Reverse(live, *current, changed, new_parents) ||
+            (!copy->switches && !ClearJournal(journal))) {
             return RestoreResult::RollbackFailed;
         }
         return failure;
     };
     for (const auto& [name, text] : *files) {
-        if (!Allowed("restore-file") || !WriteFile(live.PathOf(name), text)) {
+        if (!Allowed("restore-file") ||
+            !WriteFile(live.PathOf(name), text, true, nullptr, &new_parents)) {
             LOG_ERROR(Config, "Could not restore {}", name);
             return rollback(RestoreResult::Failed);
         }
@@ -1457,10 +1735,17 @@ RestoreResult RestoreWithDetails(const TransferLock& lock) {
             changed.emplace(name, std::string{});
         }
     }
+    if (!Allowed("sync-restored") || !SyncFiles(live, changed, new_parents)) {
+        return rollback(RestoreResult::Failed);
+    }
     // Retire the copy while its journal is still live. Before this point an
     // interruption is reversible. After it, neither the journal nor the copy
     // is active, even if deleting the directory is interrupted.
-    if (!Unmark("unmark-copy", copy->root)) {
+    const auto retirement = Unmark("unmark-copy", copy->root);
+    if (retirement == Retirement::ActiveUnconfirmed) {
+        return copy->switches ? RestoreResult::RetirementFailed : RestoreResult::RollbackFailed;
+    }
+    if (retirement == Retirement::Active) {
         if (!copy->switches) {
             return rollback(RestoreResult::Failed);
         }
@@ -1470,7 +1755,7 @@ RestoreResult RestoreWithDetails(const TransferLock& lock) {
     }
     // What is left of a published copy keeps an older one that was moved aside out of use, so
     // it stays until that one is retired too.
-    if (RetirePrevious() && Allowed("remove-copy")) {
+    if (retirement == Retirement::Spent && RetirePrevious() && Allowed("remove-copy")) {
         std::error_code ec;
         fs::remove_all(Backup().root, ec);
     }

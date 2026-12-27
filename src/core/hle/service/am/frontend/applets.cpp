@@ -72,6 +72,7 @@ void FrontendApplet::PushInteractiveOutData(std::shared_ptr<IStorage> storage) {
 }
 
 void FrontendApplet::Exit() {
+    IgnoreWindowReplies();
     picture_hold.End();
     auto applet_ = applet.lock();
     {

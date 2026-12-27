@@ -43,6 +43,7 @@ add_library(
     display_hdr.cpp
     display_hdr.h
     div_ceil.h
+    driver_shader_cache.h
     dkb_cpu_trace.cpp
     dkb_cpu_trace.h
     jit_symbols.cpp
@@ -174,6 +175,7 @@ add_library(
     cpu_features.cpp
     cpu_features.h
     httplib.h
+    net/broken_pipe.h
     net/ca_store.h net/net.h net/net.cpp
     nextendo.cpp
     nextendo.h
@@ -309,3 +311,30 @@ if(ANDROID)
 endif()
 
 create_target_directory_groups(common)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(common PRIVATE
+        background_writer.cpp
+        background_writer.h
+        boot_counter.h
+        diag_image.cpp
+        diag_image.h
+        diag_request.cpp
+        diag_request.h
+        env_gate.h
+        frame_capture_list.cpp
+        frame_capture_list.h
+        frame_stats.cpp
+        frame_stats.h
+        game_ids.h
+        hdr.cpp
+        hdr.h
+        helper_team.cpp
+        helper_team.h
+        loading_signal.cpp
+        loading_signal.h
+        progress_counter.h
+        slim_mutex.cpp
+        slim_mutex.h
+    )
+endif()

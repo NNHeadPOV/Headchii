@@ -239,7 +239,7 @@ void Error::Execute() {
         return;
     }
 
-    const auto callback = [this] { DisplayCompleted(); };
+    const auto callback = WindowReply([this] { DisplayCompleted(); });
     const auto title_id = system.GetApplicationProcessProgramID();
     const auto& reporter{system.GetReporter()};
 
@@ -283,6 +283,7 @@ void Error::DisplayCompleted() {
 }
 
 Result Error::RequestExit() {
+    IgnoreWindowReplies();
     frontend.Close();
     R_SUCCEED();
 }

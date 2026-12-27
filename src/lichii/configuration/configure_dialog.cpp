@@ -85,6 +85,7 @@
 #include "lichii/spotlight/widgets.h"
 #include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/qt_config.h"
+#include "qt_common/config/shared_translation.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 #include "ui_configure.h"
@@ -810,6 +811,8 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                              QStringLiteral("aspect_ratio|%1").arg(tr("Aspect ratio")),
                              QStringLiteral("fullscreen_mode|%1").arg(tr("Fullscreen mode")),
                              QStringLiteral("fullscreen_on_start"),
+                             QStringLiteral("graphics_path|%1|%2")
+                                 .arg(tr("Graphics path"), ConfigurationShared::GraphicsPathDescription()),
                              QStringLiteral("backend|%1").arg(tr("Graphics API")),
                              QStringLiteral("vulkan_device|%1").arg(tr("GPU"))},
                             main},
@@ -1961,7 +1964,11 @@ void ConfigureDialog::BuildDiagnostics(int diagnostics) {
                             {},
                             {QStringLiteral("toggle_gdbstub|%1|%2")
                                  .arg(tr("GDB stub"), tr("Lets a debugger attach to the game")),
-                             QStringLiteral(">gdbport_spinbox|%1").arg(tr("Port"))},
+                             QStringLiteral(">gdbport_spinbox|%1").arg(tr("Port")),
+                             QStringLiteral(">gdb_allow_network|%1|%2")
+                                 .arg(tr("Allow connections from the network"),
+                                      tr("Anyone on your network can then read and change the "
+                                         "game's memory"))},
                             tr("Logging")},
             AdvancedSection{tr("Homebrew"),
                             {},

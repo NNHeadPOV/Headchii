@@ -46,6 +46,10 @@ public:
 
     [[nodiscard]] const std::string& GetConfigFilePath() const;
 
+    [[nodiscard]] bool LoadedFromFile() const {
+        return ini_state == IniState::Loaded;
+    }
+
     [[nodiscard]] bool Exists(const std::string& section, const std::string& key) const;
 
     /// Saves one setting in a game's config (custom/<config_name>.ini) as the game's own value,
@@ -259,6 +263,9 @@ protected:
     bool desktop_global_only = false;
 
 private:
+    enum class IniState { Failed, Missing, Loaded };
+    IniState ini_state = IniState::Failed;
+
     void WritePreparedSetting(const std::string& key, const std::string& adjusted_value,
                               const std::optional<std::string>& adjusted_default_value,
                               const std::optional<bool>& use_global);

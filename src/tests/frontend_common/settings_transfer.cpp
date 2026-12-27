@@ -136,6 +136,12 @@ constexpr char One[] = "[Renderer]\nvalue=1\n";
 constexpr char Two[] = "[Renderer]\nvalue=2\n";
 constexpr char Three[] = "[Renderer]\nvalue=3\n";
 constexpr char Marker[] = "copy_complete";
+// The POSIX path also checks the append after the byte becomes visible.
+#ifdef _WIN32
+constexpr std::size_t RetirementSteps = 1;
+#else
+constexpr std::size_t RetirementSteps = 2;
+#endif
 
 fs::path Published(const Install& install) {
     return install.Config() / "settings_undo_backup";
@@ -330,16 +336,16 @@ TEST_CASE("A new settings copy takes over only once it is complete and in its pl
                 const auto outcome = RunWithFault(n, fault, ST::KeepCopy);
                 if (!outcome.reached) {
                     REQUIRE(outcome.result.value_or(false));
-                    // The walk covered all eight steps: two write the copy, four put it in the
-                    // earlier one's place, two remove the earlier one.
-                    CHECK(n == std::size_t{9});
+                    // Includes syncing the snapshot, publication and retirement.
+                    CHECK(n == 11 + RetirementSteps);
                     break;
                 }
                 CAPTURE(n, outcome.step, fault == Fault::Ends, keeps_again);
                 CHECK(install.Read("qt-config.ini") == Two);
                 // The new copy is the one in use from the moment it is in its place, and the
                 // earlier one until then: there is one at every step.
-                const bool published = outcome.Ran("publish");
+                const bool published = outcome.Ran("publish") &&
+                                       !(outcome.step == "sync-publish" && fault == Fault::Fails);
                 if (outcome.result) {
                     CHECK(*outcome.result == published);
                 }
@@ -471,6 +477,69 @@ TEST_CASE("A reset refuses a changed or newly saved game override", "[settings_t
         if (added) {
             CHECK(install.Read("custom/B.ini") == Two);
         }
+    }
+}
+
+TEST_CASE("Withdrawing confirmation after a failed save cancels reset before removal",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    install.Write("custom/A.ini", Two);
+    const ST::TransferLock lock;
+    CHECK(ST::PrepareReset(lock, nullptr, [] { return false; }) == ST::ResetResult::Cancelled);
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK(install.Read("custom/A.ini") == Two);
+}
+
+TEST_CASE("A failed reset copy still reports the earlier backup under the owner's lock",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    {
+        const ST::TransferLock lock;
+        const StepCheck check{[](std::string_view step) { return step != "write-files"; }};
+        const std::string saved = Two;
+        const auto cancel = [] {
+            CHECK(ST::TransferLock::OwnsTransfer());
+            CHECK(ST::HasBackup());
+            return false;
+        };
+        REQUIRE(ST::PrepareReset(lock, &saved, cancel) == ST::ResetResult::Cancelled);
+    }
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
+}
+
+TEST_CASE("Reset refuses an unsynced copy before deleting live settings", "[settings_transfer]") {
+    for (const std::string_view failure : {"sync-snapshot", "sync-publish"}) {
+        CAPTURE(failure);
+        const Install install;
+        install.Write("qt-config.ini", One);
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        install.Write("custom/A.ini", Three);
+        {
+            bool reached = false;
+            const StepCheck check{[&](std::string_view step) {
+                if (step == failure) {
+                    reached = true;
+                    return false;
+                }
+                CHECK(step != "remove-game");
+                CHECK(step != "remove-global");
+                return true;
+            }};
+            const ST::TransferLock lock;
+            const std::string saved = Two;
+            CHECK(ST::PrepareReset(lock, &saved, [] { return true; }) == ST::ResetResult::Failed);
+            CHECK(reached);
+        }
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Read("custom/A.ini") == Three);
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == One);
     }
 }
 
@@ -623,6 +692,45 @@ TEST_CASE("A dangling link cannot trap startup in an interrupted reset", "[setti
     CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
 }
 
+TEST_CASE("Recovery preserves a file that replaced the game settings directory",
+          "[settings_transfer]") {
+    for (const bool undo : {false, true}) {
+        CAPTURE(undo);
+        const Install install;
+        install.Write("qt-config.ini", One);
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        install.Write("custom/A.ini", Three);
+        {
+            const StepCheck check{[undo](std::string_view step) {
+                if (step == (undo ? "sync-restored" : "commit-reset")) {
+                    throw Ended{};
+                }
+                return true;
+            }};
+            if (undo) {
+                REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
+            } else {
+                const ST::TransferLock lock;
+                const std::string saved = Two;
+                REQUIRE_THROWS_AS(ST::PrepareReset(lock, &saved, [] { return false; }), Ended);
+            }
+        }
+        REQUIRE(fs::remove(install.Config() / "custom"));
+        install.Write("custom", "later edit");
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(install.Read("custom") == "later edit");
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Read(undo ? "settings_undo_backup.interrupted.0/custom/A.ini"
+                                : "settings_undo_backup.cancelled.0/custom/A.ini") == Three);
+        CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+        CHECK_FALSE(ST::KeepCopy());
+        REQUIRE(fs::remove(install.Config() / "custom"));
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == One);
+    }
+}
+
 TEST_CASE("A linked game override stops reset before any removal", "[settings_transfer]") {
     const Install install;
     install.Write("custom/A.ini", One);
@@ -642,21 +750,244 @@ TEST_CASE("A linked game override stops reset before any removal", "[settings_tr
 
 TEST_CASE("Import reverses only writes which succeeded before a failure", "[settings_transfer]") {
     const Install install;
-    install.Write("custom/A.ini", One);
+    const std::string saved = "[Audio]\nvolume=37\n";
+    install.Write("qt-config.ini", saved);
+    install.Write("custom/Before.ini", Three);
+    {
+        const ST::TransferLock lock;
+        REQUIRE(ST::PrepareReset(lock, &saved, [] { return false; }) == ST::ResetResult::Ready);
+    }
     install.Write("qt-config.ini", One);
     ST::ImportPlan plan;
     plan.files = {{"custom/A.ini", Two}, {"custom/B.ini", Three}, {"qt-config.ini", Two}};
+    int fail_at = 1;
+    SECTION("The first game cannot be written") {
+        REQUIRE_FALSE(install.Has("custom/Before.ini"));
+    }
+    SECTION("An overwritten game and a new game must both be reversed") {
+        install.Write("custom/A.ini", One);
+        fail_at = 3;
+    }
     int writes = 0;
     const StepCheck check{[&](std::string_view step) {
-        return step != "import-file" || ++writes != 3;
+        return step != "import-file" || ++writes != fail_at;
     }};
     bool failed = true;
     CHECK_FALSE(ST::Apply(plan, &failed));
     CHECK_FALSE(failed);
-    CHECK(writes == 3);
-    CHECK(install.Read("custom/A.ini") == One);
+    CHECK(writes == fail_at);
+    if (fail_at == 1) {
+        CHECK_FALSE(install.Has("custom/A.ini"));
+    } else {
+        CHECK(install.Read("custom/A.ini") == One);
+    }
     CHECK_FALSE(install.Has("custom/B.ini"));
     CHECK(install.Read("qt-config.ini") == One);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == saved);
+    CHECK(install.Read("custom/Before.ini") == Three);
+    CHECK_FALSE(install.Has("custom/A.ini"));
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    install.Write("custom/A.ini", One);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/A.ini", Two}, {"qt-config.ini", Three}};
+    int writes = 0;
+    const StepCheck check{[&](std::string_view step) {
+        if (step == "import-file" && ++writes == 2) {
+            // Block the temporary file used to reverse the first write.
+            install.Write("custom/A.ini.import.tmp/block", Three);
+            return false;
+        }
+        return true;
+    }};
+    bool failed = false;
+    CHECK_FALSE(ST::Apply(plan, &failed));
+    REQUIRE(failed);
+    CHECK(install.Read("custom/A.ini") == Two);
+    CHECK(install.Read("settings_undo_backup.prev/qt-config.ini") == One);
+    CHECK(fs::exists(Previous(install) / Marker));
+    CHECK(install.Read("settings_undo_backup/qt-config.ini") == Two);
+    fs::remove_all(install.Config() / "custom/A.ini.import.tmp");
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("custom/A.ini") == One);
+    CHECK(install.Read("qt-config.ini") == Two);
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("An unresolved Undo blocks saves and another reset", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    install.Write("custom/A.ini", Three);
+    install.Write("settings_undo_backup/undo_in_progress/copy_complete", "invalid");
+    {
+        const ST::TransferLock lock;
+        REQUIRE(ST::RecoverInterruptedUndo(lock) == ST::RecoveryResult::Failed);
+        bool asked = false;
+        const auto confirm = [&] {
+            asked = true;
+            return true;
+        };
+        CHECK(ST::PrepareReset(lock, nullptr, confirm) == ST::ResetResult::Failed);
+        CHECK_FALSE(asked);
+    }
+    CHECK_FALSE(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    CHECK(install.Read("qt-config.ini") == Two);
+    CHECK(install.Read("custom/A.ini") == Three);
+    CHECK(install.Read("settings_undo_backup/qt-config.ini") == One);
+}
+
+TEST_CASE("Startup and save locks agree when the copy behind a journal cannot be identified",
+          "[settings_transfer]") {
+    const Install install;
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    install.Write("qt-config.ini", Two);
+    install.Write("settings_undo_backup/qt-config.ini", Two);
+    install.Write("settings_undo_backup/undo_in_progress/qt-config.ini", One);
+    install.Write("settings_undo_backup/undo_in_progress/copy_complete", "reset");
+    const auto marker = Published(install) / Marker;
+    bool pending = true;
+    SECTION("Invalid marker") {
+        install.Write("settings_undo_backup/copy_complete", "invalid");
+    }
+    SECTION("Unreadable as a marker file") {
+        REQUIRE(fs::create_directory(marker));
+    }
+    SECTION("Absent marker") {
+        pending = false;
+    }
+    SECTION("Spent marker") {
+        install.Write("settings_undo_backup/copy_complete", "reset!");
+        pending = false;
+    }
+    CHECK(ST::RecoverInterruptedUndo() ==
+          (pending ? ST::RecoveryResult::Failed : ST::RecoveryResult::Ready));
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}) == !pending);
+    CHECK(install.Read("qt-config.ini") == Two);
+    CHECK(install.Read("settings_undo_backup/undo_in_progress/qt-config.ini") == One);
+    if (pending) {
+        REQUIRE(fs::remove(marker));
+        install.Write("settings_undo_backup/copy_complete", "reset");
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    }
+}
+
+TEST_CASE("An interrupted import Undo can be retried from its original copy",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/A.ini", One);
+    install.Write("qt-config.ini", One);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/A.ini", Two}, {"qt-config.ini", Two}};
+    REQUIRE(ST::Apply(plan));
+    {
+        int writes = 0;
+        const StepCheck check{[&](std::string_view step) {
+            if (step == "restore-file" && ++writes == 2) {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(static_cast<void>(ST::RestoreWithDetails()), Ended);
+    }
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("custom/A.ini") == One);
+    CHECK(install.Read("qt-config.ini") == Two);
+    REQUIRE(ST::HasBackup());
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("custom/A.ini") == One);
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("Recovery keeps later live links and protects their destinations", "[settings_transfer]") {
+    for (const bool dangling : {false, true}) {
+        CAPTURE(dangling);
+        const Install install;
+        install.Write("qt-config.ini", One);
+        install.Write("custom/A.ini", One);
+        REQUIRE(ST::KeepCopy());
+        install.Write("custom/A.ini", Two);
+        install.Write("custom/B.ini", Three);
+        install.Write("qt-config.ini", Two);
+        {
+            const StepCheck check{[](std::string_view step) {
+                if (step == "sync-restored") {
+                    throw Ended{};
+                }
+                return true;
+            }};
+            REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
+        }
+        REQUIRE(install.Read("custom/A.ini") == One);
+        REQUIRE_FALSE(install.Has("custom/B.ini"));
+        // A points at exactly the restored bytes. B is a deleted before-image. Neither
+        // may be overwritten, including when the links have no target yet.
+        if (!dangling) {
+            install.Write("editor.ini", One);
+        }
+        const auto target = install.Config() / "editor.ini";
+        fs::remove(install.Config() / "custom/A.ini");
+        for (const auto name : {"custom/A.ini", "custom/B.ini"}) {
+            std::error_code ec;
+            fs::create_symlink(target, install.Config() / name, ec);
+#ifdef _WIN32
+            if (ec.value() == ERROR_PRIVILEGE_NOT_HELD || ec == std::errc::permission_denied) {
+                SKIP("Creating a symbolic link requires permission");
+            }
+#endif
+            REQUIRE_FALSE(ec);
+        }
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(fs::read_symlink(install.Config() / "custom/A.ini") == target);
+        CHECK(fs::read_symlink(install.Config() / "custom/B.ini") == target);
+        CHECK(install.Has("editor.ini") == !dangling);
+        if (!dangling) {
+            CHECK(install.Read("editor.ini") == One);
+        }
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Read("settings_undo_backup.interrupted.0/custom/A.ini") == Two);
+        CHECK(install.Read("settings_undo_backup.interrupted.0/custom/B.ini") == Three);
+        CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    }
+}
+
+TEST_CASE("Recovery preserves directories created in place of settings files",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    install.Write("custom/X.ini", Three);
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "sync-restored") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
+    }
+    REQUIRE_FALSE(install.Has("custom/X.ini"));
+    install.Write("custom/X.ini/keep", One);
+    REQUIRE(fs::remove(install.Config() / "qt-config.ini"));
+    install.Write("qt-config.ini/keep", Three);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("custom/X.ini/keep") == One);
+    CHECK(install.Read("qt-config.ini/keep") == Three);
+    CHECK(install.Read("settings_undo_backup.interrupted.0/qt-config.ini") == Two);
+    CHECK(install.Read("settings_undo_backup.interrupted.0/custom/X.ini") == Three);
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
 }
 
 TEST_CASE("Startup reverses an interrupted reset Undo before loading settings",
@@ -765,6 +1096,190 @@ TEST_CASE("A committed Undo stays spent if journal cleanup is interrupted", "[se
     CHECK(install.Read("qt-config.ini") == Three);
 }
 
+TEST_CASE("Import Undo remains available when retirement cannot sync or rewrite a marker",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    ST::ImportPlan plan;
+    plan.files.emplace("qt-config.ini", Two);
+    REQUIRE(ST::Apply(plan));
+    // Block the temporary path a marker rewrite would need.
+    install.Write("settings_undo_backup/copy_complete.import.tmp/blocked", Three);
+    {
+        const StepCheck check{[](std::string_view step) { return step != "sync-retirement"; }};
+        REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::RetirementFailed);
+    }
+    CHECK(install.Read("qt-config.ini") == One);
+    REQUIRE(ST::HasBackup());
+    CHECK(install.Read("settings_undo_backup/copy_complete") == "import");
+    REQUIRE(ST::RestoreBackup());
+    CHECK_FALSE(ST::HasBackup());
+}
+
+#ifndef _WIN32
+TEST_CASE("A synchronous marker write can fail after exposing its byte", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    bool injected = false;
+    const auto fail_append = [&](const std::string& name, const std::string& kind) {
+        if (injected) {
+            return true;
+        }
+        CHECK(install.Read("settings_undo_backup/" + name) == kind + "!");
+        injected = true;
+        return false;
+    };
+    SECTION("An import copy remains available for retry") {
+        ST::ImportPlan plan;
+        plan.files.emplace("qt-config.ini", Two);
+        REQUIRE(ST::Apply(plan));
+        {
+            const StepCheck check{[&](std::string_view step) {
+                return step != "sync-marker-append" || fail_append(Marker, "import");
+            }};
+            REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::RetirementFailed);
+        }
+        CHECK(install.Read("settings_undo_backup/copy_complete") == "import");
+        CHECK(install.Read("qt-config.ini") == One);
+    }
+    SECTION("A reset copy rolls live changes back and remains available") {
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        {
+            const StepCheck check{[&](std::string_view step) {
+                return step != "sync-marker-append" || fail_append(Marker, "reset");
+            }};
+            REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::Failed);
+        }
+        CHECK(install.Read("settings_undo_backup/copy_complete") == "reset");
+        CHECK(install.Read("qt-config.ini") == Two);
+    }
+    SECTION("A failed journal retirement still blocks saves until recovery") {
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        {
+            const StepCheck check{[&](std::string_view step) {
+                return step != "unmark-copy" &&
+                       (step != "sync-marker-append" ||
+                        fail_append("undo_in_progress/copy_complete", "reset"));
+            }};
+            REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::RollbackFailed);
+        }
+        CHECK(install.Read("settings_undo_backup/undo_in_progress/copy_complete") == "reset");
+        CHECK_FALSE(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(install.Read("qt-config.ini") == Two);
+    }
+    SECTION("A failed reset commit still recovers the earlier Undo") {
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        {
+            const StepCheck check{[&](std::string_view step) {
+                return step != "cancel-reset" &&
+                       (step != "sync-marker-append" || fail_append("reset_in_progress", "reset"));
+            }};
+            const ST::TransferLock lock;
+            const std::string saved = Two;
+            REQUIRE(ST::PrepareReset(lock, &saved, [] { return false; }) ==
+                    ST::ResetResult::RollbackFailed);
+        }
+        CHECK(install.Read("settings_undo_backup/reset_in_progress") == "reset");
+        CHECK_FALSE(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(install.Read("qt-config.ini") == Two);
+        CHECK(install.Read("settings_undo_backup/qt-config.ini") == One);
+    }
+    REQUIRE(injected);
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    REQUIRE(ST::HasBackup());
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("Failed sync after truncating a marker defers rollback until recovery",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    const auto fail_sync = [](std::string_view step) {
+        return step != "sync-marker-append" && step != "sync-marker-repair";
+    };
+    SECTION("Reset Undo keeps its before-image and does not reverse live files yet") {
+        const StepCheck check{fail_sync};
+        REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::RollbackFailed);
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK(install.Read("settings_undo_backup/copy_complete") == "reset");
+        CHECK(install.Read("settings_undo_backup/undo_in_progress/qt-config.ini") == Two);
+    }
+    SECTION("Reset keeps both copies and leaves the pending marker in place") {
+        const StepCheck check{fail_sync};
+        const ST::TransferLock lock;
+        const std::string saved = Two;
+        REQUIRE(ST::PrepareReset(lock, &saved, [] { return false; }) ==
+                ST::ResetResult::RollbackFailed);
+        CHECK_FALSE(install.Has("qt-config.ini"));
+        CHECK(install.Read("settings_undo_backup/reset_in_progress") == "reset");
+        CHECK(install.Read("settings_undo_backup.prev/qt-config.ini") == One);
+    }
+    CHECK_FALSE(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("qt-config.ini") == Two);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
+}
+
+TEST_CASE("A still-spent marker never causes reversal after truncation fails",
+          "[settings_transfer]") {
+    for (const bool synced : {false, true}) {
+        CAPTURE(synced);
+        const Install install;
+        install.Write("qt-config.ini", One);
+        REQUIRE(ST::KeepCopy());
+        install.Write("qt-config.ini", Two);
+        {
+            const StepCheck check{[&](std::string_view step) {
+                return step != "sync-marker-append" && step != "truncate-marker" &&
+                       (step != "sync-marker-repair" || synced);
+            }};
+            REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::Restored);
+        }
+        CHECK(install.Read("qt-config.ini") == One);
+        CHECK_FALSE(ST::HasBackup());
+        CHECK(fs::exists(Published(install)) == !synced);
+        if (!synced) {
+            CHECK(install.Read("settings_undo_backup/copy_complete") == "reset!");
+            CHECK(install.Read("settings_undo_backup/undo_in_progress/qt-config.ini") == Two);
+        }
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(install.Read("qt-config.ini") == One);
+    }
+}
+#endif
+
+TEST_CASE("Spent markers left before cleanup do not reactivate recovery or block saves",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Two);
+    install.Write("settings_undo_backup/reset_in_progress", "reset!");
+    install.Write("settings_undo_backup/undo_in_progress/copy_complete", "reset!");
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(ST::HasBackup());
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    install.Write("settings_undo_backup/copy_complete", "reset!");
+    install.Write("settings_undo_backup/undo_in_progress/copy_complete", "reset");
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK_FALSE(ST::HasBackup());
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    REQUIRE(ST::KeepCopy());
+    install.Write("qt-config.ini", Three);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == Two);
+}
+
 TEST_CASE("An unmarked previous folder can be moved out of the way", "[settings_transfer]") {
     const Install install;
     install.Write("qt-config.ini", One);
@@ -800,8 +1315,8 @@ TEST_CASE("A settings copy is put back whole and only once", "[settings_transfer
             const auto outcome = RunWithFault(n, fault, ST::RestoreBackup);
             if (!outcome.reached) {
                 REQUIRE(outcome.result.value_or(false));
-                // The walk covered all eight steps, including both file writes.
-                CHECK(n == std::size_t{9});
+                // Includes syncing the journal, live changes and retirement.
+                CHECK(n == 11 + RetirementSteps);
                 break;
             }
             CAPTURE(n, outcome.step, fault == Fault::Ends);
@@ -821,7 +1336,11 @@ TEST_CASE("A settings copy is put back whole and only once", "[settings_transfer
                 CHECK(restored());
             }
             CHECK_FALSE(ST::HasBackup());
-            CHECK_FALSE(fs::exists(Published(install) / Marker));
+            if (fault == Fault::Ends && outcome.step == "sync-marker-append") {
+                CHECK(install.Read("settings_undo_backup/copy_complete") == "reset!");
+            } else {
+                CHECK_FALSE(fs::exists(Published(install) / Marker));
+            }
             // Changes made after that stay.
             install.Write("qt-config.ini", Three);
             CHECK_FALSE(ST::RestoreBackup());
@@ -890,6 +1409,27 @@ TEST_CASE("A folder without the marker of a complete copy is not put back",
         CHECK(install.Has("custom/A.ini"));
         CHECK_FALSE(fs::exists(Published(install)));
     }
+}
+
+TEST_CASE("Import syncs both parents of a newly created switches directory",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    ST::ImportPlan plan;
+    plan.files.emplace("nx2_switches.txt", "after\n");
+    REQUIRE_FALSE(fs::exists(install.Switches().parent_path().parent_path()));
+    int parents = 0;
+    const StepCheck check{[&](std::string_view step) {
+        return step != "sync-parent" || ++parents != 2;
+    }};
+    REQUIRE_FALSE(ST::Apply(plan));
+    // Rollback flushes both parents again before making these folders reusable.
+    CHECK(parents == 4);
+    CHECK_FALSE(fs::exists(install.Switches()));
+    CHECK_FALSE(ST::HasBackup());
+    REQUIRE(ST::Apply(plan));
+    CHECK(fs::exists(install.Switches()));
+    CHECK(parents == 4);
 }
 
 TEST_CASE("Undoing a reset leaves nx2_switches.txt alone, undoing an import puts it back",

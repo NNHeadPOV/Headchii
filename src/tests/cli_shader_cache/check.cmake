@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+string(RANDOM nonce)
+set(root "${CMAKE_CURRENT_BINARY_DIR}/cli-cache-${nonce}")
+set(ENV{HOME} "${root}")
+set(ENV{XDG_CACHE_HOME} "${root}/cache")
+set(ENV{XDG_CONFIG_HOME} "${root}/config")
+set(ENV{XDG_DATA_HOME} "${root}/data")
+unset(ENV{__GL_SHADER_DISK_CACHE_PATH})
+unset(ENV{__GL_SHADER_DISK_CACHE_SIZE})
+
+function(check_startup)
+    execute_process(COMMAND "${CLI}" --replay
+                    RESULT_VARIABLE result ERROR_VARIABLE error TIMEOUT 30)
+    if(NOT result EQUAL 1 OR NOT error MATCHES "usage: --replay")
+        message(FATAL_ERROR "eden-cli did not reach replay argument parsing: ${result} ${error}")
+    endif()
+endfunction()
+
+check_startup()
+if(NOT IS_DIRECTORY "${root}/cache/lichii/nvidia")
+    message(FATAL_ERROR "eden-cli did not prepare the private NVIDIA cache")
+endif()
+set(ENV{__GL_SHADER_DISK_CACHE_PATH} "${root}/custom")
+set(ENV{XDG_CACHE_HOME} "${root}/another")
+check_startup()
+if(EXISTS "${root}/another/lichii/nvidia")
+    message(FATAL_ERROR "eden-cli ignored the selected NVIDIA cache")
+endif()
+file(REMOVE_RECURSE "${root}")

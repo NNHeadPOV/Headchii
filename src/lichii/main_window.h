@@ -239,8 +239,6 @@ signals:
 
     void AmiiboSettingsFinished(bool is_success, const std::string& name);
 
-    void ControllerSelectorReconfigureFinished(bool is_success);
-
     void ErrorDisplayFinished();
 
     void ProfileSelectorFinishedSelection(std::optional<Common::UUID> uuid);
@@ -269,7 +267,8 @@ public slots:
                                   std::shared_ptr<Service::NFC::NfcDevice> nfp_device);
     void AmiiboSettingsRequestExit();
     void ControllerSelectorReconfigureControllers(
-        const Core::Frontend::ControllerParameters& parameters);
+        const Core::Frontend::ControllerParameters& parameters,
+        const std::function<void(bool)>& callback);
     void ControllerSelectorRequestExit();
     void SoftwareKeyboardInitialize(
         bool is_inline, Core::Frontend::KeyboardInitializeParameters initialize_parameters);
@@ -746,6 +745,7 @@ private:
     QString m_fpsSuffix{};
 
     UserDataMigrator user_data_migrator;
+    bool SettingsGameActive() const;
     bool ReplaceSettingsFiles(
         const std::function<bool(const FrontendCommon::SettingsTransfer::TransferLock&)>& replace);
     bool SaveCurrentConfig();

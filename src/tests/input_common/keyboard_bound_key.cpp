@@ -49,3 +49,20 @@ TEST_CASE("The keyboard knows which keys a controller uses", "[input_common]") {
     controller.SetStickParam(LStick, {});
     REQUIRE_FALSE(keyboard.IsKeyBound(Escape));
 }
+
+TEST_CASE("Inverting a button without a key doesn't hold it down", "[input_common]") {
+    InputCommon::InputSubsystem input;
+    input.Initialize();
+    SCOPE_EXIT {
+        input.Shutdown();
+    };
+    Core::HID::EmulatedController controller(Core::HID::NpadIdType::Player1);
+    const auto is_held = [&](int key) {
+        Common::ParamPackage inverted{InputCommon::GenerateKeyboardParam(key)};
+        inverted.Set("inverted", true);
+        controller.SetButtonParam(Settings::NativeButton::Home, inverted);
+        return controller.GetHomeButtons().home != 0;
+    };
+    REQUIRE_FALSE(is_held(0));
+    REQUIRE(is_held('H'));
+}

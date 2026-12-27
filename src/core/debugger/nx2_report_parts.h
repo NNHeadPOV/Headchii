@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <span>
 #include <string>
@@ -21,6 +22,15 @@ namespace FileSys {
 struct Patch;
 }
 
+namespace VideoCore {
+class RendererBase;
+struct RendererDeviceInfo;
+}
+
+namespace Settings {
+struct NvnHleChoice;
+}
+
 /// What the emulator was doing when a bug report was made (docs/nx2/bug-bundle.md).
 namespace Core::Nx2Debug {
 
@@ -37,6 +47,10 @@ struct Liveness {
 /// step of the loading screen for 60 s.
 [[nodiscard]] std::string_view ReportState(const Liveness& live);
 
+[[nodiscard]] bool VtxHleActive(VideoCore::RendererBase& renderer);
+[[nodiscard]] nlohmann::json GpuReport(const VideoCore::RendererDeviceInfo& device, bool vulkan,
+                                       Settings::NvnHleChoice choice, bool vtx_active);
+
 /// Frames per second and the longest frame of each second up to now_ns, and every frame that took
 /// over 50 ms. present_ns is sorted.
 [[nodiscard]] nlohmann::json FrameHistory(std::span<const s64> present_ns, s64 now_ns);
@@ -44,6 +58,9 @@ struct Liveness {
 /// How busy the host GPU was since begin_ns, in percent of each sampled frame's time, or
 /// "not available" without samples (a driver without timestamps, or no frames).
 [[nodiscard]] nlohmann::json GpuLoadReport(s64 begin_ns, s64 now_ns);
+
+[[nodiscard]] nlohmann::json SampleGpuLoadAfterReport(s64 report_ns, const std::atomic<bool>& stop,
+                                                       const std::function<void()>& request_sample);
 
 /// How long each game frame waited on its way to the display: the waits that ended between two
 /// presents of the game, which are sorted. null for a frame without such a wait, and

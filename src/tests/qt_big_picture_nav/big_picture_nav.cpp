@@ -154,7 +154,9 @@ void PaintScene(QPainter& painter, QSize size, int index, bool landscape) {
     painter.setBrush(QColor(255, 255, 255, 175));
     for (int i = 0; i < w / 3; ++i) {
         const qreal r = 0.4 + rng.generateDouble() * h * 0.002;
-        painter.drawEllipse(QPointF(rng.bounded(w), rng.bounded(h * 2 / 3)), r, r);
+        const int x = rng.bounded(w);
+        const int y = rng.bounded(h * 2 / 3);
+        painter.drawEllipse(QPointF(x, y), r, r);
     }
     const QPointF center(w * (landscape ? 0.74 : 0.5), h * 0.39);
     const qreal radius = h * (0.16 + index % 3 * 0.025);

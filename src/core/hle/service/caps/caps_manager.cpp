@@ -232,7 +232,12 @@ Result AlbumManager::SaveScreenShot(ApplicationAlbumEntry& out_entry,
     R_UNLESS(!image_data.empty(), ResultUnknown); //TODO: ???
 
     const u64 title_id = system.ResolveCallerProgramId(aruid);
+    AlbumFileDateTime date{};
+    R_TRY(GetCurrentDate(date));
+    return SaveImage(out_entry, image_data, title_id, date);
+}
 
+Result AlbumManager::GetCurrentDate(AlbumFileDateTime& date) const {
     auto static_service =
         system.ServiceManager().GetService<Service::Glue::Time::StaticService>("time:u", true);
 
@@ -246,8 +251,8 @@ Result AlbumManager::SaveScreenShot(ApplicationAlbumEntry& out_entry,
         return result;
     }
 
-    const auto date = ConvertToAlbumDateTime(posix_time);
-    return SaveImage(out_entry, image_data, title_id, date);
+    date = ConvertToAlbumDateTime(posix_time);
+    return ResultSuccess;
 }
 
 Result AlbumManager::SaveEditedScreenShot(ApplicationAlbumEntry& out_entry, const ScreenShotAttribute& attribute, const AlbumFileId& file_id, std::span<const u8> image_data) {

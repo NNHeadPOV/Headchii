@@ -49,6 +49,12 @@ public:
     using Config::WriteToIni;
     using Config::ReadScreenshotValues;
 
+    void ReadProfilePlayer(std::size_t index) {
+        BeginGroup(Settings::TranslateCategory(Settings::Category::Controls));
+        ReadPlayerValues(index);
+        EndGroup();
+    }
+
 private:
     void ReloadAllValues() override {}
     void SaveAllValues() override {}
@@ -123,6 +129,39 @@ TEST_CASE("Only the transfer owner can save the global config during startup or 
     }
     CHECK(global_config.WriteToIni());
     CHECK(game_config.WriteToIni());
+}
+
+TEST_CASE("A transfer excludes creation of missing settings by non-owners",
+          "[config][settings_transfer]") {
+    using FrontendCommon::SettingsTransfer::TransferLock;
+    const ConfigDirectory directory;
+    const auto game = directory.path / "custom" / "game.ini";
+    const auto global = directory.path / "qt-config.ini";
+    {
+        const TransferLock owner;
+        REQUIRE(owner.Exclusive());
+        FileConfig blocked{std::string{"game"}, Config::ConfigType::PerGameConfig};
+        CHECK_FALSE(std::filesystem::exists(game));
+        std::async(std::launch::async, [] {
+            FileConfig other{std::string{"qt-config"}};
+        }).get();
+        CHECK_FALSE(std::filesystem::exists(global));
+        FileConfig permitted{std::string{"qt-config"}};
+        CHECK(std::filesystem::is_regular_file(global));
+    }
+    FileConfig retry{std::string{"game"}, Config::ConfigType::PerGameConfig};
+    CHECK(std::filesystem::is_regular_file(game));
+}
+
+TEST_CASE("A pending Undo journal blocks subsequent global saves", "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    FileConfig global_config{std::string{"qt-config"}};
+    REQUIRE(global_config.WriteToIni());
+    directory.Write("settings_undo_backup/copy_complete", "reset");
+    directory.Write("settings_undo_backup/undo_in_progress/copy_complete", "reset");
+    CHECK_FALSE(global_config.WriteToIni());
+    std::filesystem::remove(directory.path / "settings_undo_backup/undo_in_progress/copy_complete");
+    CHECK(global_config.WriteToIni());
 }
 
 TEST_CASE("Startup and ordinary saves can wait through a short competing write",
@@ -422,6 +461,33 @@ TEST_CASE("A failed initial save leaves the input profile name available",
     CHECK(std::filesystem::is_regular_file(file));
 }
 
+TEST_CASE("Opening an input profile applies its controller type only to the requested player",
+          "[config][settings_transfer]") {
+    const ConfigDirectory directory;
+    using Settings::ControllerType;
+    auto& players = Settings::values.players;
+    const bool was_global = players.UsingGlobal();
+    const bool configuring_global = Settings::IsConfiguringGlobal();
+    const auto previous = players.GetValue(true);
+    SCOPE_EXIT {
+        players.GetValue(true) = previous;
+        players.SetGlobal(was_global);
+        Settings::SetConfiguringGlobal(configuring_global);
+    };
+    Settings::SetConfiguringGlobal(true);
+    players.SetGlobal(true);
+    auto& current = players.GetValue();
+    current[0].controller_type = ControllerType::ProController;
+    current[1].controller_type = ControllerType::ProController;
+    directory.Write("input/left.ini", fmt::format("[Controls]\ntype\\default=false\ntype={}\n",
+                                                  static_cast<int>(ControllerType::LeftJoycon)));
+    FileConfig profile{std::string{"left"}, Config::ConfigType::InputProfile, true};
+    REQUIRE(current[1].controller_type == ControllerType::ProController);
+    profile.ReadProfilePlayer(0);
+    CHECK(current[0].controller_type == ControllerType::LeftJoycon);
+    CHECK(current[1].controller_type == ControllerType::ProController);
+}
+
 TEST_CASE("Input profiles with non-ASCII names keep their name on disk", "[config]") {
     ConfigDirectory directory;
     const std::string name = "Handger\xC3\xA4t";
@@ -514,10 +580,15 @@ TEST_CASE("A config save keeps a read-only config", "[config]") {
 
 TEST_CASE("A dangling config symlink is not a new user", "[config]") {
     ConfigDirectory directory;
-    std::filesystem::create_symlink(directory.path / "target.ini",
-                                    directory.path / "qt-config.ini");
+    const auto link = directory.path / "qt-config.ini";
+    const auto target = directory.path / "target.ini";
+    std::filesystem::create_symlink(target, link);
     FileConfig config{std::string{"qt-config"}};
     CheckLegacyProfile();
+    REQUIRE(config.WriteToIni());
+    REQUIRE(std::filesystem::is_symlink(link));
+    CHECK(std::filesystem::read_symlink(link) == target);
+    CHECK(std::filesystem::is_regular_file(target));
 }
 
 TEST_CASE("An unreadable config is not seeded or overwritten", "[config]") {
@@ -525,7 +596,9 @@ TEST_CASE("An unreadable config is not seeded or overwritten", "[config]") {
     const auto filename = directory.path / "qt-config.ini";
     const std::string contents = "[Renderer]\nasync_presentation=false\n";
     directory.Write("qt-config.ini", contents);
-    std::filesystem::permissions(filename, std::filesystem::perms::none);
+    // A write-only file is especially important: opening it for creation
+    // after the initial read fails would discard its contents.
+    std::filesystem::permissions(filename, std::filesystem::perms::owner_write);
     if (std::ifstream{filename}.is_open()) {
         std::filesystem::permissions(filename, std::filesystem::perms::owner_read |
                                                    std::filesystem::perms::owner_write);
@@ -533,6 +606,8 @@ TEST_CASE("An unreadable config is not seeded or overwritten", "[config]") {
     }
     FileConfig config{std::string{"qt-config"}};
     CheckLegacyProfile();
+    CHECK_FALSE(config.LoadedFromFile());
+    CHECK_FALSE(config.WriteToIni());
     std::filesystem::permissions(filename, std::filesystem::perms::owner_read |
                                                std::filesystem::perms::owner_write);
     std::ifstream file{filename};
@@ -927,6 +1002,76 @@ TEST_CASE("Desktop game configs keep Quick settings but ignore the hidden backgr
         CHECK(values.bg_blue.UsingGlobal());
         Settings::RestoreGlobalState(false);
     }
+}
+
+TEST_CASE("VTX-HLE is opt-in and a game's graphics path overrides the global config",
+          "[config][renderer][vtxhle]") {
+    using Settings::GraphicsPath;
+    ConfigDirectory directory;
+    auto& path = Settings::values.graphics_path;
+    SCOPE_EXIT {
+        Settings::RestoreGlobalState(false);
+        path.SetValue(path.GetDefault());
+    };
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK_FALSE(path.RuntimeModifiable());
+        path.SetValue(GraphicsPath::Hle);
+        global.SaveValues();
+    }
+    path.SetValue(GraphicsPath::Emulated);
+    FileConfig global{std::string{"qt-config"}};
+    REQUIRE(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Hle);
+        path.SetGlobal(false);
+        path.SetValue(GraphicsPath::Emulated);
+        game.SaveValues();
+    }
+    Settings::RestoreGlobalState(false);
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK_FALSE(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK(path.GetValue(true) == GraphicsPath::Hle);
+    }
+    Settings::RestoreGlobalState(false);
+    path.SetValue(GraphicsPath::Emulated);
+    directory.Write("custom/other.ini",
+                    "[Renderer]\ngraphics_path\\use_global=false\n"
+                    "graphics_path\\default=false\ngraphics_path=0\n");
+    FileConfig other{std::string{"other"}, Config::ConfigType::PerGameConfig, true};
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    CHECK(path.GetValue(true) == GraphicsPath::Emulated);
+}
+
+TEST_CASE("VTX-HLE resolves the environment, graphics path and title at boot",
+          "[config][renderer][vtxhle]") {
+    using Settings::ChooseNvnHle;
+    using Settings::GraphicsPath;
+    using Settings::NvnHleReason;
+    CHECK_FALSE(ChooseNvnHle(nullptr, GraphicsPath::Emulated, true).hle);
+    CHECK(ChooseNvnHle(nullptr, GraphicsPath::Hle, true).hle);
+    for (const char* value : {"", "false", "2"}) {
+        CHECK_FALSE(ChooseNvnHle(value, GraphicsPath::Emulated, true).hle);
+        CHECK(ChooseNvnHle(value, GraphicsPath::Hle, true).reason == NvnHleReason::SettingHle);
+    }
+    const auto unsupported = ChooseNvnHle(nullptr, GraphicsPath::Hle, false);
+    CHECK_FALSE(unsupported.hle);
+    CHECK(unsupported.reason == NvnHleReason::NotSwitch2);
+    const auto disabled = ChooseNvnHle("0", GraphicsPath::Hle, true);
+    CHECK_FALSE(disabled.hle);
+    CHECK(disabled.reason == NvnHleReason::EnvironmentOff);
+    const auto enabled = ChooseNvnHle("1", GraphicsPath::Emulated, true);
+    CHECK(enabled.hle);
+    CHECK(enabled.reason == NvnHleReason::EnvironmentOn);
+    const auto forced_switch1 = ChooseNvnHle("1", GraphicsPath::Emulated, false);
+    CHECK_FALSE(forced_switch1.hle);
+    CHECK(forced_switch1.reason == NvnHleReason::NotSwitch2);
 }
 
 TEST_CASE("Legacy OpenGL renderer_backend configs fall back to Vulkan without shifting enum values",

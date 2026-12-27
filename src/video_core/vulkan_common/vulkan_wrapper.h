@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -244,6 +248,14 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdDrawIndirectCount vkCmdDrawIndirectCount{};
     PFN_vkCmdDrawIndexedIndirectCount vkCmdDrawIndexedIndirectCount{};
     PFN_vkCmdDrawIndirectByteCountEXT vkCmdDrawIndirectByteCountEXT{};
+#ifdef LICHII_ENABLE_VTX_HLE
+    PFN_vkCmdDrawMeshTasksIndirectEXT vkCmdDrawMeshTasksIndirectEXT{};
+    PFN_vkCmdDrawMeshTasksIndirectCountEXT vkCmdDrawMeshTasksIndirectCountEXT{};
+    PFN_vkCmdPushDescriptorSetKHR vkCmdPushDescriptorSetKHR{};
+    PFN_vkCmdSetPolygonModeEXT vkCmdSetPolygonModeEXT{};
+    PFN_vkCmdSetProvokingVertexModeEXT vkCmdSetProvokingVertexModeEXT{};
+    PFN_vkResetDescriptorPool vkResetDescriptorPool{};
+#endif
     PFN_vkCmdDrawMeshTasksEXT vkCmdDrawMeshTasksEXT{};
     PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT{};
     PFN_vkCmdEndDebugUtilsLabelEXT vkCmdEndDebugUtilsLabelEXT{};
@@ -715,6 +727,9 @@ public:
     Image() = default;
 
     /// True for an image created without memory (an unbacked sparse image).
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] bool IsDeviceLocal() const noexcept;
+#endif
     bool IsUnbacked() const noexcept {
         return handle != VK_NULL_HANDLE && allocation == VK_NULL_HANDLE;
     }
@@ -993,6 +1008,12 @@ class DescriptorPool : public Handle<VkDescriptorPool, VkDevice, DeviceDispatch>
 
 public:
     DescriptorSets Allocate(const VkDescriptorSetAllocateInfo& ai) const;
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    void Reset(VkDescriptorPoolResetFlags flags = 0) const {
+        Check(dld->vkResetDescriptorPool(owner, handle, flags));
+    }
+#endif
 
     void Free(VkDescriptorSet set) const {
         Check(vk::Free(owner, handle, set, *dld));
@@ -1411,6 +1432,34 @@ public:
                              u32 stride) const noexcept {
         dld->vkCmdDrawIndexedIndirect(handle, src_buffer, src_offset, draw_count, stride);
     }
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    void DrawMeshTasksIndirectEXT(VkBuffer buffer, VkDeviceSize offset, u32 draw_count,
+                                  u32 stride) const noexcept {
+        dld->vkCmdDrawMeshTasksIndirectEXT(handle, buffer, offset, draw_count, stride);
+    }
+
+    void DrawMeshTasksIndirectCountEXT(VkBuffer buffer, VkDeviceSize offset, VkBuffer count_buffer,
+                                       VkDeviceSize count_offset, u32 max_draw_count,
+                                       u32 stride) const noexcept {
+        dld->vkCmdDrawMeshTasksIndirectCountEXT(handle, buffer, offset, count_buffer, count_offset,
+                                                max_draw_count, stride);
+    }
+
+    void PushDescriptorSetKHR(VkPipelineBindPoint bind_point, VkPipelineLayout layout, u32 set,
+                              Span<VkWriteDescriptorSet> writes) const noexcept {
+        dld->vkCmdPushDescriptorSetKHR(handle, bind_point, layout, set, writes.size(),
+                                       writes.data());
+    }
+
+    void SetPolygonModeEXT(VkPolygonMode polygon_mode) const noexcept {
+        dld->vkCmdSetPolygonModeEXT(handle, polygon_mode);
+    }
+
+    void SetProvokingVertexModeEXT(VkProvokingVertexModeEXT mode) const noexcept {
+        dld->vkCmdSetProvokingVertexModeEXT(handle, mode);
+    }
+#endif
 
     void DrawMeshTasksEXT(u32 group_count_x, u32 group_count_y, u32 group_count_z) const noexcept {
         dld->vkCmdDrawMeshTasksEXT(handle, group_count_x, group_count_y, group_count_z);

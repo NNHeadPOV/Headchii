@@ -55,20 +55,17 @@ void Config::Initialize(const std::string& config_name) {
     switch (type) {
     case ConfigType::GlobalConfig:
         config_loc = FS::PathToUTF8String(fs_config_loc / config_file);
-        void(FS::CreateParentDir(config_loc));
         SetUpIni();
         Reload();
         break;
     case ConfigType::PerGameConfig:
         config_loc = GameConfigPath(config_file);
-        void(FS::CreateParentDir(config_loc));
         SetUpIni();
         Reload();
         break;
     case ConfigType::InputProfile:
         config_loc = FS::PathToUTF8String(fs_config_loc / "input" /
                                     FS::ToU8String(config_file));
-        void(FS::CreateParentDir(config_loc));
         SetUpIni();
         break;
     }
@@ -79,7 +76,6 @@ void Config::Initialize(const std::optional<std::string> config_path) {
     const std::filesystem::path default_sdl_config_path =
         FS::GetEdenPath(FS::EdenPath::ConfigDir) / "sdl2-config.ini";
     config_loc = config_path.value_or(FS::PathToUTF8String(default_sdl_config_path));
-    void(FS::CreateParentDir(config_loc));
     SetUpIni();
     Reload();
 }
@@ -92,7 +88,6 @@ public:
     explicit GameConfigWriter(const std::string& config_name) : Config{ConfigType::PerGameConfig} {
         FrontendCommon::CheckLegacyProfileBeforeConfig();
         config_loc = GameConfigPath(fmt::format("{}.ini", config_name));
-        void(FS::CreateParentDir(config_loc));
         SetUpIni();
     }
 
@@ -139,6 +134,11 @@ void Config::SaveGameValue(const std::string& config_name, const Settings::Basic
 }
 
 bool Config::WriteToIni() const {
+    // Reload and some frontend destructors save automatically. Never publish
+    // defaults over a configuration that we could not read.
+    if (ini_state == IniState::Failed) {
+        return false;
+    }
     // Do not publish a new override between a reset's snapshot and removal.
     std::optional<FrontendCommon::SettingsTransfer::TransferLock> transfer;
     const bool own_global = type == ConfigType::GlobalConfig &&
@@ -148,6 +148,7 @@ bool Config::WriteToIni() const {
         LOG_ERROR(Config, "Could not obtain the settings transfer lock for a save");
         return false;
     }
+    void(FS::CreateParentDir(config_loc));
     std::string config_type;
     switch (type) {
     case ConfigType::GlobalConfig:
@@ -274,49 +275,45 @@ bool Config::WriteToIni() const {
 }
 
 void Config::SetUpIni() {
+    ini_state = IniState::Failed;
     config = std::make_unique<CSimpleIniA>();
     config->SetUnicode(true);
     config->SetSpaces(false);
 
-#ifndef __ANDROID__
+    // Only WriteToIni creates files, under the same lock as subsequent saves.
+    // In particular, a new input profile need not reserve its name on disk.
     std::error_code error;
-    const auto status = std::filesystem::symlink_status(FS::ToU8String(config_loc), error);
-    const bool new_global_config = global && status.type() == std::filesystem::file_type::not_found &&
-                                   (!error || error == std::errc::no_such_file_or_directory);
-#endif
-
-    FILE* fp = nullptr;
+    const std::filesystem::path path{FS::ToU8String(config_loc)};
+    const auto entry = std::filesystem::symlink_status(path, error);
+    // A missing link target can be created on save, but the link itself
+    // identifies an existing profile. Only seed a genuinely absent entry.
+    const auto status = std::filesystem::is_symlink(entry) ? std::filesystem::status(path, error)
+                                                           : entry;
+    if (status.type() == std::filesystem::file_type::not_found &&
+        (!error || error == std::errc::no_such_file_or_directory)) {
+        ini_state = IniState::Missing;
+    } else if (!error && std::filesystem::is_regular_file(status)) {
+        FILE* fp = nullptr;
 #ifdef _WIN32
-    _wfopen_s(&fp, Common::UTF8ToUTF16W(config_loc).data(), L"rb, ccs=UTF-8");
-    if (fp == nullptr && type != ConfigType::InputProfile) {
-        fp = _wfopen(Common::UTF8ToUTF16W(config_loc).data(), L"wb, ccs=UTF-8");
-    }
+        _wfopen_s(&fp, path.c_str(), L"rb, ccs=UTF-8");
 #else
-    fp = fopen(config_loc.c_str(), "rb");
-    if (fp == nullptr && type != ConfigType::InputProfile) {
-        fp = fopen(config_loc.c_str(), "wb");
-    }
+        fp = std::fopen(path.c_str(), "rb");
 #endif
-
-    if (fp == nullptr) {
-        // A new input profile stays in memory until WriteToIni publishes the first
-        // complete save. A failed save must not reserve its name with an empty file.
-        if (type == ConfigType::InputProfile && errno == ENOENT) {
-            return;
+        if (fp) {
+            const bool loaded = config->LoadFile(fp) >= 0 && !std::ferror(fp);
+            if (std::fclose(fp) == 0 && loaded) {
+                ini_state = IniState::Loaded;
+            }
         }
-        LOG_ERROR(Frontend, "Config file could not be loaded!");
-        return;
     }
-
-    const SI_Error rc = config->LoadFile(fp);
-    fclose(fp);
-    if (rc < 0) {
+    if (ini_state == IniState::Failed) {
         LOG_ERROR(Frontend, "Config file could not be loaded!");
         return;
     }
 
 #ifndef __ANDROID__
-    if (new_global_config) {
+    if (global && ini_state == IniState::Missing &&
+        entry.type() == std::filesystem::file_type::not_found) {
         const auto seed = [this](const Settings::BasicSetting& setting, const std::string& value) {
             BeginGroup(Settings::TranslateCategory(setting.GetCategory()));
             WriteStringSetting(setting.GetLabel(), value);

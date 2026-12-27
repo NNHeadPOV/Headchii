@@ -297,6 +297,25 @@ else()
     endif()
 endif()
 
+set(LICHII_ENABLE_VTX_HLE OFF)
+if (ARCHITECTURE_x86_64 AND (WIN32 OR LINUX) AND NOT ANDROID)
+    set(LICHII_ENABLE_VTX_HLE ON)
+    add_compile_definitions(LICHII_ENABLE_VTX_HLE=1)
+    set(vtx_notices "${PROJECT_SOURCE_DIR}/vtx-hle/NOTICE"
+                    "${PROJECT_SOURCE_DIR}/vtx-hle/CREDITS.md"
+                    "${PROJECT_SOURCE_DIR}/vtx-hle/README.md"
+                    "${PROJECT_SOURCE_DIR}/LICENSE.txt")
+    set(vtx_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/vtx-hle")
+    if (IS_MULTI_CONFIG)
+        set(vtx_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/licenses/vtx-hle")
+    endif()
+    add_custom_target(vtx_notices
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${vtx_notice_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${vtx_notices} "${vtx_notice_dir}"
+        VERBATIM)
+    install(FILES ${vtx_notices} DESTINATION share/licenses/vtx-hle)
+endif()
+
 add_subdirectory(common)
 add_subdirectory(network)
 

@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
 #include <fmt/ranges.h>
 
 #include "common/fs/fs.h"
@@ -131,9 +132,12 @@ bool InputProfiles::LoadProfile(const std::string& profile_name, std::size_t pla
     LOG_INFO(Config, "Loading input profile `{}`", profile_name);
 
     // A transfer may have finished or rolled back since a failed SaveProfile.
-    auto& profile = map_profiles.at(profile_name);
-    profile = std::make_unique<QtConfig>(profile_name, Config::ConfigType::InputProfile);
+    auto profile = std::make_unique<QtConfig>(profile_name, Config::ConfigType::InputProfile);
+    if (!profile->LoadedFromFile()) {
+        return false;
+    }
     profile->ReadQtControlPlayerValues(player_index);
+    map_profiles.at(profile_name) = std::move(profile);
     return true;
 }
 

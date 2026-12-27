@@ -56,6 +56,8 @@ namespace {
 
 QString GetKeyName(int key_code) {
     switch (key_code) {
+    case 0:
+        return QObject::tr("[not set]");
     case Qt::Key_Shift:
         return QObject::tr("Shift");
     case Qt::Key_Control:

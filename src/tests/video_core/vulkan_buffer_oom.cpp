@@ -277,7 +277,8 @@ TEST_CASE("Vulkan buffers: two threads allocating at once get their own memory",
                 std::this_thread::yield();
             }
             for (int i = 0; i < Iterations; ++i) {
-                const VkDeviceSize size = (VkDeviceSize{1} << log2_size(rng)) + rng() % 256;
+                const VkDeviceSize base_size = VkDeviceSize{1} << log2_size(rng);
+                const VkDeviceSize size = base_size + rng() % 256;
                 const VkBufferCreateInfo ci{
                     .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                     .pNext = nullptr,

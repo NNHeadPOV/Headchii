@@ -149,8 +149,9 @@ void SetupDirtyStateEnable(Maxwell3D::DirtyState::Tables& tables) {
     setup(OFF(logic_op.enable), LogicOpEnable);
     setup(OFF(viewport_clip_control.geometry_clip), DepthClampEnable);
     setup(OFF(line_stipple_enable), LineStippleEnable);
-    setup(OFF(anti_alias_alpha_control.alpha_to_coverage), AlphaToCoverageEnable);
-    setup(OFF(anti_alias_alpha_control.alpha_to_one), AlphaToOneEnable);
+    // Alpha-to-coverage and alpha-to-one are two bits of one register: a table entry each.
+    tables[0][OFF(anti_alias_alpha_control)] = AlphaToCoverageEnable;
+    tables[1][OFF(anti_alias_alpha_control)] = AlphaToOneEnable;
 }
 
 void SetupDirtyDepthCompareOp(Maxwell3D::DirtyState::Tables& tables) {
@@ -264,6 +265,8 @@ void StateTracker::InvalidateState() {
     flags->set();
     current_topology = INVALID_TOPOLOGY;
     stencil_reset = true;
+    alpha_to_coverage.reset();
+    alpha_to_one.reset();
 }
 
 StateTracker::StateTracker()

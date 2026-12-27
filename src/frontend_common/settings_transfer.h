@@ -137,7 +137,9 @@ enum class ResetResult { Ready, Cancelled, Failed, RollbackFailed };
 [[nodiscard]] ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
                                        const std::function<bool()>& confirm_without_copy);
 
-/// Finish reversing an interrupted Undo before loading the configuration.
+/// Recover interrupted resets and reset Undo before loading the configuration.
+/// Import Undo has no startup journal. If interrupted, its unspent copy remains
+/// available for an explicit retry through RestoreBackup.
 enum class RecoveryResult { Ready, Busy, Failed };
 [[nodiscard]] RecoveryResult RecoverInterruptedUndo();
 [[nodiscard]] RecoveryResult RecoverInterruptedUndo(const TransferLock& lock);

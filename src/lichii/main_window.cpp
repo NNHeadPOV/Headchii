@@ -1047,19 +1047,23 @@ void MainWindow::AmiiboSettingsRequestExit() {
 }
 
 void MainWindow::ControllerSelectorReconfigureControllers(
-    const Core::Frontend::ControllerParameters& parameters) {
-    controller_applet =
+    const Core::Frontend::ControllerParameters& parameters,
+    const std::function<void(bool)>& callback) {
+    // A game that replaces the applet can open the next dialog from this one's event loop.
+    auto* const dialog =
         new QtControllerSelectorDialog(this, parameters, input_subsystem.get(), *QtCommon::system);
+    controller_applet = dialog;
     SCOPE_EXIT {
-        controller_applet->deleteLater();
-        controller_applet = nullptr;
+        dialog->deleteLater();
+        if (controller_applet == dialog) {
+            controller_applet = nullptr;
+        }
     };
 
-    controller_applet->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint |
-                                      Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
-                                      Qt::WindowSystemMenuHint);
-    controller_applet->setWindowModality(Qt::WindowModal);
-    bool is_success = controller_applet->exec() != QDialog::Rejected;
+    dialog->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowStaysOnTopHint |
+                           Qt::WindowTitleHint | Qt::WindowSystemMenuHint);
+    dialog->setWindowModality(Qt::WindowModal);
+    const bool is_success = dialog->exec() != QDialog::Rejected;
 
     // Don't forget to apply settings.
     QtCommon::system->HIDCore().DisableAllControllerConfiguration();
@@ -1068,7 +1072,7 @@ void MainWindow::ControllerSelectorReconfigureControllers(
 
     UpdateStatusButtons();
 
-    emit ControllerSelectorReconfigureFinished(is_success);
+    callback(is_success);
 }
 
 void MainWindow::ControllerSelectorRequestExit() {
@@ -3664,6 +3668,11 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
 
+    if (const auto reason = ConfigurationShared::NvnFallbackMessage(); !reason.isEmpty()) {
+        Spotlight::StartupPrompt::Notify(this, Spotlight::StartupPrompt::Tone::Warning,
+                                         tr("Using Emulated GPU instead"), reason);
+    }
+
     const auto report_program_id = QtCommon::system->GetApplicationProcessProgramID();
     booted_program_id = report_program_id != 0 ? report_program_id : title_id;
     if (Settings::CurrentProgramIsSwitch2() && report_program_id != 0) {
@@ -4745,7 +4754,7 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         }
     } else if (loader->GetFileType() == Loader::FileType::NUP) {
         // A NUP is never installed either: its loader gives the RomFS with the newest update
-        // already merged over the base.
+        // left on in Add-Ons already merged over the base.
         title_id = program_id;
         if (loader->ReadRomFS(romfs) != Loader::ResultStatus::Success || romfs == nullptr) {
             failed();
@@ -4773,6 +4782,10 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         const FileSys::PatchManager pm{title_id, QtCommon::system->GetFileSystemController(),
                                        installed};
         romfs = pm.PatchRomFS(base_nca.get(), base_nca->GetRomFS(), type, packed_update_raw, false);
+    }
+    if (romfs == nullptr) {
+        failed();
+        return;
     }
 
     const auto dump_dir =
@@ -5812,9 +5825,10 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
             loading_screen->SetBigPictureMode(true);
         }
         game_list->SetBigPictureViewOverride(true);
-        ui->action_Grid_View->setChecked(true);
-        ui->action_Tree_View->setChecked(false);
-        ui->action_Carousel_View->setChecked(true);
+        const auto view = game_list->EffectiveViewMode();
+        ui->action_Grid_View->setChecked(view != Settings::GameListMode::TreeView);
+        ui->action_Tree_View->setChecked(view == Settings::GameListMode::TreeView);
+        ui->action_Carousel_View->setChecked(view == Settings::GameListMode::CarouselView);
         CheckIconSize();
         launcher->SetBigPictureMode(true);
         if (big_picture_nav != nullptr) {
@@ -6264,11 +6278,16 @@ void MainWindow::OpenGlobalConfiguration(bool profiles, bool get_started, bool b
         // A copy of a file that the save could not write would not be the current settings.
         std::string saved;
         const auto& lock = reset_lock.emplace();
-        const bool recovered = ST::RecoverInterruptedUndo(lock) == ST::RecoveryResult::Ready;
-        const bool written = recovered && config->TrySaveAllValues(&saved);
-        const auto reset = ST::PrepareReset(lock, written ? &saved : nullptr, [this] {
-            return SettingsTransferDialog::AskResetWithoutCopy(this);
-        });
+        auto reset = ST::ResetResult::Failed;
+        if (!emulation_running && !boot_in_progress &&
+            ST::RecoverInterruptedUndo(lock) == ST::RecoveryResult::Ready) {
+            const bool written = config->TrySaveAllValues(&saved);
+            reset = ST::PrepareReset(lock, written ? &saved : nullptr, [this] {
+                // A pending library scan can resume BootGame in the nested event loop.
+                return SettingsTransferDialog::AskResetWithoutCopy(this) && !emulation_running &&
+                       !boot_in_progress;
+            });
+        }
         UISettings::values.reset_to_defaults = reset == ST::ResetResult::Ready;
         if (!UISettings::values.reset_to_defaults) {
             reset_lock.reset();
@@ -6820,8 +6839,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
 
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied) {
         // Artwork saved before a failed save of the rest stays saved after Cancel: show it.
-        Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-        if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+        const bool is_powered_on = QtCommon::system->IsPoweredOn();
+        Settings::RestoreGlobalState(is_powered_on);
+        if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
             game_list->PopulateAsync(UISettings::values.game_dirs);
         }
         return;
@@ -6838,7 +6858,7 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     const bool is_powered_on = QtCommon::system->IsPoweredOn();
     Settings::RestoreGlobalState(is_powered_on);
     QtCommon::system->HIDCore().ReloadInputDevices();
-    if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+    if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
         game_list->PopulateAsync(UISettings::values.game_dirs);
     }
 
@@ -7197,9 +7217,14 @@ void MainWindow::OnExportSettings() {
     SettingsTransferDialog::ShowExported(this, path);
 }
 
+bool MainWindow::SettingsGameActive() const {
+    return emulation_running || boot_in_progress || boot_wait_timer.isActive() ||
+           QtCommon::system->IsPoweredOn();
+}
+
 void MainWindow::OnImportSettings() {
     namespace ST = FrontendCommon::SettingsTransfer;
-    if (emulation_running || PcTrial::SettingsLocked()) {
+    if (SettingsGameActive() || PcTrial::SettingsLocked()) {
         return;
     }
     const QString path = QtCommon::FilePicker::ChooseOpenFile(
@@ -7224,12 +7249,12 @@ void MainWindow::OnImportSettings() {
         return;
     }
     // A game can start behind the dialogs; leave its settings alone then.
-    if (!SaveCurrentConfig()) {
+    if (SettingsGameActive() || !SaveCurrentConfig()) {
         return;
     }
     const auto plan = ST::Plan(*opened.bundle);
     if (!SettingsTransferDialog::AskImport(this, opened.bundle->manifest, plan) ||
-        emulation_running) {
+        SettingsGameActive()) {
         return;
     }
     LOG_INFO(Frontend, "Importing settings from {} ({}): {} files, {} paths moved, {} dropped",
@@ -7246,8 +7271,8 @@ void MainWindow::OnImportSettings() {
 }
 
 void MainWindow::OnUndoSettingsImport() {
-    if (emulation_running || PcTrial::SettingsLocked() || !SettingsTransferDialog::AskUndo(this) ||
-        emulation_running) {
+    if (SettingsGameActive() || PcTrial::SettingsLocked() ||
+        !SettingsTransferDialog::AskUndo(this) || SettingsGameActive()) {
         return;
     }
     namespace ST = FrontendCommon::SettingsTransfer;
@@ -7273,12 +7298,16 @@ bool MainWindow::ReplaceSettingsFiles(
     }
     // The library scan reads the settings cleared below.
     const bool scan_enabled = game_list->IsScanEnabled();
+    const bool interrupted_scan = scan_enabled && game_list->IsPopulating();
     game_list->SetScanEnabled(false);
     const bool old_dev_keys = Settings::values.use_dev_keys.GetValue();
     // Keep the live configuration on any refusal or incomplete rollback.
     if (!replace(*lock)) {
         lock.reset();
         game_list->SetScanEnabled(scan_enabled);
+        if (interrupted_scan) {
+            game_list->PopulateAsync(UISettings::values.game_dirs);
+        }
         return false;
     }
     config->DiscardOnDestruction();

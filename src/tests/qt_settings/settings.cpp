@@ -12,6 +12,7 @@
 #include <QGlyphRun>
 #include <QHBoxLayout>
 #include <QHelpEvent>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
@@ -38,11 +39,13 @@
 #include "core/core.h"
 #include "core/internal_network/network_interface.h"
 #include "frontend_common/profile_import.h"
+#include "frontend_common/settings_transfer.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/main.h"
 #include "lichii/automatic_reports_dialog.h"
+#include "lichii/bootmanager.h"
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_report_privacy_dialog.h"
 #include "lichii/hotkeys.h"
@@ -50,6 +53,9 @@
 #include "lichii/multiplayer/state.h"
 #include "lichii/util/controller_navigation.h"
 #include "lichii/configuration/configure_audio.h"
+#include "lichii/configuration/configure_input_player.h"
+#include "lichii/configuration/configure_touch_from_button.h"
+#include "lichii/configuration/input_profiles.h"
 #include "lichii/configuration/shared_widget.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/fullscreen_hint.h"
@@ -65,6 +71,10 @@
 
 bool MultiplayerState::OnCloseRoom() {
     return true;
+}
+
+InputCommon::MouseButton GRenderWindow::QtButtonToMouseButton(Qt::MouseButton) {
+    return {};
 }
 
 namespace {
@@ -259,6 +269,80 @@ private slots:
             QCOMPARE(activated.size(), i);
             keyboard->ReleaseKey(Qt::Key_Up);
         }
+    }
+
+    void UnnamedKeyPressesNoButton() {
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+        };
+        Core::HID::EmulatedController controller(Core::HID::NpadIdType::Player1);
+        // Settings files store the default keyboard binding of Home and Screenshot like this.
+        const Common::ParamPackage no_key{"engine:keyboard,code:0,toggle:0"};
+        controller.SetButtonParam(Settings::NativeButton::Home, no_key);
+        controller.SetButtonParam(Settings::NativeButton::Screenshot, no_key);
+        ControllerShortcut shortcut(&controller);
+        shortcut.SetKey(std::string("Screenshot"));
+        QSignalSpy activated(&shortcut, &ControllerShortcut::Activated);
+
+        // Qt reports a key it has no name for as 0.
+        input.GetKeyboard()->PressKey(0);
+        QCOMPARE(activated.size(), 0);
+        QVERIFY(!controller.GetHomeButtons().home.Value());
+    }
+
+    void TouchMappingRefusesUnnamedKey() {
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+        };
+        const std::vector maps{Settings::TouchFromButtonMap{"default", {}}};
+        QWidget parent;
+        ConfigureTouchFromButton dialog(&parent, maps, &input);
+        dialog.NewBinding({10, 20});
+        for (const int key : {0, int{Qt::Key_C}}) {
+            QKeyEvent press(QEvent::KeyPress, key, Qt::NoModifier);
+            QCoreApplication::sendEvent(&dialog, &press);
+        }
+        dialog.ApplyConfiguration();
+        const auto buttons = dialog.GetMaps().front().buttons;
+        QCOMPARE(buttons.size(), std::size_t{1});
+        QCOMPARE(Common::ParamPackage{buttons.front()}.Get("code", 0), int{Qt::Key_C});
+    }
+
+    void ControlsShowsNoKeyAsNotSet() {
+        InputCommon::InputSubsystem input;
+        input.Initialize();
+        SCOPE_EXIT {
+            input.Shutdown();
+        };
+        auto& players = Settings::values.players.GetValue();
+        const auto old_players = players;
+        SCOPE_EXIT {
+            players = old_players;
+        };
+        Core::System system;
+        auto* const controller =
+            system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+        const auto bind = [&](Settings::NativeButton::Values button, int key) {
+            controller->SetButtonParam(
+                button, Common::ParamPackage{InputCommon::GenerateKeyboardParam(key)});
+        };
+        bind(Settings::NativeButton::A, Qt::Key_C);
+        bind(Settings::NativeButton::Home, 0);
+        bind(Settings::NativeButton::Screenshot, 0);
+
+        InputProfiles profiles;
+        QWidget parent;
+        ConfigureInputPlayer page(&parent, 0, nullptr, &input, &profiles, system.HIDCore(), false);
+        const auto label = [&](const char* name) {
+            return page.findChild<QPushButton*>(QLatin1String(name))->text();
+        };
+        QCOMPARE(label("buttonA"), QStringLiteral("C"));
+        QCOMPARE(label("buttonHome"), QStringLiteral("[not set]"));
+        QCOMPARE(label("buttonScreenshot"), QStringLiteral("[not set]"));
     }
 
     void BigPictureDefaults() {
@@ -501,6 +585,57 @@ private slots:
         QVERIFY(search->text().isEmpty());
         QVERIFY(invalidation->isVisible() && shader->isVisible());
         QVERIFY(!presentation->isVisible());
+    }
+
+    void SettingsTransferSavesAndProfileReload() {
+        using Common::FS::EdenPath;
+        using FrontendCommon::SettingsTransfer::TransferLock;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const std::filesystem::path root{temp.path().toStdU16String()};
+        const auto eden = Common::FS::GetEdenPath(EdenPath::EdenDir);
+        const auto config_dir = Common::FS::GetEdenPath(EdenPath::ConfigDir);
+        QVERIFY(std::filesystem::create_directories(root / "eden"));
+        QVERIFY(std::filesystem::create_directories(root / "config" / "input"));
+        SCOPE_EXIT {
+            std::filesystem::create_directories(eden);
+            std::filesystem::create_directories(config_dir);
+            Common::FS::SetEdenPath(EdenPath::EdenDir, eden);
+            Common::FS::SetEdenPath(EdenPath::ConfigDir, config_dir);
+        };
+        Common::FS::SetEdenPath(EdenPath::EdenDir, root / "eden");
+        Common::FS::SetEdenPath(EdenPath::ConfigDir, root / "config");
+        Common::FS::ProfileMigration::MarkFresh(FrontendCommon::ProfileImportStateDirectory());
+        for (const auto purpose : {TransferLock::Purpose::Startup, TransferLock::Purpose::Transfer}) {
+            const TransferLock owner{purpose};
+            QVERIFY(owner.Exclusive());
+            QtConfig config;
+            QVERIFY(config.TrySaveAllValues());
+            QVERIFY(std::filesystem::is_regular_file(root / "config" / "qt-config.ini"));
+        }
+
+        auto& player = Settings::values.players.GetValue()[0];
+        const auto previous = player;
+        SCOPE_EXIT {
+            player = previous;
+        };
+        const auto path = root / "config" / "input" / "pad.ini";
+        QFile file{QString::fromStdU16String(path.u16string())};
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QVERIFY(file.write("[Extra]\nkeep=1\n") > 0);
+        file.close();
+        InputProfiles profiles;
+        QVERIFY(file.remove());
+        QVERIFY(std::filesystem::create_directory(path));
+        player.buttons[0] = "unchanged";
+        QVERIFY(!profiles.LoadProfile("pad", 0));
+        QCOMPARE(player.buttons[0], std::string{"unchanged"});
+
+        // The original cached profile, including unrelated keys, must still be usable.
+        QVERIFY(std::filesystem::remove(path));
+        QVERIFY(profiles.SaveProfile("pad", 0));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QVERIFY(file.readAll().contains("keep=1"));
     }
 
     void ShowLibraryBannerPersistence() {
