@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -90,6 +91,11 @@
 #include "core/hle/service/nx2_frames_ahead.h"
 #include "core/hle/service/nx2_hdr_notifications.h"
 #include "core/hle/service/nx2_image_layout.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/hle_running.h"
+#include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/service/nx2_native_image_directory.h"
+#endif
 #include "core/hle/service/nx2_movie_clock.h"
 #include "core/hle/service/nx2_video_input_queue.h"
 #include "core/hle/service/nx2_present_pacer.h"
@@ -2184,6 +2190,11 @@ inline bool Nx2ReleasePaced(u64 program_id) {
     return program_id == 0x0400F2C0115B6001ULL;
 }
 
+constexpr Settings::HdrMode Nx2DisplayHdrMode(Settings::RendererBackend backend,
+                                              Settings::HdrMode mode, bool vtx) {
+    return backend == Settings::RendererBackend::Vulkan && !vtx ? mode : Settings::HdrMode::Off;
+}
+
 class INx2Vi2Session final : public ServiceFramework<INx2Vi2Session> {
 public:
     explicit INx2Vi2Session(Core::System& system_, std::shared_ptr<Nx2NativeObjects> objects_)
@@ -2584,44 +2595,7 @@ private:
     bool m_unpaced_cap_logged{};
     u64 m_swap_word{};
 
-    // Mario Kart World's 60 FPS mode with the 30 FPS fallback (loader/nso.cpp): the game reads its
-    // frame mode from `address` each frame. Three frames in a row over 19 ms at 60 switch it to 30
-    // (one 1/30 s step a frame, so it keeps normal speed); 60 is tried again after 2 s, and after
-    // up to 16 s while tries keep failing within 5 s. A single hitch doesn't switch.
-    struct MkwFrameMode {
-        u32 mode{1};
-        u32 late{};
-        std::chrono::steady_clock::time_point last_present{};
-        std::chrono::steady_clock::time_point since{};
-        std::chrono::steady_clock::time_point retry{};
-        std::chrono::seconds backoff{2};
-    } m_mkw{};
-
-    void UpdateMkwFrameMode(u64 address) {
-        using namespace std::chrono_literals;
-        const auto now = std::chrono::steady_clock::now();
-        const auto gap = now - std::exchange(m_mkw.last_present, now);
-        if (m_mkw.mode == 1) {
-            m_mkw.late = gap > 19ms ? m_mkw.late + 1 : 0;
-            if (m_mkw.late < 3) {
-                return;
-            }
-            m_mkw.backoff = now - m_mkw.since < 5s
-                                ? (std::min)(m_mkw.backoff * 2, std::chrono::seconds{16})
-                                : std::chrono::seconds{2};
-            m_mkw.mode = 2;
-            m_mkw.late = 0;
-            m_mkw.retry = now + m_mkw.backoff;
-        } else if (now >= m_mkw.retry) {
-            m_mkw.mode = 1;
-        } else {
-            return;
-        }
-        m_mkw.since = now;
-        system.ApplicationMemory().Write32(address, m_mkw.mode);
-        LOG_INFO(Service, "nx2:vi2 Mario Kart World frame mode {} FPS (present #{})",
-                 m_mkw.mode == 1 ? 60 : 30, m_presents);
-    }
+    Nx2FrameInterval::MkwFrameMode m_mkw;
 
     Nx2FrameInterval::Controller m_frame_interval;
     std::optional<u32> m_game_frame_interval; ///< The game's value while Eden owns the interval
@@ -2860,7 +2834,11 @@ private:
             process->IsMkwDynamicFpsPatchApplied();
         if (process != nullptr && process->GetProgramId() == Settings::MarioKartWorldProgramId) {
             if (const u64 address = process->GetMkwFrameModeAddress(); address != 0) {
-                UpdateMkwFrameMode(address);
+                if (const auto mode = m_mkw.Update(std::chrono::steady_clock::now())) {
+                    system.ApplicationMemory().Write32(address, *mode);
+                    LOG_INFO(Service, "nx2:vi2 Mario Kart World frame mode {} FPS (present #{})",
+                             *mode == 1 ? 60 : 30, m_presents);
+                }
             }
         }
         u32 swap_interval = std::clamp<u32>(timing >> 16, 1, 4);
@@ -3385,13 +3363,18 @@ private:
     // or surface gets an SDR frame and an HDR one the game's own HDR.
     Common::HdrOutput ResolveHostHdrOutput(std::optional<Common::DisplayHdrInfo>& display) {
         auto& monitor = Common::DisplayHdrMonitor::Instance();
-        monitor.Watch(system.GPU().Renderer().GetRenderWindow().GetWindowInfo().render_surface);
+        auto& renderer = system.GPU().Renderer();
+        monitor.Watch(renderer.GetRenderWindow().GetWindowInfo().render_surface);
         display = monitor.Current();
-        const bool vulkan =
-            Settings::values.renderer_backend.GetValue() == Settings::RendererBackend::Vulkan;
+#ifdef LICHII_ENABLE_VTX_HLE
+        const bool vtx = renderer.NvnSink() != nullptr;
+#else
+        constexpr bool vtx = false;
+#endif
+        const auto mode = Nx2DisplayHdrMode(Settings::values.renderer_backend.GetValue(),
+                                            Settings::values.hdr_mode.GetValue(), vtx);
         return Common::ResolveGuestHdrOutput(
-            display, vulkan ? Settings::values.hdr_mode.GetValue() : Settings::HdrMode::Off,
-            Settings::values.hdr_peak_luminance.GetValue(),
+            display, mode, Settings::values.hdr_peak_luminance.GetValue(),
             Settings::values.hdr_reference_white.GetValue(), monitor.PresentingHdr());
     }
 
@@ -4680,6 +4663,11 @@ private:
                     Nvidia::Devices::Nx2GpuMemoryRegistry::Get().DeviceAddressOf(address)) {
                 system.GPU().InvalidateRegion(*device, m_tiled.size());
             }
+#ifdef LICHII_ENABLE_VTX_HLE
+            if (Core::NvnHle::HleRunning()) {
+                Core::NvnHle::Hle::Runtime::Instance().NotifyHostWrite(address, m_tiled.size());
+            }
+#endif
             trace_write();
             return {width, height};
         }
@@ -4709,6 +4697,11 @@ private:
         if (relayout) {
             Nx2RelayoutDecoderImage(system, address, layout);
         }
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (Core::NvnHle::HleRunning()) {
+            Core::NvnHle::Hle::Runtime::Instance().NotifyHostWrite(address, layout.size);
+        }
+#endif
         return {width, height};
     }
 
@@ -4781,6 +4774,75 @@ private:
     bool m_quit{};
     std::thread m_worker;
 };
+
+#ifdef LICHII_ENABLE_VTX_HLE
+inline std::optional<Nx2NativeImageInfo> Nx2DescribeNativeImage(Nx2NativeObjects& objects,
+                                                                u32 handle) {
+    std::scoped_lock lk{objects.mutex};
+    if (const auto decoder = objects.images.find(handle);
+        decoder != objects.images.end() && decoder->second.decoder) {
+        auto& image = decoder->second;
+        const auto memory = objects.memories.find(image.memory);
+        if (memory == objects.memories.end() || memory->second.address == 0 ||
+            !Nx2NativeObjects::Holds(memory->second, image.offset, image.size)) {
+            LOG_WARNING(Service, "nx2:gsv decoder image {}: memory {} is not bound or too small",
+                        handle, image.memory);
+            return std::nullopt;
+        }
+        image.gpu_read = true;
+        Nx2NativeImageInfo info;
+        info.address = memory->second.address;
+        info.size = image.size;
+        info.descriptor[0] = 1;
+        info.descriptor[2] = image.preference[2];
+        info.descriptor[8] = 0x01000001;
+        info.descriptor[9] = 1;
+        info.descriptor[10] = static_cast<u32>(image.offset);
+        info.descriptor[11] = static_cast<u32>(image.size);
+        return info;
+    }
+    auto it = objects.images.upper_bound(handle);
+    if (it == objects.images.begin()) {
+        LOG_WARNING(Service, "nx2:gsv native image {} is not in the table", handle);
+        return std::nullopt;
+    }
+    --it;
+    const auto& image = it->second;
+    const u64 index = handle - it->first;
+    if (index >= image.count || image.size == 0 || image.decoder ||
+        index > (std::numeric_limits<u64>::max() - image.offset) / image.size) {
+        LOG_WARNING(Service, "nx2:gsv native image {} is not a user image of pool {} (count {})",
+                    handle, it->first, image.count);
+        return std::nullopt;
+    }
+    const u64 image_offset = image.offset + index * image.size;
+    const auto layout = Nx2CalculateImageLayout(image.preference.data());
+    const auto memory_it = objects.memories.find(image.memory);
+    if (memory_it == objects.memories.end() || memory_it->second.address == 0) {
+        LOG_WARNING(Service, "nx2:gsv native image {}: memory {} is not bound", handle, image.memory);
+        return std::nullopt;
+    }
+    if (layout.size != image.size ||
+        !Nx2NativeObjects::Holds(memory_it->second, image_offset, layout.size)) {
+        LOG_WARNING(Service, "nx2:gsv native image {} ({:#x}+{:#x}) does not fit memory {} ({:#x})",
+                    handle, image_offset, layout.size, image.memory, memory_it->second.size);
+        return std::nullopt;
+    }
+    Nx2NativeImageInfo info;
+    info.address = memory_it->second.address + image_offset;
+    info.size = layout.size;
+    info.descriptor[0] = 1;
+    info.descriptor[1] = image.preference[1];
+    info.descriptor[2] = image.preference[2];
+    info.descriptor[4] = layout.block_height_log2;
+    info.descriptor[5] = static_cast<u32>(layout.pitch / 64);
+    info.descriptor[8] = 1;
+    info.descriptor[9] = 1;
+    info.descriptor[11] = static_cast<u32>(layout.size);
+    return info;
+}
+
+#endif
 
 // Placeholder for the Switch 2 graphics-system server that nn::gsv::BootWithRemoteMemory talks
 // to over TIPC. Nothing behind it is emulated: commands succeed and are logged, so boot can show
@@ -4917,9 +4979,23 @@ public:
             {1612, &INx2GraphicsSystemSession::DestroyNativeImage, "DestroyFeatureImagePool1612"},
             {1691, &INx2GraphicsSystemSession::CalculateChatImagePoolSize, "CalculateFeatureImagePoolSize1691"},
         });
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (m_nvn_registered) {
+            Nx2NativeImageDirectory::Get().Add(
+                this, [objects = std::weak_ptr<Nx2NativeObjects>{m_objects}](u32 handle) {
+                    const auto locked = objects.lock();
+                    return locked ? Nx2DescribeNativeImage(*locked, handle) : std::nullopt;
+                });
+        }
+#endif
     }
 
     ~INx2GraphicsSystemSession() override {
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (m_nvn_registered) {
+            Nx2NativeImageDirectory::Get().Remove(this);
+        }
+#endif
         if (m_syncpt_memory != nullptr) {
             system.Host1x().GetSyncpointManager().SetGuestMirror({});
         }
@@ -5867,6 +5943,9 @@ private:
     static constexpr std::chrono::nanoseconds SyncptPollInterval{std::chrono::microseconds{500}};
 
     std::shared_ptr<Nx2NativeObjects> m_objects{std::make_shared<Nx2NativeObjects>()};
+#ifdef LICHII_ENABLE_VTX_HLE
+    const bool m_nvn_registered{Core::NvnHle::HleRunning()};
+#endif
     KernelHelpers::ServiceContext m_context;
     std::array<Kernel::KEvent*, 2> m_syncpt_events{};
     Core::Memory::Memory* m_syncpt_memory{};

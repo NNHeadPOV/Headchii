@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <iostream>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -168,7 +170,125 @@ struct TestRuntime {
                                         descriptors, queue};
 };
 
+// Only the replay uses this device. All of its views are made and retired synchronously.
+class ViewCounter {
+public:
+    explicit ViewCounter(Vulkan::Device& device)
+        : dispatch{const_cast<Vulkan::vk::DeviceDispatch&>(device.GetDispatchLoader())},
+          create{dispatch.vkCreateImageView}, destroy{dispatch.vkDestroyImageView} {
+        active = this;
+        dispatch.vkCreateImageView = Create;
+        dispatch.vkDestroyImageView = Destroy;
+    }
+    ~ViewCounter() {
+        dispatch.vkCreateImageView = create;
+        dispatch.vkDestroyImageView = destroy;
+        active = nullptr;
+    }
+
+    u32 created{};
+    u32 destroyed{};
+
+private:
+    static VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice device, const VkImageViewCreateInfo* info,
+                                                  const VkAllocationCallbacks* callbacks,
+                                                  VkImageView* view) {
+        ++active->created;
+        return active->create(device, info, callbacks, view);
+    }
+    static VKAPI_ATTR void VKAPI_CALL Destroy(VkDevice device, VkImageView view,
+                                              const VkAllocationCallbacks* callbacks) {
+        ++active->destroyed;
+        active->destroy(device, view, callbacks);
+    }
+
+    inline static ViewCounter* active{};
+    Vulkan::vk::DeviceDispatch& dispatch;
+    PFN_vkCreateImageView create;
+    PFN_vkDestroyImageView destroy;
+};
+
+struct ViewCounts {
+    u32 calls{};
+    u32 peak_retained{};
+};
+
+constexpr u32 Visits = 16;
+
+ViewCounts ReplayTargets(TestRuntime& context, bool keep) {
+    auto& runtime = context.runtime;
+    REQUIRE(runtime.TransientImagePoolBytes() == 0);
+    ViewCounter counter{context.device};
+    u32 peak{};
+    // Alternate two sets of render targets. Two sizes are common, the third changes on
+    // each transition. Both runs reuse the underlying images at changing guest addresses.
+    std::array<VkImage, 4> images{};
+    constexpr std::array widths{1280U, 640U, 320U, 480U};
+    for (u32 visit = 0; visit < Visits; ++visit) {
+        runtime.TickFrame();
+        for (const u32 index : {0U, 1U, 2U + visit % 2}) {
+            CAPTURE(keep, visit, index);
+            VideoCommon::ImageInfo info;
+            info.format = VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM;
+            info.type = VideoCommon::ImageType::e2D;
+            info.size = {widths[index], widths[index] * 9 / 16, 1};
+            info.resources = {1, 1};
+            const GPUVAddr address = 0x400000ULL * (1 + 4 * visit + index);
+            Vulkan::Image image(context.runtime, info, address, 0);
+            REQUIRE_FALSE(image.OutOfMemory());
+            REQUIRE(image.Handle() != VK_NULL_HANDLE);
+            if (images[index]) {
+                REQUIRE(image.Handle() == images[index]);
+                REQUIRE(image.NumKeptViews() == (keep ? 2U : 0U));
+            }
+            images[index] = image.Handle();
+            {
+                const VideoCommon::ImageViewInfo target_info(VideoCommon::ImageViewType::e2D,
+                                                             info.format, {{0, 0}, {1, 1}});
+                Vulkan::ImageView target(runtime, target_info, VideoCommon::ImageId{}, image);
+                Vulkan::ImageView texture(runtime, TextureViewInfo(info.format),
+                                          VideoCommon::ImageId{}, image);
+                REQUIRE(target.RenderTarget() != VK_NULL_HANDLE);
+                REQUIRE(texture.Handle(Shader::TextureType::Color2D) != VK_NULL_HANDLE);
+                REQUIRE(image.NumKeptViews() == 0);
+                if (keep) {
+                    image.KeepViews(target);
+                    image.KeepViews(texture);
+                }
+            }
+            runtime.RetireTransientImages(image);
+            REQUIRE(image.Handle() == VK_NULL_HANDLE);
+            // No view owners remain outside the pool at this point.
+            REQUIRE(counter.destroyed <= counter.created);
+            peak = (std::max)(peak, counter.created - counter.destroyed);
+        }
+    }
+    REQUIRE(runtime.ReclaimTransientImages());
+    REQUIRE(counter.destroyed == counter.created);
+    return {counter.created, peak};
+}
+
 } // Anonymous namespace
+
+TEST_CASE("Count Vulkan view creations and retained views across repeated target changes",
+          "[video_core][vulkan][texture_cache][image_view_reuse][view_counts]") {
+    TestRuntime context;
+    if (!context.KeepsViews() || !context.PoolsColorImages()) {
+        SKIP("Transient colour images are not pooled on this device");
+    }
+    const auto before = ReplayTargets(context, false);
+    const auto after = ReplayTargets(context, true);
+    REQUIRE(before.calls == Visits * 3 * 2);
+    REQUIRE(before.peak_retained == 0);
+    REQUIRE(after.calls == 4 * 2);
+    REQUIRE(after.peak_retained == 4 * 2);
+    std::cout << "Transient target replay: " << context.device.GetModelName() << " driver "
+              << context.device.GetDriverVersion() << ", visits=" << Visits
+              << ", vkCreateImageView before=" << before.calls << " after=" << after.calls
+              << " avoided=" << before.calls - after.calls
+              << ", peak retained before=" << before.peak_retained
+              << " after=" << after.peak_retained << '\n';
+}
 
 TEST_CASE("A sampled view loses only its storage usage", "[video_core][image_view_reuse]") {
     constexpr VkImageUsageFlags sampled =

@@ -1,9 +1,14 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <optional>
 #include <thread>
 
 #include "common/display_hdr.h"
@@ -217,8 +222,8 @@ PresentManager::PresentManager(const vk::Instance& instance_,
 }
 
 void PresentManager::StartPresentThread() {
-    use_present_thread = true;
     present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
+    use_present_thread = true;
 }
 
 void PresentManager::LogPacing(const Frame* frame, std::chrono::steady_clock::duration took,
@@ -266,29 +271,26 @@ Frame* PresentManager::GetRenderFrame() {
     std::unique_lock lock{free_mutex};
     free_cv.wait(lock, [this] { return !free_queue.empty(); });
 
-    // Take the frame from the queue
     Frame* frame = free_queue.front();
-    free_queue.pop_front();
 
     // Wait for the presentation to be finished so all frame resources are free
-    if (frame->present_done.Wait() == VK_ERROR_DEVICE_LOST) {
+    const VkResult status = frame->present_done.Wait();
+    if (status == VK_ERROR_DEVICE_LOST) {
         device.ReportLoss();
     }
+    vk::Check(status);
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
     Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::FreeFrame, waiting);
-    frame->present_done.Reset();
-    frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    frame->present_spacing = {};
-    frame->game_frame_presents = 1;
-#ifdef EGLANTINE_STREAMLINE
-    frame->frame_gen = false;
-#endif
-
+    frame->ResetForRender();
+    free_queue.pop_front();
     return frame;
 }
 
 void PresentManager::Present(Frame* frame) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    frame->external_submission = false;
+#endif
     if (!use_present_thread && Settings::values.frame_gen.GetValue()) {
         // Frame generation was turned on from the status bar while a game runs. Earlier frames
         // were presented here, so none are in flight.
@@ -334,12 +336,19 @@ VkFormat PresentManager::GetFrameImageFormat(VkFormat image_view_format) const {
 
 void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat image_view_format,
                                    VkRenderPass rd, bool storage) {
+    CreateFrame(frame, width, height, GetFrameImageFormat(image_view_format), image_view_format, rd,
+                storage, memory_allocator);
+}
+
+void PresentManager::CreateFrame(Frame* frame, u32 width, u32 height, VkFormat frame_image_format,
+                                 VkFormat image_view_format, VkRenderPass rd, bool storage,
+                                 MemoryAllocator& allocator) {
     auto& dld = device.GetLogical();
 
     frame->width = width;
     frame->height = height;
     frame->format = image_view_format;
-    frame->image_format = GetFrameImageFormat(image_view_format);
+    frame->image_format = frame_image_format;
     frame->storage_capable = CanStoreToFrame(device.GetPhysical(), frame->image_format);
 
     const bool with_storage = storage && frame->storage_capable;
@@ -348,7 +357,7 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
         storage_usage = VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
-    frame->image = memory_allocator.CreateImage({
+    frame->image = allocator.CreateImage({
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
@@ -736,7 +745,14 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // keeps timing out) must not hold this frame for ever. The swapchain stays marked outdated,
     // so the next frame recreates it again (RomainROCH, #2626).
     u32 acquire_attempts = 0;
+#ifdef LICHII_ENABLE_VTX_HLE
+    const auto external_frame =
+        frame->external_submission ? std::optional{frame->index} : std::nullopt;
+    while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents,
+                                      external_frame)) {
+#else
     while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents)) {
+#endif
         if (++acquire_attempts >= MAX_PRESENT_ATTEMPTS) {
             DiscardFrame(frame);
             return;

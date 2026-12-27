@@ -194,6 +194,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             if (enet_host_service(client, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    // ENet delivers packets without data, which have no message id
+                    if (event.packet->dataLength == 0) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     switch (event.packet->data[0]) {
                     case IdProxyPacket:
                         HandleProxyPackets(&event);

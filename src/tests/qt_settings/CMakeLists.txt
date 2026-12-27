@@ -10,6 +10,12 @@ add_executable(qt_settings_tests
     ../../lichii/hotkeys.cpp
     ../../lichii/configuration/configuration_shared.cpp
     ../../lichii/configuration/configure_audio.cpp
+    ../../lichii/configuration/configure_input_player.cpp
+    ../../lichii/configuration/configure_input_player_widget.cpp
+    ../../lichii/configuration/configure_mouse_panning.cpp
+    ../../lichii/configuration/configure_touch_from_button.cpp
+    ../../lichii/configuration/configure_touch_widget.h
+    ../../lichii/configuration/input_profiles.cpp
     ../../lichii/configuration/shared_widget.cpp
     ../../lichii/game/artwork_image.cpp
     ../../lichii/game/search_field.cpp
@@ -32,6 +38,7 @@ add_executable(qt_settings_tests
     ../../lichii/spotlight/widgets.cpp
     ../../lichii/updater/update_dialog.cpp
     ../../lichii/util/controller_navigation.cpp
+    ../../lichii/util/limitable_input_dialog.cpp
     ../../../dist/qt_themes/lichii/spotlight.qrc
 )
 target_include_directories(qt_settings_tests PRIVATE ../..)

@@ -42,7 +42,8 @@ void SaveReadIds(const std::set<std::string>& ids) {
 } // namespace
 
 NewsStorage& NewsStorage::Instance() {
-    static NewsStorage s;
+    // Never destroyed: the news refresh runs on a thread of its own.
+    static auto& s = *new NewsStorage;
     return s;
 }
 

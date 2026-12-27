@@ -63,6 +63,24 @@ TEST_CASE("thumb: lsls r0, r1, #31", "[thumb]") {
     REQUIRE(jit.Cpsr() == 0xA0000030);  // N, C flags, Thumb, User-mode
 }
 
+TEST_CASE("thumb: VQSUB.U64 saturates without overwriting the next D register", "[thumb][A32]") {
+    ThumbTestEnv test_env;
+    Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
+    test_env.code_mem = {0xff32, 0x0214, 0xe7fe};
+    jit.SetCpsr(0x30);
+    jit.ExtRegs()[0] = 42;
+    jit.ExtRegs()[2] = 99;
+    jit.ExtRegs()[4] = 1;
+    jit.ExtRegs()[9] = 1;
+
+    CheckedRun([&]() { jit.Step(); });
+
+    CHECK(jit.ExtRegs()[0] == 0);
+    CHECK(jit.ExtRegs()[1] == 0);
+    CHECK(jit.ExtRegs()[2] == 99);
+    CHECK(jit.Fpscr() == (1U << 27));
+}
+
 TEST_CASE("thumb: revsh r4, r3", "[thumb]") {
     ThumbTestEnv test_env;
     Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
@@ -82,6 +100,29 @@ TEST_CASE("thumb: revsh r4, r3", "[thumb]") {
     REQUIRE(jit.Regs()[4] == 0x00007856);
     REQUIRE(jit.Regs()[15] == 2);
     REQUIRE(jit.Cpsr() == 0x00000030);  // Thumb, User-mode
+}
+
+TEST_CASE("thumb: adc.w r0, r1, #0xffffffff with a carry known to be set", "[thumb]") {
+    ThumbTestEnv test_env;
+    Dynarmic::A32::Jit jit{GetUserConfig(&test_env)};
+    test_env.code_mem = {
+        0xF05F, 0x4200,  // movs.w r2, #0x80000000
+        0xF141, 0x30FF,  // adc.w r0, r1, #0xffffffff
+        0xE7FE,          // b +#0
+    };
+    test_env.PadCodeMem();
+
+    jit.Regs()[1] = 0x12345678;
+    jit.Regs()[15] = 0;       // PC = 0
+    jit.SetCpsr(0x000001F0);  // Thumb, User-mode
+
+    test_env.ticks_left = 3;
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.Regs()[0] == 0x12345678);
+    REQUIRE(jit.Regs()[2] == 0x80000000);
+    REQUIRE(jit.Regs()[15] == 8);
+    REQUIRE(jit.Cpsr() == 0xA00001F0);  // N, C flags, Thumb, User-mode
 }
 
 TEST_CASE("thumb: ldr r3, [r3, #28]", "[thumb]") {

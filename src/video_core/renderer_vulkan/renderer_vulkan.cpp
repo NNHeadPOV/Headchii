@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -20,8 +24,15 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
+#include "core/nx2_protect_stats.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/capture.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "common/game_presets.h"
+#include "core/hle/nvn/hle_running.h"
+#include "video_core/renderer_vulkan/nvn/nvn_context.h"
+#include "video_core/renderer_vulkan/vtx_device_requirements.h"
+#endif
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/nx2_profile.h"
@@ -280,6 +291,44 @@ try
                 {"pipeline_binary", device.IsKhrPipelineBinarySupported()},
             },
     };
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (device.VtxRequested()) {
+        const auto& dispatch = device.GetDispatchLoader();
+        const VtxDeviceCapabilities caps{
+            .buffer_address = device.IsBufferDeviceAddressSupported() &&
+                              dispatch.vkGetBufferDeviceAddress != nullptr,
+            .shader_int64 = device.IsShaderInt64Supported(),
+            .timeline = device.HasTimelineSemaphore(),
+            .wait_semaphores = dispatch.vkWaitSemaphores != nullptr,
+            .get_counter = dispatch.vkGetSemaphoreCounterValue != nullptr,
+            .subgroup_size = device.GetDefaultSubgroupSize(),
+            .compute_warp_control = device.IsExtSubgroupSizeControlSupported() &&
+                                    device.IsGuestWarpSizeSupported(VK_SHADER_STAGE_COMPUTE_BIT),
+        };
+        if (const char* missing = caps.FallbackReason()) {
+            Settings::SetNvnFallbackReason(missing);
+            LOG_WARNING(Render_Vulkan, "{} Using the emulated GPU.", missing);
+        } else {
+            try {
+                nvn_context = std::make_unique<Nvn::Context>(
+                    device, scheduler, present_manager, render_window, gpu.ShaderNotify(),
+                    turbo_mode ? std::function<void()>{[this] { turbo_mode->QueueSubmitted(); }}
+                               : std::function<void()>{});
+                nvn_context->SetScreenshotRequests(renderer_settings);
+                if (Settings::GetCurrentProgramID() == Settings::MarioKartWorldProgramId) {
+                    present_manager.EnablePresentThread();
+                }
+                LOG_INFO(Render_Vulkan, "VTX-HLE Vulkan replay context created");
+            } catch (const std::exception& exception) {
+                nvn_context.reset();
+                const auto reason =
+                    fmt::format("VTX-HLE initialization failed: {}", exception.what());
+                Settings::SetNvnFallbackReason(reason);
+                LOG_ERROR(Render_Vulkan, "{} Using the emulated GPU.", reason);
+            }
+        }
+    }
+#endif
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
@@ -287,7 +336,16 @@ try
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+VideoCommon::Nvn::Sink* RendererVulkan::NvnSink() {
+    return nvn_context.get();
+}
+#endif
+
 RendererVulkan::~RendererVulkan() {
+#ifdef LICHII_ENABLE_VTX_HLE
+    nvn_context.reset();
+#endif
     scheduler.RegisterOnSubmit([] {});
 #ifdef HAS_FLYHIGH
     frame_gen.DrainFlyHighSubmissions();
@@ -399,6 +457,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #endif
 
     gpu.RendererFrameEndNotify();
+    Core::Nx2ProtectStats::ReportIfEnabled();
     rasterizer.TickFrame();
     if (trace) {
         const auto end = std::chrono::steady_clock::now();
@@ -424,6 +483,12 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 }
 
 HdrPresent RendererVulkan::UpdateHdrPresent() {
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (nvn_context) {
+        output_format = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+        return CaptureHdrPresent();
+    }
+#endif
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
     const u64 key = (monitor.Generation() << 8) |
                     (u64{static_cast<u8>(Settings::values.hdr_mode.GetValue())} << 4) |
@@ -538,6 +603,11 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
     if (!renderer_settings.screenshot_requested) {
         return;
     }
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (nvn_context) {
+        return;
+    }
+#endif
 
     const auto screenshot_layers = Tegra::FilterLayerStack(
         framebuffers, renderer_settings.screenshot_layer_stack, screenshot_layer_scratch);
@@ -570,6 +640,11 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
     }
     using namespace VideoCore::Capture;
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (nvn_context && Core::NvnHle::HleRunning()) {
+        return present_manager.CaptureSubmittedFrame();
+    }
+#endif
     std::vector<u8> out(VideoCore::Capture::TiledSize);
 
     if (!applet_frame.image) {
