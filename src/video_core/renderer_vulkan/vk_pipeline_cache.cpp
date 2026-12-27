@@ -34,6 +34,7 @@
 #include "common/settings.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/game_presets.h"
 #include "common/host_memory.h"
 #include "common/memory_detect.h"
 #include "common/scope_exit.h"
@@ -59,6 +60,7 @@
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_refused_shaders.h"
 #include "video_core/nx2_stutter_trace.h"
+#include "video_core/oot_network.h"
 #include "video_core/pipeline_cache_files.h"
 #include "video_core/renderer_vulkan/async_draw_policy.h"
 #include "video_core/renderer_vulkan/disabled_color_aliases.h"
@@ -958,6 +960,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .needs_lrz_disable = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
         .needs_typeless_read_formats = !formatless_reads,
         .support_storage_image_extended_formats = device.IsStorageImageExtendedFormatsSupported(),
+        .index_storage_buffer_array = profile.select_global_memory_buffer &&
+                                      device.IsStorageBufferArrayNonUniformIndexingSupported(),
     };
     // MoltenVK allows 16 samplers a stage, but more in sets from update-after-bind pools, which
     // it puts in Metal argument buffers. Layouts over the core limits take such a pool
@@ -2683,10 +2687,10 @@ namespace {
 /// checks and the bloom fix change the SPIR-V; the debug setting adds a create flag. `persisted`:
 /// whether the builds outlive the run, so neither the marker nor the progress of a run whose
 /// builds were dropped is taken by one that keeps them.
-u64 WarmVariant(bool persisted, const Device& device) {
+u64 WarmVariant(bool persisted, const Device& device, u64 emission_stamp) {
     const auto& resolution = Settings::values.resolution_info;
     return ComputePrecacheWarmVariant({
-        .emission_stamp = VideoCommon::ShaderWarm::EmissionStamp(),
+        .emission_stamp = emission_stamp,
         .resolution_active = resolution.active,
         .resolution_up_scale = resolution.up_scale,
         .resolution_down_shift = resolution.down_shift,
@@ -2716,10 +2720,23 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     const bool vulkan_cache = use_vulkan_pipeline_cache && !vulkan_pipeline_cache_filename.empty();
     const bool persisted = driver_cache || vulkan_cache;
     const bool progress_kept = driver_cache || (vulkan_cache && vulkan_pipeline_cache_restored);
+    const bool low_only = device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+                          !pipeline_binaries &&
+                          (title_id == Settings::KirbyAirRidersProgramId ||
+                           title_id == VideoCommon::OotNetwork::ProgramId) &&
+                          std::ranges::none_of(compute_cache, [](const auto& entry) {
+                              const u32 high = entry.first.local_memory_high_size;
+                              return high != AnyLocalMemory && high != 0;
+                          });
+    constexpr u64 before_low_only = 0x040cc308ae64fe7aULL;
+    constexpr u64 with_low_only = 0xd344b490f8cba243ULL;
+    const u64 emission = ShaderWarm::EmissionStamp();
+    const bool can_reuse_previous = emission == with_low_only;
+    const u64 variant = WarmVariant(persisted, device,
+                                    can_reuse_previous && !low_only ? before_low_only : emission);
     const auto stamp = [&](u64 entries) {
         return ShaderWarm::CurrentWarmStamp(warm_file, entries, device.GetDriverVersion(),
-                                            device.GetDeviceID(), CACHE_VERSION,
-                                            WarmVariant(persisted, device));
+                                            device.GetDeviceID(), CACHE_VERSION, variant);
     };
     // Compute programs of the precache file, unless a matching marker says they were built.
     size_t file_entries = 0;
@@ -2737,6 +2754,12 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     } else if (current && marker && marker->Matches(*current)) {
         LOG_INFO(Render_Vulkan, "Shader precache: compute programs already done for this driver");
     } else {
+        bool retry_local = false;
+        if (current && marker && low_only && can_reuse_previous) {
+            auto before = *current;
+            before.variant = WarmVariant(persisted, device, before_low_only);
+            retry_local = marker->Matches(before);
+        }
         if (current && progress_kept) {
             built_before = ShaderWarm::ReadWarmProgress(warm_file, *current);
         }
@@ -2775,6 +2798,10 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                 ComputePipelineCacheKey key;
                 file.read(reinterpret_cast<char*>(&key), sizeof(key));
                 ++file_entries;
+                if (retry_local &&
+                    (env.LocalMemorySize() == 0 || env.RecordedLocalMemoryHighSize())) {
+                    continue;
+                }
                 // Programs already in the disk cache were built above, and those an earlier
                 // precache built before it was skipped are in the driver's cache; leave them out.
                 const auto lookup = RecordLookupKey(key, env);
@@ -2790,10 +2817,11 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                 job_keys.push_back(progress_key);
                 const u64 cpu_bytes = TranslationBytes(env.MemorySize());
                 jobs.push_back({
-                    .translate = [this, lookup, &no_layout,
+                    .translate = [this, lookup, low_only, &no_layout,
                                   env = std::move(env)]() mutable -> Common::UniqueFunction<bool> {
-                        static const GuessMissing guess{};
-                        env.SetGuessMissing(&guess);
+                        static const GuessMissing defaults{};
+                        static const GuessMissing low{.low_only_local_memory = true};
+                        env.SetGuessMissing(low_only ? &low : &defaults);
                         ShaderPools pools;
                         auto pipeline =
                             CreateComputePipeline(pools, lookup, env, nullptr, false).pipeline;
@@ -4376,7 +4404,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             deferred_runtime_infos[stage_index] = runtime_info;
             deferred_translations[stage_index] = recorded[index];
             if (verify) {
-                reference_spirv[stage_index] = EmitSPIRV(profile, runtime_info, program, binding);
+                reference_spirv[stage_index] = EmitPipelineShader(
+                    profile, runtime_info, program, binding, key.unique_hashes[index]);
             }
         } else {
             const auto begin = std::chrono::steady_clock::now();
@@ -5184,6 +5213,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
         Shader::Optimization::SharedMemoryBoundsPass(program, max_shared_memory);
         program.shared_memory_size = max_shared_memory;
     }
+    KeepKnownRouting(program, key.unique_hash);
     std::unique_ptr<ComputePipeline> pipeline;
     const u64 ir_bytes = emit_pools ? IrBytes(std::span(&program, 1)) : 0;
     if (auto ir_reservation = emit_pools ? queued_ir.TryReserve(ir_bytes) : nullptr) {

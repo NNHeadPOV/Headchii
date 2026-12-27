@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -67,6 +70,7 @@ SWITCHABLE(OotAntiAliasing, false);
 SWITCHABLE(NvidiaDlssQuality, false);
 SWITCHABLE(NvidiaDlssPreset, false);
 SWITCHABLE(HdrMode, false);
+SWITCHABLE(GraphicsPath, false);
 SWITCHABLE(HdrSwapchain, false);
 SWITCHABLE(AspectRatio, true);
 SWITCHABLE(AstcDecodeMode, true);
@@ -361,6 +365,15 @@ struct Values {
     SwitchableSetting<RendererBackend, true> renderer_backend{linkage, RendererBackend::Vulkan,
                                                               "backend", Category::Renderer};
     SwitchableSetting<u32> vulkan_device{linkage, 0, "vulkan_device", Category::Renderer, Specialization::RuntimeList};
+    SwitchableSetting<GraphicsPath> graphics_path{linkage, GraphicsPath::Emulated, "graphics_path",
+                                                  Category::Renderer};
+#ifdef LICHII_ENABLE_VTX_HLE
+    SwitchableSetting<bool> nvn_in_pass_queries{linkage, true, "nvn_in_pass_queries", Category::Renderer};
+    SwitchableSetting<bool> nvn_pipeline_library{linkage, true, "nvn_pipeline_library", Category::Renderer};
+    SwitchableSetting<bool> nvn_sync_diet{linkage, true, "nvn_sync_diet", Category::Renderer};
+    SwitchableSetting<bool> nvn_shader_refresh{linkage, false, "nvn_shader_refresh", Category::Renderer};
+    SwitchableSetting<bool> nvn_smart_bc{linkage, true, "nvn_smart_bc", Category::RendererAdvanced};
+#endif
 
     // Graphics Settings
     void UpdateRescalingInfo(u64 program_id);
@@ -1245,6 +1258,24 @@ u64 GetCurrentProgramID();
 // Whether the program being loaded is a Switch 2 one (set by the core before the GPU starts).
 void SetCurrentProgramIsSwitch2(bool is_switch2);
 bool CurrentProgramIsSwitch2();
+
+enum class NvnHleReason {
+    EnvironmentOn,
+    EnvironmentOff,
+    SettingHle,
+    SettingEmulated,
+    NotSwitch2,
+};
+struct NvnHleChoice {
+    bool hle{};
+    NvnHleReason reason{NvnHleReason::SettingEmulated};
+};
+[[nodiscard]] NvnHleChoice ChooseNvnHle(const char* environment, GraphicsPath setting,
+                                       bool switch2_program);
+[[nodiscard]] NvnHleChoice ResolveNvnHle();
+[[nodiscard]] const char* NvnHleReasonText(NvnHleReason reason);
+void SetNvnFallbackReason(std::string reason);
+[[nodiscard]] std::string GetNvnFallbackReason();
 
 /// Whether GPU-written memory is flushed back when the CPU reads it: the setting, or a title
 /// that requires it.

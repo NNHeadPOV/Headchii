@@ -590,9 +590,9 @@ void SoftwareKeyboard::InitializeFrontendNormalKeyboard() {
 
     frontend.InitializeKeyboard(
         false, std::move(initialize_parameters),
-        [this](SwkbdResult result, std::u16string submitted_text, bool confirmed) {
+        WindowReply([this](SwkbdResult result, std::u16string submitted_text, bool confirmed) {
             SubmitTextNormal(result, submitted_text, confirmed);
-        },
+        }),
         {});
 }
 
@@ -600,9 +600,10 @@ void SoftwareKeyboard::InitializeFrontendInlineKeyboard(
     Core::Frontend::KeyboardInitializeParameters initialize_parameters) {
     frontend.InitializeKeyboard(
         true, std::move(initialize_parameters), {},
-        [this](SwkbdReplyType reply_type, std::u16string submitted_text, s32 cursor_position) {
+        WindowReply([this](SwkbdReplyType reply_type, std::u16string submitted_text,
+                           s32 cursor_position) {
             SubmitTextInline(reply_type, submitted_text, cursor_position);
-        });
+        }));
 }
 
 void SoftwareKeyboard::InitializeFrontendInlineKeyboardOld() {

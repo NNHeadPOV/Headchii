@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/common_types.h"
@@ -208,5 +209,55 @@ VkImageView FSR::Draw(const Device& device, Scheduler& scheduler, size_t image_i
 
     return *images.image_views[Rcas];
 }
+
+#ifdef LICHII_ENABLE_VTX_HLE
+std::shared_ptr<FSR::Recording> FSR::Record(const Device& device, vk::CommandBuffer cmdbuf,
+                                           VkImageView source_view, VkExtent2D input_extent,
+                                           VkRect2D crop) const {
+    const Images& images = m_dynamic_images.front();
+    auto recording = std::make_shared<Recording>();
+    recording->pool = CreateWrappedDescriptorPool(device, 2, 2);
+    const std::array layouts{*m_descriptor_set_layout, *m_descriptor_set_layout};
+    recording->sets = CreateWrappedDescriptorSets(recording->pool, layouts);
+    if (recording->sets.IsOutOfPoolMemory()) {
+        return {};
+    }
+    std::vector<VkDescriptorImageInfo> infos;
+    infos.reserve(2);
+    const std::array updates{
+        CreateWriteDescriptorSet(infos, *m_sampler, source_view, recording->sets[Easu], 0),
+        CreateWriteDescriptorSet(infos, *m_sampler, *images.image_views[Easu],
+                                 recording->sets[Rcas], 0),
+    };
+    device.GetLogical().UpdateDescriptorSets(updates, {});
+
+    PushConstants easu{};
+    PushConstants rcas{};
+    FsrEasuConOffset(easu.data(), easu.data() + 4, easu.data() + 8, easu.data() + 12,
+                     static_cast<f32>(crop.extent.width), static_cast<f32>(crop.extent.height),
+                     static_cast<f32>(input_extent.width), static_cast<f32>(input_extent.height),
+                     static_cast<f32>(m_extent.width), static_cast<f32>(m_extent.height),
+                     static_cast<f32>(crop.offset.x), static_cast<f32>(crop.offset.y));
+    FsrRcasCon(rcas.data(),
+               static_cast<float>(Settings::values.fsr_sharpening_slider.GetValue()) / 100.0f);
+
+    const auto draw = [&](FsrStage pass, VkPipeline pipeline, const PushConstants& constants) {
+        TransitionImageLayout(cmdbuf, *images.images[pass], VK_IMAGE_LAYOUT_GENERAL,
+                              VK_IMAGE_LAYOUT_UNDEFINED);
+        BeginRenderPass(cmdbuf, *m_renderpass, *images.framebuffers[pass], m_extent);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *m_pipeline_layout, 0,
+                                  recording->sets[pass], {});
+        cmdbuf.PushConstants(*m_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, constants);
+        cmdbuf.Draw(3, 1, 0, 0);
+        cmdbuf.EndRenderPass();
+        TransitionImageLayout(cmdbuf, *images.images[pass], VK_IMAGE_LAYOUT_GENERAL);
+    };
+    draw(Easu, *m_easu_pipeline, easu);
+    draw(Rcas, *m_rcas_pipeline, rcas);
+    recording->result = *images.image_views[Rcas];
+    return recording;
+}
+#endif
 
 } // namespace Vulkan

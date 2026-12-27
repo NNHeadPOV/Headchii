@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "common/common_funcs.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "common/logging.h"
+#endif
 #include "common/common_types.h"
 #include "common/settings_enums.h"
 #include "core/frontend/framebuffer_layout.h"
@@ -25,6 +28,12 @@ namespace Core::Frontend {
 class EmuWindow;
 class GraphicsContext;
 } // namespace Core::Frontend
+
+#ifdef LICHII_ENABLE_VTX_HLE
+namespace VideoCommon::Nvn {
+class Sink;
+}
+#endif
 
 namespace VideoCore {
 
@@ -72,6 +81,35 @@ struct RendererSettings {
     std::function<void(bool)> screenshot_complete_callback;
     Layout::FramebufferLayout screenshot_framebuffer_layout;
     Service::Nvnflinger::LayerStackId screenshot_layer_stack{Service::Nvnflinger::LayerStackId::Default};
+#ifdef LICHII_ENABLE_VTX_HLE
+    std::atomic<bool> screenshot_claimed{false};
+
+    [[nodiscard]] bool ClaimScreenshot() {
+        if (!screenshot_requested.load() || screenshot_claimed.exchange(true)) {
+            return false;
+        }
+        if (!screenshot_requested.load()) {
+            screenshot_claimed.store(false);
+            return false;
+        }
+        return true;
+    }
+
+    void ReleaseScreenshotClaim() {
+        screenshot_claimed.store(false);
+    }
+
+    void FinishScreenshot() {
+        screenshot_requested.store(false);
+        screenshot_claimed.store(false);
+    }
+
+    void FailScreenshot(std::string error) {
+        LOG_ERROR(Render, "VTX-HLE screenshot failed: {}", error);
+        screenshot_complete_callback(false);
+        FinishScreenshot();
+    }
+#endif
 };
 
 class RendererBase {
@@ -88,6 +126,12 @@ public:
 
     /// Get the tiled applet layer capture buffer
     virtual std::vector<u8> GetAppletCaptureBuffer() = 0;
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] virtual VideoCommon::Nvn::Sink* NvnSink() {
+        return nullptr;
+    }
+#endif
 
     [[nodiscard]] virtual RasterizerInterface* ReadRasterizer() = 0;
 

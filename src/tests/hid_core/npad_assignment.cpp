@@ -147,3 +147,67 @@ TEST_CASE("An applet's supported styles don't outlive it for the application", "
     CHECK(controller->GetNpadStyleIndex() == NpadStyleIndex::JoyconDual);
     CHECK(state.style_tag.raw == NpadStyleSet::JoyDual);
 }
+
+TEST_CASE("Newly added Joy-Cons populate their side's battery level", "[hid][npad]") {
+    using namespace Service::HID;
+    using Core::HID::NpadBatteryLevel;
+    using Core::HID::NpadIdType;
+    using Core::HID::NpadStyleIndex;
+    using Core::HID::NpadStyleSet;
+
+    ScopedSystemTestContext environment;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    auto& kernel = system.Kernel();
+    Kernel::KThread bootstrap{kernel};
+    REQUIRE(Kernel::KThread::InitializeDummyThread(system, &bootstrap, nullptr).IsSuccess());
+    kernel.SetCurrentEmuThread(&bootstrap);
+    kernel.Initialize();
+    SCOPE_EXIT {
+        system.CoreTiming().ClearPendingEvents();
+        kernel.Shutdown();
+        kernel.SetCurrentEmuThread(nullptr);
+        kernel.UnregisterKernelObject(&bootstrap);
+    };
+
+    constexpr u64 aruid = 1;
+    constexpr auto player = NpadIdType::Player1;
+    Service::KernelHelpers::ServiceContext service_context{system, "npad-test"};
+    auto applet_resource = std::make_shared<AppletResource>(system);
+    std::recursive_mutex shared_mutex;
+    NPad npad{system.HIDCore(), service_context};
+    npad.SetNpadExternals(applet_resource, &shared_mutex, std::make_shared<HandheldConfig>(),
+                          nullptr, nullptr, nullptr);
+    REQUIRE(applet_resource->RegisterAppletResourceUserId(aruid, true).IsSuccess());
+    REQUIRE(applet_resource->CreateAppletResource(aruid).IsSuccess());
+    REQUIRE(npad.RegisterAppletResourceUserId(aruid).IsSuccess());
+    REQUIRE(npad.ActivateNpadResource(aruid).IsSuccess());
+    REQUIRE(npad.Activate(aruid).IsSuccess());
+    REQUIRE(npad.SetSupportedNpadStyleSet(
+                    kernel, aruid,
+                    NpadStyleSet::JoyDual | NpadStyleSet::JoyLeft | NpadStyleSet::JoyRight)
+                .IsSuccess());
+
+    SharedMemoryFormat* shared_memory{};
+    REQUIRE(applet_resource->GetSharedMemoryFormat(&shared_memory, aruid).IsSuccess());
+    REQUIRE(shared_memory != nullptr);
+    const auto& state = shared_memory->npad.npad_entry[NpadIdTypeToIndex(player)].internal_state;
+
+    npad.AddNewControllerAt(kernel, aruid, NpadStyleIndex::JoyconLeft, player);
+    REQUIRE(state.style_tag.raw == NpadStyleSet::JoyLeft);
+    CHECK(state.battery_level_left == NpadBatteryLevel::Full);
+    CHECK(state.battery_level_dual == NpadBatteryLevel::Empty);
+    CHECK(state.battery_level_right == NpadBatteryLevel::Empty);
+
+    npad.AddNewControllerAt(kernel, aruid, NpadStyleIndex::JoyconRight, player);
+    REQUIRE(state.style_tag.raw == NpadStyleSet::JoyRight);
+    CHECK(state.battery_level_right == NpadBatteryLevel::Full);
+    CHECK(state.battery_level_dual == NpadBatteryLevel::Empty);
+    CHECK(state.battery_level_left == NpadBatteryLevel::Empty);
+
+    npad.AddNewControllerAt(kernel, aruid, NpadStyleIndex::JoyconDual, player);
+    REQUIRE(state.style_tag.raw == NpadStyleSet::JoyDual);
+    CHECK(state.battery_level_dual == NpadBatteryLevel::Full);
+    CHECK(state.battery_level_left == NpadBatteryLevel::Full);
+    CHECK(state.battery_level_right == NpadBatteryLevel::Full);
+}

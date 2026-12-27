@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <new>
 #include <utility>
 
 #include "video_core/renderer_vulkan/vk_multi_range_buffer.h"
@@ -195,11 +196,23 @@ void MultiRangeBufferCache::DrainRetired(u64 completed_tick) {
 
 void MultiRangeBufferCache::TickFrame(Scheduler& scheduler, u64 tick, u64 completed_tick) {
     ++frame;
+    // Reuse completed retirement slots before growing the list under memory pressure.
+    DrainRetired(completed_tick);
+    bool allocation_failed = false;
     erase_if(entries, [&](auto& item) {
         if (frame - item.second.last_used <= MAX_UNUSED_FRAMES) {
             return false;
         }
-        RetireEntry(scheduler, item.second);
+        if (allocation_failed) {
+            return false;
+        }
+        try {
+            RetireEntry(scheduler, item.second);
+        } catch (const std::bad_alloc&) {
+            // RetireEntry secures its slot before moving ownership. Keep the entry for a retry.
+            allocation_failed = true;
+            return false;
+        }
         return true;
     });
     for (Retired& entry : retired) {

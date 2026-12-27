@@ -43,6 +43,7 @@ add_library(video_core STATIC
     dirty_flags.h
     dma_pusher.cpp
     dma_pusher.h
+    dma_pusher_report.cpp
     due_composites.h
     engines/sw_blitter/blitter.cpp
     engines/sw_blitter/blitter.h
@@ -67,6 +68,7 @@ add_library(video_core STATIC
     engines/puller.h
     framebuffer_config.cpp
     framebuffer_config.h
+    front_sleep.h
     render_trace.h
     fsr.cpp
     fsr.h
@@ -303,6 +305,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_shader_cache_v2.h
     renderer_vulkan/vk_present_manager.cpp
     renderer_vulkan/vk_present_manager.h
+    renderer_vulkan/vk_present_submitted.cpp
     renderer_vulkan/vk_present_recovery.h
     renderer_vulkan/vk_query_cache.cpp
     renderer_vulkan/vk_query_cache.h
@@ -574,6 +577,7 @@ target_sources(video_core PRIVATE "${lowering_stamp}")
 file(GLOB_RECURSE emission_sources CONFIGURE_DEPENDS RELATIVE "${lowering_source_dir}"
      "${lowering_source_dir}/shader_recompiler/*.cpp" "${lowering_source_dir}/shader_recompiler/*.h"
      "${lowering_source_dir}/shader_recompiler/*.inc")
+list(FILTER emission_sources EXCLUDE REGEX "^shader_recompiler/vtx/")
 list(APPEND emission_sources ${lowering_sources}
      video_core/legends_za_upscale.h video_core/renderer_vulkan/legends_za_padding.h
      video_core/renderer_vulkan/pipeline_shader_emission.h video_core/shader_environment.cpp
@@ -732,3 +736,205 @@ if (ENABLE_FLYHIGH)
 endif()
 
 create_target_directory_groups(video_core)
+
+if (LICHII_ENABLE_VTX_HLE)
+    target_sources(video_core PRIVATE
+        buffer_cache/raw_coverage.h
+        buffer_cache/raw_global_table.h
+        game_frame_size.h
+        native_tensor_programs.h
+        nvn/guest_layouts.h
+        nvn/guest_memory.h
+        nvn/nvn_enums.inc
+        nvn/nvn_functions.inc
+        nvn/nvn_signatures.inc
+        nvn/nvn_types.h
+        nvn/queue_sync.cpp
+        nvn/queue_sync.h
+        nvn/record.h
+        nvn/recorder.cpp
+        nvn/recorder.h
+        nvn/recorder_commands.cpp
+        nvn/recorder_impl.h
+        nvn/shader/nvn_compute_bank.cpp
+        nvn/shader/nvn_compute_bank.h
+        nvn/shader/nvn_descriptor_layout.cpp
+        nvn/shader/nvn_descriptor_layout.h
+        nvn/shader/nvn_driver_layout.h
+        nvn/shader/nvn_handle_program.h
+        nvn/shader/nvn_program_map.cpp
+        nvn/shader/nvn_program_map.h
+        nvn/sink.h
+        nvn/sink_gate.cpp
+        nvn/sink_gate.h
+        nvn/state_layouts.h
+        nvn/submit_hashes.cpp
+        nvn/submit_hashes.h
+        nvn/timestamp_mode.cpp
+        nvn/timestamp_mode.h
+        nvn/uniform_snapshot.cpp
+        nvn/uniform_snapshot.h
+        nvn_draw_probe.cpp
+        nvn_draw_probe.h
+        pathdiff.cpp
+        pathdiff.h
+        renderer_vulkan/nvn/nvn_absent_shapes.h
+        renderer_vulkan/nvn/nvn_alias_gpu.cpp
+        renderer_vulkan/nvn/nvn_alias_gpu.h
+        renderer_vulkan/nvn/nvn_astc_gpu.cpp
+        renderer_vulkan/nvn/nvn_astc_gpu.h
+        renderer_vulkan/nvn/nvn_backing_log.h
+        renderer_vulkan/nvn/nvn_barrier.h
+        renderer_vulkan/nvn/nvn_barrier_track.h
+        renderer_vulkan/nvn/nvn_bc_encode.cpp
+        renderer_vulkan/nvn/nvn_bc_encode.h
+        renderer_vulkan/nvn/nvn_binding_repeats.h
+        renderer_vulkan/nvn/nvn_bindless.cpp
+        renderer_vulkan/nvn/nvn_bindless.h
+        renderer_vulkan/nvn/nvn_command_stream.cpp
+        renderer_vulkan/nvn/nvn_command_stream.h
+        renderer_vulkan/nvn/nvn_compile_claims.h
+        renderer_vulkan/nvn/nvn_compute.cpp
+        renderer_vulkan/nvn/nvn_compute_chain.h
+        renderer_vulkan/nvn/nvn_condition_lookahead.h
+        renderer_vulkan/nvn/nvn_condition_prefetch.h
+        renderer_vulkan/nvn/nvn_context.cpp
+        renderer_vulkan/nvn/nvn_context.h
+        renderer_vulkan/nvn/nvn_costsplit.cpp
+        renderer_vulkan/nvn/nvn_costsplit.h
+        renderer_vulkan/nvn/nvn_counters.cpp
+        renderer_vulkan/nvn/nvn_counters.h
+        renderer_vulkan/nvn/nvn_debug.cpp
+        renderer_vulkan/nvn/nvn_debug.h
+        renderer_vulkan/nvn/nvn_debug_capture.cpp
+        renderer_vulkan/nvn/nvn_debug_capture.h
+        renderer_vulkan/nvn/nvn_debug_read.h
+        renderer_vulkan/nvn/nvn_debug_requests.cpp
+        renderer_vulkan/nvn/nvn_descriptor_template.h
+        renderer_vulkan/nvn/nvn_diag_textures.cpp
+        renderer_vulkan/nvn/nvn_diag_textures.h
+        renderer_vulkan/nvn/nvn_discovery_writer.cpp
+        renderer_vulkan/nvn/nvn_discovery_writer.h
+        renderer_vulkan/nvn/nvn_draw.cpp
+        renderer_vulkan/nvn/nvn_draw.h
+        renderer_vulkan/nvn/nvn_draw_capture.cpp
+        renderer_vulkan/nvn/nvn_draw_clear.cpp
+        renderer_vulkan/nvn/nvn_draw_debug.cpp
+        renderer_vulkan/nvn/nvn_draw_descriptors.cpp
+        renderer_vulkan/nvn/nvn_draw_indirect.cpp
+        renderer_vulkan/nvn/nvn_draw_log.cpp
+        renderer_vulkan/nvn/nvn_draw_mesh.cpp
+        renderer_vulkan/nvn/nvn_draw_plan.h
+        renderer_vulkan/nvn/nvn_draw_probe.cpp
+        renderer_vulkan/nvn/nvn_draw_resources.cpp
+        renderer_vulkan/nvn/nvn_draw_resources.h
+        renderer_vulkan/nvn/nvn_draw_shadow.cpp
+        renderer_vulkan/nvn/nvn_exec.cpp
+        renderer_vulkan/nvn/nvn_format.cpp
+        renderer_vulkan/nvn/nvn_format.h
+        renderer_vulkan/nvn/nvn_gpu_profile.cpp
+        renderer_vulkan/nvn/nvn_gpu_profile.h
+        renderer_vulkan/nvn/nvn_gpu_writes.h
+        renderer_vulkan/nvn/nvn_handle_storage_memo.h
+        renderer_vulkan/nvn/nvn_host_import.cpp
+        renderer_vulkan/nvn/nvn_host_import.h
+        renderer_vulkan/nvn/nvn_impl.h
+        renderer_vulkan/nvn/nvn_input_use.cpp
+        renderer_vulkan/nvn/nvn_input_use.h
+        renderer_vulkan/nvn/nvn_line_guard.cpp
+        renderer_vulkan/nvn/nvn_line_guard.h
+        renderer_vulkan/nvn/nvn_mesh_indirect.cpp
+        renderer_vulkan/nvn/nvn_mesh_indirect.h
+        renderer_vulkan/nvn/nvn_movie_network.h
+        renderer_vulkan/nvn/nvn_pass_state.h
+        renderer_vulkan/nvn/nvn_pathdiff.cpp
+        renderer_vulkan/nvn/nvn_pending_write_index.h
+        renderer_vulkan/nvn/nvn_pipeline_backlog.h
+        renderer_vulkan/nvn/nvn_pipeline_cache.cpp
+        renderer_vulkan/nvn/nvn_pipeline_cache.h
+        renderer_vulkan/nvn/nvn_pipeline_cache_disk.cpp
+        renderer_vulkan/nvn/nvn_pipeline_discovery.h
+        renderer_vulkan/nvn/nvn_pipeline_disk.cpp
+        renderer_vulkan/nvn/nvn_pipeline_disk.h
+        renderer_vulkan/nvn/nvn_pipeline_gpl.cpp
+        renderer_vulkan/nvn/nvn_pipeline_library.cpp
+        renderer_vulkan/nvn/nvn_pipeline_library.h
+        renderer_vulkan/nvn/nvn_pipeline_padding.h
+        renderer_vulkan/nvn/nvn_pipeline_priority.h
+        renderer_vulkan/nvn/nvn_pipeline_impl.h
+        renderer_vulkan/nvn/nvn_pipeline_log.cpp
+        renderer_vulkan/nvn/nvn_pipeline_state.cpp
+        renderer_vulkan/nvn/nvn_pipeline_state.h
+        renderer_vulkan/nvn/nvn_pipeline_vk.cpp
+        renderer_vulkan/nvn/nvn_pipeline_warmup.cpp
+        renderer_vulkan/nvn/nvn_pool_mirror.cpp
+        renderer_vulkan/nvn/nvn_pool_mirror.h
+        renderer_vulkan/nvn/nvn_program_warmup.cpp
+        renderer_vulkan/nvn/nvn_program_warmup.h
+        renderer_vulkan/nvn/nvn_quad_indirect.cpp
+        renderer_vulkan/nvn/nvn_quad_indirect.h
+        renderer_vulkan/nvn/nvn_recipe_schedule.cpp
+        renderer_vulkan/nvn/nvn_recipe_schedule.h
+        renderer_vulkan/nvn/nvn_rescale.cpp
+        renderer_vulkan/nvn/nvn_rescale.h
+        renderer_vulkan/nvn/nvn_resources.cpp
+        renderer_vulkan/nvn/nvn_sampler_aniso.h
+        renderer_vulkan/nvn/nvn_scaled_copy.cpp
+        renderer_vulkan/nvn/nvn_scaled_copy.h
+        renderer_vulkan/nvn/nvn_screenshot.cpp
+        renderer_vulkan/nvn/nvn_screenshot.h
+        renderer_vulkan/nvn/nvn_sparse.cpp
+        renderer_vulkan/nvn/nvn_sparse.h
+        renderer_vulkan/nvn/nvn_sparse_layout.cpp
+        renderer_vulkan/nvn/nvn_sparse_layout.h
+        renderer_vulkan/nvn/nvn_sparse_writes.h
+        renderer_vulkan/nvn/nvn_storage.cpp
+        renderer_vulkan/nvn/nvn_storage_pressure.h
+        renderer_vulkan/nvn/nvn_submit_policy.h
+        renderer_vulkan/nvn/nvn_target_history.h
+        renderer_vulkan/nvn/nvn_texture_layout.cpp
+        renderer_vulkan/nvn/nvn_texture_layout.h
+        renderer_vulkan/nvn/nvn_uniform_snapshot.cpp
+        renderer_vulkan/nvn/nvn_uniform_snapshot.h
+        renderer_vulkan/nvn/nvn_untile_gpu.cpp
+        renderer_vulkan/nvn/nvn_untile_gpu.h
+        renderer_vulkan/nvn/nvn_untile_staging.h
+        renderer_vulkan/nvn/nvn_upload.cpp
+        renderer_vulkan/nvn/nvn_upload.h
+        renderer_vulkan/nvn/nvn_upscale.cpp
+        renderer_vulkan/nvn/nvn_vertex_stage.h
+        renderer_vulkan/nvn/nvn_vertex_stage_gpu.cpp
+        renderer_vulkan/nvn/nvn_vertex_stage_gpu.h
+        renderer_vulkan/nvn/nvn_viewport.h
+        renderer_vulkan/nvn/nvn_vtxcov.cpp
+        renderer_vulkan/nvn/nvn_vtxcov.h
+        renderer_vulkan/nvn/nvn_write_back.cpp
+        renderer_vulkan/nvn/nvn_write_back.h
+        renderer_vulkan/vk_raw_coverage.cpp
+        renderer_vulkan/vk_raw_coverage.h
+        renderer_vulkan/vk_viewport_scale.h
+        vulkan_common/cooperative_matrix.h
+        vulkan_common/vulkan_commands.inc
+        sampler_overrides.h
+        shader_log.cpp
+        shader_log.h
+        shader_log_title.h
+        upscaler.cpp
+        upscaler.h
+    )
+
+    set(NVN_TRANSLATION_EPOCH_SOURCE ${CMAKE_CURRENT_BINARY_DIR}/nvn_translation_epoch.cpp)
+    add_custom_target(nvn_translation_epoch
+        BYPRODUCTS ${NVN_TRANSLATION_EPOCH_SOURCE}
+        COMMAND ${CMAKE_COMMAND}
+            -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+            "-DLICHII_USE_BUNDLED_SIRIT=${LICHII_USE_BUNDLED_SIRIT}"
+            -DOUTPUT=${NVN_TRANSLATION_EPOCH_SOURCE}
+            -P ${PROJECT_SOURCE_DIR}/CMakeModules/GenerateTranslationEpoch.cmake
+        COMMENT "Hashing the shader translation sources"
+        VERBATIM
+    )
+    target_link_libraries(video_core PRIVATE vtx_shader_recompiler)
+    add_dependencies(video_core nvn_translation_epoch vtx_notices)
+    target_sources(video_core PRIVATE ${NVN_TRANSLATION_EPOCH_SOURCE})
+endif()

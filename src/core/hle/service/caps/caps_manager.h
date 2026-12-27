@@ -71,6 +71,9 @@ public:
                                 std::span<const u8> image_data);
 
     void FlipVerticallyOnWrite(bool flip);
+    Result GetCurrentDate(AlbumFileDateTime& date) const;
+    Result SaveImage(ApplicationAlbumEntry& out_entry, std::span<const u8> image, u64 title_id,
+                     const AlbumFileDateTime& date) const;
 
 private:
     static constexpr std::size_t NandAlbumFileLimit = 1000;
@@ -81,9 +84,6 @@ private:
     Result GetAlbumEntry(AlbumEntry& out_entry, const std::filesystem::path& path) const;
     Result LoadImage(std::span<u8> out_image, const std::filesystem::path& path, int width,
                      int height, ScreenShotDecoderFlag flag) const;
-    Result SaveImage(ApplicationAlbumEntry& out_entry, std::span<const u8> image, u64 title_id,
-                     const AlbumFileDateTime& date) const;
-
     AlbumFileDateTime ConvertToAlbumDateTime(u64 posix_time) const;
 
     bool is_mounted{};

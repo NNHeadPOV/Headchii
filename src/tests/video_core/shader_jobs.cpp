@@ -757,6 +757,8 @@ TEST_CASE("Shader jobs stay consistent with many producers", "[video_core][shade
                 const size_t index = static_cast<size_t>(producer * JobsPerProducer + i);
                 const auto priority = static_cast<ShaderJobPriority>(random() % 3);
                 Runs& run = runs[index];
+                const auto first_estimate = random() % 400;
+                const auto second_estimate = random() % 400;
                 handles[index] = scheduler.Submit(
                     TwoStageJob(
                         priority,
@@ -764,7 +766,7 @@ TEST_CASE("Shader jobs stay consistent with many producers", "[video_core][shade
                             ++run.cpu;
                             context.ReportCpuBytes(context.StopRequested() ? 0 : 100);
                         },
-                        [&run] { ++run.driver; }, random() % 400, random() % 400),
+                        [&run] { ++run.driver; }, first_estimate, second_estimate),
                     i % 2 == 0 ? &batch : nullptr);
                 const ShaderJobHandle& handle = handles[index];
                 switch (random() % 10) {

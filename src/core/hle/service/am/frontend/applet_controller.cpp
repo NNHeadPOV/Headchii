@@ -251,7 +251,7 @@ void Controller::Execute() {
         }
 
         frontend.ReconfigureControllers(
-            [this, require_complete_pair, caller_hid, caller_aruid](bool is_success) {
+            WindowReply([this, require_complete_pair, caller_hid, caller_aruid](bool is_success) {
                 if (is_success && require_complete_pair) {
                     const auto resources = caller_hid.lock();
                     is_success = resources &&
@@ -259,7 +259,7 @@ void Controller::Execute() {
                                      system.Kernel(), caller_aruid);
                 }
                 ConfigurationComplete(is_success);
-            },
+            }),
             parameters);
         break;
     }
@@ -303,6 +303,7 @@ void Controller::ConfigurationComplete(bool is_success) {
 }
 
 Result Controller::RequestExit() {
+    IgnoreWindowReplies();
     frontend.Close();
     R_SUCCEED();
 }

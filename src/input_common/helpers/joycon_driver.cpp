@@ -90,6 +90,7 @@ Common::Input::DriverResult JoyconDriver::InitializeDevice(const JoyconCallbacks
     rumble_protocol = std::make_unique<RumbleProtocol>(hidapi_handle);
 
     // Get fixed joycon info
+    device_type = handle_device_type;
     if (generic_protocol->GetVersionNumber(version) != Common::Input::DriverResult::Success) {
         // If this command fails the device doesn't accept configuration commands
         input_only_device = true;
@@ -100,9 +101,11 @@ Common::Input::DriverResult JoyconDriver::InitializeDevice(const JoyconCallbacks
         generic_protocol->GetColor(color);
         if (handle_device_type == ControllerType::Pro) {
             // Some 3rd party controllers aren't pro controllers
-            generic_protocol->GetControllerType(device_type);
-        } else {
-            device_type = handle_device_type;
+            ControllerType spi_device_type{};
+            if (generic_protocol->GetControllerType(spi_device_type) ==
+                Common::Input::DriverResult::Success) {
+                device_type = spi_device_type;
+            }
         }
         generic_protocol->GetSerialNumber(serial_number);
     }

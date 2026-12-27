@@ -155,6 +155,56 @@ struct Encoding {
     u32 mask = 0;
 };
 
+TEST_CASE("Single-precision arithmetic keeps unused lanes clear after scalar writes",
+          "[jit_codegen_options][scalar_upper]") {
+    for (const bool elide : {false, true}) {
+        RandomBlockEnv env;
+        ExclusiveMonitor monitor{1};
+        A64::UserConfig cfg{};
+        cfg.callbacks = &env;
+        cfg.global_monitor = &monitor;
+        cfg.enable_cycle_counting = false;
+        EnableCodegenOptions(cfg);
+        cfg.elide_redundant_zext = elide;
+        A64::Jit jit{cfg};
+        env.jit = &jit;
+        constexpr u32 ops[] = {0x1e202800U, 0x1e203800U, 0x1e200800U, 0x1e201800U};
+        for (size_t index = 0; index < 4; ++index) {
+            const u32 op = ops[index];
+            for (const bool clean_rhs : {false, true}) {
+                env.code_start += 0x100;
+                // FADD S0,S1,S1 and FADD S3,S2,S2. Use S3 or the original S2 as RHS.
+                env.code = {0x1e212820U, 0x1e222843U, op | (clean_rhs ? 3U : 2U) << 16, Svc0};
+                for (const bool dn : {false, true}) {
+                    for (const bool nan : {false, true}) {
+                        CAPTURE(elide, op, clean_rhs, dn, nan);
+                        const u32 a = nan ? 0x7fc01234U : 0x3f800000U;
+                        const u32 b = nan ? 0xff800123U : 0x3f800000U;
+                        const Vector lhs{0xaaaaaaaa00000000ULL | a, ~u64{0}};
+                        const Vector rhs{0xbbbbbbbb00000000ULL | b, ~u64{0}};
+                        jit.SetPC(env.code_start);
+                        jit.SetFpcr(u32(dn) << 25);
+                        jit.SetFpsr(0);
+                        jit.SetVector(1, lhs);
+                        jit.SetVector(2, rhs);
+                        jit.Run();
+                        const u32 payload = dn ? 0x7fc00000U : (clean_rhs ? a : 0xffc00123U);
+                        const u32 finite[] = {clean_rhs ? 0x40800000U : 0x40400000U,
+                                              clean_rhs ? 0U : 0x3f800000U,
+                                              clean_rhs ? 0x40800000U : 0x40000000U,
+                                              clean_rhs ? 0x3f800000U : 0x40000000U};
+                        CHECK(jit.GetVector(0)[0] == (nan ? payload : finite[index]));
+                        CHECK(jit.GetVector(0)[1] == 0);
+                        CHECK(jit.GetVector(1) == lhs);
+                        CHECK(jit.GetVector(2) == rhs);
+                        CHECK((jit.GetFpsr() & 1) == u32(nan));
+                    }
+                }
+            }
+        }
+    }
+}
+
 std::vector<Encoding> TestableEncodings() {
     const std::vector<std::tuple<std::string, const char*>> list{
 #define INST(fn, name, bitstring) {#fn, bitstring},
@@ -854,7 +904,8 @@ void CheckFPMemoryFaults() {
         const u32 rn = rand(6) << 5;
         const u32 pair = rand(128) << 15 | rt2 << 10 | rn | rt;
         const u32 single = rand(32) << 10 | rn | rt;
-        const u32 regs = rand(8) << 16 | rand(8) << 5 | rt;
+        const u32 rm = rand(8) << 16;
+        const u32 regs = rm | rand(8) << 5 | rt;
         switch (rand(16)) {
         case 0: return 0xBD400000 | single; // ldr s
         case 1: return 0xBD000000 | single; // str s
@@ -868,10 +919,19 @@ void CheckFPMemoryFaults() {
         case 9: return 0x3D800000 | single; // str q
         case 10: return 0x0EA08400 | regs;  // add v.2s
         case 11: return 0x4EE08400 | regs;  // add v.2d
-        case 12: return 0x1E260000 | rand(8) << 5 | (8 + rand(8)); // fmov w, s
+        case 12: { // fmov w, s
+            const u32 source = rand(8) << 5;
+            return 0x1E260000 | source | (8 + rand(8));
+        }
         case 13: return 0x9E670000 | (8 + rand(8)) << 5 | rt;      // fmov d, x
-        case 14: return 0xF9400000 | rand(32) << 10 | rn | (8 + rand(8)); // ldr x
-        default: return 0xF9000000 | rand(32) << 10 | rn | (8 + rand(8)); // str x
+        case 14: { // ldr x
+            const u32 offset = rand(32) << 10;
+            return 0xF9400000 | offset | rn | (8 + rand(8));
+        }
+        default: { // str x
+            const u32 offset = rand(32) << 10;
+            return 0xF9000000 | offset | rn | (8 + rand(8));
+        }
         }
     };
     for (size_t iteration = 0; iteration < 200; ++iteration) {

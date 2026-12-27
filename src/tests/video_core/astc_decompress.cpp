@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -72,6 +73,64 @@ u64 BlockModesHash(u32 block_width, u32 block_height) {
 }
 
 } // Anonymous namespace
+
+#ifdef LICHII_ENABLE_VTX_HLE
+TEST_CASE("ASTC stand-ins retain colour and alpha across blocks and padding",
+          "[astc_decompress][vtxhle]") {
+    using namespace Tegra::Texture::ASTC;
+    constexpr std::array<u8, 16> grey{0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                      0,    0x80, 0,    0x80, 0,    0x80, 0xFF, 0xFF};
+    auto coloured = grey;
+    coloured[10] = 1;
+    auto translucent = grey;
+    translucent[15] = 0x80;
+    CHECK(ClassifyChannels(grey, 8, 8) == Channels::Luminance);
+    CHECK(ClassifyChannels(coloured, 8, 8) == Channels::Rgb);
+    CHECK(ClassifyChannels(translucent, 8, 8) == Channels::LuminanceAlpha);
+    std::vector<u8> texture(16);
+    bool empty{};
+    CHECK(ClassifyChannels(texture, 8, 8, &empty) == Channels::Luminance);
+    CHECK(empty);
+    texture.insert(texture.end(), coloured.begin(), coloured.end());
+    CHECK(ClassifyChannels(texture, 8, 8, &empty) == Channels::Rgb);
+    CHECK_FALSE(empty);
+    CHECK(IsOpaque(texture));
+    texture.insert(texture.end(), translucent.begin(), translucent.end());
+    CHECK(ClassifyChannels(texture, 8, 8, &empty) == Channels::Rgba);
+    CHECK_FALSE(empty);
+    CHECK_FALSE(IsOpaque(texture));
+
+    auto invalid = grey;
+    invalid[1] = 0x0D;
+    invalid[2] = invalid[3] = invalid[4] = 0;
+    CHECK(ClassifyChannels(invalid, 8, 8) == Channels::Rgba);
+    CHECK(IsOpaque(invalid));
+}
+
+TEST_CASE("ASTC stand-in channel selection accounts for the block footprint and weight planes",
+          "[astc_decompress][vtxhle]") {
+    using namespace Tegra::Texture::ASTC;
+    constexpr std::array<u8, 16> wide_grid{4};
+    CHECK(ClassifyChannels(wide_grid, 12, 12) == Channels::Luminance);
+    CHECK(ClassifyChannels(wide_grid, 4, 4) == Channels::Rgba);
+
+    constexpr std::array expected{
+        Channels::Luminance,      Channels::Luminance,      Channels::Rgba, Channels::Rgba,
+        Channels::LuminanceAlpha, Channels::LuminanceAlpha, Channels::Rgb,  Channels::Rgba,
+        Channels::Rgb,            Channels::Rgb,            Channels::Rgba, Channels::Rgba,
+        Channels::Rgba,           Channels::Rgba,           Channels::Rgba, Channels::Rgba,
+    };
+    for (u32 mode = 0; mode < expected.size(); ++mode) {
+        const std::array<u8, 16> block{0x42, static_cast<u8>(mode << 5), static_cast<u8>(mode >> 3)};
+        CAPTURE(mode);
+        CHECK(ClassifyChannels(block, 4, 4) == expected[mode]);
+    }
+    std::array<u8, 16> dual_plane{0x42, 0x04};
+    CHECK(ClassifyChannels(dual_plane, 4, 4) == Channels::Rgb);
+    dual_plane[7] = 0xC0;
+    CHECK(ClassifyChannels(dual_plane, 4, 4) == Channels::Luminance);
+}
+#endif
 
 #ifdef NDEBUG
 // Invalid random blocks hit assert(false) in the decoder, so this runs in release builds only.

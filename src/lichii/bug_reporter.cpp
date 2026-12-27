@@ -18,6 +18,7 @@
 #include "common/crash_record.h"
 #include "common/logging.h"
 #include "core/core.h"
+#include "core/debugger/nx2_report_parts.h"
 #include "lichii/automatic_reports_dialog.h"
 #include "lichii/bug_report_dialog.h"
 #include "lichii/bug_reporter.h"
@@ -91,6 +92,7 @@ BugReporter::BugReporter(Core::System& system_, QWidget* area_, QWidget* window_
         });
         heartbeat.start(1000);
         stall_watch = std::make_unique<Core::Nx2Debug::StallWatch>(system);
+        VideoCore::g_reports_bad_commands.store(true, std::memory_order_relaxed);
     }
     if (server.empty()) {
         return;
@@ -391,11 +393,14 @@ void BugReporter::SetGame(u64 program_id, std::string title, std::string version
     facts.gpu = std::move(gpu);
     facts.gpu_driver.clear();
     facts.gpu_api.clear();
+    facts.vtx_hle_active.reset();
     if (system.IsPoweredOn()) {
-        const auto& device = system.Renderer().GetDeviceInfo();
+        auto& renderer = system.Renderer();
+        const auto& device = renderer.GetDeviceInfo();
         facts.gpu = device.model;
         facts.gpu_driver = device.driver;
         facts.gpu_api = device.api_version;
+        facts.vtx_hle_active = Core::Nx2Debug::VtxHleActive(renderer);
     }
     if (automatic) {
         Common::CrashRecord::SetContext(BugReports::SessionContext(facts));

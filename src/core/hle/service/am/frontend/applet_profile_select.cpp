@@ -94,8 +94,9 @@ void ProfileSelect::Execute() {
         break;
     }
 
-    frontend.SelectProfile([this](std::optional<Common::UUID> uuid) { SelectionComplete(uuid); },
-                           parameters);
+    frontend.SelectProfile(
+        WindowReply([this](std::optional<Common::UUID> uuid) { SelectionComplete(uuid); }),
+        parameters);
 }
 
 void ProfileSelect::SelectionComplete(std::optional<Common::UUID> uuid) {
@@ -118,6 +119,7 @@ void ProfileSelect::SelectionComplete(std::optional<Common::UUID> uuid) {
 }
 
 Result ProfileSelect::RequestExit() {
+    IgnoreWindowReplies();
     frontend.Close();
     R_SUCCEED();
 }

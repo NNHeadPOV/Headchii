@@ -14,6 +14,7 @@
 #include <QHBoxLayout>
 #include <QImage>
 #include <QPainter>
+#include <QPointer>
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QVBoxLayout>
@@ -27,6 +28,7 @@
 #endif
 
 #include "lichii/spotlight/dialog.h"
+#include "lichii/spotlight/stopping_overlay.h"
 #include "lichii/spotlight/top_bar.h"
 #include "qt_common/config/uisettings.h"
 
@@ -519,6 +521,43 @@ private slots:
                      reinterpret_cast<LPARAM>(LoadIconW(nullptr, IDI_APPLICATION)));
         QVERIFY(recalculator.count > 1);
         QVERIFY(client_fills_window());
+    }
+
+    void TakesTheMouseAfterEnteringFullscreenWhileBlocked() {
+        TestClientFrameWindow window;
+        window.resize(640, 360);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        const auto enabled = [&window] {
+            return IsWindowEnabled(reinterpret_cast<HWND>(window.internalWinId())) != FALSE;
+        };
+        QVERIFY(enabled());
+
+        // A game stops in Big Picture: the main window goes back to fullscreen before the overlay
+        // is gone.
+        QPointer<Spotlight::StoppingOverlay> overlay =
+            new Spotlight::StoppingOverlay(&window, QString{}, &window);
+        QTRY_VERIFY(overlay->isVisible());
+        QTRY_VERIFY(!enabled());
+        overlay->deleteLater();
+        window.showFullScreen();
+        QTRY_VERIFY(overlay.isNull());
+        QVERIFY(enabled());
+
+        window.showNormal();
+        QApplication::processEvents();
+        QVERIFY(!window.isFullScreen());
+        QVERIFY(enabled());
+
+        // A window that is still blocked stays disabled.
+        overlay = new Spotlight::StoppingOverlay(&window, QString{}, &window);
+        QTRY_VERIFY(overlay->isVisible());
+        window.showFullScreen();
+        window.showNormal();
+        QApplication::processEvents();
+        QVERIFY(!enabled());
+        delete overlay;
+        QVERIFY(enabled());
     }
 
     void PreservesHitTestResizeMaximizeRestoreAndFullscreen() {
