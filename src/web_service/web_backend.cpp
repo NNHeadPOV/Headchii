@@ -7,6 +7,7 @@
 #include <array>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include <fmt/ranges.h>
 #include "common/httplib.h"
@@ -14,6 +15,7 @@
 #include "common/net/ca_store.h"
 
 #include "common/logging.h"
+#include "common/string_util.h"
 #include "web_service/web_backend.h"
 #include "web_service/web_result.h"
 
@@ -23,17 +25,31 @@ constexpr std::array<const char, 1> API_VERSION{'1'};
 
 constexpr std::size_t TIMEOUT_SECONDS = 30;
 
+std::string ServerOrigin(std::string_view address) {
+    constexpr std::string_view separator{"://"};
+    std::string scheme{"https"};
+    if (const auto end = address.find(separator); end != std::string_view::npos) {
+        scheme = Common::ToLower(std::string{address.substr(0, end)});
+        address.remove_prefix(end + separator.size());
+    }
+    while (address.starts_with('/')) {
+        address.remove_prefix(1);
+    }
+    while (address.ends_with('/')) {
+        address.remove_suffix(1);
+    }
+    if (address.empty() || (scheme != "https" && scheme != "http")) {
+        return {};
+    }
+    return fmt::format("{}{}{}", scheme, separator, address);
+}
+
 struct Client::Impl {
     Impl(std::string host_, std::string username_, std::string token_)
-        : host{std::move(host_)}, username{std::move(username_)}, token{std::move(token_)} {
+        : host{ServerOrigin(host_)}, username{std::move(username_)}, token{std::move(token_)} {
         std::scoped_lock lock{jwt_cache.mutex};
         if (this->username == jwt_cache.username && this->token == jwt_cache.token) {
             jwt = jwt_cache.jwt;
-        }
-
-        // Normalize host expression
-        if (!this->host.empty() && this->host.back() == '/') {
-            static_cast<void>(this->host.pop_back());
         }
     }
 
@@ -42,18 +58,24 @@ struct Client::Impl {
                              const std::string& data, bool allow_anonymous,
                              const std::string& accept) {
         if (jwt.empty()) {
-            UpdateJWT();
-        }
-
-        if (jwt.empty() && !allow_anonymous) {
-            LOG_ERROR(WebService, "Credentials must be provided for authenticated requests");
-            return WebResult{WebResult::Code::CredentialsMissing, "Credentials needed", ""};
+            const WebResult login = UpdateJWT();
+            if (login.result_code != WebResult::Code::Success && !allow_anonymous) {
+                LOG_ERROR(WebService, "{} {}: {}", method, path, login.result_string);
+                return login;
+            }
         }
 
         auto result = GenericRequest(method, path, data, accept, jwt);
         if (result.result_string == "401") {
             // Try again with new JWT
-            UpdateJWT();
+            const WebResult login = UpdateJWT();
+            if (login.result_code != WebResult::Code::Success) {
+                if (allow_anonymous) {
+                    return result;
+                }
+                LOG_ERROR(WebService, "{} {}: {}", method, path, login.result_string);
+                return login;
+            }
             result = GenericRequest(method, path, data, accept, jwt);
         }
 
@@ -70,14 +92,22 @@ struct Client::Impl {
                              const std::string& data, const std::string& accept,
                              const std::string& jwt_ = "", const std::string& username_ = "",
                              const std::string& token_ = "") {
+        if (host.empty()) {
+            LOG_ERROR(WebService, "Invalid web service address");
+            return WebResult{WebResult::Code::InvalidURL, "Invalid URL", ""};
+        }
         if (cli == nullptr) {
             cli = std::make_unique<httplib::Client>(host.c_str());
-            cli->set_connection_timeout(TIMEOUT_SECONDS);
-            cli->set_read_timeout(TIMEOUT_SECONDS);
-            cli->set_write_timeout(TIMEOUT_SECONDS);
-            Common::Net::ConfigureCaStore(*cli);
+            // An address with a bad port leaves no client to configure
+            if (cli->is_valid()) {
+                cli->set_connection_timeout(TIMEOUT_SECONDS);
+                cli->set_read_timeout(TIMEOUT_SECONDS);
+                cli->set_write_timeout(TIMEOUT_SECONDS);
+                Common::Net::ConfigureCaStore(*cli);
+            }
         }
-        if (!cli->is_valid()) {
+        // For an address it can't parse, such as "https://[::1", httplib makes a client without TLS
+        if (!cli->is_valid() || (host.starts_with("https://") && cli->tls_context() == nullptr)) {
             LOG_ERROR(WebService, "Invalid URL {}", host + path);
             return WebResult{WebResult::Code::InvalidURL, "Invalid URL", ""};
         }
@@ -92,6 +122,11 @@ struct Client::Impl {
                 {std::string("x-username"), username_},
                 {std::string("x-token"), token_},
             };
+        }
+
+        if (!params.empty() && !warned_plain && host.starts_with("http://")) {
+            LOG_WARNING(WebService, "The account is sent to {} without encryption", host);
+            warned_plain = true;
         }
 
         params.emplace(std::string("api-version"),
@@ -109,7 +144,8 @@ struct Client::Impl {
         httplib::Result result = cli->send(request);
 
         if (!result) {
-            LOG_ERROR(WebService, "{} to {} returned null", method, host + path);
+            LOG_ERROR(WebService, "{} to {} failed: {}", method, host + path,
+                      httplib::to_string(result.error()));
             return WebResult{WebResult::Code::LibError, "Null response", ""};
         }
 
@@ -125,7 +161,7 @@ struct Client::Impl {
 
         if (content_type == response.headers.end()) {
             LOG_ERROR(WebService, "{} to {} returned no content", method, host + path);
-            return WebResult{WebResult::Code::WrongContent, "", ""};
+            return WebResult{WebResult::Code::WrongContent, "No content", ""};
         }
 
         if (content_type->second.find(accept) == std::string::npos) {
@@ -137,20 +173,25 @@ struct Client::Impl {
     }
 
     // Retrieve a new JWT from given username and token
-    void UpdateJWT() {
+    WebResult UpdateJWT() {
         if (username.empty() || token.empty()) {
-            return;
+            return WebResult{WebResult::Code::CredentialsMissing, "Credentials needed", ""};
         }
 
         auto result = GenericRequest("POST", "/jwt/internal", "", "text/html", "", username, token);
+        if (result.result_code == WebResult::Code::Success && result.returned_data.empty()) {
+            result = WebResult{WebResult::Code::WrongContent, "Empty reply", ""};
+        }
         if (result.result_code != WebResult::Code::Success) {
-            LOG_ERROR(WebService, "UpdateJWT failed");
+            // Not just the number of an HTTP error, which would seem to be about the request
+            result.result_string = fmt::format("Login failed: {}", result.result_string);
         } else {
             std::scoped_lock lock{jwt_cache.mutex};
             jwt_cache.username = username;
             jwt_cache.token = token;
             jwt_cache.jwt = jwt = result.returned_data;
         }
+        return result;
     }
 
     std::string host;
@@ -158,6 +199,7 @@ struct Client::Impl {
     std::string token;
     std::string jwt;
     std::unique_ptr<httplib::Client> cli;
+    bool warned_plain{};
 
     struct JWTCache {
         std::mutex mutex;

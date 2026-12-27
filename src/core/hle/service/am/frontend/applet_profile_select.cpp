@@ -41,12 +41,12 @@ void ProfileSelect::Initialize() {
     switch (profile_select_version) {
     case ProfileSelectAppletVersion::Version1:
         ASSERT(user_config.size() == sizeof(UiSettingsV1));
-        std::memcpy(&config_old, user_config.data(), sizeof(UiSettingsV1));
+        ReadArgument(config_old, user_config);
         break;
     case ProfileSelectAppletVersion::Version2:
     case ProfileSelectAppletVersion::Version3:
         ASSERT(user_config.size() == sizeof(UiSettings));
-        std::memcpy(&config, user_config.data(), sizeof(UiSettings));
+        ReadArgument(config, user_config);
         break;
     default:
         UNIMPLEMENTED_MSG("Unknown profile_select_version = {}", profile_select_version);
@@ -94,8 +94,9 @@ void ProfileSelect::Execute() {
         break;
     }
 
-    frontend.SelectProfile([this](std::optional<Common::UUID> uuid) { SelectionComplete(uuid); },
-                           parameters);
+    frontend.SelectProfile(
+        WindowReply([this](std::optional<Common::UUID> uuid) { SelectionComplete(uuid); }),
+        parameters);
 }
 
 void ProfileSelect::SelectionComplete(std::optional<Common::UUID> uuid) {
@@ -118,6 +119,7 @@ void ProfileSelect::SelectionComplete(std::optional<Common::UUID> uuid) {
 }
 
 Result ProfileSelect::RequestExit() {
+    IgnoreWindowReplies();
     frontend.Close();
     R_SUCCEED();
 }

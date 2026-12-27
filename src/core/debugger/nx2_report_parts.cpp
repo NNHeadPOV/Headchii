@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <iterator>
 #include <list>
 #include <optional>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <fmt/chrono.h>
@@ -16,19 +20,28 @@
 #include "common/fs/fs_util.h"
 #include "common/memory_detect.h"
 #include "common/nx2_activity.h"
+#include "common/settings.h"
 #include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/nx2_report_parts.h"
 #include "core/debugger/nx2_report_text.h"
+#include "core/debugger/nx2_session_use.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_light_lock.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_readable_event.h"
 #include "core/hle/kernel/k_scheduler.h"
+#include "core/hle/kernel/k_synchronization_object.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/kernel.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/hle_running.h"
+#endif
+#include "core/hle/service/kernel_helpers.h"
 #include "video_core/nx2_refused_shaders.h"
+#include "video_core/renderer_base.h"
 
 namespace Core::Nx2Debug {
 namespace {
@@ -44,6 +57,33 @@ constexpr size_t MaxModFolderDepth = 32;
 
 double Rounded(double value, double steps) {
     return std::round(value * steps) / steps;
+}
+
+std::string_view VtxFallback(Settings::NvnHleReason reason, bool vulkan) {
+    if (reason == Settings::NvnHleReason::NotSwitch2) {
+        return Settings::NvnHleReasonText(reason);
+    }
+#ifndef LICHII_ENABLE_VTX_HLE
+    return "This build does not include VTX-HLE.";
+#else
+    constexpr auto known = std::to_array<std::string_view>({
+        "This game has no supported NVN graphics entry point.",
+        "VTX-HLE requires Vulkan buffer device addresses and 64-bit shader integers.",
+        "VTX-HLE requires Vulkan timeline semaphores.",
+        "VTX-HLE requires the Vulkan command vkWaitSemaphores.",
+        "VTX-HLE requires the Vulkan command vkGetSemaphoreCounterValue.",
+        "VTX-HLE requires compute subgroups of at least 32 lanes or support for "
+        "requesting a 32-lane compute subgroup.",
+    });
+    const auto failure = Settings::GetNvnFallbackReason();
+    if (const auto found = std::ranges::find(known, failure); found != known.end()) {
+        return *found;
+    }
+    if (failure.starts_with("VTX-HLE initialization failed:")) {
+        return "VTX-HLE initialization failed.";
+    }
+    return vulkan ? "VTX-HLE is inactive." : "VTX-HLE requires Vulkan.";
+#endif
 }
 
 /// Whether folder is a link to a place outside parent, whose files are not the mod's own.
@@ -99,6 +139,14 @@ json BuildList(const std::vector<Activity::Build>& builds, s64 now_ns) {
     return list;
 }
 
+/// A kernel object that a guest thread waits for.
+struct WaitObject {
+    u32 id; ///< The same for every thread of the report that waits for this object
+    const char* type;
+    std::string name;
+    std::optional<u64> thread; ///< The thread whose exit signals it
+};
+
 struct GuestThread {
     Kernel::KThread* thread;
     u64 id;
@@ -109,7 +157,32 @@ struct GuestThread {
     u64 wait_key;
     u64 wait_address;
     std::optional<u64> lock_owner;
+    std::vector<WaitObject> objects;
 };
+
+using ObjectIds = std::unordered_map<const Kernel::KSynchronizationObject*, u32>;
+
+/// Needs the scheduler lock, which keeps the waiting thread and so its objects in place. The lock
+/// of the event names is only ever held to look one up or change it, so no stuck thread has it.
+std::vector<WaitObject> WaitObjects(Kernel::KernelCore& kernel, const Kernel::KThread& thread,
+                                    ObjectIds& ids) {
+    std::vector<WaitObject> objects;
+    for (const Kernel::KSynchronizationObject* const object :
+         thread.GetWaitObjectsForDebugging(kernel)) {
+        const u32 id = ids.try_emplace(object, static_cast<u32>(ids.size() + 1)).first->second;
+        WaitObject& wait = objects.emplace_back();
+        wait.id = id;
+        wait.type = object->GetTypeName();
+        if (const auto* const event = object->DynamicCast<const Kernel::KReadableEvent*>()) {
+            wait.name = Service::KernelHelpers::ServiceContext::GetEventName(event->GetParent());
+        } else if (const auto* const target = object->DynamicCast<const Kernel::KThread*>()) {
+            wait.thread = target->GetThreadId();
+        } else if (const auto* const process = object->DynamicCast<const Kernel::KProcess*>()) {
+            wait.name = process->GetName();
+        }
+    }
+    return objects;
+}
 
 std::string Describe(const GuestThread& guest) {
     std::string text = fmt::format("t{} prio {} core {}: {}{}", guest.id, guest.priority,
@@ -123,7 +196,48 @@ std::string Describe(const GuestThread& guest) {
     return text;
 }
 
+/// A line with the objects a thread waits for, or nothing.
+std::string DescribeWait(const GuestThread& guest) {
+    std::string text;
+    for (const WaitObject& object : guest.objects) {
+        text += fmt::format("{}{} #{}", text.empty() ? "    waits for " : " or ", object.type,
+                            object.id);
+        if (!object.name.empty()) {
+            text += fmt::format(" \"{}\"", object.name);
+        }
+        if (object.thread) {
+            text += fmt::format(" (exit of t{})", *object.thread);
+        }
+    }
+    return text.empty() ? text : text + '\n';
+}
+
 } // Anonymous namespace
+
+bool VtxHleActive(VideoCore::RendererBase& renderer) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    return renderer.NvnSink() && NvnHle::HleRenderEntryReady();
+#else
+    return false;
+#endif
+}
+
+json GpuReport(const VideoCore::RendererDeviceInfo& device, bool vulkan,
+               Settings::NvnHleChoice choice, bool vtx_active) {
+    const bool selected = Settings::values.graphics_path.GetValue() == Settings::GraphicsPath::Hle;
+    const bool requested = choice.hle || choice.reason == Settings::NvnHleReason::NotSwitch2;
+    json gpu = {{"renderer", vulkan ? "vulkan" : "other"},
+                {"device", device.model},
+                {"driver", device.driver},
+                {"api", device.api_version.empty() ? device.api : device.api_version},
+                {"graphics_path_setting", selected ? "vtx_hle" : "emulated"},
+                {"graphics_path", vtx_active ? "vtx_hle" : "emulated"},
+                {"vtx_hle_requested", requested}};
+    if (requested && !vtx_active) {
+        gpu["vtx_hle_fallback"] = VtxFallback(choice.reason, vulkan);
+    }
+    return gpu;
+}
 
 std::string_view ReportState(const Liveness& live) {
     if (!live.powered) {
@@ -176,14 +290,15 @@ json FrameHistory(std::span<const s64> present_ns, s64 now_ns) {
             {"slow_frames", std::move(slow)}};
 }
 
-json GpuLoadReport(s64 begin_ns, s64 now_ns) {
+static json GpuLoad(s64 begin_ns, s64 end_ns, s64 report_ns) {
+    const bool after = begin_ns >= report_ns;
     json samples = json::array();
     double percent = 0;
     double busy_ms = 0;
     double frame_ms = 0;
     for (const Activity::GpuSample& sample : Activity::GpuSamplesSince(begin_ns)) {
         const s64 frame_ns = sample.end_ns - sample.begin_ns;
-        if (frame_ns <= 0 || sample.end_ns > now_ns) {
+        if (frame_ns <= 0 || sample.end_ns > end_ns || (after && sample.begin_ns < begin_ns)) {
             continue;
         }
         const double load = (std::min)(100.0, static_cast<double>(sample.busy_ns) * 100.0 /
@@ -191,7 +306,8 @@ json GpuLoadReport(s64 begin_ns, s64 now_ns) {
         percent += load;
         busy_ms += static_cast<double>(sample.busy_ns) / 1e6;
         frame_ms += static_cast<double>(frame_ns) / 1e6;
-        samples.push_back({{"s_ago", Ago(now_ns, sample.end_ns)},
+        samples.push_back({{after ? "s_after" : "s_ago",
+                            after ? Ago(sample.end_ns, report_ns) : Ago(report_ns, sample.end_ns)},
                            {"percent", Rounded(load, 10)},
                            {"busy_ms", Rounded(static_cast<double>(sample.busy_ns) / 1e6, 100)},
                            {"frame_ms", Rounded(static_cast<double>(frame_ns) / 1e6, 100)}});
@@ -200,10 +316,39 @@ json GpuLoadReport(s64 begin_ns, s64 now_ns) {
         return NotAvailable;
     }
     const auto count = static_cast<double>(samples.size());
-    return {{"percent", Rounded(percent / count, 10)},
+    return {{"window", after ? "after_report" : "before_report"},
+            {"percent", Rounded(percent / count, 10)},
             {"busy_ms", Rounded(busy_ms / count, 100)},
             {"frame_ms", Rounded(frame_ms / count, 100)},
             {"samples", std::move(samples)}};
+}
+
+json GpuLoadReport(s64 begin_ns, s64 now_ns) {
+    return GpuLoad(begin_ns, now_ns, now_ns);
+}
+
+json SampleGpuLoadAfterReport(s64 report_ns, const std::atomic<bool>& stop,
+                              const std::function<void()>& request_sample) {
+    using namespace std::chrono_literals;
+    const s64 begin_ns = Activity::NowNs();
+    s64 next_request = begin_ns;
+    size_t count = 0;
+    json load = NotAvailable;
+    while (!stop.load(std::memory_order_relaxed) && !SessionUse::Ending()) {
+        const s64 now_ns = Activity::NowNs();
+        load = GpuLoad(begin_ns, now_ns, report_ns);
+        const size_t samples = load.is_object() ? load["samples"].size() : 0;
+        if (samples >= 5 || now_ns - begin_ns >= Second) {
+            break;
+        }
+        if (samples > count || now_ns >= next_request) {
+            request_sample();
+            next_request = now_ns + Second / 2;
+            count = samples;
+        }
+        std::this_thread::sleep_for(20ms);
+    }
+    return load;
 }
 
 json DisplayWaitReport(std::span<const s64> presents_ns) {
@@ -456,6 +601,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
     }
     {
         Kernel::KScopedSchedulerLock scheduler_lock{kernel};
+        ObjectIds object_ids;
         for (auto& [process, threads] : groups) {
             for (GuestThread& guest : threads) {
                 const Kernel::KThread& thread = *guest.thread;
@@ -473,6 +619,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
                     guest.lock_owner = holder->GetThreadId();
                     guest.wait_address = GetInteger(thread.GetAddressKey());
                 }
+                guest.objects = WaitObjects(kernel, thread, object_ids);
             }
         }
     }
@@ -484,7 +631,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
     for (const auto& [process, threads] : groups) {
         without_stacks += process_line(*process);
         for (const GuestThread& guest : threads) {
-            without_stacks += Describe(guest) + '\n';
+            without_stacks += Describe(guest) + '\n' + DescribeWait(guest);
         }
     }
     early(std::move(without_stacks));
@@ -499,6 +646,7 @@ std::string GuestThreadsReport(System& system, const std::function<void(std::str
         for (size_t i = 0; i < threads.size(); ++i) {
             text += fmt::format("{} \"{}\"\n", Describe(threads[i]),
                                 GetThreadName(threads[i].thread).value_or(""));
+            text += DescribeWait(threads[i]);
             for (size_t frame = 0; frame < backtraces[i].size() && frame < 32; ++frame) {
                 const BacktraceEntry& entry = backtraces[i][frame];
                 text += fmt::format("    #{} {}+{:#x}{}{}\n", frame, entry.module, entry.offset,

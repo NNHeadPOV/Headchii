@@ -30,12 +30,14 @@
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
 #include "shader_recompiler/exception.h"
+#include "tests/common/committed_guest_memory.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/dma_pusher.h"
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/macro.h"
@@ -46,6 +48,7 @@
 #include "video_core/nx2_drain_check.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/nx2_list_indirect.h"
+#include "video_core/pte_kind.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_null/null_rasterizer.h"
 
@@ -123,7 +126,7 @@ struct GpuSplitTestAccess {
     }
 
     static bool FrontWaitRegistered(const GpuSplit& split) {
-        return split.front_waiting.load();
+        return split.front_sleep.Waiting();
     }
 
     static u64 Execute(GpuSplit& split, u64 position, u64 available) {
@@ -221,6 +224,7 @@ struct Fixture {
     std::vector<u32> state_methods;
 
     Fixture() {
+        Tests::CommitFixtureMemory(physical);
         slow.fast_maxwell3d = false;
         fast.fast_maxwell3d = true;
         for (auto* engine : {&slow, &fast}) {
@@ -301,10 +305,12 @@ u32 RandomArgument(std::mt19937& rng, u32 method, const Maxwell3D& engine) {
     }
     if (method == DrawBegin) {
         // Instance id in bits 26-27: first, subsequent (an instanced loop) or unchanged.
-        return (static_cast<u32>(rng() % 3) << 26) | (rng() % 8);
+        const u32 instance_id = rng() % 3;
+        return (instance_id << 26) | (rng() % 8);
     }
     if (method == Maxwell3D::RootTables::SelectMethod) {
-        return (rng() % 8) | ((rng() % 64 * 4) << 8);
+        const u32 table = rng() % 8;
+        return table | ((rng() % 64 * 4) << 8);
     }
     return rng() % 64;
 }
@@ -425,12 +431,15 @@ TEST_CASE("Maxwell3D fast method dispatch matches CallMethod on random method st
             const u32 kind = rng() % 100;
             if (kind < 45) {
                 const u32 method = f.state_methods[rng() % f.state_methods.size()];
-                f.Call(method, RandomArgument(rng, method, f.slow), rng() % 2 == 0);
+                const u32 argument = RandomArgument(rng, method, f.slow);
+                f.Call(method, argument, rng() % 2 == 0);
             } else if (kind < 75) {
                 const u32 method = executable_methods[rng() % executable_methods.size()];
-                f.Call(method, RandomArgument(rng, method, f.slow), rng() % 2 == 0);
+                const u32 argument = RandomArgument(rng, method, f.slow);
+                f.Call(method, argument, rng() % 2 == 0);
             } else if (kind < 85) {
-                f.Call(CbData + rng() % 16, rng(), true);
+                const u32 method = CbData + rng() % 16;
+                f.Call(method, rng(), true);
             } else if (kind < 88) {
                 f.Call(CbOffset, (rng() % 0x4000) * 4, true);
             } else if (kind < 92) {
@@ -488,6 +497,143 @@ TEST_CASE("Maxwell3D fast method dispatch issues deferred instanced draws as Cal
     f.Call(MAXWELL3D_REG_INDEX(global_base_instance_index), 9, true);
     f.Compare();
     REQUIRE_FALSE(f.fast.draw_manager.HasDeferredDraw());
+}
+
+TEST_CASE("Inline index draws start at their first inline index",
+          "[video_core][maxwell_fast_method]") {
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    CAPTURE(fast);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    const auto& drawn = engine.draw_manager.draw_state.index_buffer;
+    // A draw from an index buffer in memory leaves its first index in the registers
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(index_buffer.first), 5);
+    call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(drawn.first == 5);
+    REQUIRE(drawn.count == 60);
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    call(MAXWELL3D_REG_INDEX(inline_index_2x16.even), 0x00050004);
+    call(DrawEnd, 0);
+    CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+    CHECK(drawn.first == 0);
+    CHECK(drawn.count == 6);
+    CHECK(engine.regs.index_buffer.first == 5);
+}
+
+TEST_CASE("A draw after one with inline indices is drawn", "[video_core][maxwell_fast_method]") {
+    // The draw manager leaves its mode as it is for a draw.begin with instance id Unchanged
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    const bool bulk = GENERATE(false, true);
+    const bool instanced = GENERATE(false, true);
+    CAPTURE(fast, bulk, instanced);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    constexpr u32 subsequent = 1U << 26;
+    constexpr u32 unchanged = 2U << 26;
+    const auto& state = engine.draw_manager.draw_state;
+    call(DrawBegin, (instanced ? subsequent : 0) | triangles);
+    if (bulk) {
+        const std::array<u32, 2> indices{0x03020100, 0x07060504};
+        engine.CallMultiMethod(f.system, MAXWELL3D_REG_INDEX(inline_index_4x8.index0),
+                               indices.data(), 2, 2);
+    } else {
+        call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    }
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(state.index_buffer.count == (bulk ? 8 : 4));
+    SECTION("from a vertex array") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {false, 1}});
+        CHECK(state.vertex_buffer.count == 3);
+    }
+    SECTION("from an index buffer in memory") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(index_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 60);
+        // The count is used up: a draw from a vertex array after this one isn't indexed
+        call(DrawBegin, triangles);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}, {false, 1}});
+    }
+    SECTION("from inline indices again") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(inline_index_2x16.even), 0x00010000);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 2);
+    }
+}
+
+TEST_CASE("An index count written before the end of an inline draw is used up by it",
+          "[video_core][maxwell_fast_method]") {
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    enum class Place { BeforeBegin, BeforeIndices, AfterIndices, AfterEnd };
+    const auto place =
+        GENERATE(Place::BeforeBegin, Place::BeforeIndices, Place::AfterIndices, Place::AfterEnd);
+    CAPTURE(fast, static_cast<u32>(place));
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    const auto& state = engine.draw_manager.draw_state;
+    const auto write_count_at = [&](Place here) {
+        if (place == here) {
+            call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+        }
+    };
+    write_count_at(Place::BeforeBegin);
+    call(DrawBegin, triangles);
+    write_count_at(Place::BeforeIndices);
+    call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    write_count_at(Place::AfterIndices);
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(state.index_buffer.count == 4);
+    write_count_at(Place::AfterEnd);
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+    call(DrawEnd, 0);
+    if (place == Place::AfterEnd) {
+        // Written after the inline draw, the count is for the next one
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 60);
+    } else {
+        CHECK(recorder.draws == Draws{{true, 1}, {false, 1}});
+        CHECK(state.vertex_buffer.count == 3);
+    }
 }
 
 TEST_CASE("An instanced vertex array draw is not drawn again by the next draw",
@@ -1057,7 +1203,8 @@ TEST_CASE("Maxwell3D fast method dispatch cost", "[.][maxwell_fast_method_bench]
     std::mt19937 rng{1};
     for (u32 draw = 0; draw < 4096; ++draw) {
         for (u32 i = 0; i < 12; ++i) {
-            stream.emplace_back(f.state_methods[rng() % 512], rng() % 8);
+            const u32 method = f.state_methods[rng() % 512];
+            stream.emplace_back(method, rng() % 8);
         }
         stream.emplace_back(CbOffset, 0x640);
         stream.emplace_back(CbData, draw);
@@ -2299,19 +2446,30 @@ public:
 
     void Query(GPUVAddr address, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags flags,
                u32 payload, u32) override {
-        if (False(flags & VideoCommon::QueryPropertiesFlags::IsAFence)) {
+        if (!fence_all && False(flags & VideoCommon::QueryPropertiesFlags::IsAFence)) {
             memory.Write<u32>(address, payload);
             return;
         }
+        VideoCommon::GpuSplit::Get().NoteFencedWrite(*memory.GpuToCpuAddress(address),
+                                                     sizeof(u32));
         reports.push_back({address, payload, VideoCommon::GpuSplit::Get().TrackFencedWrite()});
     }
     void SignalFence(std::function<void()>&& func) override {
-        func();
+        if (!fence_all) {
+            func();
+            return;
+        }
+        reports.push_back(
+            {0, 0, VideoCommon::GpuSplit::Get().TrackFencedWrite(), std::move(func)});
     }
     /// The fence after the reports passed.
     void RunFence() {
         for (Report& report : reports) {
-            memory.Write<u32>(report.address, report.payload);
+            if (report.operation) {
+                report.operation();
+            } else {
+                memory.Write<u32>(report.address, report.payload);
+            }
             report.hold.Release();
         }
         reports.clear();
@@ -2343,9 +2501,19 @@ public:
     void SyncOperation(std::function<void()>&& func) override {
         func();
     }
-    void SignalSyncPoint(u32) override {}
+    void SignalSyncPoint(u32) override {
+        landed_at_syncpoint = reports.empty();
+    }
     void SignalReference() override {}
-    void ReleaseFences(bool) override {}
+    void ReleaseFences(bool) override {
+        ++fence_releases;
+        if (release_lands) {
+            RunFence();
+        }
+    }
+    void KickPendingFences() override {
+        ++fence_kicks;
+    }
     void FlushAll() override {}
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
         return {addr, addr + size, false};
@@ -2365,7 +2533,7 @@ public:
     void FlushCommands() override {}
     void TickFrame() override {}
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
-        std::terminate();
+        return accelerate_dma;
     }
     void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
 
@@ -2373,11 +2541,20 @@ public:
         GPUVAddr address;
         u32 payload;
         VideoCommon::GpuSplit::FencedHold hold;
+        std::function<void()> operation{};
     };
     Tegra::MemoryManager& memory;
     std::vector<Report> reports;
     std::optional<std::pair<GPUVAddr, u32>> owed_word;
     std::function<void()> dispatch_compute;
+    /// Every report lands with a fence, as at High GPU accuracy.
+    bool fence_all{};
+    /// A forced fence release lands the reports, as with a fencing thread.
+    bool release_lands{};
+    u32 fence_releases{};
+    u32 fence_kicks{};
+    std::optional<bool> landed_at_syncpoint;
+    Null::AccelerateDMA accelerate_dma;
 };
 
 } // Anonymous namespace
@@ -2896,6 +3073,230 @@ TEST_CASE("Acquires on a queue semaphore word with direct releases ignore the se
     CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
     complete(6);
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
+}
+
+TEST_CASE("Split front passes acquires at High on releases that land at their fence",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    using MethodCall = Tegra::Engines::Puller::MethodCall;
+    constexpr u32 Gequal = 0x4;
+    constexpr u32 OneWordRelease = 0x2 | (1U << 24);
+    constexpr u32 WideRelease = 0x2;
+    constexpr GPUVAddr word = MappedPages::gpu_address + 0x1000;
+    constexpr DAddr word_device = MappedPages::device_address + 0x1000;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    f.system.Initialize();
+    Tegra::Nx2ClearGpuWrittenPages();
+    MappedPages pages{f};
+    FencedReports fences{f.memory};
+    fences.release_lands = true;
+    fences.fence_all = true;
+    Tegra::Control::ChannelState channel_state{0};
+    Tegra::DmaPusher dma_pusher{f.system, f.memory, channel_state};
+    dma_pusher.BindRasterizer(&fences);
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::High;
+    const bool ampere = Tegra::g_nx2_ampere.exchange(true);
+    const bool counting = std::exchange(VideoCommon::g_acquire_counting, true);
+    auto& split = VideoCommon::GpuSplit::Get();
+    Access::Start(split, f.system);
+    Access::SetFrontMacros(split);
+    SCOPE_EXIT {
+        split.Stop();
+        VideoCommon::g_acquire_counting = counting;
+        Tegra::g_nx2_ampere = ampere;
+        Settings::values.current_gpu_accuracy = accuracy;
+    };
+    const auto call = [&](u32 method, u32 argument) {
+        dma_pusher.puller.CallMethod(dma_pusher, MethodCall{method, argument});
+    };
+    const auto semaphore = [&](u32 payload, u32 trigger) {
+        call(0x4, static_cast<u32>(word >> 32));
+        call(0x5, static_cast<u32>(word));
+        call(0x6, payload);
+        call(0x7, trigger);
+    };
+    const auto acquire = [&](u32 value) {
+        semaphore(value, Gequal);
+        return !dma_pusher.puller.HasPendingAcquire();
+    };
+    const auto settle = [&] { split.Drain(VideoCommon::DrainSite::Other); };
+    // Increments a syncpoint: whether everything released before had landed by then.
+    const auto increment = [&] {
+        fences.landed_at_syncpoint.reset();
+        call(0x1d, 1); // The increment operation, syncpoint 0
+        settle();
+        REQUIRE(fences.landed_at_syncpoint.has_value());
+        return *fences.landed_at_syncpoint;
+    };
+    auto& stats = VideoCommon::g_acquire_stats;
+    const u64 drained = stats.drained.load();
+
+    // A release no acquire met: a syncpoint after it does not wait for it, as without the split.
+    semaphore(1, OneWordRelease);
+    CHECK_FALSE(increment());
+    CHECK(fences.fence_releases == 0);
+
+    // An acquire passes on it without a drain, before memory holds it. The game must not see the
+    // syncpoint before the release.
+    CHECK(acquire(1));
+    CHECK(stats.drained.load() == drained);
+    settle();
+    CHECK(f.memory.Read<u32>(word) == 0);
+    CHECK_FALSE(split.AcquiredReleasesLanded());
+    CHECK(fences.fence_kicks == 0); // Its own fence lands it
+    CHECK(increment());
+    CHECK(fences.fence_releases == 1);
+    CHECK(f.memory.Read<u32>(word) == 1);
+    CHECK(split.AcquiredReleasesLanded());
+
+    // Met by memory now: nothing to wait for.
+    CHECK(acquire(1));
+    CHECK(increment());
+    CHECK(fences.fence_releases == 1);
+
+    // A release without a fence of its own lands with the next fence: the acquire that passes on
+    // it has one made, once.
+    semaphore(2, WideRelease);
+    CHECK(acquire(2));
+    CHECK(acquire(2));
+    settle();
+    CHECK(fences.fence_kicks == 1);
+    CHECK(stats.drained.load() == drained);
+    fences.RunFence();
+    CHECK(f.memory.Read<u32>(word) == 2);
+    CHECK(split.AcquiredReleasesLanded());
+
+    // The same for a report of the 3D engine without a fence.
+    auto& engine = f.fast;
+    engine.BindRasterizer(&fences);
+    SCOPE_EXIT {
+        engine.BindRasterizer(&f.rasterizer);
+    };
+    const auto front = [&](u32 method, u32 argument) {
+        engine.FrontCallMethod(f.system, split, method, argument, true);
+    };
+    constexpr u32 report = MAXWELL3D_REG_INDEX(report_semaphore);
+    front(report, static_cast<u32>(word >> 32));
+    front(report + 1, static_cast<u32>(word));
+    front(report + 2, 3);
+    front(report + 3, 0); // Releases the payload, with a timestamp
+    CHECK(acquire(3));
+    settle();
+    CHECK(fences.fence_kicks == 2);
+    CHECK(stats.drained.load() == drained);
+    fences.RunFence();
+    CHECK(f.memory.Read<u32>(word) == 3);
+
+    // A macro reads the word after an acquire passed on a release that a fence operation writes,
+    // as a QMD maximum does: it reads the release. A read elsewhere does not wait for it.
+    engine.SetNativeTuringMacroMode(true);
+    constexpr u32 state = MAXWELL3D_REG_INDEX(shadow_scratch) + 1;
+    const Mme clear_data_ram{
+        .op = {0, 31}, .imm = {state, 0}, .out_method = {5, 0}, .out_emit = {3, 0}};
+    std::vector<u32> code;
+    for (const auto instruction :
+         {FifoInstruction(0x154, false), FifoInstruction(0x155, false),
+          FifoInstruction(0x158, true), Encode(clear_data_ram)}) {
+        code.insert(code.end(), instruction.begin(), instruction.end());
+    }
+    front(MAXWELL3D_REG_INDEX(load_mme.instruction_ptr), 0);
+    engine.FrontCallMultiMethod(f.system, split, MAXWELL3D_REG_INDEX(load_mme.instruction),
+                                code.data(), static_cast<u32>(code.size()),
+                                static_cast<u32>(code.size()));
+    front(MAXWELL3D_REG_INDEX(load_mme.start_address_ptr), 0);
+    front(MAXWELL3D_REG_INDEX(load_mme.start_address), 0);
+    const auto macro_read = [&](GPUVAddr address) {
+        engine.FrontCallMethod(f.system, split, 0xe00, static_cast<u32>(address >> 32), false);
+        engine.FrontCallMethod(f.system, split, 0xe01, static_cast<u32>(address), false);
+        engine.FrontCallMethod(f.system, split, 0xe01, 1, true);
+        settle();
+        return engine.regs.reg_array[state];
+    };
+    split.Defer(
+        [&] {
+            split.NoteFencedWrite(word_device, sizeof(u32));
+            fences.SignalFence(
+                [&] { f.memory.Write<u32>(word, std::max(f.memory.Read<u32>(word), 5U)); });
+        },
+        0, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteSemaphoreRelease(f.memory, word, sizeof(u32));
+    split.NoteSemaphoreWrite(word_device, 5, true, false, VideoCommon::GpuSplit::Landing::Fenced);
+    CHECK(acquire(5));
+    const u32 releases = fences.fence_releases;
+    CHECK(macro_read(word + 0x100) == 0);
+    CHECK(fences.fence_releases == releases);
+    CHECK(f.memory.Read<u32>(word) == 3);
+    CHECK(macro_read(word) == 5);
+    CHECK(fences.fence_releases == releases + 1);
+
+    // Data the back writes to a word follows the release it acquired.
+    semaphore(6, OneWordRelease);
+    CHECK(acquire(6));
+    front(CbAddressHigh, static_cast<u32>(word >> 32));
+    front(CbAddressLow, static_cast<u32>(word));
+    front(CbSize, 0x100);
+    front(MAXWELL3D_REG_INDEX(const_buffer.offset), 0);
+    front(MAXWELL3D_REG_INDEX(const_buffer.buffer), 0x77);
+    settle();
+    fences.RunFence();
+    CHECK(f.memory.Read<u32>(word) == 0x77);
+
+    // The same for a run of constant buffer words written together.
+    semaphore(0x78, OneWordRelease);
+    CHECK(acquire(0x78));
+    front(MAXWELL3D_REG_INDEX(const_buffer.offset), 0);
+    split.Defer([&] {
+        constexpr u32 buffer = MAXWELL3D_REG_INDEX(const_buffer.buffer);
+        const std::array<u32, 2> methods{buffer, buffer + 1};
+        const std::array<u32, 2> values{0x79, 0x80};
+        engine.CallConstBufferWords(f.system, methods.data(), values.data(), 2);
+    });
+    settle();
+    fences.RunFence();
+    CHECK(f.memory.Read<u32>(word) == 0x79);
+
+    // Copies read the release, wherever in their source the layout puts it.
+    constexpr GPUVAddr copied = MappedPages::gpu_address + 0x200;
+    constexpr GPUVAddr block_linear = 0x200000;
+    f.memory.Map(block_linear, word_device, 0x1000, Tegra::PTEKind::GENERIC_16BX2, false);
+    Tegra::Engines::MaxwellDMA dma{f.memory};
+    dma.BindRasterizer(&fences);
+    const auto copy = [&](GPUVAddr source, u32 length, u32 lines, s32 pitch, u32 launch) {
+        split.Defer([&, source, length, lines, pitch, launch] {
+            const std::array<u32, 8> registers{
+                static_cast<u32>(source >> 32), static_cast<u32>(source),
+                static_cast<u32>(copied >> 32), static_cast<u32>(copied),
+                static_cast<u32>(pitch),        length,
+                length,                         lines};
+            for (u32 i = 0; i < registers.size(); ++i) {
+                dma.CallMethod(f.system, 0x100 + i, registers[i], true);
+            }
+            dma.CallMethod(f.system, Tegra::Engines::MaxwellDMA::LaunchDmaMethod, launch, true);
+        });
+        settle();
+    };
+    constexpr u32 NonPipelined = 2;
+    constexpr u32 PitchLines = NonPipelined | (1U << 7) | (1U << 8) | (1U << 9);
+    semaphore(0x81, OneWordRelease);
+    CHECK(acquire(0x81));
+    copy(word + 0x100, sizeof(u32), 2, -0x100, PitchLines); // The second line lies below the first
+    CHECK(f.memory.Read<u32>(copied + 4) == 0x81);
+
+    constexpr GPUVAddr swizzled = word + 0x20; // Block linear offset 0x10
+    call(0x4, static_cast<u32>(swizzled >> 32));
+    call(0x5, static_cast<u32>(swizzled));
+    call(0x6, 0x82);
+    call(0x7, OneWordRelease);
+    call(0x7, Gequal);
+    CHECK_FALSE(dma_pusher.puller.HasPendingAcquire());
+    copy(block_linear + 0x10, 0x10, 1, 0, NonPipelined);
+    CHECK(f.memory.Read<u32>(copied) == 0x82);
+
+    // A value no release reaches keeps the channel waiting.
+    semaphore(0x83, OneWordRelease);
+    CHECK_FALSE(acquire(0x84));
 }
 
 TEST_CASE("Split front passes equal and mask acquires only on what their word settles at",

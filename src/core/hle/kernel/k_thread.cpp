@@ -20,7 +20,6 @@
 #include "common/fiber.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "common/random.h"
 #include "core/core.h"
 #include "core/cpu_manager.h"
@@ -755,6 +754,15 @@ namespace Kernel {
         return m_waiting_lock_info != nullptr ? m_waiting_lock_info->GetOwner() : nullptr;
     }
 
+    std::span<KSynchronizationObject* const> KThread::GetWaitObjectsForDebugging(
+        KernelCore& kernel) const {
+        ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
+        if (this->GetState() != ThreadState::Waiting || m_wait_queue == nullptr) {
+            return {};
+        }
+        return m_wait_queue->GetObjectsForDebugging();
+    }
+
     void KThread::IncreaseBasePriority(KernelCore& kernel, s32 priority) {
         ASSERT(Svc::HighestThreadPriority <= priority && priority <= Svc::LowestThreadPriority);
         ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
@@ -1394,11 +1402,10 @@ namespace Kernel {
         ASSERT(KScheduler::IsSchedulerLockedByCurrentThread(kernel));
         ASSERT(this->IsDummyThread());
 
-        // Wake up the waiting thread.
-        {
-            std::scoped_lock lock{m_dummy_thread_mutex};
-            m_dummy_thread_runnable = true;
-        }
+        // Wake up the waiting thread. Notify with the mutex held: once it is released, the thread
+        // can see the flag, end and destroy this object.
+        std::scoped_lock lock{m_dummy_thread_mutex};
+        m_dummy_thread_runnable = true;
         m_dummy_thread_cv.notify_one();
     }
 

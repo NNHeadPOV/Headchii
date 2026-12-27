@@ -6,6 +6,7 @@
 #include <atomic>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,12 +21,15 @@
 
 #include "core/debugger/nx2_bug_bundle.h"
 #include "core/debugger/nx2_freeze_watch.h"
+#include "core/debugger/nx2_stall_watch.h"
 #include "frontend_common/automatic_report.h"
 #include "frontend_common/bug_report_upload.h"
 
 class AutomaticReportView;
+class AutomaticReportsNotice;
 class BugReportCard;
 class BugReportDialog;
+class ReportNews;
 class QWidget;
 
 namespace Core {
@@ -39,8 +43,17 @@ class BugReporter final : public QObject {
     Q_OBJECT
 
 public:
+    /// What the player said to automatic reports.
+    struct Answer {
+        bool on{};
+        /// Whether they know that reports have memory and graphics numbers, which are left out until
+        /// then.
+        bool knows_numbers{};
+    };
+
     /// The panel and the card sit in the corner of `area`, the game, or of the window without one.
-    BugReporter(Core::System& system, QWidget* area, QWidget* window, bool automatic);
+    BugReporter(Core::System& system, QWidget* area, QWidget* window, Answer automatic,
+                bool nightly);
     ~BugReporter() override;
 
     /// False in a build without a report server, which only saves the ZIP.
@@ -53,8 +66,8 @@ public:
     /// Lichii is closing. Waits for a report being written, which is sent at the next start.
     void Close();
 
-    /// The player's answer. False also drops what is still to be sent and the crash records.
-    void SetAutomatic(bool on);
+    /// A no also drops what is still to be sent and the crash records.
+    void SetAutomatic(Answer answer);
     /// The game that starts or runs.
     void SetGame(u64 program_id, std::string title, std::string version, std::string gpu = {});
     void ClearGame();
@@ -62,8 +75,21 @@ public:
     void ReportCrashes();
     /// Reports that the game of SetGame did not start, for a reason LaunchFailure knows.
     void ReportLaunchFailure(std::string_view reason);
-    /// Deletes a sent report from the server and this PC, and tells the view how that went.
-    static void DeleteAutomaticReport(AutomaticReportView* view, const QString& id);
+
+    /// What happened to the sent reports, or null in a build without a report server.
+    ReportNews* News() const {
+        return news;
+    }
+    /// Tells which fixes came with an update, once the card is free and `may_show_news` allows it.
+    void ShowFixed();
+    /// Whether a card or dialog that nobody asked for would be in the way, as over a game.
+    std::function<bool()> may_show_news;
+
+signals:
+    void UpdateRequested();
+    void SeeReportsRequested();
+    /// The player was told about the memory and graphics numbers.
+    void NumbersTold();
 
 private:
     struct ManualReport {
@@ -104,6 +130,7 @@ private:
         int seconds{};
         bool settled{};
     };
+    void AddPending(BugReports::AutomaticReport found, std::filesystem::path record);
     /// Shows the next automatic report when nothing else needs the card.
     void ShowNext();
     void Tick();
@@ -112,6 +139,15 @@ private:
     void DropShown();
     void Settle();
     void ViewAutomatic();
+    /// Deletes a sent report from the server and this PC, and tells the view how that went.
+    void DeleteAutomaticReport(AutomaticReportView* view, const QString& id);
+    bool MayShowNews() const;
+    void PresentFixed();
+    /// Whether the player hasn't read about the memory and graphics numbers yet. The card may show it.
+    bool NoticeWaits() const;
+    void PresentNotice();
+    void NoticeRead();
+    void SeeReport(const QString& id);
     /// Says that the game looks stuck, once in a session. Only the log keeps what was measured.
     void OnFreeze(const Core::Nx2Debug::FreezeWatch::Notice& notice);
 
@@ -131,8 +167,15 @@ private:
     /// From Write to OnWritten, which runs a little after the writer has finished
     bool writing{};
     std::unique_ptr<BugReports::Queue> queue;
+    ReportNews* news{};
+    /// Fixes wait to be shown.
+    bool fixed_waits{};
+    /// The one report on the card about fixes, or empty for several
+    QString fixed_report;
 
     bool automatic{};
+    bool knows_numbers{};
+    QPointer<AutomaticReportsNotice> numbers_notice;
     BugReports::SessionFacts facts;
     std::deque<Pending> pending;
     std::shared_ptr<Shown> shown;
@@ -141,6 +184,7 @@ private:
 
     /// Empty in a build that doesn't watch
     std::unique_ptr<Core::Nx2Debug::FreezeWatch> freeze_watch;
+    std::unique_ptr<Core::Nx2Debug::StallWatch> stall_watch;
     QTimer heartbeat;
     Common::Nx2Activity::PictureHold hidden_window;
     /// The session in which the player was told

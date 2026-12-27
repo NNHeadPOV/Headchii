@@ -80,6 +80,7 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
     for (u32 i = 0; i < voice_count; i++) {
         VoiceInfo::InParameter local_in{};
         std::array<VoiceInfo::BiquadFilterParameter2, MaxBiquadFilters> float_biquads{};
+        BiquadFadeCurve biquad_fade_curve{BiquadFadeCurve::None};
 
         if (!use_v2) {
             const auto* in_param_ptr = reinterpret_cast<const VoiceInfo::InParameter*>(
@@ -123,7 +124,7 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
                 VoiceInfo::Flags flags;
                 u8 reserved_after_flags;
                 SrcQuality src_quality;
-                u8 crossfade_curve;
+                BiquadFadeCurve crossfade_curve;
                 u32 external_ctx;
                 u32 external_ctx_size;
                 u32 reserved3[2];
@@ -131,11 +132,6 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             static_assert(sizeof(VoiceInParameterV2) == 0x188);
             static_assert(offsetof(VoiceInParameterV2, crossfade_curve) == 0x177);
             const auto* vin = reinterpret_cast<const VoiceInParameterV2*>(input + i * in_stride);
-            if (behaviour.GetUserRevisionNum() >= 16 && vin->in_use && vin->crossfade_curve != 0) {
-                LOG_ERROR(Service_Audio, "Unsupported voice biquad crossfade curve {}",
-                          vin->crossfade_curve);
-                return Service::Audio::ResultInvalidUpdateInfo;
-            }
             local_in.id = vin->id;
             local_in.node_id = vin->node_id;
             local_in.is_new = vin->is_new;
@@ -178,6 +174,7 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             local_in.flush_buffer_count = vin->flush_wave_buffer_count;
             local_in.flags = vin->flags;
             local_in.src_quality = vin->src_quality;
+            biquad_fade_curve = vin->crossfade_curve;
         }
         const auto& in_param = local_in;
         std::array<VoiceState*, MaxChannels> voice_states{};
@@ -209,6 +206,15 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
             voice_info.biquads_float = float_biquads;
         } else {
             voice_info.use_float_biquads = false;
+        }
+
+        if (behaviour.IsVoiceBiquadFilterCrossFadeCurveSupported()) {
+            auto& fade{voice_context.GetBiquadFade(in_param.id)};
+            if (in_param.is_new) {
+                fade = {};
+            }
+            fade.curve = in_param.flags.IsBiquadFilterCrossFadeEnabled ? biquad_fade_curve
+                                                                       : BiquadFadeCurve::None;
         }
 
         if (!update_error.error_code.IsSuccess()) {
@@ -399,13 +405,25 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
     std::span<const MixInfo::InParameter> in_params{
         reinterpret_cast<const MixInfo::InParameter*>(input), static_cast<size_t>(mix_count)};
 
-    u32 total_buffer_count{0};
+    const s32 mix_info_count = mix_context.GetCount();
+    const bool dirty_only_update = behaviour.IsMixInParameterDirtyOnlyUpdateSupported();
+    u64 total_buffer_count{0};
     for (s32 i = 0; i < mix_count; i++) {
         const auto& params{in_params[i]};
 
         if (params.in_use) {
+            // The mix id indexes the mix infos and the edge matrix, the buffer count sizes the
+            // mix's slice of the mix buffers.
+            const bool valid_mix_id =
+                (params.mix_id >= 0 && params.mix_id < mix_info_count) ||
+                (!dirty_only_update && params.mix_id == UnusedMixId);
+            if (!valid_mix_id || params.buffer_count > MaxMixBuffers) {
+                LOG_ERROR(Service_Audio, "Invalid mix parameters, mix_id={}, buffer_count={}",
+                          params.mix_id, params.buffer_count);
+                return Service::Audio::ResultInvalidUpdateInfo;
+            }
             total_buffer_count += params.buffer_count;
-            if (params.dest_mix_id > static_cast<s32>(mix_context.GetCount()) &&
+            if ((params.dest_mix_id < 0 || params.dest_mix_id >= mix_info_count) &&
                 params.dest_mix_id != UnusedMixId && params.mix_id != FinalMixId) {
                 return Service::Audio::ResultInvalidUpdateInfo;
             }
@@ -421,8 +439,14 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
         const auto& params{in_params[i]};
 
         s32 mix_id{i};
-        if (behaviour.IsMixInParameterDirtyOnlyUpdateSupported()) {
+        if (dirty_only_update) {
             mix_id = params.mix_id;
+        }
+
+        // A mix id outside the mix infos can only belong to an unused entry here, as the check
+        // above rejects it for a used one.
+        if (mix_id < 0 || mix_id >= mix_info_count) {
+            continue;
         }
 
         auto mix_info{mix_context.GetInfo(mix_id)};

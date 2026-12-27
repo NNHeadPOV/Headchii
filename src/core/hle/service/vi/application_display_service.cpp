@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
+
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/nvnflinger/hos_binder_driver.h"
 #include "core/hle/service/nvnflinger/parcel.h"
@@ -313,11 +315,21 @@ Result IApplicationDisplayService::GetIndirectLayerImageRequiredMemoryInfo(Out<s
                                                                            s64 width, s64 height) {
     LOG_DEBUG(Service_VI, "called width={}, height={}", width, height);
 
+    // width and height are guest data, so keep the product in unsigned 64-bit math and
+    // reject dimensions whose texture size would not fit an s64 instead of overflowing a
+    // signed multiply.
+    R_UNLESS(width > 0 && height > 0, ResultOperationFailed);
+    R_UNLESS(static_cast<u64>(width) <=
+                 static_cast<u64>((std::numeric_limits<s64>::max)() / 4) /
+                     static_cast<u64>(height),
+             ResultOperationFailed);
+    const u64 texel_count = static_cast<u64>(width) * static_cast<u64>(height);
+
     constexpr u64 base_size = 0x20000;
-    const auto texture_size = width * height * 4;
+    const u64 texture_size = texel_count * 4;
 
     *out_alignment = 0x1000;
-    *out_size = (texture_size + base_size - 1) / base_size * base_size;
+    *out_size = static_cast<s64>((texture_size + base_size - 1) / base_size * base_size);
 
     R_SUCCEED();
 }

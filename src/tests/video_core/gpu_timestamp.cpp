@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -158,4 +163,145 @@ TEST_CASE("Mario Kart World keeps GPU tick timestamps", "[video_core][gpu_timest
     REQUIRE(Tegra::ReadGpuTimestamp(At(Ns), false, Settings::GpuClock::Boost,
                                     Tegra::AmpereAnchor::At(Ns, Settings::GpuClock::Boost)) ==
             At(Ns).gpu_ticks / 256);
+}
+
+TEST_CASE("Jamboree's frame span is scaled across a present", "[video_core][gpu_timestamp]") {
+    // Medians of 9,059 plaza frames on Boost: the last of ten reports comes 11.83 ms after the
+    // first, and a present falls between them. The game was told 15.47 ms.
+    constexpr u64 Jamboree = 0x0400965017338001ULL;
+    constexpr u64 StarFox = 0x0400E88025B1A000ULL;
+    constexpr u64 LastPresentNs = 293'036'000'000'000;
+    constexpr u64 PresentNs = LastPresentNs + 16'666'667;
+    constexpr u64 FirstNs = PresentNs - 11'500'000;
+    constexpr u64 LastNs = FirstNs + 11'830'000;
+    const auto span = [](u64 program_id, Settings::GpuClock clock) {
+        const auto read = [&](u64 now, u64 present_ns) {
+            const auto kind = Tegra::AmpereTimestampsFor(program_id);
+            return kind == Tegra::AmpereTimestamps::Durations
+                       ? Tegra::ReadGpuDurationTimestamp(At(now), clock)
+                       : Tegra::ReadGpuTimestamp(At(now), kind != Tegra::AmpereTimestamps::Ticks,
+                                                 clock, Tegra::AmpereAnchor::At(present_ns, clock));
+        };
+        return read(LastNs, PresentNs) - read(FirstNs, LastPresentNs);
+    };
+    for (const auto clock : Clocks) {
+        CAPTURE(clock);
+        const u64 scaled = (LastNs - FirstNs) / Tegra::AmpereClockDivisor(clock);
+        CHECK(span(Jamboree, clock) >= scaled);
+        CHECK(span(Jamboree, clock) <= scaled + 1);
+    }
+    // Star Fox compares its timestamps with CPU time and keeps the catch-up.
+    CHECK(span(StarFox, Settings::GpuClock::Boost) > LastNs - FirstNs);
+}
+
+TEST_CASE("Jamboree's Switch 2 edition gets duration timestamps, others keep theirs",
+          "[video_core][gpu_timestamp]") {
+    using enum Tegra::AmpereTimestamps;
+    CHECK(Tegra::AmpereTimestampsFor(0x0400965017338001ULL) == Durations);
+    CHECK(Tegra::AmpereTimestampsFor(0x0400C3F00006E000ULL) == Ticks);      // Mario Kart World
+    CHECK(Tegra::AmpereTimestampsFor(0x0400E88025B1A000ULL) == Calibrated); // Star Fox
+    CHECK(Tegra::AmpereTimestampsFor(0) == Calibrated);
+}
+
+TEST_CASE("Kirby and the Forgotten Land's Switch 2 edition gets duration timestamps",
+          "[video_core][gpu_timestamp]") {
+    // Medians on Boost: the game was told 15.3 ms where 11.4 ms passed across a present.
+    constexpr u64 LastPresentNs = 293'036'000'000'000;
+    constexpr u64 PresentNs = LastPresentNs + 16'666'667;
+    constexpr u64 LastNs = PresentNs + 200'000;
+    constexpr u64 FirstNs = LastNs - 11'400'000;
+    for (const auto clock : Clocks) {
+        CAPTURE(clock);
+        const auto read = [&](u64 now, u64 present_ns) {
+            return Tegra::AmpereTimestampsFor(0x04004D300C5AE001ULL) ==
+                           Tegra::AmpereTimestamps::Durations
+                       ? Tegra::ReadGpuDurationTimestamp(At(now), clock)
+                       : Ampere(now, clock, present_ns);
+        };
+        const u64 scaled = (LastNs - FirstNs) / Tegra::AmpereClockDivisor(clock);
+        const u64 told = read(LastNs, PresentNs) - read(FirstNs, LastPresentNs);
+        CHECK(told >= scaled);
+        CHECK(told <= scaled + 1);
+    }
+}
+
+TEST_CASE("Changing GPU Clocks during play never moves a title's timestamps back",
+          "[video_core][gpu_timestamp]") {
+    using enum Settings::GpuClock;
+    constexpr u64 StepNs = 1'000'000;
+    for (const u64 program_id : {0x0400965017338001ULL, 0x04004D300C5AE001ULL, // Jamboree, Kirby
+                                 0x0400C3F00006E000ULL}) {                     // Mario Kart World
+        CAPTURE(program_id);
+        const auto kind = Tegra::AmpereTimestampsFor(program_id);
+        REQUIRE(kind != Tegra::AmpereTimestamps::Calibrated);
+        u64 time = 293'036'000'000'000;
+        const auto now = [&] { return time; };
+        const auto scale = [&](u64 at, Settings::GpuClock clock) {
+            return kind == Tegra::AmpereTimestamps::Durations
+                       ? Tegra::ReadGpuDurationTimestamp(At(at), clock)
+                       : Tegra::ReadGpuTimestamp(At(at), false, clock, {});
+        };
+        Tegra::ContinuousGpuClock timestamps;
+        u64 previous = timestamps.Read(Normal, now, scale);
+        CHECK(previous == scale(time, Normal));
+        for (const auto clock : {Normal, Boost, Overclock, Normal, Overclock, Boost, Normal}) {
+            CAPTURE(clock);
+            const u64 changed = timestamps.Read(clock, now, scale);
+            CHECK(changed == previous);
+            const u64 before = scale(time, clock);
+            time += StepNs;
+            previous = timestamps.Read(clock, now, scale);
+            CHECK(previous - changed == scale(time, clock) - before);
+        }
+        timestamps.Reset();
+        CHECK(timestamps.Read(Boost, now, scale) == scale(time, Boost));
+    }
+}
+
+TEST_CASE("Time that passes while GPU Clocks changes counts once", "[video_core][gpu_timestamp]") {
+    using enum Settings::GpuClock;
+    constexpr u64 StepNs = 16'000'000;
+    u64 time = 100'000'000;
+    const auto now = [&] { return std::exchange(time, time + StepNs); };
+    const auto scale = [](u64 at, Settings::GpuClock clock) {
+        return at / Tegra::AmpereClockDivisor(clock);
+    };
+    Tegra::ContinuousGpuClock timestamps;
+    const u64 before = timestamps.Read(Normal, now, scale);
+    // One sample takes the change, the next one the timestamp.
+    CHECK(timestamps.Read(Boost, now, scale) == before + StepNs + StepNs / 4);
+}
+
+TEST_CASE("Threads never see a timestamp go back while GPU Clocks changes",
+          "[video_core][gpu_timestamp]") {
+    Tegra::ContinuousGpuClock timestamps;
+    std::atomic<Settings::GpuClock> setting{Settings::GpuClock::Normal};
+    std::atomic<u64> newest{0};
+    std::atomic<u64> backwards{0};
+    std::atomic<u64> time{293'036'000'000'000};
+    std::atomic<bool> stop{false};
+    const auto now = [&] { return time.fetch_add(64); };
+    const auto scale = [](u64 at, Settings::GpuClock clock) {
+        return at / Tegra::AmpereClockDivisor(clock);
+    };
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 3; ++i) {
+        readers.emplace_back([&] {
+            while (!stop) {
+                const u64 seen = newest.load();
+                const u64 stamp = timestamps.Read(setting.load(), now, scale);
+                backwards += stamp < seen;
+                u64 top = newest.load();
+                while (top < stamp && !newest.compare_exchange_weak(top, stamp)) {
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 20'000; ++i) {
+        setting = Clocks[static_cast<size_t>(i) % Clocks.size()];
+        std::this_thread::yield();
+    }
+    stop = true;
+    std::ranges::for_each(readers, &std::thread::join);
+    CHECK(backwards == 0);
 }

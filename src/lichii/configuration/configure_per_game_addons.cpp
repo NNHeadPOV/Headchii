@@ -24,11 +24,14 @@
 #include <QTimer>
 #include <QTreeView>
 
+#include <QStringList>
+
 #include "common/common_types.h"
 #include "configuration/addon/mod_select_dialog.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/loader/loader.h"
+#include "core/loader/nup.h"
 #include "frontend_common/mod_manager.h"
 #include "qt_common/abstract/frontend.h"
 #include "qt_common/config/uisettings.h"
@@ -108,7 +111,8 @@ void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
 
 QString ConfigurePerGameAddons::AddonKey(const QStandardItem& item) {
     const auto version = item.data(NUMERIC_VERSION);
-    if (version.isValid() && item.text() == QStringLiteral("Update")) {
+    if (version.isValid() &&
+        item.data(PATCH_TYPE).toInt() == static_cast<int>(FileSys::PatchType::Update)) {
         return QStringLiteral("Update@%1").arg(version.toUInt());
     }
     return item.text();
@@ -128,10 +132,30 @@ void ConfigurePerGameAddons::ApplyConfiguration() {
     auto& stored = Settings::values.disabled_addons;
     const auto previous = stored.find(title_id);
     if (!show_installed_updates && previous != stored.end()) {
+        // Checkable container update rows own their Update@<version> keys, and a stored Update
+        // once one of them is switched back on.
+        const auto own = [this](std::string_view key) {
+            return std::ranges::any_of(container_update_versions, [key](u32 version) {
+                return key == fmt::format("Update@{}", version);
+            });
+        };
+        const bool keep_update =
+            container_update_versions.empty() ||
+            (std::ranges::find(previous->second, "Update") != previous->second.end() &&
+             std::ranges::count_if(disabled_addons, own) ==
+                 std::ssize(container_update_versions));
+        if (keep_update) {
+            std::erase_if(disabled_addons, own);
+        }
         std::ranges::copy_if(previous->second, std::back_inserter(disabled_addons),
-                             [](std::string_view key) {
-                                 return key == "Update" || key == "Update (NAND)" ||
-                                        key == "Update (SDMC)" || key.starts_with("Update@");
+                             [&](std::string_view key) {
+                                 if (key == "Update (NAND)" || key == "Update (SDMC)") {
+                                     return true;
+                                 }
+                                 if (keep_update) {
+                                     return key == "Update" || key.starts_with("Update@");
+                                 }
+                                 return key.starts_with("Update@") && !own(key);
                              });
     }
     std::ranges::sort(disabled_addons);
@@ -189,12 +213,13 @@ void ConfigurePerGameAddons::ReloadAfterModStore(const QSet<QString>& store_togg
     }
 }
 
-void ConfigurePerGameAddons::InstallMods(const QStringList& mods) {
+void ConfigurePerGameAddons::InstallMods(const QStringList& mods, const QString& name) {
     QStringList failed;
     for (const auto& mod : mods) {
-        if (FrontendCommon::InstallMod(mod.toStdString(), title_id, true) ==
+        if (FrontendCommon::InstallMod(std::filesystem::path{mod.toStdU16String()}, title_id,
+                                       name.toStdString()) ==
             FrontendCommon::Failed) {
-            failed << QFileInfo(mod).baseName();
+            failed << (name.isEmpty() ? QFileInfo(mod).baseName() : name);
         }
     }
 
@@ -216,14 +241,16 @@ void ConfigurePerGameAddons::InstallMods(const QStringList& mods) {
 }
 
 void ConfigurePerGameAddons::InstallModPath(const QString& path, const QString& fallbackName) {
-    const auto mods = QtCommon::Mod::GetModFolders(path, fallbackName);
+    QString name;
+    const auto mods = QtCommon::Mod::GetModFolders(path, fallbackName, name);
 
     if (mods.size() > 1) {
         ModSelectDialog* dialog = new ModSelectDialog(mods, this);
-        connect(dialog, &ModSelectDialog::modsSelected, this, &ConfigurePerGameAddons::InstallMods);
+        connect(dialog, &ModSelectDialog::modsSelected, this,
+                [this](const QStringList& selected) { InstallMods(selected); });
         dialog->ShowWithControllerFocus();
     } else if (!mods.empty()) {
-        InstallMods(mods);
+        InstallMods(mods, name);
     }
 }
 
@@ -291,8 +318,25 @@ void ConfigurePerGameAddons::AddonDeleteRequested(QList<QModelIndex> selected) {
     if (prompt.exec() != QMessageBox::Yes)
         return;
 
+    QStringList failed;
     for (const QModelIndex& index : filtered) {
-        std::filesystem::remove_all(index.data(PATCH_LOCATION).toString().toStdString());
+        std::error_code ec;
+        std::filesystem::remove_all(index.data(PATCH_LOCATION).toString().toStdString(), ec);
+        if (ec)
+            failed << index.data().toString();
+    }
+
+    if (!failed.empty()) {
+        QtCommon::Frontend::Warning(
+            tr("Some add-ons could not be deleted"),
+            tr("Failed to delete the following add-ons:\n%1\n\nCheck that no other program is "
+               "using them and try again.")
+                .arg(failed.join(QStringLiteral("\n"))));
+        item_model->removeRows(0, item_model->rowCount());
+        list_items.clear();
+        LoadConfiguration();
+        UISettings::values.is_game_list_reload_pending.exchange(true);
+        return;
     }
 
     QtCommon::Frontend::Success(tr("Successfully deleted"),
@@ -374,8 +418,31 @@ void ConfigurePerGameAddons::LoadConfiguration() {
 
     bool has_enabled_update = false;
 
-    if (const auto version = loader->ReadContainerUpdateVersion()) {
-        const auto format = QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType()));
+    const auto* const nup = loader->GetFileType() == Loader::FileType::NUP
+                                ? static_cast<const Loader::AppLoader_NUP*>(loader.get())
+                                : nullptr;
+    container_update_versions.clear();
+    const auto format = QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType()));
+    if (nup && nup->ReadContainerUpdateSettingsId() == title_id &&
+        !nup->ReadContainerUpdates().empty()) {
+        const auto stored = Settings::values.disabled_addons.find(title_id);
+        for (const auto& update : nup->ReadContainerUpdates()) {
+            container_update_versions.push_back(update.version);
+            auto* const name = new QStandardItem(tr("Update (%1)").arg(format));
+            name->setData(static_cast<int>(FileSys::PatchType::Update), PATCH_TYPE);
+            name->setData(static_cast<quint32>(update.version), NUMERIC_VERSION);
+            name->setToolTip(tr("This update is part of the game file."));
+            name->setCheckable(true);
+            const bool off = stored != Settings::values.disabled_addons.end() &&
+                             FileSys::IsUpdateDisabled(stored->second, update.version);
+            const auto check_state = off ? Qt::Unchecked : Qt::Checked;
+            name->setCheckState(check_state);
+            name->setData(static_cast<int>(check_state), LOADED_CHECK_STATE);
+            list_items.push_back(QList<QStandardItem*>{
+                name, new QStandardItem{QString::fromStdString(update.display_version)}});
+            item_model->appendRow(list_items.back());
+        }
+    } else if (const auto version = loader->ReadContainerUpdateVersion()) {
         auto* const name = new QStandardItem(tr("Update (%1)").arg(format));
         name->setData(static_cast<int>(FileSys::PatchType::Update), PATCH_TYPE);
         name->setToolTip(tr("This update is part of the game file."));

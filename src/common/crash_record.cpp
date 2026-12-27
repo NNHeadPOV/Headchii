@@ -52,7 +52,7 @@ std::atomic<bool> enabled{};
 std::atomic<const std::string*> context{};
 
 std::atomic_flag written;
-thread_local bool memory_error{};
+thread_local std::optional<MemoryNumbers::Refused> memory_error;
 
 /// The record while it is written. Its text is collected first, so that most of a record is there
 /// even when looking up a module blocks.
@@ -349,6 +349,15 @@ void Write(const Failure& failure) {
         file << "presented\n";
     }
     file.Flush();
+    const MemoryNumbers::Numbers memory =
+        MemoryNumbers::Now(memory_error.value_or(MemoryNumbers::Refused{}));
+    for (const auto& [name, number] : MemoryNumbers::Names) {
+        if (memory.*number) {
+            file << "memory " << name << " ";
+            file.Hex(*(memory.*number)) << "\n";
+        }
+    }
+    file.Flush();
     // The program can have any name on the player's PC, so it is told apart by its address.
     const std::uintptr_t main = ModuleAt(reinterpret_cast<const void*>(&Enable)).base;
     for (void* const frame : failure.frames.first(std::min(failure.frames.size(), MaxFrames))) {
@@ -366,11 +375,12 @@ void Write(const Failure& failure) {
     file << "end\n";
 }
 
-bool SetOutOfMemory(bool out_of_memory) {
-    return std::exchange(memory_error, out_of_memory);
+std::optional<MemoryNumbers::Refused> SetOutOfMemory(
+    std::optional<MemoryNumbers::Refused> refused) {
+    return std::exchange(memory_error, refused);
 }
 
-void WriteHere(Kind kind, std::source_location where) {
+void WriteHere(Kind kind, std::source_location where, const char* code) {
     std::array<void*, MaxFrames> frames;
 #ifdef _WIN32
     const size_t count = RtlCaptureStackBackTrace(0, static_cast<DWORD>(MaxFrames), frames.data(),
@@ -381,6 +391,7 @@ void WriteHere(Kind kind, std::source_location where) {
     const size_t count = 0;
 #endif
     Write({.kind = kind,
+           .code = code,
            .where = FileName(where.file_name()).data(),
            // Without this function
            .frames = std::span<void* const>{frames.data(), count}.subspan(count != 0 ? 1 : 0)});

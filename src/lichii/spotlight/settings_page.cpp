@@ -575,6 +575,11 @@ public:
         setFixedHeight(40);
     }
 
+    void SetDot(bool on) {
+        dot = on;
+        update();
+    }
+
 protected:
     void focusInEvent(QFocusEvent* event) override {
         keyboard_focus = event->reason() != Qt::MouseFocusReason;
@@ -610,10 +615,12 @@ protected:
                                IconPixmap(icon, glyph, icon_color, devicePixelRatioF()));
             painter.setFont(Font(m.Px(23, 15, 15), isChecked() ? 600 : 500));
             painter.setPen(isChecked() ? Color::Text() : Color::TextSoft());
-            const QRect label = rect().adjusted(inset * 2 + tile, 0, -inset, 0);
+            const QRect label =
+                rect().adjusted(inset * 2 + tile, 0, dot ? -inset * 2 - m.Px(12, 8, 8) : -inset, 0);
             painter.drawText(
                 label, Qt::AlignLeft | Qt::AlignVCenter,
                 painter.fontMetrics().elidedText(text(), Qt::ElideRight, label.width()));
+            PaintDot(painter, inset, m.Px(12, 8, 8));
             return;
         }
         painter.setPen(outlined ? QPen(Color::Accent()) : QPen(Qt::NoPen));
@@ -628,11 +635,23 @@ protected:
                            IconPixmap(icon, 22, icon_color, devicePixelRatioF()));
         painter.setFont(Font(14, 500));
         painter.setPen(isChecked() ? Color::Accent() : Color::Text());
-        painter.drawText(rect().adjusted(49, 0, -8, 0), Qt::AlignVCenter | Qt::AlignLeft,
-                         painter.fontMetrics().elidedText(text(), Qt::ElideRight, width() - 57));
+        const int end = dot ? 30 : 8;
+        painter.drawText(
+            rect().adjusted(49, 0, -end, 0), Qt::AlignVCenter | Qt::AlignLeft,
+            painter.fontMetrics().elidedText(text(), Qt::ElideRight, width() - 49 - end));
+        PaintDot(painter, 14, 8);
     }
 
 private:
+    void PaintDot(QPainter& painter, int inset, int size) const {
+        if (dot) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(Color::Accent());
+            painter.drawEllipse(QRect(width() - inset - size, (height() - size) / 2, size, size));
+        }
+    }
+
+    bool dot = false;
     QString icon;
     QColor icon_color;
     bool keyboard_focus = false;
@@ -1340,6 +1359,21 @@ public:
         setFixedSize(fontMetrics().horizontalAdvance(label) + 24, 35);
     }
 
+    void SetBadge(int count) {
+        badge = count > 0 ? QString::number(count) : QString{};
+        setAccessibleName(count > 0 ? SettingsPage::tr("%1, %2 new").arg(text()).arg(count)
+                                    : text());
+        if (!IsBigPictureActive()) {
+            setFixedWidth(fontMetrics().horizontalAdvance(text()) + 24 + BadgeRoom());
+        }
+        update();
+    }
+
+    /// The width that the badge adds
+    int BadgeRoom() const {
+        return badge.isEmpty() ? 0 : BadgeWidth() + fontMetrics().height() / 2;
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
@@ -1357,7 +1391,8 @@ protected:
             painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), height() / 2, height() / 2);
             painter.setPen(active ? (phone ? Color::OnAccent() : Color::InverseInk())
                                   : Color::Text());
-            painter.drawText(rect(), Qt::AlignCenter, text());
+            painter.drawText(rect().adjusted(0, 0, -BadgeRoom(), 0), Qt::AlignCenter, text());
+            PaintBadge(painter);
             return;
         }
         painter.setPen(HasKeyboardFocus(this) ? QPen(Color::Accent()) : QPen(Qt::NoPen));
@@ -1366,8 +1401,40 @@ protected:
                                         : Qt::transparent);
         painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 9, 9);
         painter.setPen(active ? Color::Accent() : Color::TextSecondary());
-        painter.drawText(rect(), Qt::AlignCenter, text());
+        painter.drawText(rect().adjusted(0, 0, -BadgeRoom(), 0), Qt::AlignCenter, text());
+        PaintBadge(painter);
     }
+
+private:
+    QFont BadgeFont() const {
+        QFont small = font();
+        small.setPixelSize(std::max(9, small.pixelSize() * 11 / 14));
+        small.setWeight(QFont::DemiBold);
+        return small;
+    }
+
+    int BadgeWidth() const {
+        const QFontMetrics metrics{BadgeFont()};
+        return std::max(metrics.height() + 4, metrics.horizontalAdvance(badge) + 12);
+    }
+
+    void PaintBadge(QPainter& painter) const {
+        if (badge.isEmpty()) {
+            return;
+        }
+        painter.setFont(BadgeFont());
+        const int tall = painter.fontMetrics().height() + 4;
+        const int room = width() - BadgeRoom() - fontMetrics().horizontalAdvance(text());
+        const QRect pill(width() - room / 2 - BadgeWidth(), (height() - tall) / 2, BadgeWidth(),
+                         tall);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(Color::Accent());
+        painter.drawRoundedRect(pill, tall / 2.0, tall / 2.0);
+        painter.setPen(Color::OnAccent());
+        painter.drawText(pill, Qt::AlignCenter, badge);
+    }
+
+    QString badge;
 };
 
 class ChipBar final : public QWidget {
@@ -1418,7 +1485,8 @@ public:
                 continue;
             }
             chip->setFont(Font(m.Px(20, 14, 12), chip->isChecked() ? 600 : 500));
-            const int w = chip->fontMetrics().horizontalAdvance(chip->text()) + m.Px(38, 28, 20);
+            const int w = chip->fontMetrics().horizontalAdvance(chip->text()) + m.Px(38, 28, 20) +
+                          chip->BadgeRoom();
             chip->setFixedSize(w, height - pad * 2);
             chip->move(x, pad);
             x += w + gap;
@@ -2048,7 +2116,11 @@ QString GlobalValue(const ConfigurationShared::Widget* editor) {
         if (setting == &Settings::values.fps_limit && value.toInt() == 0) {
             return SettingsPage::tr("Auto");
         }
-        return spin->prefix() + value + spin->suffix();
+        // A word suffix ("nits") gets the space BindSpin gives the copy's suffix.
+        const QString suffix = spin->suffix();
+        return spin->prefix() + value +
+               (!suffix.isEmpty() && suffix.front().isLetter() ? QChar::fromLatin1(' ') + suffix
+                                                               : suffix);
     }
     if (value == QStringLiteral("true") || value == QStringLiteral("false")) {
         return value == QStringLiteral("true") ? SettingsPage::tr("On") : SettingsPage::tr("Off");
@@ -2865,6 +2937,48 @@ bool SettingsPage::AddAdvancedWidget(int category, const QString& key, QWidget* 
     return true;
 }
 
+void SettingsPage::AddToTab(int category, const QString& tab, QWidget* widget) {
+    auto& entry = categories[category];
+    if (entry.section_rows.isEmpty()) {
+        BuildSections(category);
+    }
+    auto* section = new QWidget;
+    auto* layout = new QVBoxLayout(section);
+    layout->setContentsMargins(0, 0, 0, 0);
+    widget->setObjectName(QStringLiteral("settingsRow"));
+    layout->addWidget(widget);
+    section->setProperty("advancedSection", true);
+    section->setProperty("chipGroup", tab);
+    section->setProperty("sectionTitle", tab);
+    if (IsBigPictureActive()) {
+        section->setProperty("spotlightBreadcrumb", SearchContext(entry, section));
+    }
+    entry.section_widgets.append(section);
+    AddBlock(category, section, tab, true);
+}
+
+void SettingsPage::SetBadge(int category, const QString& tab, int count) {
+    auto& entry = categories[category];
+    static_cast<NavigationButton*>(entry.button)->SetDot(count > 0);
+    if (auto* pill = qobject_cast<PillButton*>(entry.phone_button)) {
+        pill->SetDot(count > 0);
+    }
+    if (!entry.chips) {
+        return;
+    }
+    auto* chips = static_cast<ChipBar*>(entry.chips);
+    for (auto* chip : chips->Chips()) {
+        if (chip->text() == tab) {
+            chip->SetBadge(count);
+        }
+    }
+    if (entry.tab_scroll) {
+        chips->FitTabs(entry.tab_scroll, SettingsMetrics(size()));
+    } else {
+        chips->Relayout();
+    }
+}
+
 void SettingsPage::AddAdvancedNote(int category, const QString& key, const QString& text,
                                    const QAbstractButton* toggle) {
     auto* note = Note(text);
@@ -3492,7 +3606,6 @@ void SettingsPage::SetCategory(int category) {
     RefreshCategory(category);
     if (IsBigPictureActive() && entry.parent != -1) {
         if (auto* selector = entry.panel->findChild<SegmentedControl*>()) {
-            window()->setAttribute(Qt::WA_KeyboardFocusChange);
             selector->setFocus(Qt::TabFocusReason);
         }
     }
@@ -3502,6 +3615,22 @@ void SettingsPage::SetCategory(int category) {
 void SettingsPage::SetTab(int category, const QString& tab) {
     categories[category].active_chip = tab;
     SetCategory(category);
+    if (!IsBigPictureActive()) {
+        return;
+    }
+    // The link that was pressed is hidden now, and Qt has moved the focus on to the back button.
+    const auto& entry = categories[category];
+    const auto& top = entry.parent == -1 ? entry : categories[entry.parent];
+    if (entry.tab_scroll == nullptr || entry.tab_scroll->isHidden()) {
+        // A page with a single tab doesn't show it.
+        (top.button->isVisible() ? top.button : top.phone_button)->setFocus(Qt::TabFocusReason);
+        return;
+    }
+    for (auto* chip : static_cast<ChipBar*>(entry.chips)->Chips()) {
+        if (chip->isChecked()) {
+            chip->setFocus(Qt::TabFocusReason);
+        }
+    }
 }
 
 void SettingsPage::SetSearchAliases(const QString& key, const QStringList& aliases) {
@@ -3593,7 +3722,21 @@ bool SettingsPage::RefreshCategory(int index) {
                         return;
                     }
                     SetTab(index, tab);
-                    QTimer::singleShot(0, row, [this, row] { scroll->ensureWidgetVisible(row); });
+                    const QPointer<QWidget> focused = window()->focusWidget();
+                    QTimer::singleShot(0, row, [this, row, focused] {
+                        scroll->ensureWidgetVisible(row);
+                        // A direction pressed since then has moved the focus already.
+                        if (!IsBigPictureActive() || window()->focusWidget() != focused) {
+                            return;
+                        }
+                        for (auto* control : row->findChildren<QWidget*>()) {
+                            if (control->isVisible() && control->isEnabled() &&
+                                control->focusPolicy() != Qt::NoFocus) {
+                                control->setFocus(Qt::TabFocusReason);
+                                break;
+                            }
+                        }
+                    });
                 });
             }
             if (path) {
@@ -3681,11 +3824,14 @@ void SettingsPage::UpdateSearch() {
         unfiltered_category = current_category;
     }
     filtering = active;
-    bool any = false;
-    for (int i = 0; i < categories.size(); ++i) {
-        if (filtering && i != quick_category) {
+    for (int i = 0; filtering && i < categories.size(); ++i) {
+        if (i != quick_category) {
             Build(i, true);
         }
+    }
+    emit Searched(text);
+    bool any = false;
+    for (int i = 0; i < categories.size(); ++i) {
         auto& entry = categories[i];
         const bool shown = RefreshCategory(i) && filtering;
         entry.panel->setVisible(shown);

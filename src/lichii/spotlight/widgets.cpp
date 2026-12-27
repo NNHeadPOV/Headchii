@@ -278,6 +278,11 @@ void PillButton::SetForegroundColor(const QColor& color) {
     update();
 }
 
+void PillButton::SetDot(bool on) {
+    dot = on;
+    update();
+}
+
 QSize PillButton::sizeHint() const {
     const bool large = height >= 58;
     const int icon_px = icon_name.isEmpty() ? 0 : large ? qRound(height * 0.36) : height >= 52 ? 18 : height == 26 ? 14 : 15;
@@ -324,7 +329,7 @@ void PillButton::paintEvent(QPaintEvent*) {
     FillRounded(painter, rect(), height / 2.0, fill, stroke);
     if (IsBigPictureActive() && !external_focus_ring && HasKeyboardFocus(this)) {
         PaintBigPictureFocusRing(painter, QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0),
-                                 height / 2.0);
+                                 height / 2.0, kind == Kind::Accent);
     }
 
     const bool large = height >= 58;
@@ -349,6 +354,12 @@ void PillButton::paintEvent(QPaintEvent*) {
                              QRectF(x + text_w + glyph_gap, (height - glyph_size) / 2.0,
                                     glyph_size, glyph_size),
                              *trailing_glyph, glyph_fill, glyph_ink);
+    }
+    if (dot) {
+        const qreal size = height * 0.24;
+        painter.setPen(QPen(Color::Window(), size / 5));
+        painter.setBrush(Color::Accent());
+        painter.drawEllipse(QRectF(width() - size * 1.4, size * 0.15, size, size));
     }
 }
 
@@ -509,7 +520,12 @@ void SegmentedControl::paintEvent(QPaintEvent*) {
         if (!enabled[i]) {
             ink = Color::TextFaint();
         }
-        if (hasFocus() && selected) {
+        if (IsBigPictureActive()) {
+            if (selected && HasKeyboardFocus(this)) {
+                PaintBigPictureFocusRing(painter, segment, segment.height() / 2.0,
+                                         kind == Kind::Accent);
+            }
+        } else if (hasFocus() && selected) {
             painter.setPen(QPen(Color::Text(), 1));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(QRectF(segment).adjusted(-1.5, -1.5, 1.5, 1.5),

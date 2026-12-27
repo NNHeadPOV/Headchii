@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -37,7 +41,17 @@ namespace Tegra {
 class GPU;
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+namespace Vulkan::Nvn {
+class Context;
+}
+#endif
+
 namespace Vulkan {
+
+/// Returns the device the settings choose, or the first one if the saved index is out of range.
+/// @throw Exception if there is no device.
+VkPhysicalDevice SelectPhysicalDevice(const vk::Instance& instance);
 
 Device CreateDevice(const vk::Instance& instance, const vk::InstanceDispatch& dld,
                     VkSurfaceKHR surface);
@@ -52,6 +66,10 @@ public:
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] VideoCommon::Nvn::Sink* NvnSink() override;
+#endif
 
     VideoCore::RasterizerInterface* ReadRasterizer() override {
         return &rasterizer;
@@ -80,6 +98,10 @@ public:
 
     [[nodiscard]] std::vector<std::string> DescribeMemory() const override {
         return Vulkan::DescribeMemory(device);
+    }
+
+    void RequestGpuBusySample() override {
+        scheduler.RequestGpuBusySample();
     }
 
     [[nodiscard]] std::optional<double> GetGpuBusyMs() const override {
@@ -148,6 +170,9 @@ private:
     FrameGen frame_gen;
 #endif
     std::optional<TurboMode> turbo_mode;
+#ifdef LICHII_ENABLE_VTX_HLE
+    std::unique_ptr<Nvn::Context> nvn_context;
+#endif
 
     Frame applet_frame;
 

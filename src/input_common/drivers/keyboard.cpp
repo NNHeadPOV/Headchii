@@ -34,11 +34,22 @@ Keyboard::Keyboard(std::string input_engine_) : InputEngine(std::move(input_engi
 }
 
 void Keyboard::PressKey(int key_code) {
+    // Bindings use 0 for no key, but Qt and SDL also report a key they can't name as 0.
+    if (key_code == 0) {
+        return;
+    }
     SetButton(key_identifier, key_code, true);
 }
 
 void Keyboard::ReleaseKey(int key_code) {
+    if (key_code == 0) {
+        return;
+    }
     SetButton(key_identifier, key_code, false);
+}
+
+bool Keyboard::IsKeyBound(int key_code) const {
+    return IsButtonBound(key_identifier, key_code);
 }
 
 void Keyboard::PressKeyboardKey(int key_index) {

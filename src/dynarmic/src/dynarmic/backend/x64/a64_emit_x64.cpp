@@ -49,6 +49,42 @@ A64EmitContext::A64EmitContext(const A64::UserConfig& conf, RegAlloc& reg_alloc,
     , conf(conf)
 {}
 
+// FCCMP masks both operands on the portable path. Fuse only the entire single-use
+// sequence so the false edge can bypass the host comparison altogether.
+static IR::Inst* FindConditionalFPCompare(IR::Block::iterator it, IR::Block::iterator end) {
+    using enum IR::Opcode;
+    const auto width = it->GetOpcode();
+    const auto cond = it->GetArg(0).GetCond();
+    if (cond >= IR::Cond::AL || !it->GetArg(2).IsZero() || it->UseCount() != 1) {
+        return nullptr;
+    }
+    const auto* lhs = &*it;
+    if (++it == end || it->GetOpcode() != width || it->GetArg(0).GetCond() != cond ||
+        !it->GetArg(2).IsZero() || it->UseCount() != 1) {
+        return nullptr;
+    }
+    const auto* rhs = &*it;
+    const auto matches = [](IR::Value arg, const IR::Inst* input) {
+        return !arg.IsImmediate() && arg.GetInst() == input;
+    };
+    const auto compare = width == ConditionalSelect32 ? FPCompare32 : FPCompare64;
+    if (++it == end || it->GetOpcode() != compare || it->UseCount() != 1 ||
+        !matches(it->GetArg(0), lhs) || !matches(it->GetArg(1), rhs) || !it->GetArg(2).IsImmediate()) {
+        return nullptr;
+    }
+    const auto* result = &*it;
+    if (++it == end || it->GetOpcode() != NZCVFromPackedFlags || it->UseCount() != 1 ||
+        !it->GetArg(0).IsImmediate()) {
+        return nullptr;
+    }
+    const auto* fallback = &*it;
+    if (++it == end || it->GetOpcode() != ConditionalSelectNZCV || it->GetArg(0).GetCond() != cond ||
+        !matches(it->GetArg(1), result) || !matches(it->GetArg(2), fallback)) {
+        return nullptr;
+    }
+    return &*it;
+}
+
 // Delay the compare across integer reads only. Its flags must be overwritten
 // before a second consumer, fault or block exit can observe them.
 static IR::Inst* FindFPIntegerSelect(IR::Block::iterator it, IR::Block::iterator end) {
@@ -361,10 +397,12 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
             case IR::Opcode::A64ReadMemory16:
             case IR::Opcode::A64ReadMemory32:
             case IR::Opcode::A64ReadMemory64:
+            case IR::Opcode::A64ReadMemory128:
             case IR::Opcode::A64WriteMemory8:
             case IR::Opcode::A64WriteMemory16:
             case IR::Opcode::A64WriteMemory32:
             case IR::Opcode::A64WriteMemory64:
+            case IR::Opcode::A64WriteMemory128:
                 break;
             default:
                 continue;
@@ -444,9 +482,24 @@ A64EmitX64::BlockDescriptor A64EmitX64::Emit(IR::Block& block, std::atomic<u8>* 
 #undef A64OPC
     };
 
+    IR::Inst* fused_through = nullptr;
     const auto* fp_compare = TerminalFPCompare(block, conf);
     for (auto& inst : block.instructions) {
         auto const opcode = inst.GetOpcode();
+        if (fused_through) {
+            if (&inst == fused_through) {
+                fused_through = nullptr;
+            }
+            continue;
+        }
+        if (!pending_select && !integer_select && !conf.very_verbose_debugging_output &&
+            (opcode == IR::Opcode::ConditionalSelect32 || opcode == IR::Opcode::ConditionalSelect64)) {
+            fused_through = FindConditionalFPCompare(IR::Block::iterator{inst}, block.instructions.end());
+            if (fused_through) {
+                EmitConditionalFPCompare(ctx, fused_through);
+                goto finish_this_inst;
+            }
+        }
         if (pending_select) {
             if (&inst == pending_select) {
                 EmitFPSelect(code, ctx, pending_compare, pending_select);

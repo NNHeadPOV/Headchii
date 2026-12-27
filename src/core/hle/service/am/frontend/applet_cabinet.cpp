@@ -50,8 +50,7 @@ void Cabinet::Initialize() {
     const auto applet_input_data = storage->GetData();
     ASSERT(applet_input_data.size() >= sizeof(StartParamForAmiiboSettings));
 
-    std::memcpy(&applet_input_common, applet_input_data.data(),
-                sizeof(StartParamForAmiiboSettings));
+    ReadArgument(applet_input_common, applet_input_data);
 }
 
 Result Cabinet::GetStatus() const {
@@ -67,9 +66,9 @@ void Cabinet::Execute() {
         return;
     }
 
-    const auto callback = [this](bool apply_changes, const std::string& amiibo_name) {
+    const auto callback = WindowReply([this](bool apply_changes, const std::string& amiibo_name) {
         DisplayCompleted(apply_changes, amiibo_name);
-    };
+    });
 
     // TODO: listen on all controllers
     if (nfp_device == nullptr) {
@@ -105,11 +104,13 @@ void Cabinet::DisplayCompleted(bool apply_changes, std::string_view amiibo_name)
 
     if (!apply_changes) {
         Cancel();
+        return;
     }
 
     if (nfp_device->GetCurrentState() != Service::NFC::DeviceState::TagFound &&
         nfp_device->GetCurrentState() != Service::NFC::DeviceState::TagMounted) {
         Cancel();
+        return;
     }
 
     if (nfp_device->GetCurrentState() == Service::NFC::DeviceState::TagFound) {
@@ -179,6 +180,7 @@ void Cabinet::Cancel() {
 }
 
 Result Cabinet::RequestExit() {
+    IgnoreWindowReplies();
     frontend.Close();
     R_SUCCEED();
 }

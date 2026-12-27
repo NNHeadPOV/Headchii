@@ -79,6 +79,15 @@ public:
     bool UsesNativeTiling() const {
         return native_tiling;
     }
+    /// The channel's device asked for the Tegra X1's GOB order on all its block-linear surfaces.
+    void UseMaxwellGobOrder() {
+        maxwell_gob_order = true;
+    }
+    /// Whether block-linear surfaces are in the console's own GOB order. UsesNativeTiling is true
+    /// for every Switch 2 channel, whichever order its surfaces have.
+    bool UsesNativeGobOrder() const {
+        return native_tiling && !maxwell_gob_order;
+    }
     bool IsShuttingDown() const;
 
     static constexpr bool HAS_FLUSH_INVALIDATION = true;
@@ -268,6 +277,13 @@ public:
         return gpu_addr < address_space_size;
     }
 
+    /// True when `size` bytes starting at `gpu_addr` lie inside the GPU address space. Block
+    /// reads past it serve zeros, so callers sizing a buffer by a guest value can refuse the
+    /// read instead of allocating for data that cannot exist.
+    bool IsRangeWithinGPUAddressSpace(GPUVAddr gpu_addr, std::size_t size) const {
+        return IsWithinGPUAddressRange(gpu_addr) && size <= address_space_size - gpu_addr;
+    }
+
     PTEKind GetPageKind(GPUVAddr gpu_addr) const;
 
     size_t GetMemoryLayoutSize(GPUVAddr gpu_addr,
@@ -392,10 +408,10 @@ private:
     Common::SparseLargeVector<u32> big_page_table_dev;
 
     std::vector<u64> big_page_continuous;
-    boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash{};
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
     bool native_tiling{};
+    bool maxwell_gob_order{};
     /// What this address space maps, for a GPU trace that starts later (gpu_trace/recorder.h).
     VideoCommon::GpuTrace::MapLog trace_maps;
     mutable std::mutex guard;

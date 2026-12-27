@@ -9,7 +9,6 @@
 #include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
-#include "core/hle/service/acc/profile_manager.h"
 #include "frontend_common/content_manager.h"
 #include "frontend_common/data_manager.h"
 #include "frontend_common/firmware_manager.h"
@@ -24,7 +23,6 @@
 #include <memory>
 #include <utility>
 
-#include <JlCompress.h>
 #include <quazip.h>
 #include <quazipfileinfo.h>
 #include <QClipboard>
@@ -260,8 +258,12 @@ void InstallFirmware(const QString& location, bool recursive) {
 
 QString UnzipFirmwareToTmp(const QString& location) {
     namespace fs = std::filesystem;
-    fs::path tmp{fs::temp_directory_path() / "eden" / "firmware"};
     std::error_code ec;
+    const fs::path temp_root = fs::temp_directory_path(ec);
+    if (ec) {
+        return QString();
+    }
+    fs::path tmp{temp_root / "eden" / "firmware"};
     fs::remove_all(tmp, ec);
     if (!fs::create_directories(tmp, ec)) {
         return QString();
@@ -269,11 +271,15 @@ QString UnzipFirmwareToTmp(const QString& location) {
 
     QString qCacheDir = QString::fromStdString(tmp.string());
 
-    QFile zip(location);
-
-    // TODO(crueter): use QtCompress
-    QStringList result = JlCompress::extractDir(&zip, qCacheDir);
+    // The in-tree extractor refuses symlinks and writes that leave the target folder.
+    QStringList result = Compress::extractDir(
+        location, qCacheDir, [](std::size_t, std::size_t) { return true; });
     if (result.isEmpty()) {
+        QtCommon::Frontend::Critical(
+            tr("Firmware Extract Failed"),
+            tr("Could not unpack %1.\nIt may be empty or damaged, or contain links that lead "
+               "outside its folder.")
+                .arg(location));
         return QString();
     }
 
@@ -371,59 +377,6 @@ void VerifyInstalledContents() {
                 QString::fromStdString(fmt::format("{}", fmt::join(result, "\n"))));
         }
     }
-}
-
-void FixProfiles() {
-    // Reset user save files after config is initialized and migration is done.
-    // Doing it at init time causes profiles to read from the wrong place entirely if NAND dir is
-    // not default
-    // TODO: better solution
-    system->GetProfileManager().ResetUserSaveFile();
-    std::vector<std::string> orphaned = system->GetProfileManager().FindOrphanedProfiles();
-    std::vector<std::string> good = system->GetProfileManager().FindGoodProfiles();
-
-    // no orphaned dirs--all good :)
-    if (orphaned.empty())
-        return;
-
-    // otherwise, let the user know
-    QString qorphaned;
-
-    // max. of 8 orphaned profiles is fair, I think
-    // 36 = 32 (UUID) + 4 (<br>)
-    qorphaned.reserve(8 * 36);
-
-    for (const std::string& s : orphaned) {
-        qorphaned = qorphaned % QStringLiteral("<br>") % QString::fromStdString(s);
-    }
-
-    QString qgood;
-
-    // max. of 8 good profiles is fair, I think
-    // 36 = 32 (UUID) + 4 (<br>)
-    qgood.reserve(8 * 36);
-
-    for (const std::string& s : good) {
-        qgood = qgood % QStringLiteral("<br>") % QString::fromStdString(s);
-    }
-
-    QtCommon::Frontend::Critical(
-        tr("Orphaned Profiles Detected!"),
-        tr("UNEXPECTED BAD THINGS MAY HAPPEN IF YOU DON'T READ THIS!<br>"
-           "Eden has detected the following save directories with no attached profile:<br>"
-           "%1<br><br>"
-           "The following profiles are valid:<br>"
-           "%2<br><br>"
-           "Click \"OK\" to open your save folder and fix up your profiles.<br>"
-           "Hint: copy the contents of the largest or last-modified folder elsewhere, "
-           "delete all orphaned profiles, and move your copied contents to the good "
-           "profile.<br><br>"
-           "Still confused? See the <a "
-           "href='https://git.eden-emu.dev/eden-emu/eden/src/branch/master/docs/user/"
-           "Orphaned.md'>help page</a>.<br>")
-            .arg(qorphaned, qgood));
-
-    QtCommon::Game::OpenSaveFolder();
 }
 
 void ClearDataDir(FrontendCommon::DataManager::DataDir dir, const std::string& user_id) {
@@ -640,22 +593,28 @@ void InstallFirmwareZip() {
 
     const QString qCacheDir = QtCommon::Content::UnzipFirmwareToTmp(firmware_zip_location);
 
+    if (qCacheDir.isEmpty()) {
+        QtCommon::Frontend::Critical(
+            tr("Firmware install failed"),
+            tr("The firmware ZIP could not be extracted. Check that it is not damaged and that "
+               "the system temp directory can be written to."));
+        return;
+    }
+
     // In this case, it has to be done recursively, since sometimes people
     // will pack it into a subdirectory after dumping
-    if (!qCacheDir.isEmpty()) {
-        QtCommon::Content::InstallFirmware(qCacheDir, true);
-        std::error_code ec;
-        std::filesystem::remove_all(std::filesystem::temp_directory_path() / "eden" / "firmware",
-                                    ec);
+    QtCommon::Content::InstallFirmware(qCacheDir, true);
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::temp_directory_path() / "eden" / "firmware",
+                                ec);
 
-        if (ec) {
-            QtCommon::Frontend::Warning(
-                tr("Firmware cleanup failed"),
-                tr("Failed to clean up extracted firmware cache.\n"
-                   "Check write permissions in the system temp directory and try "
-                   "again.\nOS reported error: %1")
-                    .arg(QString::fromStdString(ec.message())));
-        }
+    if (ec) {
+        QtCommon::Frontend::Warning(
+            tr("Firmware cleanup failed"),
+            tr("Failed to clean up extracted firmware cache.\n"
+               "Check write permissions in the system temp directory and try "
+               "again.\nOS reported error: %1")
+                .arg(QString::fromStdString(ec.message())));
     }
 }
 
@@ -683,11 +642,11 @@ void configureFilesystemProvider(const std::string& filepath) {
         QtCommon::provider->AddEntry(FileSys::TitleType::Application,
                                      FileSys::GetCRTypeFromNCAType(FileSys::NCA{file}.GetType()),
                                      program_id, file);
-    } else if (res2 == Loader::ResultStatus::Success &&
-               (file_type == Loader::FileType::XCI || file_type == Loader::FileType::NSP)) {
-        const auto nsp = file_type == Loader::FileType::NSP
-                             ? std::make_shared<FileSys::NSP>(file)
-                             : FileSys::XCI{file}.GetSecurePartitionNSP();
+    } else if (res2 == Loader::ResultStatus::Success) {
+        const auto nsp = Loader::OpenContainerAsNsp(file, file_type);
+        if (!nsp) {
+            return;
+        }
         for (const auto& title : nsp->GetNCAs()) {
             for (const auto& entry : title.second) {
                 QtCommon::provider->AddEntry(entry.first.first, entry.first.second, title.first,

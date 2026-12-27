@@ -73,7 +73,7 @@ void WindowSystem::TrackApplet(std::shared_ptr<Applet> applet, bool is_applicati
 
         this->UpdateCurrentApplicationLocked();
 
-        m_event_observer->TrackAppletProcess(*applet);
+        m_event_observer->TrackAppletProcess(applet);
         m_applets.emplace(applet->aruid.pid, std::move(applet));
     }
 
@@ -281,8 +281,11 @@ void WindowSystem::OnHomeButtonPressed(ButtonPressDuration type) {
 }
 
 void WindowSystem::PruneTerminatedAppletsLocked() {
+    bool removed_applet = false;
     for (auto it = m_applets.begin(); it != m_applets.end(); /* ... */) {
-        const auto& [aruid, applet] = *it;
+        const u64 aruid = it->first;
+        // A reference of our own: erasing the last one would free the applet with its lock held.
+        const std::shared_ptr<Applet> applet = it->second;
 
         std::scoped_lock lk{applet->lock};
 
@@ -304,7 +307,7 @@ void WindowSystem::PruneTerminatedAppletsLocked() {
             applet->is_winding = false;
             applet->unwind_after_reserved = false;
 
-            if (unwind && this->RestartAppletProcessLocked(applet.get())) {
+            if (unwind && this->RestartAppletProcessLocked(applet)) {
                 const u64 new_aruid = applet->aruid.pid;
                 const auto next = std::next(it);
 
@@ -377,17 +380,23 @@ void WindowSystem::PruneTerminatedAppletsLocked() {
         m_event_observer->RequestUpdate();
 
         // Unlink and advance.
+        removed_applet |= applet->applet_id != AppletId::OverlayDisplay;
         it = m_applets.erase(it);
     }
 
+    // The overlay runs next to the other applets and never exits by itself. It is also tracked
+    // before the application, so being alone only counts once another applet has exited.
+    const bool only_overlay_left =
+        removed_applet && m_overlay_display != nullptr && m_applets.size() == 1;
+
     // If the last applet has exited, exit the system.
-    if (m_applets.empty() && !m_exit_sent) {
+    if ((m_applets.empty() || only_overlay_left) && !m_exit_sent) {
         m_exit_sent = true;
         m_system.Exit();
     }
 }
 
-bool WindowSystem::RestartAppletProcessLocked(Applet* applet) {
+bool WindowSystem::RestartAppletProcessLocked(const std::shared_ptr<Applet>& applet) {
     if (!ReinitializeProcess(m_system, *applet->process, applet->program_id)) {
         LOG_ERROR(Service_AM, "Failed to restart winding applet_id={}",
                   static_cast<u32>(applet->applet_id));
@@ -405,7 +414,7 @@ bool WindowSystem::RestartAppletProcessLocked(Applet* applet) {
 
     applet->launch_reason.flag = 1;
 
-    m_event_observer->TrackAppletProcess(*applet);
+    m_event_observer->TrackAppletProcess(applet);
     return true;
 }
 

@@ -19,6 +19,7 @@
 #include "dynarmic/backend/x64/block_of_code.h"
 #include "dynarmic/backend/x64/constants.h"
 #include "dynarmic/backend/x64/emit_x64.h"
+#include "dynarmic/backend/x64/nzcv_util.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
 #include "dynarmic/common/fp/fpsr.h"
@@ -27,7 +28,9 @@
 #include "dynarmic/common/fp/rounding_mode.h"
 #include "dynarmic/interface/optimization_flags.h"
 #include "dynarmic/ir/basic_block.h"
+#include "dynarmic/ir/cond.h"
 #include "dynarmic/ir/microinstruction.h"
+#include "dynarmic/ir/opcodes.h"
 
 #define FCODE(NAME) [&](auto... args) { if (fsize == 32) code.NAME##s(args...); else code.NAME##d(args...); }
 #define ICODE(NAME) [&](auto... args) { if (fsize == 32) code.NAME##d(args...); else code.NAME##q(args...); }
@@ -152,8 +155,13 @@ SharedLabel ProcessNaN(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm a) {
 
 template<size_t fsize>
 void PostProcessNaN(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm tmp) {
-    code.movaps(tmp, result);
-    FCODE(cmpunordp)(tmp, tmp);
+    // A packed comparison would raise invalid for a signaling NaN in an unused lane.
+    if (code.HasHostFeature(HostFeature::AVX)) {
+        FCODE(vcmpunords)(tmp, result, result);
+    } else {
+        code.movaps(tmp, result);
+        FCODE(cmpunords)(tmp, tmp);
+    }
     ICODE(psll)(tmp, int(fsize - 1));
     code.xorps(result, tmp);
 }
@@ -1390,10 +1398,7 @@ void EmitX64::EmitFPSub64(EmitContext& ctx, IR::Inst* inst) {
     FPThreeOp<64>(code, ctx, inst, &Xbyak::CodeGenerator::subsd);
 }
 
-static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
-    ctx.reg_alloc.ScratchGpr(code, HostLoc::RCX);  // shifting requires use of cl
-    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(code);
-
+static void WriteFpscrNzcvFromFlags(BlockOfCode& code, Xbyak::Reg64 nzcv) {
     //               x64 flags    ARM flags
     //               ZF  PF  CF     NZCV
     // Unordered      1   1   1     0011
@@ -1413,7 +1418,44 @@ static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
     code.sete(cl);
     code.rcl(cl, 5);  // cl = ZF:CF:0000
     code.shr(nzcv, cl);
+}
 
+void EmitX64::EmitConditionalFPCompare(EmitContext& ctx, IR::Inst* select) {
+    const auto* compare = select->GetArg(1).GetInst();
+    const auto fallback = select->GetArg(2).GetInst()->GetArg(0).GetU32();
+    auto left = ctx.reg_alloc.GetArgumentInfo(compare->GetArg(0).GetInst());
+    auto right = ctx.reg_alloc.GetArgumentInfo(compare->GetArg(1).GetInst());
+    const auto lhs = ctx.reg_alloc.UseXmm(code, left[1]);
+    const auto rhs = ctx.reg_alloc.UseXmm(code, right[1]);
+    // Register moves and spills must execute on both edges. EmitCond uses eax
+    // and the flag conversion uses cl.
+    ctx.reg_alloc.ScratchGpr(code, HostLoc::RAX);
+    ctx.reg_alloc.ScratchGpr(code, HostLoc::RCX);
+    const auto nzcv = ctx.reg_alloc.ScratchGpr(code);
+    code.mov(nzcv.cvt32(), NZCV::ToX64(fallback));
+    const auto cond = select->GetArg(0).GetCond();
+    auto skip = EmitCond(static_cast<IR::Cond>(static_cast<unsigned>(cond) ^ 1U));
+    const bool signal = compare->GetArg(2).GetU1();
+    if (compare->GetOpcode() == IR::Opcode::FPCompare32) {
+        if (signal) {
+            code.comiss(lhs, rhs);
+        } else {
+            code.ucomiss(lhs, rhs);
+        }
+    } else if (signal) {
+        code.comisd(lhs, rhs);
+    } else {
+        code.ucomisd(lhs, rhs);
+    }
+    WriteFpscrNzcvFromFlags(code, nzcv);
+    code.L(skip);
+    ctx.reg_alloc.DefineValue(code, select, nzcv);
+}
+
+static Xbyak::Reg64 SetFpscrNzcvFromFlags(BlockOfCode& code, EmitContext& ctx) {
+    ctx.reg_alloc.ScratchGpr(code, HostLoc::RCX);  // shifting requires use of cl
+    const Xbyak::Reg64 nzcv = ctx.reg_alloc.ScratchGpr(code);
+    WriteFpscrNzcvFromFlags(code, nzcv);
     return nzcv;
 }
 

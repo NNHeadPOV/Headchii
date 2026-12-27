@@ -28,6 +28,14 @@
 #define XBYAK_STD_UNORDERED_SET ::Common::unordered_set
 #define XBYAK_STD_UNORDERED_MAP ::Common::unordered_map
 #define XBYAK_STD_UNORDERED_MULTIMAP boost::unordered_multimap
+// The rules dynarmic is built with. Xbyak's functions are inline and the linker keeps one copy of
+// each, so every file has to use the same ones.
+#ifndef XBYAK_STRICT_CHECK_MEM_REG_SIZE
+#define XBYAK_STRICT_CHECK_MEM_REG_SIZE 0
+#endif
+#ifndef XBYAK_OLD_DISP_CHECK
+#define XBYAK_OLD_DISP_CHECK 1
+#endif
 #include <xbyak/xbyak.h>
 #include <xbyak/xbyak_util.h>
 
@@ -263,9 +271,13 @@ enum {
     CMP_ORD = 7,
 };
 
+/// Whether a `call rel32` at `ref` reaches `target`. rel32 is signed and counts from the end of the
+/// five-byte instruction. Xbyak also refuses a distance from its start that does not fit.
 constexpr bool IsWithin2G(uintptr_t ref, uintptr_t target) noexcept {
-    u64 const distance = target - (ref + 5);
-    return (distance & 0xffff'ffff) == distance;
+    const auto fits = [](u64 distance) {
+        return distance <= 0x7fff'ffff || distance >= 0xffff'ffff'8000'0000;
+    };
+    return fits(target - ref) && fits(target - (ref + 5));
 }
 
 template <typename T>

@@ -83,7 +83,7 @@ namespace {
 template <typename T>
 void CopyArgumentData(std::span<const u8> data, T& variable) {
     ASSERT(data.size() >= sizeof(T));
-    std::memcpy(&variable, data.data(), sizeof(T));
+    ReadArgument(variable, data);
 }
 
 std::string FormatErrorCode(const Core::Frontend::ErrorCode& code) {
@@ -190,7 +190,7 @@ void Error::Initialize() {
     const auto data = storage->GetData();
 
     ASSERT(!data.empty());
-    std::memcpy(&mode, data.data(), sizeof(ErrorAppletMode));
+    ReadArgument(mode, data);
 
     switch (mode) {
     case ErrorAppletMode::ShowError:
@@ -239,7 +239,7 @@ void Error::Execute() {
         return;
     }
 
-    const auto callback = [this] { DisplayCompleted(); };
+    const auto callback = WindowReply([this] { DisplayCompleted(); });
     const auto title_id = system.GetApplicationProcessProgramID();
     const auto& reporter{system.GetReporter()};
 
@@ -283,6 +283,7 @@ void Error::DisplayCompleted() {
 }
 
 Result Error::RequestExit() {
+    IgnoreWindowReplies();
     frontend.Close();
     R_SUCCEED();
 }

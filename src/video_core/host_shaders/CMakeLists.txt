@@ -77,7 +77,9 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal_upscale.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_blit_depth_stencil.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_block_linear_swizzle_2d.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_interleave.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_pack.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_reinterpret.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_color_clear.vert
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depthstencil_clear.frag
@@ -89,6 +91,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_hdr_convert.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present.vert
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_reduce.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp16.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp32.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_quad_indexed.comp
@@ -152,6 +155,53 @@ if (NOT GLSLANG_ERROR STREQUAL "")
     set(QUIET_FLAG "")
 endif()
 
+if (LICHII_ENABLE_VTX_HLE)
+    list(APPEND SHADER_FILES
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn/nvn_bc_encoder.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn/nvn_block_linear_unswizzle_3d_bcn.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_alias_transfer.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_bc_copy.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_counter.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_mesh_indirect.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_mesh_indirect.frag
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_mesh_indirect.vert
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_quad_indirect.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_scaled_copy.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_vertex_stage.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/nvn_wb_merge.comp
+        ${CMAKE_CURRENT_SOURCE_DIR}/bc7_encoder.comp
+    )
+    set(NVN_WB_MERGE_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/nvn_wb_merge.comp)
+    set(NVN_WB_MERGE_SUBGROUP_HEADER ${SHADER_DIR}/nvn_wb_merge_subgroup_comp_spv.h)
+    add_custom_command(
+        OUTPUT ${NVN_WB_MERGE_SUBGROUP_HEADER}
+        COMMAND
+            ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} ${GLSL_FLAGS} -DNVN_WB_SUBGROUP=1
+            --variable-name NVN_WB_MERGE_SUBGROUP_COMP_SPV -o ${NVN_WB_MERGE_SUBGROUP_HEADER}
+            ${NVN_WB_MERGE_SOURCE} --target-env ${SPIR_V_VERSION}
+        DEPENDS ${NVN_WB_MERGE_SOURCE}
+    )
+    list(APPEND SHADER_HEADERS ${NVN_WB_MERGE_SUBGROUP_HEADER})
+
+    foreach(FILENAME IN ITEMS astc_decoder.comp astc_bc.comp)
+        string(REPLACE "." "_" SHADER_NAME "nvn_${FILENAME}")
+        string(TOUPPER "${SHADER_NAME}_SPV" SPIRV_VARIABLE_NAME)
+        set(SPIRV_HEADER_FILE ${SHADER_DIR}/${SHADER_NAME}_spv.h)
+        set(SPIRV_DEPENDS)
+        if (FILENAME STREQUAL "astc_bc.comp")
+            set(SPIRV_DEPENDS nvn/astc_decode.glsl nvn/astc_bc.glsl nvn/bcn_encode.glsl)
+        endif()
+        add_custom_command(
+            OUTPUT ${SPIRV_HEADER_FILE}
+            COMMAND ${GLSLANGVALIDATOR} -V ${QUIET_FLAG} ${GLSL_FLAGS} -DNVN_ASTC=1
+                --variable-name ${SPIRV_VARIABLE_NAME} -o ${SPIRV_HEADER_FILE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/nvn/${FILENAME} --target-env ${SPIR_V_VERSION}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/nvn/${FILENAME} ${SPIRV_DEPENDS}
+        )
+        list(APPEND SHADER_HEADERS ${SPIRV_HEADER_FILE})
+    endforeach()
+endif()
+
 foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
     get_filename_component(FILENAME ${SOURCE_FILE} NAME)
     string(REPLACE "." "_" SHADER_NAME ${FILENAME})
@@ -173,6 +223,8 @@ foreach(SOURCE_FILE IN ITEMS ${SHADER_FILES})
         list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE})
     elseif (FILENAME STREQUAL "bc_encoder.comp")
         list(APPEND SPIRV_DEPENDENCIES ${BCN_ENCODE_INCLUDE})
+    elseif (FILENAME STREQUAL "nvn_bc_encoder.comp")
+        list(APPEND SPIRV_DEPENDENCIES ${CMAKE_CURRENT_SOURCE_DIR}/nvn/bcn_encode.glsl)
     elseif (FILENAME STREQUAL "astc_bc.comp")
         list(APPEND SPIRV_DEPENDENCIES ${ASTC_DECODE_INCLUDE} ${BCN_ENCODE_INCLUDE})
     endif()
