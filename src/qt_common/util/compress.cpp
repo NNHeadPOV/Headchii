@@ -46,7 +46,7 @@
 #include <cstdlib>
 #if defined(__linux__)
 #include <sys/syscall.h>
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__FreeBSD__)
 #include <stdio.h>
 #endif
 #endif
@@ -64,6 +64,13 @@
 namespace QtCommon::Compress {
 
 #ifndef _WIN32
+// QFile normalizes names on macOS. Check the original bytes before conversion
+// to a filesystem name so both composed and decomposed spellings are valid.
+static QString CheckedUtf8Path(const QByteArray& bytes) {
+    const auto path = QString::fromUtf8(bytes);
+    return path.toUtf8() == bytes ? path : QString{};
+}
+
 QString PublicationHome() {
     // Keep unit tests out of the account's actual home, even with HOME unset.
     if (QStandardPaths::isTestModeEnabled()) {
@@ -82,8 +89,7 @@ QString PublicationHome() {
         if (error || !result || !entry.pw_dir || entry.pw_dir[0] != '/') {
             return {};
         }
-        const auto home = QFile::decodeName(entry.pw_dir);
-        return QFile::encodeName(home) == entry.pw_dir ? home : QString{};
+        return CheckedUtf8Path(QByteArray(entry.pw_dir));
     }
     return {};
 }
@@ -92,7 +98,8 @@ QString PublicationHome() {
 static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
                                std::size_t total, std::size_t& progress,
                                const QtCommon::QtProgressCallback& callback,
-                               const QStringList& skipPaths, const QString& destAbs);
+                               const QStringList& skipPaths, const QString& destAbs,
+                               QStringList ancestors = {});
 
 static bool SameExistingFile(const QString& path, const QString& other) {
     if (path.isEmpty() || other.isEmpty()) {
@@ -153,6 +160,23 @@ static const QString MarkerSuffix = QStringLiteral(".lichii-staging");
 static const QString StagingBase = QStringLiteral(".lichii-export");
 static const QByteArray LegacyMarker = QByteArrayLiteral("Lichii zip staging v1\n");
 
+static bool IsStagingId(QStringView id) {
+    if (id.size() != 6) {
+        return false;
+    }
+    for (const QChar c : id) {
+        if (c.unicode() > 127 || !c.isLetterOrNumber()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool HasStagingSuffix(QStringView name) {
+    return name.size() > 12 && name.at(name.size() - 12) == QLatin1Char('.') &&
+           name.endsWith(QStringLiteral(".part")) && IsStagingId(name.mid(name.size() - 11, 6));
+}
+
 static QByteArray MarkerContents(const QFileInfo& dest) {
     QString name = dest.fileName();
 #ifdef _WIN32
@@ -176,14 +200,8 @@ static bool IsExportStagingFile(const QString& path, const QString& destAbs,
 #else
     constexpr auto comparison = Qt::CaseSensitive;
 #endif
-    if (name.size() <= 12 || name.at(name.size() - 12) != QLatin1Char('.') ||
-        !name.endsWith(QStringLiteral(".part"))) {
+    if (!HasStagingSuffix(name)) {
         return false;
-    }
-    for (const QChar c : QStringView{name}.mid(name.size() - 11, 6)) {
-        if (c.unicode() > 127 || !c.isLetterOrNumber()) {
-            return false;
-        }
     }
     const QString partial = file.absoluteDir().filePath(name);
     QFile marker(file.absoluteDir().filePath(name + MarkerSuffix));
@@ -361,12 +379,15 @@ struct ArchiveTarget {
     }
 
     bool Open(const std::filesystem::path& path) {
+        // A private DACL cannot preserve EFS encryption. Refuse an encrypted
+        // target both before creating a staging file and on every publication recheck.
         handle = CreateFileW(path.c_str(), FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle, &identity) ||
             !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) ||
-            (basic.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))) {
+            (basic.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY |
+                                     FILE_ATTRIBUTE_ENCRYPTED))) {
             return false;
         }
         if (basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
@@ -636,6 +657,7 @@ static bool WriteZip(QFile& file, const QStringList& skipPaths, const QString& d
                      const QtCommon::QtProgressCallback& callback) {
     QuaZip zip(&file);
     zip.setAutoClose(false);
+    zip.setUtf8Enabled(true);
     if (!zip.open(QuaZip::mdCreate)) {
         return false;
     }
@@ -675,6 +697,21 @@ static bool HasEndRecord(QFile& file) {
            file.read(4) == QByteArrayLiteral("PK\x05\x06");
 }
 
+// Resolve the parent without following the last component, which may be a dangling link.
+static QString DestinationEntry(const std::filesystem::path& target) {
+    std::error_code ec;
+    const auto parent = std::filesystem::canonical(target.parent_path(), ec);
+    if (ec) {
+        return {};
+    }
+    const auto resolved = parent / target.filename();
+#ifdef _WIN32
+    return QDir::fromNativeSeparators(QString::fromStdWString(resolved.native()));
+#else
+    return CheckedUtf8Path(QByteArray::fromStdString(resolved.native()));
+#endif
+}
+
 bool compressDir(QString fileCompressed, QString dir, const Options& options,
                  QtCommon::QtProgressCallback callback, ReplacementFailure* failure) {
     const auto fail = [failure](ReplacementFailure reason) {
@@ -697,6 +734,7 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
         return false;
     }
     QString destAbs = chosenAbs;
+    QStringList skipPaths{chosenAbs};
     // Let the OS resolve parents before interpreting a relative link with "..".
     // Keep the selected spelling unless the final component is itself a link.
     for (int hops = 0;; ++hops) {
@@ -713,23 +751,18 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
                 if (ec) {
                     return false;
                 }
-                const auto parent = fs::canonical(target.parent_path(), ec);
-                if (ec) {
+                destAbs = DestinationEntry(target);
+                if (destAbs.isEmpty()) {
                     return false;
                 }
-                const auto resolved = parent / target.filename();
-#ifdef _WIN32
-                destAbs = QString::fromStdWString(resolved.native());
-#else
-                const auto bytes = QByteArray::fromStdString(resolved.native());
-                destAbs = QString::fromUtf8(bytes);
-                if (destAbs.toUtf8() != bytes) {
-                    return false;
-                }
-#endif
             }
             break;
         }
+        const auto entry = DestinationEntry(target);
+        if (entry.isEmpty()) {
+            return false;
+        }
+        skipPaths.append(entry);
         const auto link = fs::read_symlink(target, ec);
         if (ec || link.empty()) {
             return false;
@@ -800,16 +833,23 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
 #endif
         struct stat workspace_info {};
         if (::lstat(pattern.constData(), &workspace_info) != 0 ||
-            !S_ISDIR(workspace_info.st_mode) ||
-            (fallback && workspace_info.st_dev != original.identity.st_dev) ||
-            ((workspace_info.st_mode & 0777) != 0700 &&
-             ::chmod(pattern.constData(), 0700 | (workspace_info.st_mode & S_ISGID)) != 0)) {
+            !S_ISDIR(workspace_info.st_mode) || workspace_info.st_uid != ::geteuid() ||
+            (fallback && workspace_info.st_dev != original.identity.st_dev)) {
             return fail(ReplacementFailure::Workspace);
         }
-        // chmod can silently drop setgid for a non-member. When repairing such a directory, create the
-        // empty file in the parent so the kernel supplies the group before any ZIP data.
-        inherit_from_parent = (workspace_info.st_mode & S_ISGID) &&
-                              (workspace_info.st_mode & 0777) != 0700 && !fallback;
+        if ((workspace_info.st_mode & 0777) != 0700) {
+            // A successful chmod need not change the mode on a fixed-mask volume.
+            struct stat updated {};
+            if (::chmod(pattern.constData(), 0700 | (workspace_info.st_mode & S_ISGID)) != 0 ||
+                ::lstat(pattern.constData(), &updated) != 0 || !S_ISDIR(updated.st_mode) ||
+                updated.st_dev != workspace_info.st_dev || updated.st_ino != workspace_info.st_ino ||
+                updated.st_uid != workspace_info.st_uid || (updated.st_mode & 0777) != 0700) {
+                return fail(ReplacementFailure::Workspace);
+            }
+            // chmod can silently drop setgid for a non-member. Inherit the group
+            // in the parent before writing any ZIP data.
+            inherit_from_parent = (workspace_info.st_mode & S_ISGID) && !fallback;
+        }
         if (!inherit_from_parent) {
             stagingBase = QDir(QFile::decodeName(pattern)).filePath(StagingBase);
         }
@@ -853,8 +893,9 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
             return false;
         }
     }
-    if (!WriteZip(stage.file, QStringList{chosenAbs, destAbs, stage.path, stage.marker},
-                  destAbs, dir, options, callback) || !stage.Flush() || !HasEndRecord(stage.file)) {
+    skipPaths << destAbs << stage.path << stage.marker;
+    if (!WriteZip(stage.file, skipPaths, destAbs, dir, options, callback) || !stage.Flush() ||
+        !HasEndRecord(stage.file)) {
         return false;
     }
 
@@ -918,6 +959,15 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
         if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
             return false;
         }
+#elif defined(__FreeBSD__) && defined(AT_RENAME_NOREPLACE)
+        if (::renameat2(AT_FDCWD, stagingPath.c_str(), AT_FDCWD, destPath.c_str(),
+                        AT_RENAME_NOREPLACE) == 0) {
+            stage.installed = true;
+            return stage.Matches(destPath);
+        }
+        if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) {
+            return false;
+        }
 #elif defined(__APPLE__) && defined(RENAME_EXCL)
         if (::renamex_np(stagingPath.c_str(), destPath.c_str(), RENAME_EXCL) == 0) {
             stage.installed = true;
@@ -928,6 +978,7 @@ bool compressDir(QString fileCompressed, QString dir, const Options& options,
         }
 #endif
         // A hard link also creates only a new name. The guard drops the staging link.
+        // If neither operation is supported we cannot safely publish a new archive.
         return ::link(stagingPath.c_str(), destPath.c_str()) == 0 && stage.Matches(destPath);
     }
     stage.installed = true;
@@ -941,10 +992,39 @@ bool compressSubDir(QuaZip* zip, QString dir, QString origDir, const Options& op
                               callback, QStringList{}, QString{});
 }
 
+// QDir returns an empty or partial list on failure. Only publish an archive if
+// every directory could be opened and read through the end, including hidden entries.
+static bool ListForExport(const QDir& directory, QStringList& names) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::directory_iterator entry{fs::path{directory.path().toStdU16String()}, ec};
+    if (ec) {
+        return false;
+    }
+    while (entry != fs::directory_iterator{}) {
+        const auto filename = entry->path().filename();
+#ifdef _WIN32
+        names.append(QString::fromStdWString(filename.native()));
+#else
+        const auto name = CheckedUtf8Path(QByteArray::fromStdString(filename.native()));
+        if (name.isEmpty()) {
+            return false;
+        }
+        names.append(name);
+#endif
+        entry.increment(ec);
+        if (ec) {
+            return false;
+        }
+    }
+    names.sort(Qt::CaseInsensitive);
+    return true;
+}
+
 static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const Options& options,
                                std::size_t total, std::size_t& progress,
                                const QtProgressCallback& callback, const QStringList& skipPaths,
-                               const QString& destAbs) {
+                               const QString& destAbs, QStringList ancestors) {
     // zip: object where to add the file
     // dir: current real directory
     // origDir: original real directory
@@ -956,8 +1036,16 @@ static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const 
         zip->getMode() != QuaZip::mdAdd)
         return false;
 
-    QDir directory(dir);
-    if (!directory.exists())
+    const QDir directory(dir);
+    // Reject cycles, but preserve independent paths to the same directory.
+    const QString canonical = directory.canonicalPath();
+    if (canonical.isEmpty() || ancestors.contains(canonical)) {
+        return false;
+    }
+    ancestors.append(canonical);
+    const QDir canonicalDir(canonical);
+    QStringList entries;
+    if (!ListForExport(directory, entries))
         return false;
 
     QDir origDirectory(origDir);
@@ -972,40 +1060,61 @@ static bool compressSubDirImpl(QuaZip* zip, QString dir, QString origDir, const 
         dirZipFile.close();
     }
 
-    // For each subfolder
-    QFileInfoList subfiles =
-        directory.entryInfoList(QDir::AllDirs | QDir::NoDotAndDotDot | QDir::Hidden | QDir::Dirs);
-    for (const auto& file : std::as_const(subfiles)) {
+    // Visit subfolders first, then files from the same checked listing.
+    QFileInfoList files;
+    for (const auto& name : std::as_const(entries)) {
+        const QFileInfo file(directory, name);
+        // Every link to the unpublished ZIP in the selected chain can still be dangling.
+        if (skipPaths.contains(file.absoluteFilePath()) ||
+            skipPaths.contains(canonicalDir.filePath(name))) {
+            continue;
+        }
+        if (!file.exists()) {
+            return false;
+        }
+        if (!file.isDir()) {
+            if (file.isFile()) {
+                files.append(file);
+            }
+            continue;
+        }
 #ifndef _WIN32
         const QString prefix = StagingBase + QStringLiteral(".private.");
-        if (!destAbs.isEmpty() && !file.isSymLink() && file.fileName().startsWith(prefix) &&
-            file.fileName().size() == prefix.size() + 6) {
+        if (!destAbs.isEmpty() && !file.isSymLink() && name.startsWith(prefix) &&
+            IsStagingId(QStringView{name}.mid(prefix.size()))) {
             const QDir workspace(file.absoluteFilePath());
-            const auto contents = workspace.entryList(QDir::AllEntries | QDir::Hidden |
-                                                      QDir::System | QDir::NoDotAndDotDot,
-                                                      QDir::Name);
-            if (contents.size() == 2 && contents[0].startsWith(StagingBase + QLatin1Char('.')) &&
-                contents[1] == contents[0] + MarkerSuffix &&
-                IsExportStagingFile(workspace.filePath(contents[0]), destAbs, true)) {
+            QStringList contents;
+            // Between mkdir and marker creation, or during cleanup, the workspace
+            // may be empty or have just one entry. Never publish an ambiguous snapshot.
+            if (!ListForExport(workspace, contents) || contents.isEmpty()) {
+                return false;
+            }
+            QString part = contents.front();
+            if (part.endsWith(MarkerSuffix)) {
+                part.chop(MarkerSuffix.size());
+            }
+            const bool pair = contents.size() == 2 && contents[1] == part + MarkerSuffix;
+            if ((contents.size() == 1 || pair) && part.size() == StagingBase.size() + 12 &&
+                part.startsWith(StagingBase) && HasStagingSuffix(part)) {
+                if (!IsExportStagingFile(workspace.filePath(part), destAbs, true)) {
+                    return false;
+                }
                 continue;
             }
         }
 #endif
         if (!compressSubDirImpl(zip, file.absoluteFilePath(), origDir, options, total, progress,
-                                callback, skipPaths, destAbs)) {
+                                callback, skipPaths, destAbs, ancestors)) {
             return false;
         }
     }
 
     // For each file in directory
-    QFileInfoList files = directory.entryInfoList(QDir::Hidden | QDir::Files);
     for (const auto& file : std::as_const(files)) {
-        // If it's not a file or it's the compressed file being created or replaced
+        // Leave out the compressed file being created or replaced.
         const QString path = file.absoluteFilePath();
-        bool skipped = !file.isFile() || path == zip->getZipName() ||
-                       IsExportStagingFile(path, destAbs);
+        bool skipped = path == zip->getZipName() || IsExportStagingFile(path, destAbs);
         for (const QString& skip : skipPaths) {
-            skipped = skipped || path == skip;
             if (!file.isSymLink()) {
                 skipped = skipped || SameExistingFile(path, skip);
             }

@@ -852,6 +852,76 @@ TEST_CASE("Desktop game configs keep Quick settings but ignore the hidden backgr
     }
 }
 
+TEST_CASE("VTX-HLE is opt-in and a game's graphics path overrides the global config",
+          "[config][renderer][vtxhle]") {
+    using Settings::GraphicsPath;
+    ConfigDirectory directory;
+    auto& path = Settings::values.graphics_path;
+    SCOPE_EXIT {
+        Settings::RestoreGlobalState(false);
+        path.SetValue(path.GetDefault());
+    };
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK_FALSE(path.RuntimeModifiable());
+        path.SetValue(GraphicsPath::Hle);
+        global.SaveValues();
+    }
+    path.SetValue(GraphicsPath::Emulated);
+    FileConfig global{std::string{"qt-config"}};
+    REQUIRE(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Hle);
+        path.SetGlobal(false);
+        path.SetValue(GraphicsPath::Emulated);
+        game.SaveValues();
+    }
+    Settings::RestoreGlobalState(false);
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK_FALSE(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK(path.GetValue(true) == GraphicsPath::Hle);
+    }
+    Settings::RestoreGlobalState(false);
+    path.SetValue(GraphicsPath::Emulated);
+    directory.Write("custom/other.ini",
+                    "[Renderer]\ngraphics_path\\use_global=false\n"
+                    "graphics_path\\default=false\ngraphics_path=0\n");
+    FileConfig other{std::string{"other"}, Config::ConfigType::PerGameConfig, true};
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    CHECK(path.GetValue(true) == GraphicsPath::Emulated);
+}
+
+TEST_CASE("VTX-HLE resolves the environment, graphics path and title at boot",
+          "[config][renderer][vtxhle]") {
+    using Settings::ChooseNvnHle;
+    using Settings::GraphicsPath;
+    using Settings::NvnHleReason;
+    CHECK_FALSE(ChooseNvnHle(nullptr, GraphicsPath::Emulated, true).hle);
+    CHECK(ChooseNvnHle(nullptr, GraphicsPath::Hle, true).hle);
+    for (const char* value : {"", "false", "2"}) {
+        CHECK_FALSE(ChooseNvnHle(value, GraphicsPath::Emulated, true).hle);
+        CHECK(ChooseNvnHle(value, GraphicsPath::Hle, true).reason == NvnHleReason::SettingHle);
+    }
+    const auto unsupported = ChooseNvnHle(nullptr, GraphicsPath::Hle, false);
+    CHECK_FALSE(unsupported.hle);
+    CHECK(unsupported.reason == NvnHleReason::NotSwitch2);
+    const auto disabled = ChooseNvnHle("0", GraphicsPath::Hle, true);
+    CHECK_FALSE(disabled.hle);
+    CHECK(disabled.reason == NvnHleReason::EnvironmentOff);
+    const auto enabled = ChooseNvnHle("1", GraphicsPath::Emulated, true);
+    CHECK(enabled.hle);
+    CHECK(enabled.reason == NvnHleReason::EnvironmentOn);
+    const auto forced_switch1 = ChooseNvnHle("1", GraphicsPath::Emulated, false);
+    CHECK_FALSE(forced_switch1.hle);
+    CHECK(forced_switch1.reason == NvnHleReason::NotSwitch2);
+}
+
 TEST_CASE("Legacy OpenGL renderer_backend configs fall back to Vulkan without shifting enum values",
           "[config][renderer]") {
     using Settings::RendererBackend;

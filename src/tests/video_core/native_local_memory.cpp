@@ -235,6 +235,36 @@ TEST_CASE("Recorded local layouts round trip and old incomplete layouts request 
     REQUIRE(incomplete.LacksRecordedValue(0));
 }
 
+TEST_CASE("Precache can translate a low-only local store without inventing a recorded layout",
+          "[video_core][native_local_memory]") {
+    LocalEnvironment live{16, 0};
+    live.SetProgram(ImmediateLocalStore(12));
+    std::ostringstream out{std::ios::binary};
+    live.Serialize(out, 0);
+    auto warm = Read(WithoutHighKey(out.str()));
+    const VideoCommon::GuessMissing guess{.low_only_local_memory = true};
+    warm.SetGuessMissing(&guess);
+    const auto lookup = Vulkan::RecordLookupKey({}, warm);
+    const auto translated = TranslateLocalProgram(warm, lookup);
+    REQUIRE(translated.stored_words == std::vector<u32>{3});
+    REQUIRE(translated.key == lookup);
+    REQUIRE_FALSE(warm.RecordedLocalMemoryHighSize());
+    warm.SetGuessMissing(nullptr);
+    REQUIRE_THROWS_AS(warm.LocalMemoryHighSize(), VideoCommon::MissingLocalMemoryLayout);
+
+    auto split = Read(Record(16, 656));
+    split.SetGuessMissing(&guess);
+    REQUIRE(split.LocalMemoryHighSize() == 656);
+
+    auto unknown = Read(WithoutHighKey(Record(16, 656)));
+    const VideoCommon::GuessMissing defaults{};
+    unknown.SetGuessMissing(&defaults);
+    REQUIRE_THROWS_AS(unknown.LocalMemoryHighSize(), VideoCommon::MissingLocalMemoryLayout);
+    auto empty = Read(WithoutHighKey(Record(0, 0)));
+    empty.SetGuessMissing(&guess);
+    REQUIRE_THROWS_AS(empty.LocalMemoryHighSize(), VideoCommon::MissingLocalMemoryLayout);
+}
+
 TEST_CASE("Pruned local stores still select a layout-specific compute cache key",
           "[video_core][native_local_memory]") {
     const Vulkan::ComputePipelineCacheKey key{.unique_hash = 1, .shared_memory_size = 0,

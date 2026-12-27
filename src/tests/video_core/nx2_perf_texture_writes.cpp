@@ -155,7 +155,9 @@ TEST_CASE("Nx2Perf texture-writes: batch fast path only takes runs its merge wou
         Runs runs;
         const size_t count = 1 + rng() % 8;
         for (size_t i = 0; i < count; ++i) {
-            runs.emplace_back((rng() % 64) * PAGE, (rng() % 4) * PAGE);
+            const u64 page = rng() % 64;
+            const u64 pages = rng() % 4;
+            runs.emplace_back(page * PAGE, pages * PAGE);
         }
         if (rng() % 2 == 0) {
             std::sort(runs.begin(), runs.end());
@@ -174,7 +176,8 @@ TEST_CASE("Nx2Perf texture-writes: tracker batches reach the device manager sepa
     constexpr u64 span = 12ULL << 20;
     for (int step = 0; step < 50000; ++step) {
         const VAddr addr = base + (rng() % (span / 64)) * 64;
-        const u64 size = 1 + rng() % (rng() % 2 == 0 ? 8192 : (3ULL << 20));
+        const u64 value = rng();
+        const u64 size = 1 + value % (rng() % 2 == 0 ? 8192 : (3ULL << 20));
         switch (rng() % 5) {
         case 0:
         case 1:
@@ -205,7 +208,11 @@ TEST_CASE("Nx2Perf texture-writes: page lookup answers both GPU-written checks",
     constexpr DAddr base = 1ULL << 32;
     for (int step = 0; step < 200000; ++step) {
         const DAddr addr = base + rng() % (4ULL << 20);
-        const u64 size = rng() % 4 == 0 ? 0 : 1 + rng() % (rng() % 2 == 0 ? 256 : 65536);
+        u64 size = 0;
+        if (rng() % 4 != 0) {
+            const u64 value = rng();
+            size = 1 + value % (rng() % 2 == 0 ? 256 : 65536);
+        }
         switch (rng() % 4) {
         case 0:
             gpu_modified.Add(addr, size);

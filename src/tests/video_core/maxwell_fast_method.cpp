@@ -126,7 +126,7 @@ struct GpuSplitTestAccess {
     }
 
     static bool FrontWaitRegistered(const GpuSplit& split) {
-        return split.front_waiting.load();
+        return split.front_sleep.Waiting();
     }
 
     static u64 Execute(GpuSplit& split, u64 position, u64 available) {
@@ -305,10 +305,12 @@ u32 RandomArgument(std::mt19937& rng, u32 method, const Maxwell3D& engine) {
     }
     if (method == DrawBegin) {
         // Instance id in bits 26-27: first, subsequent (an instanced loop) or unchanged.
-        return (static_cast<u32>(rng() % 3) << 26) | (rng() % 8);
+        const u32 instance_id = rng() % 3;
+        return (instance_id << 26) | (rng() % 8);
     }
     if (method == Maxwell3D::RootTables::SelectMethod) {
-        return (rng() % 8) | ((rng() % 64 * 4) << 8);
+        const u32 table = rng() % 8;
+        return table | ((rng() % 64 * 4) << 8);
     }
     return rng() % 64;
 }
@@ -429,12 +431,15 @@ TEST_CASE("Maxwell3D fast method dispatch matches CallMethod on random method st
             const u32 kind = rng() % 100;
             if (kind < 45) {
                 const u32 method = f.state_methods[rng() % f.state_methods.size()];
-                f.Call(method, RandomArgument(rng, method, f.slow), rng() % 2 == 0);
+                const u32 argument = RandomArgument(rng, method, f.slow);
+                f.Call(method, argument, rng() % 2 == 0);
             } else if (kind < 75) {
                 const u32 method = executable_methods[rng() % executable_methods.size()];
-                f.Call(method, RandomArgument(rng, method, f.slow), rng() % 2 == 0);
+                const u32 argument = RandomArgument(rng, method, f.slow);
+                f.Call(method, argument, rng() % 2 == 0);
             } else if (kind < 85) {
-                f.Call(CbData + rng() % 16, rng(), true);
+                const u32 method = CbData + rng() % 16;
+                f.Call(method, rng(), true);
             } else if (kind < 88) {
                 f.Call(CbOffset, (rng() % 0x4000) * 4, true);
             } else if (kind < 92) {
@@ -492,6 +497,143 @@ TEST_CASE("Maxwell3D fast method dispatch issues deferred instanced draws as Cal
     f.Call(MAXWELL3D_REG_INDEX(global_base_instance_index), 9, true);
     f.Compare();
     REQUIRE_FALSE(f.fast.draw_manager.HasDeferredDraw());
+}
+
+TEST_CASE("Inline index draws start at their first inline index",
+          "[video_core][maxwell_fast_method]") {
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    CAPTURE(fast);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    const auto& drawn = engine.draw_manager.draw_state.index_buffer;
+    // A draw from an index buffer in memory leaves its first index in the registers
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(index_buffer.first), 5);
+    call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(drawn.first == 5);
+    REQUIRE(drawn.count == 60);
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    call(MAXWELL3D_REG_INDEX(inline_index_2x16.even), 0x00050004);
+    call(DrawEnd, 0);
+    CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+    CHECK(drawn.first == 0);
+    CHECK(drawn.count == 6);
+    CHECK(engine.regs.index_buffer.first == 5);
+}
+
+TEST_CASE("A draw after one with inline indices is drawn", "[video_core][maxwell_fast_method]") {
+    // The draw manager leaves its mode as it is for a draw.begin with instance id Unchanged
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    const bool bulk = GENERATE(false, true);
+    const bool instanced = GENERATE(false, true);
+    CAPTURE(fast, bulk, instanced);
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    constexpr u32 subsequent = 1U << 26;
+    constexpr u32 unchanged = 2U << 26;
+    const auto& state = engine.draw_manager.draw_state;
+    call(DrawBegin, (instanced ? subsequent : 0) | triangles);
+    if (bulk) {
+        const std::array<u32, 2> indices{0x03020100, 0x07060504};
+        engine.CallMultiMethod(f.system, MAXWELL3D_REG_INDEX(inline_index_4x8.index0),
+                               indices.data(), 2, 2);
+    } else {
+        call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    }
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(state.index_buffer.count == (bulk ? 8 : 4));
+    SECTION("from a vertex array") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {false, 1}});
+        CHECK(state.vertex_buffer.count == 3);
+    }
+    SECTION("from an index buffer in memory") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(index_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 60);
+        // The count is used up: a draw from a vertex array after this one isn't indexed
+        call(DrawBegin, triangles);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+        call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}, {false, 1}});
+    }
+    SECTION("from inline indices again") {
+        call(DrawBegin, unchanged | triangles);
+        call(MAXWELL3D_REG_INDEX(inline_index_2x16.even), 0x00010000);
+        call(DrawEnd, 0);
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 2);
+    }
+}
+
+TEST_CASE("An index count written before the end of an inline draw is used up by it",
+          "[video_core][maxwell_fast_method]") {
+    Fixture f;
+    InvalidationRecorder recorder;
+    const bool fast = GENERATE(false, true);
+    enum class Place { BeforeBegin, BeforeIndices, AfterIndices, AfterEnd };
+    const auto place =
+        GENERATE(Place::BeforeBegin, Place::BeforeIndices, Place::AfterIndices, Place::AfterEnd);
+    CAPTURE(fast, static_cast<u32>(place));
+    Maxwell3D& engine = fast ? f.fast : f.slow;
+    engine.BindRasterizer(&recorder);
+    const auto call = [&](u32 method, u32 argument) {
+        engine.CallMethod(f.system, method, argument, true);
+    };
+    using Draws = std::vector<std::pair<bool, u32>>;
+    constexpr u32 triangles = 4;
+    const auto& state = engine.draw_manager.draw_state;
+    const auto write_count_at = [&](Place here) {
+        if (place == here) {
+            call(MAXWELL3D_REG_INDEX(index_buffer.count), 60);
+        }
+    };
+    write_count_at(Place::BeforeBegin);
+    call(DrawBegin, triangles);
+    write_count_at(Place::BeforeIndices);
+    call(MAXWELL3D_REG_INDEX(inline_index_4x8.index0), 0x03020100);
+    write_count_at(Place::AfterIndices);
+    call(DrawEnd, 0);
+    REQUIRE(recorder.draws == Draws{{true, 1}});
+    REQUIRE(state.index_buffer.count == 4);
+    write_count_at(Place::AfterEnd);
+    call(DrawBegin, triangles);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.first), 0);
+    call(MAXWELL3D_REG_INDEX(vertex_buffer.count), 3);
+    call(DrawEnd, 0);
+    if (place == Place::AfterEnd) {
+        // Written after the inline draw, the count is for the next one
+        CHECK(recorder.draws == Draws{{true, 1}, {true, 1}});
+        CHECK(state.index_buffer.count == 60);
+    } else {
+        CHECK(recorder.draws == Draws{{true, 1}, {false, 1}});
+        CHECK(state.vertex_buffer.count == 3);
+    }
 }
 
 TEST_CASE("An instanced vertex array draw is not drawn again by the next draw",
@@ -1061,7 +1203,8 @@ TEST_CASE("Maxwell3D fast method dispatch cost", "[.][maxwell_fast_method_bench]
     std::mt19937 rng{1};
     for (u32 draw = 0; draw < 4096; ++draw) {
         for (u32 i = 0; i < 12; ++i) {
-            stream.emplace_back(f.state_methods[rng() % 512], rng() % 8);
+            const u32 method = f.state_methods[rng() % 512];
+            stream.emplace_back(method, rng() % 8);
         }
         stream.emplace_back(CbOffset, 0x640);
         stream.emplace_back(CbData, draw);

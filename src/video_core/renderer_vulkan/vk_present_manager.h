@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -9,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <vector>
 #include <boost/container/deque.hpp>
 
 #include "common/common_types.h"
@@ -30,6 +35,16 @@ class Scheduler;
 class Swapchain;
 
 struct Frame {
+    void ResetForRender() {
+        present_done.Reset();
+        color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        present_spacing = {};
+        game_frame_presents = 1;
+#ifdef EGLANTINE_STREAMLINE
+        frame_gen = false;
+#endif
+    }
+
     u32 width;
     u32 height;
     u32 index;
@@ -45,6 +60,10 @@ struct Frame {
     vk::Semaphore render_ready;
     vk::Fence present_done;
     bool storage_capable{};
+#ifdef LICHII_ENABLE_VTX_HLE
+    bool external_submission{};
+    VkRect2D submitted_picture{};
+#endif
     /// Time the present thread leaves before presenting the next frame. Frame generation sets it
     /// on generated frames, so they share the screen time evenly with the real ones.
     std::chrono::nanoseconds present_spacing{};
@@ -72,6 +91,23 @@ public:
     /// Returns the last used presentation frame
     Frame* GetRenderFrame();
 
+    /// Enable before handing the presenter to a producer that submits its own Vulkan work.
+    void EnablePresentThread();
+    [[nodiscard]] bool UsesPresentThread() const { return use_present_thread; }
+    [[nodiscard]] VkFormat FrameFormat() const {
+        return GetFrameImageFormat(VK_FORMAT_B8G8R8A8_UNORM);
+    }
+    [[nodiscard]] Frame* TryGetRenderFrame();
+
+    /// The producer has already queued a signal of render_ready.
+    void PresentSubmitted(Frame* frame);
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] std::vector<u8> CaptureSubmittedFrame();
+#endif
+    /// The producer abandoned the frame without submitting any work for it.
+    void ReturnFrame(Frame* frame);
+    void DrainForResize();
+
     /// The time GetRenderFrame calls waited for a frame since the last call of this (the
     /// present thread holding the renderer back).
     [[nodiscard]] std::chrono::steady_clock::duration TakeBlockedTime() {
@@ -85,6 +121,9 @@ public:
     /// Recreates the present frame to match the provided parameters
     void RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat image_view_format,
                        VkRenderPass rd, bool storage);
+    void RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat frame_image_format,
+                       VkFormat image_view_format, VkRenderPass rd, bool storage,
+                       MemoryAllocator* allocator);
 
     [[nodiscard]] bool NeedsStorage(const Frame* frame, bool required) const;
 
@@ -107,6 +146,12 @@ private:
     enum class TransferMode { Unsupported, Copy, Blit };
 
     void StartPresentThread();
+
+    void RecycleFrame(Frame* frame);
+
+    void CreateFrame(Frame* frame, u32 width, u32 height, VkFormat frame_image_format,
+                     VkFormat image_view_format, VkRenderPass rd, bool storage,
+                     MemoryAllocator& allocator);
 
     void PresentThread(std::stop_token token);
 

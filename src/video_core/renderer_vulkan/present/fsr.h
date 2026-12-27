@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+
+#include <memory>
 
 #include "common/math_util.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
@@ -20,6 +23,20 @@ public:
     VkImageView Draw(const Device& device, Scheduler& scheduler, size_t image_index, VkImage source_image,
                      VkImageView source_image_view, VkExtent2D input_image_extent,
                      const Common::Rectangle<f32>& crop_rect);
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    struct Recording {
+        vk::DescriptorPool pool;
+        vk::DescriptorSets sets;
+        VkImageView result{};
+    };
+    [[nodiscard]] VkExtent2D Extent() const {
+        return m_extent;
+    }
+    [[nodiscard]] std::shared_ptr<Recording> Record(const Device& device, vk::CommandBuffer cmdbuf,
+                                                    VkImageView source_view, VkExtent2D input_extent,
+                                                    VkRect2D crop) const;
+#endif
 
 private:
     void CreateImages(const Device& device);

@@ -21,6 +21,7 @@
 
 #include "core/debugger/nx2_bug_bundle.h"
 #include "core/debugger/nx2_freeze_watch.h"
+#include "core/debugger/nx2_stall_watch.h"
 #include "frontend_common/automatic_report.h"
 #include "frontend_common/bug_report_upload.h"
 
@@ -183,6 +184,7 @@ private:
 
     /// Empty in a build that doesn't watch
     std::unique_ptr<Core::Nx2Debug::FreezeWatch> freeze_watch;
+    std::unique_ptr<Core::Nx2Debug::StallWatch> stall_watch;
     QTimer heartbeat;
     Common::Nx2Activity::PictureHold hidden_window;
     /// The session in which the player was told

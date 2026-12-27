@@ -9,12 +9,14 @@ add_executable(dynarmic_tests
     fp/unpacked_tests.cpp
     rand_int.h
     # A32
+    A32/conditional_blocks.cpp
     A32/test_arm_instructions.cpp
     A32/test_coprocessor.cpp
     A32/test_svc.cpp
     A32/test_thumb_instructions.cpp
     A32/testenv.h
     decoder_tests.cpp
+    identity_chain_tests.cpp
     # A64
     A64/a64.cpp
     A64/fibonacci.cpp

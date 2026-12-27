@@ -43,6 +43,11 @@ constexpr u32 Hash(TextureFormat format, ComponentType component, bool is_srgb =
 std::optional<PixelFormat> TryPixelFormatFromTextureInfo(TextureFormat format, ComponentType red,
                                                          ComponentType green, ComponentType blue,
                                                          ComponentType alpha, bool is_srgb) noexcept {
+    // R32G32 only stores R and G; hardware ignores the unused B and A component types.
+    if (format == TextureFormat::R32G32) {
+        blue = red;
+        alpha = red;
+    }
     switch (Hash(format, red, green, blue, alpha, is_srgb)) {
     case Hash(TextureFormat::A8B8G8R8, UNORM):
         return PixelFormat::A8B8G8R8_UNORM;
