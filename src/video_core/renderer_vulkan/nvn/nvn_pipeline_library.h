@@ -22,6 +22,12 @@ class Device;
 
 namespace Vulkan::Nvn {
 
+[[nodiscard]] constexpr bool ShouldLinkPreload(VkDriverId driver, bool has_driver_blob,
+                                               u32 optimize_after_presents) {
+    return optimize_after_presents != 0 &&
+           (!has_driver_blob || driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
+}
+
 [[nodiscard]] VkGraphicsPipelineCreateInfo MakeLibraryPartCreateInfo(
     const VkGraphicsPipelineCreateInfo& ci,
     const VkGraphicsPipelineLibraryCreateInfoEXT& library_info,

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
+// SPDX-FileCopyrightText: Copyright 2026 the ScarletNX contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_resource_limit.h"
+#include "core/hle/kernel/k_server_port.h"
 #include "core/hle/kernel/k_session.h"
 #include "core/hle/kernel/svc_results.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -26,6 +28,7 @@
 #include "core/hle/service/nx2_gsv.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/service.h"
+#include "core/hle/service/sm/sm.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 namespace {
@@ -143,12 +146,14 @@ public:
         process.GetResourceLimit()->Close(kernel);
     }
 
-    Reply CallTipc(Service::ServiceFrameworkBase& service, u32 command) {
+    Reply CallTipc(Service::ServiceFrameworkBase& service, u32 command,
+                   std::array<char, 8> name = {}) {
         IPC::CommandHeader header{};
         header.raw_low = static_cast<u32>(IPC::CommandType::TIPC_CommandRegion) + command;
         header.data_size.Assign(8);
         std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
         std::memcpy(words.data(), &header, sizeof(header));
+        std::memcpy(words.data() + 2, name.data(), name.size());
         Send(words, [&](auto& request) { service.InvokeRequestTipc(request); });
         return {Result{tls[4]}, tls[3]};
     }
@@ -274,6 +279,36 @@ private:
 constexpr u32 OpenVideoDecoderSession = 902;
 
 } // Anonymous namespace
+
+// Adapted from ScarletNX tests/sm_service.c at e1ceb819bd2b48d11322bafc7852584c6c0a5c84.
+TEST_CASE("SM rejects nonzero padding without opening a service session", "[core][service][sm]") {
+    Client client;
+    Service::SM::ServiceManager services{client.kernel};
+    Service::SM::SM sm{services, client.context.system};
+    REQUIRE(client.CallCmif(sm, 0).result == ResultSuccess);
+    Kernel::KServerPort* short_port{};
+    Kernel::KServerPort* full_port{};
+    REQUIRE(services.RegisterService(&short_port, "set", 4, {}).IsSuccess());
+    SCOPE_EXIT { short_port->Close(client.kernel); };
+    REQUIRE(services.RegisterService(&full_port, "appletOE", 1, {}).IsSuccess());
+    SCOPE_EXIT { full_port->Close(client.kernel); };
+
+    constexpr Result invalid_name{ErrorModule::SM, 6};
+    const auto before = client.Handles();
+    for (const auto name : {std::array<char, 8>{}, std::array<char, 8>{'s', 'e', 0, 't'},
+                            std::array<char, 8>{'s', 'e', 't', 0, 0, 0, 0, 1}}) {
+        const auto reply = client.CallTipc(sm, 1, name);
+        CHECK(reply.result == invalid_name);
+        CHECK(reply.handle == 0);
+        CHECK(client.Handles() == before);
+    }
+    for (const auto name : {std::array<char, 8>{'s', 'e', 't'},
+                            std::array<char, 8>{'a', 'p', 'p', 'l', 'e', 't', 'O', 'E'}}) {
+        const auto reply = client.CallTipc(sm, 1, name);
+        REQUIRE(reply.result == ResultSuccess);
+        REQUIRE(client.Close(reply.handle));
+    }
+}
 
 TEST_CASE("A closed Switch 2 graphics session returns to the kernel", "[core][service][sessions]") {
     Client client;

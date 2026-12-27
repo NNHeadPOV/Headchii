@@ -99,6 +99,7 @@ void ConfigureNetwork::ApplyConfiguration() {
     Settings::values.airplane_mode = ui->airplane_mode->isChecked();
     Settings::values.lan_play = ui->lan_play->isChecked();
     if (!system.IsPoweredOn()) {
+        Settings::values.block_game_network = ui->block_game_network->isChecked();
         Settings::values.nextendo_enabled = false;
     }
     Settings::values.online_service_redirect = ui->online_service_redirect->isChecked();
@@ -181,6 +182,8 @@ void ConfigureNetwork::SetConfiguration() {
     ShowNetworkInterfaces(network_interface);
     ui->network_interface->setEnabled(runtime_lock);
     ui->airplane_mode->setChecked(airplane_mode);
+    ui->block_game_network->setChecked(Settings::values.block_game_network.GetValue());
+    ui->block_game_network->setEnabled(runtime_lock);
     ui->lan_play->setChecked(Settings::values.lan_play.GetValue());
     ui->online_service_redirect->setChecked(Settings::values.online_service_redirect.GetValue());
     ui->redirect_hosts->setText(

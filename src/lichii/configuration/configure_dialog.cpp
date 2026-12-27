@@ -83,6 +83,7 @@
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/top_bar.h"
 #include "lichii/spotlight/widgets.h"
+#include "lichii/util/util.h"
 #include "qt_common/abstract/file_picker.h"
 #include "qt_common/config/qt_config.h"
 #include "qt_common/config/shared_translation.h"
@@ -1091,7 +1092,9 @@ void ConfigureDialog::BuildSystem(int system_page) {
                 {},
                 {QStringLiteral("network_interface"),
                  QStringLiteral("airplane_mode|%1|%2")
-                     .arg(tr("Airplane mode"), tr("Games see no network at all")),
+                     .arg(tr("Airplane mode"),
+                          tr("Tells games you're offline unless you're in a room")),
+                 QStringLiteral("block_game_network"),
                  QStringLiteral("lan_play|%1|%2")
                      .arg(tr("LAN play"), tr("Find players on your network and in rooms"))},
                 network_tab_name},
@@ -1536,6 +1539,9 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
 #ifndef _WIN32
     removed.append(QStringLiteral("enable_screenshot_save_as"));
 #endif
+    if (RunningUnderGamescope()) {
+        removed.append(QStringLiteral("screenshot_flash"));
+    }
 
     settings_page->SetAdvancedSections(
         general,
@@ -1607,6 +1613,8 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                             {QStringLiteral("screenshot_path_edit"),
                              QStringLiteral("enable_screenshot_save_as|%1|%2")
                                  .arg(tr("Ask where to save"), tr("Windows")),
+                             QStringLiteral("screenshot_flash"),
+                             QStringLiteral("screenshot_sound"),
                              QStringLiteral("screenshot_height|%1").arg(tr("Height"))},
                             ui_tab_name},
             AdvancedSection{

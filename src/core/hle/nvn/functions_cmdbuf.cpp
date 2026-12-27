@@ -108,6 +108,12 @@ void nvnCommandBufferCallCommands(Call& c) {
     c.rec.CallCommands(cmd, count, c.args.NextPointer());
 }
 
+void nvnCommandBufferCopyCommands(Call& c) {
+    const u64 cmd = c.args.NextPointer();
+    const s32 count = c.args.NextS32();
+    c.rec.CopyCommands(cmd, count, c.args.NextPointer());
+}
+
 
 void nvnCommandBufferClearTexture(Call& c) {
     const u64 cmd = c.args.NextPointer();
@@ -502,6 +508,10 @@ void NoOp(Call& c) {
     static_cast<void>(c);
 }
 
+void InsertCheckpoint(Call& c) {
+    c.ret.SetBool(true);
+}
+
 void nvnCommandBufferSetRecordingMode(Call& c) {
     static_cast<void>(c.args.NextPointer());
     const s32 mode = c.args.NextS32();
@@ -545,7 +555,7 @@ void RegisterCommandBufferFunctions(Registry& registry) {
     NVN_HLE(registry, nvnCommandBufferIsRecording);
     registry.Add<&nvnCommandBufferCallCommands>("nvnCommandBufferCallCommands",
         &Registry::Record<VideoCommon::Nvn::ScalarCommand::CallCommands>);
-    registry.Add<&nvnCommandBufferCallCommands>("nvnCommandBufferCopyCommands");
+    NVN_HLE(registry, nvnCommandBufferCopyCommands);
 
     NVN_HLE(registry, nvnCommandBufferClearTexture);
     registry.Add<&nvnCommandBufferClearTextureInteger>("nvnCommandBufferClearTexturei");
@@ -614,6 +624,8 @@ void RegisterCommandBufferFunctions(Registry& registry) {
     NVN_HLE(registry, nvnCommandBufferSetConservativeRasterDilate);
     NVN_HLE(registry, nvnCommandBufferSetConservativeRasterMode);
     NVN_HLE(registry, nvnCommandBufferSetSubpixelPrecisionBias);
+    registry.Add<&InsertCheckpoint>("nvnCommandBufferInsertCheckpointStatic");
+    registry.Add<&InsertCheckpoint>("nvnCommandBufferInsertCheckpointDynamic");
     static constexpr std::string_view NoOps[] = {
         "nvnCommandBufferSetDebugLabel",
         "nvnCommandBufferSetCommandMemoryCallbackEnabled",
@@ -644,8 +656,6 @@ void RegisterCommandBufferFunctions(Registry& registry) {
         "nvnCommandBufferInsertDebugMarkerDynamic",
         "nvnCommandBufferInsertDebugMarkerCompute",
         "nvnCommandBufferInsertDebugMarkerGraphics",
-        "nvnCommandBufferInsertCheckpointStatic",
-        "nvnCommandBufferInsertCheckpointDynamic",
     };
     for (const std::string_view name : NoOps) {
         registry.Add<&NoOp>(name);

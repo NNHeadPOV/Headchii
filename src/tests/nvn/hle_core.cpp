@@ -14,6 +14,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/nvn/bridge.h"
@@ -440,6 +441,40 @@ TEST_CASE("nvn hle queue: wait sync ignores a sync nobody fenced", "[nvn]") {
     const size_t before = rig.sink.submissions.size();
     CHECK(rig.Call("nvnQueueWaitSync", {Rig::I(QUEUE), Rig::I(SYNC)}) == 1);
     CHECK(rig.sink.submissions.size() == before + 1);
+}
+
+TEST_CASE("nvn hle window: a display slot follows the Switch 2 present clock", "[nvn][present]") {
+    auto& settings = Settings::values;
+    const bool limited = settings.use_speed_limit.GetValue();
+    const u16 speed = settings.speed_limit.GetValue();
+    const u16 refresh = settings.frame_rate_limit.GetValue();
+    const u32 fps = settings.fps_limit.GetValue();
+    SCOPE_EXIT {
+        settings.use_speed_limit.SetValue(limited);
+        settings.speed_limit.SetValue(speed);
+        settings.frame_rate_limit.SetValue(refresh);
+        settings.fps_limit.SetValue(fps);
+    };
+
+    const auto period = [&](u16 hz, u16 percent, u32 cap = 0) {
+        settings.use_speed_limit.SetValue(percent != 0);
+        settings.speed_limit.SetValue(percent == 0 ? 100 : percent);
+        settings.frame_rate_limit.SetValue(hz);
+        settings.fps_limit.SetValue(cap);
+        Rig rig;
+        MakeWindow(rig, 2);
+        rig.Call("nvnWindowSetPresentInterval", {Rig::I(WINDOW), Rig::I(1)});
+        rig.Call("nvnQueuePresentTexture", {Rig::I(QUEUE), Rig::I(WINDOW), Rig::I(0)});
+        REQUIRE(rig.sink.presents.size() == 1);
+        return rig.runtime.windows.at(WINDOW).last_display_period_ns;
+    };
+    CHECK(period(60, 100) == 16'666'667);
+    CHECK(period(60, 200) == 8'333'333);
+    CHECK(period(60, 0) == 0);
+    CHECK(period(240, 0) == 0);
+    CHECK(period(120, 100) == 0);
+    CHECK(period(240, 0, 90) == 11'111'111);
+    CHECK(period(60, 200, 30) == 33'333'333);
 }
 
 TEST_CASE("nvn hle window: acquire hands out free slots, present frees them on completion",

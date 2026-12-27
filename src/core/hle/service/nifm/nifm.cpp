@@ -15,6 +15,7 @@
 #include "core/hle/service/nifm/nifm.h"
 #include "core/hle/service/server_manager.h"
 #include "core/internal_network/emu_net_state.h"
+#include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
 #include "core/internal_network/wifi_scanner.h"
@@ -75,6 +76,10 @@ static u128 MakeUuidFromName(std::string_view name) {
 // A joined room is the emulated network, even in airplane mode. Its sockets only reach room
 // members, and LAN games (e.g. Mario Kart World LAN Play) need their connection request accepted.
 static bool IsNetworkAvailable() {
+    // With game network access blocked there is no network at all, not even a room's.
+    if (Network::LocalRedirect::Isolated()) {
+        return false;
+    }
     if (Network::GetRoomIPv4Address()) {
         return true;
     }
@@ -245,6 +250,7 @@ struct PendingProfile {
 
 constexpr Result ResultPendingConnection{ErrorModule::NIFM, 111};
 constexpr Result ResultInvalidInput{ErrorModule::NIFM, 112};
+constexpr Result ResultNoInternetConnection{ErrorModule::NIFM, 300};
 constexpr Result ResultNetworkCommunicationDisabled{ErrorModule::NIFM, 1111};
 
 static std::mutex g_scan_mtx;
@@ -282,7 +288,11 @@ private:
     std::vector<Network::ScanData> scan_results;
 
     void Submit(HLERequestContext& ctx) {
-
+        if (Network::LocalRedirect::Isolated()) {
+            Finish(ResultNetworkCommunicationDisabled);
+            IPC::ResponseBuilder{ctx, 2}.Push(ResultSuccess);
+            return;
+        }
         if (state.load() == State::Finished) {
             if (worker.joinable())
                 worker.join();
@@ -414,7 +424,9 @@ private:
         LOG_DEBUG(Service_NIFM, "called");
 
         std::scoped_lock lk{state_lock};
-        if (Common::Nextendo::OnlinePlayActive()) {
+        if (Network::LocalRedirect::Isolated()) {
+            UpdateState(RequestState::Invalid);
+        } else if (Network::LocalRedirect::OnlinePlayAllowed()) {
             UpdateState(NetworkRequestState());
             if (!state_poll_event) {
                 state_poll_event = Core::Timing::CreateEvent(
@@ -422,7 +434,7 @@ private:
                     [this](s64,
                            std::chrono::nanoseconds) -> std::optional<std::chrono::nanoseconds> {
                         std::scoped_lock poll_lk{state_lock};
-                        if (!Common::Nextendo::OnlinePlayActive()) {
+                        if (!Network::LocalRedirect::OnlinePlayAllowed()) {
                             return std::nullopt;
                         }
                         if (const auto new_state = NetworkRequestState(); new_state != state) {
@@ -479,6 +491,9 @@ private:
 
         std::scoped_lock lk{state_lock};
         const auto result = [this] {
+            if (Network::LocalRedirect::Isolated()) {
+                return ResultNoInternetConnection;
+            }
             const auto has_connection = IsNetworkAvailable();
             switch (state) {
             case RequestState::NotSubmitted:
@@ -545,7 +560,7 @@ private:
         state = new_state;
         event1->Signal(system.Kernel());
         // What the second event means is unknown. Splatoon 3 waits on it for the request state.
-        if (Common::Nextendo::OnlinePlayActive()) {
+        if (Network::LocalRedirect::Isolated() || Common::Nextendo::OnlinePlayActive()) {
             event2->Signal(system.Kernel());
         }
     }
@@ -606,7 +621,10 @@ void IGeneralService::CreateRequest(HLERequestContext& ctx) {
 }
 
 void IGeneralService::GetCurrentNetworkProfile(HLERequestContext& ctx) {
-
+    if (Network::LocalRedirect::Isolated()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultNoInternetConnection);
+        return;
+    }
     Network::RefreshFromHost();
     const auto net_iface = Network::GetSelectedNetworkInterface();
     const auto& st = Network::EmuNetState::Get();
@@ -663,7 +681,10 @@ void IGeneralService::GetCurrentNetworkProfile(HLERequestContext& ctx) {
 }
 
 void IGeneralService::EnumerateNetworkInterfaces(HLERequestContext& ctx) {
-
+    if (Network::LocalRedirect::Isolated()) {
+        ReplyEmptyList(ctx);
+        return;
+    }
     using Network::HostAdapterKind;
 
     const auto adapters = Network::GetAvailableNetworkInterfaces();
@@ -706,12 +727,10 @@ void IGeneralService::EnumerateNetworkInterfaces(HLERequestContext& ctx) {
 }
 
 void IGeneralService::EnumerateNetworkProfiles(HLERequestContext& ctx) {
-    const auto adapter = Network::GetSelectedNetworkInterface();
-
+    const auto adapter = Network::LocalRedirect::Isolated() ? std::nullopt
+                                                           : Network::GetSelectedNetworkInterface();
     if (!adapter) {
-        IPC::ResponseBuilder rb{ctx, 3};
-        rb.Push(ResultSuccess);
-        rb.Push(0);
+        ReplyEmptyList(ctx);
         return;
     }
 
@@ -734,6 +753,10 @@ void IGeneralService::EnumerateNetworkProfiles(HLERequestContext& ctx) {
 }
 
 void IGeneralService::GetNetworkProfile(HLERequestContext& ctx) {
+    if (Network::LocalRedirect::Isolated()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultNoInternetConnection);
+        return;
+    }
     LOG_DEBUG(Service_NIFM, "GetNetworkProfile called");
 
     IPC::RequestParser rp{ctx};
@@ -837,14 +860,17 @@ void IGeneralService::RemoveNetworkProfile(HLERequestContext& ctx) {
     rb.Push(ResultSuccess);
 }
 
-void IGeneralService::GetScanData(HLERequestContext& ctx) {
-    LOG_INFO(Service_NIFM, "GetScanData called");
+void IGeneralService::ReplyEmptyList(HLERequestContext& ctx) {
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
     rb.Push(0);
 }
 
 void IGeneralService::GetScanDataV2(HLERequestContext& ctx) {
+    if (Network::LocalRedirect::Isolated()) {
+        ReplyEmptyList(ctx);
+        return;
+    }
     IPC::RequestParser rp{ctx};
 
     std::scoped_lock lk{g_scan_mtx};
@@ -888,6 +914,10 @@ void IGeneralService::GetScanDataV2(HLERequestContext& ctx) {
 }
 
 void IGeneralService::GetScanDataV3(HLERequestContext& ctx) {
+    if (Network::LocalRedirect::Isolated()) {
+        ReplyEmptyList(ctx);
+        return;
+    }
     IPC::RequestParser rp{ctx};
 
     std::scoped_lock lk{g_scan_mtx};
@@ -925,6 +955,10 @@ void IGeneralService::GetScanDataV3(HLERequestContext& ctx) {
 }
 
 void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
+    if (Network::LocalRedirect::Isolated()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultNoInternetConnection);
+        return;
+    }
     LOG_WARNING(Service_NIFM, "(STUBBED) called");
 
     auto ipv4 = Network::GetHostIPv4Address();
@@ -965,6 +999,10 @@ void IGeneralService::CreateTemporaryNetworkProfile(HLERequestContext& ctx) {
 }
 
 void IGeneralService::GetCurrentIpConfigInfo(HLERequestContext& ctx) {
+    if (Network::LocalRedirect::Isolated()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultNoInternetConnection);
+        return;
+    }
     Network::RefreshFromHost();
     const auto& st = Network::EmuNetState::Get();
 
@@ -1003,20 +1041,26 @@ void IGeneralService::SetWirelessCommunicationEnabled(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const u8 enable = rp.Pop<u8>();
 
-    Settings::values.airplane_mode.SetValue(enable == 0);
+    if (!Network::LocalRedirect::Isolated()) {
+        Settings::values.airplane_mode.SetValue(enable == 0);
+    }
 
     IPC::ResponseBuilder{ctx, 2}.Push(ResultSuccess);
 }
 
 void IGeneralService::IsWirelessCommunicationEnabled(HLERequestContext& ctx) {
-    const bool en = !Settings::values.airplane_mode.GetValue();
+    const bool en =
+        !Settings::values.airplane_mode.GetValue() && !Network::LocalRedirect::Isolated();
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
     rb.Push<u8>(en);
 }
 
 void IGeneralService::GetInternetConnectionStatus(HLERequestContext& ctx) {
-
+    if (Network::LocalRedirect::Isolated()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultNoInternetConnection);
+        return;
+    }
     Network::RefreshFromHost();
 
     const auto& st = Network::EmuNetState::Get();
@@ -1046,7 +1090,9 @@ void IGeneralService::SetEthernetCommunicationEnabled(HLERequestContext& ctx) {
     IPC::RequestParser rp{ctx};
     const u8 enable = rp.Pop<u8>();
 
-    Network::EmuNetState::Get().ethernet_enabled.store(enable != 0);
+    if (!Network::LocalRedirect::Isolated()) {
+        Network::EmuNetState::Get().ethernet_enabled.store(enable != 0);
+    }
 
     IPC::ResponseBuilder{ctx, 2}.Push(ResultSuccess);
 }
@@ -1056,7 +1102,8 @@ void IGeneralService::IsEthernetCommunicationEnabled(HLERequestContext& ctx) {
 
     IPC::ResponseBuilder rb{ctx, 3};
     rb.Push(ResultSuccess);
-    if (Network::GetHostIPv4Address().has_value() && !Settings::values.airplane_mode.GetValue()) {
+    if (!Network::LocalRedirect::Isolated() && Network::GetHostIPv4Address().has_value() &&
+        !Settings::values.airplane_mode.GetValue()) {
         rb.Push<u8>(1);
     } else {
         rb.Push<u8>(0);
@@ -1076,7 +1123,7 @@ void IGeneralService::IsAnyInternetRequestAccepted(HLERequestContext& ctx) {
 }
 
 void IGeneralService::IsAnyForegroundRequestAccepted(HLERequestContext& ctx) {
-    const bool is_accepted = Common::Nextendo::OnlinePlayActive() && IsNetworkAvailable();
+    const bool is_accepted = Network::LocalRedirect::OnlinePlayAllowed() && IsNetworkAvailable();
 
     LOG_DEBUG(Service_NIFM, "called, is_accepted={}", is_accepted);
 
@@ -1114,6 +1161,10 @@ void IGeneralService::SetBackgroundRequestEnabled(HLERequestContext& ctx) {
 }
 
 void IGeneralService::GetCurrentAccessPoint(HLERequestContext& ctx) {
+    if (Network::LocalRedirect::Isolated()) {
+        IPC::ResponseBuilder{ctx, 2}.Push(ResultNoInternetConnection);
+        return;
+    }
     Network::RefreshFromHost();
 
     const auto& st = Network::EmuNetState::Get();
@@ -1148,7 +1199,7 @@ IGeneralService::IGeneralService(Core::System& system_)
         {8, &IGeneralService::GetNetworkProfile, "GetNetworkProfile"},
         {9, &IGeneralService::SetNetworkProfile, "SetNetworkProfile"},
         {10, &IGeneralService::RemoveNetworkProfile, "RemoveNetworkProfile"},
-        {11, &IGeneralService::GetScanData, "GetScanDataOld"},
+        {11, &IGeneralService::ReplyEmptyList, "GetScanDataOld"},
         {12, &IGeneralService::GetCurrentIpAddress, "GetCurrentIpAddress"},
         {13, nullptr, "GetCurrentAccessPointOld"},
         {14, &IGeneralService::CreateTemporaryNetworkProfile, "CreateTemporaryNetworkProfile"},

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <optional>
 #include <span>
 #include <string>
@@ -10,6 +11,7 @@
 #include <boost/container/small_vector.hpp>
 #include <boost/intrusive/set.hpp>
 
+#include "common/container/unordered_map.h"
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/frontend/ir/condition.h"
 #include "shader_recompiler/frontend/ir/reg.h"
@@ -40,24 +42,31 @@ enum class Token {
     PRET,
     PCNT,
     PLONGJMP,
+    Count,
 };
 
 struct StackEntry {
-    auto operator<=>(const StackEntry&) const noexcept = default;
-
-    Token token;
     Location target;
+    const StackEntry* below;
+    /// The nearest entry of each token, from this one down
+    std::array<const StackEntry*, static_cast<size_t>(Token::Count)> nearest;
 };
 
+/// The addresses pushed on the way to an instruction. Entries never change once pushed, so stacks
+/// share those they have in common: every block keeps one, and a copy is a pointer.
 class Stack {
 public:
-    void Push(Token token, Location target);
+    /// The pool owns the entry and has to outlive every use of a stack that holds it
+    void Push(ObjectPool<StackEntry>& pool, Token token, Location target);
     [[nodiscard]] std::pair<Location, Stack> Pop(Token token) const;
     [[nodiscard]] std::optional<Location> Peek(Token token) const;
+    /// The entries below the nearest one of the token, none if there isn't one
     [[nodiscard]] Stack Remove(Token token) const;
 
 private:
-    std::vector<StackEntry> entries;
+    [[nodiscard]] const StackEntry* Find(Token token) const;
+
+    const StackEntry* top{};
 };
 
 struct IndirectBranch {
@@ -91,14 +100,18 @@ struct Block : boost::intrusive::set_base_hook<
 struct Label {
     Location address;
     Block* block;
-    Stack stack;
 };
 
 struct Function {
     explicit Function(ObjectPool<Block>& block_pool, Location start_address);
 
     Location entrypoint;
+    /// Where the function starts. It isn't the first of blocks, which are in address order, when
+    /// the function branches to below its entry point.
+    Block* entry_block;
     boost::container::small_vector<Label, 16> labels;
+    /// The blocks of the pending labels, by address: an indirect branch can add thousands
+    ::Common::unordered_map<u32, Block*> label_blocks;
     boost::intrusive::set<Block> blocks;
 };
 
@@ -159,18 +172,26 @@ private:
     AnalysisState AnalyzeEXIT(Block* block, FunctionId function_id, Location pc, Instruction inst);
 
     /// Return the branch target block id
-    Block* AddLabel(Block* block, Stack stack, Location pc, FunctionId function_id);
+    Block* AddLabel(Block* block, const Stack& stack, Location pc, FunctionId function_id);
 
     Environment& env;
     ObjectPool<Block>& block_pool;
+    /// The entries of the blocks' stacks, which are emptied once the analysis ends
+    ObjectPool<StackEntry> stack_pool{32};
     boost::container::small_vector<Function, 1> functions;
     Location program_start;
+    /// The lowest instruction analyzed: below the program's start if it calls or branches there
+    Location lowest_read;
     u32 program_size_limit{};
     /// How many more instructions the analysis may count. A predicated one can be read twice and
     /// counts once, so up to twice as many are read.
     u32 instructions_left{};
+    /// How many more labels the analysis may add, besides the entry of each function
+    u32 labels_left{};
     /// How many more instructions the searches for indirect branch tables may read, in all
     u32 table_reads_left{};
+    /// How many more entries those tables may have, in all
+    u32 table_entries_left{};
     bool exits_to_dispatcher{};
     bool has_local_memory_accesses{};
     Block* dispatch_block{};

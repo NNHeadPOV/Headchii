@@ -619,6 +619,9 @@ void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> 
         LOG_ERROR(Render_Vulkan,
                   "Screenshot dimensions {}x{} exceed maxImageDimension2D ({}); skipping",
                   layout.width, layout.height, max_dim);
+        if (renderer_settings.screenshot_failed_callback) {
+            renderer_settings.screenshot_failed_callback();
+        }
         renderer_settings.screenshot_requested = false;
         return;
     }

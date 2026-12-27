@@ -19,6 +19,7 @@
 #include "common/scope_exit.h"
 #include "core/hle/service/bcat/news/builtin_news.h"
 #include "core/hle/service/bcat/news/news_storage.h"
+#include "core/internal_network/local_redirect.h"
 #include "tests/common/restore_eden_path.h"
 #include "tests/common/temp_dir.h"
 
@@ -31,6 +32,7 @@ std::atomic<int> answers{};
 std::atomic<bool> hold_request{};
 std::atomic<bool> hold_import{};
 std::atomic<bool> importing{};
+bool isolated{};
 
 void WaitFor(const auto& condition) {
     const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -41,6 +43,10 @@ void WaitFor(const auto& condition) {
 }
 
 } // namespace
+
+bool Network::LocalRedirect::Isolated() {
+    return isolated;
+}
 
 // This program has no network: these take the place of the ones in common/net/net.cpp. All that
 // common needs from that file has to be here, or the linker takes that file too.
@@ -89,22 +95,37 @@ TEST_CASE("The news refresh leaves nothing running in the news after its session
         StopBuiltinNewsRefresh();
         Tests::RestoreEdenPath(Common::FS::EdenPath::CacheDir, cache);
     };
-    const auto& storage = NewsStorage::Instance();
+    auto& storage = NewsStorage::Instance();
 
     StopBuiltinNewsRefresh();
 
-    // The session ends before the answer. Ending it does not wait, and the answer is dropped.
+    isolated = true;
     hold_request = true;
+    const auto news = directory.Path() / "news";
+    std::filesystem::create_directory(news);
+    std::ofstream{news / "github_releases.json"} << "cached";
+    EnsureBuiltinNewsLoaded();
+    CHECK(storage.ListAll().size() == 3);
+    CHECK(requests == 0);
+    storage.Clear();
+    importing = false;
+    std::filesystem::remove_all(news);
+    isolated = false;
+
+    // The session ends before the answer. Ending it does not wait, and the answer is dropped.
     EnsureBuiltinNewsLoaded();
     WaitFor([] { return requests == 1; });
     StopBuiltinNewsRefresh();
     CHECK(answers == 0);
+    isolated = true;
+    EnsureBuiltinNewsLoaded();
     hold_request = false;
     WaitFor([] { return answers == 1; });
     std::this_thread::sleep_for(50ms);
     CHECK_FALSE(importing);
     CHECK(storage.ListAll().empty());
     CHECK(std::filesystem::is_empty(directory.Path()));
+    isolated = false;
 
     // The next one asks again. When it ends during the import, it waits for that.
     hold_import = true;

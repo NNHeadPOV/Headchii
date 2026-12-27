@@ -265,6 +265,7 @@ public:
     [[nodiscard]] bool IsRecording(u64 cmd_va);
     void CallCommands(u64 cmd_va, std::span<const u64> handles);
     void CallCommands(u64 cmd_va, s32 count, u64 handles_va);
+    void CopyCommands(u64 cmd_va, s32 count, u64 handles_va);
 
     void ClearTexture(u64 cmd_va, u64 texture_va, u64 view_va, u64 region_va, u64 value_va,
                       u32 mask, bool is_integer);

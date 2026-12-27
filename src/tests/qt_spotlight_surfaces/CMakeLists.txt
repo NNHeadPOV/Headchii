@@ -16,6 +16,7 @@ add_executable(qt_spotlight_surfaces_tests
     spotlight_surfaces.cpp
     ../../lichii/multiplayer/lobby_room_view.cpp
     ../../lichii/multiplayer/lobby_room_view.h
+    ../../lichii/render/screenshot.cpp
     ../../lichii/spotlight/dialog.cpp
     ../../lichii/spotlight/dialog.h
     ../../lichii/spotlight/fullscreen_hint.cpp

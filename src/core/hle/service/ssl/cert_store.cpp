@@ -162,7 +162,7 @@ void CertStore::LogRequest(std::string_view call, std::span<const CaCertificateI
 
 Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
                                   std::span<const CaCertificateId> certificate_ids) {
-    const bool provider = Common::Nextendo::OnlinePlayActive();
+    const bool provider = Network::LocalRedirect::OnlinePlayAllowed();
     LogRequest("GetCertificates", certificate_ids, provider);
 
     // Ensure the buffer is large enough to hold the output.
@@ -217,7 +217,7 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
 
 Result CertStore::GetCertificateBufSize(u32* out_size, u32* out_num_entries,
                                         std::span<const CaCertificateId> certificate_ids) {
-    const bool provider = Common::Nextendo::OnlinePlayActive();
+    const bool provider = Network::LocalRedirect::OnlinePlayAllowed();
     LogRequest("GetCertificateBufSize", certificate_ids, provider);
     return GetCertificateBufSize(out_size, out_num_entries, certificate_ids, provider);
 }

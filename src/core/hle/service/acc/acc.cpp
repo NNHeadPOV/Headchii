@@ -781,6 +781,9 @@ private:
 // Otherwise, while Nextendo Network is on, with the id token of the profile's account.
 static bool ReplyNextendoIdToken(Core::System& system, HLERequestContext& ctx,
                                  const Common::UUID& profile) {
+    if (Network::LocalRedirect::Isolated()) {
+        return false;
+    }
     if (Network::LocalRedirect::LoopbackOnly()) {
         const std::size_t written =
             Nextendo::WriteIdToken(ctx, Nextendo::BuildLocalIdToken(system, profile));

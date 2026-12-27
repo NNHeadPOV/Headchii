@@ -556,6 +556,66 @@ TEST_CASE("NVN draw: a color clear honours the channel write mask", "[nvn]") {
     CHECK(stats.ops_unsupported == 0);
 }
 
+TEST_CASE("NVN draw: ClearTexture masks an unbound texture without changing draw state", "[nvn]") {
+    auto vulkan = std::make_unique<HeadlessVulkan>();
+    Rig rig{*vulkan};
+    rig.context.CreateTexture(MakeTexture(10, 0x25, 0));
+    rig.context.CreateTexture(MakeTexture(11, 0x25, 64 * 1024));
+    std::vector<u64> list;
+    SetTargets(list, {Target(11)});
+    ClearColor(list, {0, 0, 0, 1});
+    Push(list, VC::Op::SetScissors, VC::SetScissorsPayload{0, 1},
+         Bytes(VC::ScissorRect{0, 0, 8, 8}));
+
+    VC::ClearTexturePayload clear{.texture = {.serial = 10}};
+    const std::array initial{0.2f, 0.4f, 0.6f, 0.8f};
+    std::memcpy(clear.color, initial.data(), sizeof(clear.color));
+    Push(list, VC::Op::ClearTexture, clear, {}, 0xF);
+    const std::array white{1.0f, 1.0f, 1.0f, 1.0f};
+    std::memcpy(clear.color, white.data(), sizeof(clear.color));
+    clear.region = {0, 0, 0, 8, 8, 1};
+    Push(list, VC::Op::ClearTexture, clear, {}, 0);
+    clear.region = {16, 8, 0, 16, 32, 1};
+    Push(list, VC::Op::ClearTexture, clear, {}, 0x9);
+    ClearColor(list, {0, 1, 0, 1});
+    CopyToBuffer(list, 10, BUFFER_POOL_VA);
+    CopyToBuffer(list, 11, BUFFER_POOL_VA + 64 * 1024);
+    rig.Run(std::move(list), {10, 11});
+
+    CHECK(Texel(rig.readback, 0, 16, 8) == std::array<u8, 4>{255, 102, 153, 255});
+    CHECK(Texel(rig.readback, 0, 31, 39) == std::array<u8, 4>{255, 102, 153, 255});
+    for (const auto& [x, y] : {std::pair{15u, 20u}, std::pair{32u, 20u}, std::pair{20u, 7u},
+                               std::pair{20u, 40u}, std::pair{0u, 0u}, std::pair{63u, 63u}}) {
+        CAPTURE(x, y);
+        CHECK(Texel(rig.readback, 0, x, y) == std::array<u8, 4>{51, 102, 153, 204});
+    }
+    CHECK(Texel(rig.readback, 64 * 1024, 4, 4) == std::array<u8, 4>{0, 255, 0, 255});
+    CHECK(Texel(rig.readback, 64 * 1024, 20, 20) == std::array<u8, 4>{0, 0, 0, 255});
+    CHECK(rig.context.Stats().ops_failed == 0);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
+}
+
+TEST_CASE("NVN draw: integer ClearTexture masks a whole level", "[nvn]") {
+    auto vulkan = std::make_unique<HeadlessVulkan>();
+    for (const bool is_signed : {false, true}) {
+        CAPTURE(is_signed);
+        Rig rig{*vulkan};
+        rig.context.CreateTexture(MakeTexture(10, is_signed ? 0x28 : 0x27, 0));
+        std::vector<u64> list;
+        VC::ClearTexturePayload clear{
+            .texture = {.serial = 10}, .is_integer = 1, .color = {11, 22, 33, 44}};
+        Push(list, VC::Op::ClearTexture, clear, {}, 0xF);
+        std::fill_n(clear.color, 4, is_signed ? static_cast<u32>(-7) : 249u);
+        Push(list, VC::Op::ClearTexture, clear, {}, 0x6);
+        CopyToBuffer(list, 10, BUFFER_POOL_VA);
+        rig.Run(std::move(list), {10});
+        CHECK(Texel(rig.readback, 0, 0, 0) == std::array<u8, 4>{11, 249, 249, 44});
+        CHECK(Texel(rig.readback, 0, 63, 63) == std::array<u8, 4>{11, 249, 249, 44});
+        CHECK(rig.context.Stats().ops_failed == 0);
+        CHECK(rig.context.Stats().ops_unsupported == 0);
+    }
+}
+
 TEST_CASE("NVN draw: switching render targets keeps both images' contents", "[nvn]") {
     auto vulkan = std::make_unique<HeadlessVulkan>();
     Rig rig{*vulkan};
@@ -751,6 +811,28 @@ void CopySliceToBuffer(std::vector<u64>& list, u64 texture, u32 slice, u64 buffe
     Push(list, VC::Op::CopyTextureToBuffer, copy);
 }
 
+}
+
+TEST_CASE("NVN draw: a masked ClearTexture covers every slice of a full 3D level", "[nvn]") {
+    auto vulkan = std::make_unique<HeadlessVulkan>();
+    Rig rig{*vulkan};
+    rig.context.CreateTexture(Make3DTexture(30, 0));
+    std::vector<u64> list;
+    VC::ClearTexturePayload clear{.texture = {.serial = 30}};
+    Push(list, VC::Op::ClearTexture, clear, {}, 0xF);
+    const std::array white{1.0f, 1.0f, 1.0f, 1.0f};
+    std::memcpy(clear.color, white.data(), sizeof(clear.color));
+    Push(list, VC::Op::ClearTexture, clear, {}, 0x5);
+    for (u32 slice = 0; slice < SLICES; ++slice) {
+        CopySliceToBuffer(list, 30, slice, BUFFER_POOL_VA + slice * 64 * 1024);
+    }
+    rig.Run(std::move(list), {30});
+    for (u32 slice = 0; slice < SLICES; ++slice) {
+        CAPTURE(slice);
+        CHECK(Texel(rig.readback, slice * 64 * 1024, 30, 30) == std::array<u8, 4>{255, 0, 255, 0});
+    }
+    CHECK(rig.context.Stats().ops_failed == 0);
+    CHECK(rig.context.Stats().ops_unsupported == 0);
 }
 
 TEST_CASE("NVN draw: slices of a 3D texture are render targets", "[nvn]") {

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -79,6 +80,7 @@ struct RendererSettings {
     std::atomic<bool> screenshot_requested{false};
     void* screenshot_bits{};
     std::function<void(bool)> screenshot_complete_callback;
+    std::function<void()> screenshot_failed_callback;
     Layout::FramebufferLayout screenshot_framebuffer_layout;
     Service::Nvnflinger::LayerStackId screenshot_layer_stack{Service::Nvnflinger::LayerStackId::Default};
 #ifdef LICHII_ENABLE_VTX_HLE
@@ -106,7 +108,11 @@ struct RendererSettings {
 
     void FailScreenshot(std::string error) {
         LOG_ERROR(Render, "VTX-HLE screenshot failed: {}", error);
-        screenshot_complete_callback(false);
+        if (screenshot_failed_callback) {
+            screenshot_failed_callback();
+        } else {
+            screenshot_complete_callback(false);
+        }
         FinishScreenshot();
     }
 #endif
@@ -205,11 +211,12 @@ public:
     /// Returns true if a screenshot is being processed
     bool IsScreenshotPending() const;
 
-    /// Request a screenshot of the next frame.
-    void RequestScreenshot(void* data, std::function<void(bool)> callback,
+    /// Returns false if another request already owns the next frame.
+    bool RequestScreenshot(void* data, std::function<void(bool)> callback,
                            const Layout::FramebufferLayout& layout,
                            Service::Nvnflinger::LayerStackId layer_stack =
-                               Service::Nvnflinger::LayerStackId::Default);
+                               Service::Nvnflinger::LayerStackId::Default,
+                           std::function<void()> on_failure = {});
 
 protected:
     Core::Frontend::EmuWindow& render_window; ///< Reference to the render window handle.
@@ -221,6 +228,7 @@ protected:
     RendererDeviceInfo device_info;
 
 private:
+    std::mutex screenshot_request_mutex;
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout();
 };

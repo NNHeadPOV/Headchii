@@ -918,9 +918,9 @@ private:
     bool DecodeBufferToTexture(Storage& s, u32 level, u32 layer,
                                const VC::CopyBufferTexturePayload& p, Pool& pool, u64 offset);
 
-    void ClearTexture(const VC::ClearTexturePayload& p);
-    void ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_count, u32 x, u32 y,
-                             u32 width, u32 height, const VC::ClearTexturePayload& p);
+    void ClearTexture(const VC::ClearTexturePayload& p, u32 mask);
+    void ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_count, VkRect2D rect,
+                             const VC::ClearTexturePayload& p, u32 mask);
     void ClearBuffer(const VC::ClearBufferPayload& p);
     void CopyBufferToBuffer(const VC::CopyBufferToBufferPayload& p);
     void CopyBufferToTexture(const VC::CopyBufferTexturePayload& p);
@@ -5968,7 +5968,10 @@ bool Recorder::TransferOverlapBytesBatch(std::span<Storage* const> sources, Stor
     return true;
 }
 
-void Recorder::ClearTexture(const VC::ClearTexturePayload& p) {
+void Recorder::ClearTexture(const VC::ClearTexturePayload& p, u32 mask) {
+    if (mask == 0) {
+        return;
+    }
     Storage* storage{};
     std::shared_ptr<Storage> owner;
     u32 level{};
@@ -6029,9 +6032,10 @@ void Recorder::ClearTexture(const VC::ClearTexturePayload& p) {
 
     const bool full_level = x == 0 && y == 0 && width == extent.width && height == extent.height &&
                             (!is_3d || (z == 0 && depth == extent.depth));
-    const bool everything = full_level && s.levels == 1 && layer_count == s.layers;
+    const bool overwrite_level = full_level && mask == 0xF;
+    const bool everything = overwrite_level && s.levels == 1 && layer_count == s.layers;
     EnsureContentsAs("ClearTexture", s, everything);
-    if (full_level) {
+    if (overwrite_level) {
         PrepareImages({{&s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}});
         VkClearColorValue color{};
         if (p.is_integer) {
@@ -6060,15 +6064,24 @@ void Recorder::ClearTexture(const VC::ClearTexturePayload& p) {
         MarkWritten(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         return;
     }
-    if (is_3d) {
+    if (is_3d && !full_level) {
         Unsupported("ClearTexture", "partial clear of a 3D texture");
         return;
     }
-    ClearTexturePartial(s, level, first_layer, layer_count, x, y, width, height, p);
+    const VkRect2D rect{{static_cast<s32>(x), static_cast<s32>(y)}, {width, height}};
+    if (mask != 0xF) {
+        HostPauseCounting();
+        const u32 slices = is_3d ? depth : layer_count;
+        for (u32 i = 0; i < slices; ++i) {
+            ClearTexturePartial(s, level, first_layer + i, 1, rect, p, mask);
+        }
+    } else {
+        ClearTexturePartial(s, level, first_layer, layer_count, rect, p, mask);
+    }
 }
 
-void Recorder::ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_count, u32 x, u32 y,
-                                   u32 width, u32 height, const VC::ClearTexturePayload& p) {
+void Recorder::ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_count, VkRect2D rect,
+                                   const VC::ClearTexturePayload& p, u32 mask) {
     if (!s.host.attachable) {
         Unsupported("ClearTexture", "partial clear of a texture that cannot be a render target");
         return;
@@ -6134,7 +6147,8 @@ void Recorder::ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_c
         .pNext = &attachment_usage,
         .flags = 0,
         .image = *s.image,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        .viewType =
+            s.type == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY,
         .format = s.host.format,
         .components{},
         .subresourceRange{
@@ -6165,11 +6179,10 @@ void Recorder::ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_c
         .pNext = nullptr,
         .renderPass = *pass_it->second,
         .framebuffer = *holder->framebuffer,
-        .renderArea = {{static_cast<s32>(x), static_cast<s32>(y)}, {width, height}},
+        .renderArea = rect,
         .clearValueCount = 0,
         .pClearValues = nullptr,
     };
-    Cmd().BeginRenderPass(begin_info, VK_SUBPASS_CONTENTS_INLINE);
     VkClearAttachment attachment{
         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
         .colorAttachment = 0,
@@ -6182,12 +6195,17 @@ void Recorder::ClearTexturePartial(Storage& s, u32 level, u32 layer, u32 layer_c
         std::memcpy(attachment.clearValue.color.float32, p.color,
                     sizeof(attachment.clearValue.color.float32));
     }
-    const VkClearRect rect{
-        .rect = {{static_cast<s32>(x), static_cast<s32>(y)}, {width, height}},
-        .baseArrayLayer = 0,
-        .layerCount = layer_count,
-    };
-    Cmd().ClearAttachments(attachment, rect);
+    if (mask == 0xF) {
+        Cmd().BeginRenderPass(begin_info, VK_SUBPASS_CONTENTS_INLINE);
+        Cmd().ClearAttachments(attachment, VkClearRect{rect, 0, layer_count});
+    } else {
+        auto& clears = impl.draw_resources->clears;
+        const VkPipeline pipeline = clears.Get(impl.device, {.render_pass = *pass_it->second,
+                                                             .color_mask = mask,
+                                                             .color_format = s.host.pixel_format});
+        Cmd().BeginRenderPass(begin_info, VK_SUBPASS_CONTENTS_INLINE);
+        clears.Draw(Cmd(), pipeline, rect, attachment.clearValue.color);
+    }
     Cmd().EndRenderPass();
     MarkWritten(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
@@ -7848,16 +7866,12 @@ bool Recorder::RecordList(std::span<const u64> list, size_t start, size_t& stop,
             break;
         case VC::Op::ClearTexture:
             if (require(sizeof(VC::ClearTexturePayload))) {
-                if ((header->flags & 0xF) != 0xF) {
-                    Unsupported("ClearTexture", "channel write mask is not applied; clearing all "
-                                                "channels");
-                }
                 const auto& clear = *static_cast<const VC::ClearTexturePayload*>(payload);
                 const GpuProf::Scope prof{
                     flight.gpu_prof.get(), Cmd(),
                     flight.gpu_prof ? ProfTexture(GpuProf::Kind::Clear, clear.texture.serial)
                                     : GpuProf::Tag{}};
-                ClearTexture(clear);
+                ClearTexture(clear, header->flags & 0xF);
             }
             break;
         case VC::Op::ClearBuffer:

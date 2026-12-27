@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <filesystem>
+#include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -40,6 +41,25 @@ namespace {
 std::string GameConfigPath(const std::string& config_file) {
     return FS::PathToUTF8String(FS::GetEdenPath(FS::EdenPath::ConfigDir) / "custom" /
                                 FS::ToU8String(config_file));
+}
+
+// Windows also reports "path not found" for a path below a regular file.
+// Allow missing folders on first use, but only beneath an actual directory.
+bool HasValidConfigParent(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    for (auto parent = path.parent_path(); !parent.empty(); parent = parent.parent_path()) {
+        std::error_code error;
+        const auto entry = fs::symlink_status(parent, error);
+        if (entry.type() != fs::file_type::not_found) {
+            // Follow directory symlinks and Windows junctions, but reject dangling links.
+            return fs::is_directory(parent, error);
+        }
+        if ((error && error != std::errc::no_such_file_or_directory) ||
+            parent == parent.root_path()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -82,16 +102,34 @@ void Config::Initialize(const std::optional<std::string> config_path) {
 
 namespace {
 
-// Writes into a game's config file without loading it into the settings.
-class GameConfigWriter final : public Config {
+// Access one value without loading or saving the rest of the game's settings.
+class GameConfigValue final : public Config {
 public:
-    explicit GameConfigWriter(const std::string& config_name) : Config{ConfigType::PerGameConfig} {
+    explicit GameConfigValue(const std::string& config_name) : Config{ConfigType::PerGameConfig} {
         FrontendCommon::CheckLegacyProfileBeforeConfig();
         config_loc = GameConfigPath(fmt::format("{}.ini", config_name));
-        SetUpIni();
+    }
+
+    void LoadNetworkBlock() {
+        auto& block = Settings::values.block_game_network;
+        block.SetGlobal(true);
+        const auto contents = FS::ReadStringFromFile(config_loc, FS::FileType::BinaryFile);
+        if (contents.empty()) {
+            return;
+        }
+        config = std::make_unique<CSimpleIniA>();
+        config->SetUnicode(true);
+        if (config->LoadData(contents) < 0) {
+            LOG_ERROR(Config, "Could not read the game config {}", config_loc);
+            return;
+        }
+        BeginGroup(Settings::TranslateCategory(Settings::Category::Services));
+        ReadSettingGeneric(&block);
+        EndGroup();
     }
 
     void Save(const Settings::BasicSetting& setting, const std::string& value) {
+        SetUpIni();
         const std::string key = AdjustKey(setting.GetLabel());
         BeginGroup(Settings::TranslateCategory(setting.GetCategory()));
         WriteBooleanSetting(std::string(key).append("\\use_global"), false);
@@ -130,7 +168,14 @@ private:
 
 void Config::SaveGameValue(const std::string& config_name, const Settings::BasicSetting& setting,
                            const std::string& value) {
-    GameConfigWriter{config_name}.Save(setting, value);
+    GameConfigValue{config_name}.Save(setting, value);
+}
+
+void Config::LoadGameNetworkBlock(u64 title_id, const std::string& filepath) {
+    const std::filesystem::path path{FS::ToU8String(filepath)};
+    const auto name = title_id == 0 ? FS::PathToUTF8String(path.filename())
+                                    : fmt::format("{:016X}", title_id);
+    GameConfigValue{name}.LoadNetworkBlock();
 }
 
 bool Config::WriteToIni() const {
@@ -290,7 +335,7 @@ void Config::SetUpIni() {
     const auto status = std::filesystem::is_symlink(entry) ? std::filesystem::status(path, error)
                                                            : entry;
     if (status.type() == std::filesystem::file_type::not_found &&
-        (!error || error == std::errc::no_such_file_or_directory)) {
+        (!error || error == std::errc::no_such_file_or_directory) && HasValidConfigParent(path)) {
         ini_state = IniState::Missing;
     } else if (!error && std::filesystem::is_regular_file(status)) {
         FILE* fp = nullptr;

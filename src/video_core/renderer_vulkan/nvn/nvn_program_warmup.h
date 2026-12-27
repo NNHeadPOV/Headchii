@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "common/game_presets.h"
 #include "video_core/renderer_vulkan/nvn/nvn_input_use.h"
 #include "video_core/renderer_vulkan/nvn/nvn_pipeline_cache.h"
 
@@ -27,6 +28,34 @@ class ProgramWarmup {
 public:
     using Clock = std::chrono::steady_clock;
     using Stages = std::array<StageProgram, STAGE_COUNT>;
+
+    struct WorkerLimits {
+        size_t play;
+        size_t light;
+        size_t loading;
+        bool defer_guesses;
+
+        [[nodiscard]] static WorkerLimits ForDevice(size_t threads, bool nvidia,
+                                                    const PipelineCacheOptions& options) {
+            return {
+                .play = std::clamp<size_t>(threads / 4, 1, 4),
+                .light = std::clamp<size_t>(threads / 2, 1, 8),
+                .loading = std::clamp<size_t>(threads * 3 / 4, 1, 12),
+                .defer_guesses = nvidia && options.async_compile &&
+                                 options.title_id != Settings::MarioKartWorldProgramId,
+            };
+        }
+
+        [[nodiscard]] size_t ForFrame(bool is_loading, bool light_frames, bool cache_only) const {
+            if (defer_guesses && cache_only) {
+                return 0;
+            }
+            if (is_loading) {
+                return loading;
+            }
+            return light_frames ? light : (defer_guesses ? 0 : play);
+        }
+    };
 
     struct Recipe {
         GraphicsFixedState state;

@@ -40,6 +40,7 @@
 #include "core/hle/service/sockets/nextendo_redirect.h"
 #include "core/hle/service/sockets/sockets_translate.h"
 #include "core/internal_network/local_redirect.h"
+#include "core/internal_network/loopback.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/socket_proxy.h"
 #include "core/internal_network/sockets.h"
@@ -530,6 +531,8 @@ struct BSD_USA::SelectWait {
 /// Lock order: mutex, then file_descriptors_mutex, then an eventfd's or a room socket's own.
 class BSD_USA::SelectNotifier {
 public:
+    Network::LoopbackNetwork loopback;
+
     SelectNotifier(Core::System& system, Kernel::KEvent* deferral_event_)
         : kernel{system.Kernel()}, deferral_event{deferral_event_} {
         if (const Network::Errno host_errno = OpenSignalSocket(wake_socket);
@@ -674,9 +677,9 @@ private:
     static bool HasEmulatedReady(const SelectWait& wait) {
         return std::any_of(
             wait.entries.begin(), wait.entries.end(), [](const SelectWait::Entry& entry) {
-                return entry.emulated && True(entry.events) &&
-                       True(entry.socket->EmulatedPoll(entry.events).value_or(
-                           Network::PollEvents{}));
+                return entry.emulated &&
+                       True(entry.socket->EmulatedPoll(entry.events).value_or(Network::PollEvents{}) &
+                            entry.events);
             });
     }
 
@@ -1828,8 +1831,19 @@ std::pair<s32, Errno> BSD_USA::SocketImpl(Domain domain, Type type, Protocol pro
     // A loopback-only socket is a host one even in a room: room TCP is only stubbed.
     std::shared_ptr<Network::SocketBase> socket;
     auto room_member = Network::GetRoomMember().lock();
-    if (!LoopbackOnly(IsConnectionBased(type)) && room_member && room_member->IsConnected() &&
-        !Network::IsDirectLanActive()) {
+    if (Network::LocalRedirect::Isolated()) {
+        if ((domain != Domain::INET && domain != Domain::INET6) ||
+            !((type == Type::STREAM && (protocol == Protocol::IP || protocol == Protocol::TCP)) ||
+              (type == Type::DGRAM && (protocol == Protocol::IP || protocol == Protocol::UDP)))) {
+            return {-1, Errno::NETUNREACH};
+        }
+        socket = select_notifier->loopback.Open([notifier = std::weak_ptr{select_notifier}] {
+            if (const auto select = notifier.lock()) {
+                select->NotifyChange();
+            }
+        });
+    } else if (!LoopbackOnly(IsConnectionBased(type)) && room_member && room_member->IsConnected() &&
+               !Network::IsDirectLanActive()) {
         // A room carries IPv4 alone.
         if (domain != Domain::INET) {
             LOG_INFO(Service, "Refusing non-IPv4 socket domain={} in a room",
@@ -1957,7 +1971,7 @@ std::optional<std::pair<s32, Errno>> BSD_USA::PollImpl(HLERequestContext& ctx,
                 }
                 pollfd.revents = Translate(revents);
             } else if (const auto emulated = descriptor->socket->EmulatedPoll(events)) {
-                entry.events = events;
+                entry.events = events | Translate(always_reported);
                 entry.emulated = true;
                 pollfd.revents = Translate(*emulated);
             } else if (!descriptor->socket->IsOpened()) {
@@ -2189,9 +2203,13 @@ std::pair<s32, Errno> BSD_USA::AcceptImpl(s32 fd, std::vector<u8>& write_buffer)
     // Accept may block, so the fd is picked afterwards, in the same critical section as the write
     s32 new_fd;
     {
-        std::scoped_lock lock{file_descriptors_mutex};
+        std::unique_lock lock{file_descriptors_mutex};
         new_fd = FindFreeFileDescriptorHandle();
         if (new_fd < 0) {
+            lock.unlock();
+            if (result.socket) {
+                result.socket->Close();
+            }
             LOG_ERROR(Service, "No more file descriptors available");
             return {-1, Errno::MFILE};
         }
@@ -2223,7 +2241,7 @@ Errno BSD_USA::BindImpl(s32 fd, std::span<const u8> addr) {
         return Errno::INVAL;
     }
     auto host_addr = Translate(addr_in);
-    if (LoopbackOnly(descriptor->is_connection_based) &&
+    if (!Network::LocalRedirect::Isolated() && LoopbackOnly(descriptor->is_connection_based) &&
         !Network::LocalRedirect::IsLoopback(host_addr)) {
         // The wildcard names every interface the console has, which is loopback alone.
         const bool inet6 = host_addr.family == Network::Domain::INET6;
@@ -2310,7 +2328,7 @@ Errno BSD_USA::ListenImpl(s32 fd, s32 backlog) {
     if (!descriptor) {
         return Errno::BADF;
     }
-    if (LoopbackOnly(descriptor->is_connection_based)) {
+    if (!Network::LocalRedirect::Isolated() && LoopbackOnly(descriptor->is_connection_based)) {
         // The host would bind an unbound listener to the wildcard address.
         const auto [name, name_errno] = descriptor->socket->GetSockName();
         if (name_errno != Network::Errno::SUCCESS || name.portno == 0) {

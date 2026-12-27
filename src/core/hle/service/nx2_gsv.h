@@ -100,6 +100,7 @@
 #include "core/hle/service/nx2_video_input_queue.h"
 #include "core/hle/service/nx2_present_pacer.h"
 #include "core/hle/service/nx2_present_queue.h"
+#include "core/hle/service/nx2_present_settings.h"
 #include "core/hle/service/nx2_video_ready.h"
 #include "core/hle/service/sm/sm.h"
 #include "core/hle/service/server_manager.h"
@@ -2167,29 +2168,6 @@ inline void Nx2RelayoutDecoderImage(Core::System& system, u64 address,
 // shapes read from the SDK: TIPC 1 -> u32 < 0x400, TIPC 3 -> u32 < 8, TIPC 11/31(u32) and
 // 32(handle, u32) -> one handle at word 3 then the result. Handles returned here are events (a
 // guess); everything else is auto-stubbed through the nx2: prefix.
-/// Rate of the nx2:vi2 vsync event the game starts frames on: Settings frame_rate_limit, or
-/// EDEN_NX2_VSYNC_HZ=<rate> for experiments.
-inline u32 Nx2VsyncRateHz(bool online_locked) {
-    if (online_locked) {
-        return Settings::OnlineFrameRate;
-    }
-    static const long long forced = [] {
-        const char* text = std::getenv("EDEN_NX2_VSYNC_HZ");
-        return text ? (std::max)(std::strtoll(text, nullptr, 10), 1LL) : 0LL;
-    }();
-    return forced != 0 ? static_cast<u32>(forced)
-                       : (std::max<u32>)(Settings::values.frame_rate_limit.GetValue(), 1);
-}
-
-/// TotK's Switch 2 Edition asks for swap interval 2 once a frame, its present included, takes
-/// about 16 ms, and waits for its buffers' release fences outside that time. Held in the present
-/// until its deadline, it measured every frame at 33 ms and stayed at 30 fps: its presents return
-/// at once and the release fence paces it, as on the console. It doesn't start frames on the vsync
-/// event either.
-inline bool Nx2ReleasePaced(u64 program_id) {
-    return program_id == 0x0400F2C0115B6001ULL;
-}
-
 constexpr Settings::HdrMode Nx2DisplayHdrMode(Settings::RendererBackend backend,
                                               Settings::HdrMode mode, bool vtx) {
     return backend == Settings::RendererBackend::Vulkan && !vtx ? mode : Settings::HdrMode::Off;
@@ -2853,7 +2831,7 @@ private:
         if (forced_interval != 0 && !online_locked) {
             swap_interval = forced_interval;
         }
-        const u32 configured_fps_limit = ConfiguredFpsLimit();
+        const u32 configured_fps_limit = Nx2ConfiguredFpsLimit();
         const u32 fps_limit = online_locked ? Settings::OnlineFrameRate : configured_fps_limit;
         UpdateDisplayRefreshRate(fps_limit, online_locked);
         const u32 requested_refresh =
@@ -3297,14 +3275,6 @@ private:
         return allow;
     }
 
-    static u32 ConfiguredFpsLimit() {
-        static const u32 forced_fps_limit = [] {
-            const char* value = std::getenv("EDEN_NX2_FPS_LIMIT");
-            return value ? static_cast<u32>(std::strtoul(value, nullptr, 10)) : 0U;
-        }();
-        return forced_fps_limit != 0 ? forced_fps_limit : Settings::values.fps_limit.GetValue();
-    }
-
     u32 ComputeDisplayRefreshRateHz(u32 fps_limit, bool online_locked) const {
         const bool cap_120hz = (m_display_capabilities & Nx2DisplayCapability120Hz) != 0;
         return Nx2DisplayRefreshRateHz(cap_120hz, Allow120HzDisplay(), online_locked, fps_limit,
@@ -3331,7 +3301,7 @@ private:
     void UpdateDisplayRefreshRate() {
         const bool online_locked = Settings::OnlineSpeedLocked();
         const u32 fps_limit =
-            online_locked ? Settings::OnlineFrameRate : ConfiguredFpsLimit();
+            online_locked ? Settings::OnlineFrameRate : Nx2ConfiguredFpsLimit();
         UpdateDisplayRefreshRate(fps_limit, online_locked);
     }
 

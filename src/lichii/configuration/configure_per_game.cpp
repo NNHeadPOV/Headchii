@@ -823,19 +823,19 @@ void ConfigurePerGame::BuildSettings() {
             {});
     });
 
-    // LAN play and the network adapter are global only: the game sees just airplane mode.
-    auto* airplane_mode = builder->BuildWidget(&Settings::values.airplane_mode, apply_funcs);
-    if (airplane_mode != nullptr) {
-        airplane_mode->hide();
-    }
-    settings_page->SetBuilder(network, [this, network, airplane_mode] {
-        if (airplane_mode == nullptr || !airplane_mode->Valid()) {
-            return;
+    QList<ConfigurationShared::Widget*> network_settings;
+    for (auto* setting : {&Settings::values.airplane_mode, &Settings::values.block_game_network}) {
+        if (auto* editor = builder->BuildWidget(setting, apply_funcs); editor && editor->Valid()) {
+            editor->hide();
+            network_settings.append(editor);
         }
-        if (auto* control = SettingsPage::BindSetting(airplane_mode)) {
-            SettingsPage::AddRow(settings_page->AddSection(network, tr("Network")),
-                                 tr("Airplane mode"), tr("Games see no network at all"),
-                                 QStringLiteral("wifi-high"), Tints::Green(), control);
+    }
+    settings_page->SetBuilder(network, [this, network, network_settings] {
+        auto* rows = settings_page->AddSection(network, tr("Network"));
+        for (auto* editor : network_settings) {
+            SettingsPage::AddRow(rows, editor->checkbox->text(), editor->toolTip(),
+                                 QStringLiteral("wifi-high"), Tints::Green(),
+                                 SettingsPage::BindSetting(editor));
         }
     });
 

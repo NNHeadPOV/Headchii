@@ -19,6 +19,45 @@
 #include "video_core/renderer_vulkan/nvn/nvn_program_warmup.h"
 #include "video_core/renderer_vulkan/nvn/nvn_recipe_schedule.h"
 
+TEST_CASE("NVN speculative workers leave full frames and cache-only boots alone on NVIDIA",
+          "[nvn][program-warmup]") {
+    using Vulkan::Nvn::Detail::ProgramWarmup;
+    const bool nvidia = GENERATE(false, true);
+    Vulkan::Nvn::PipelineCacheOptions options;
+    options.async_compile = true;
+    const auto limits = ProgramWarmup::WorkerLimits::ForDevice(11, nvidia, options);
+
+    SECTION("recorded pipelines cover every request") {
+        CHECK(limits.ForFrame(true, false, true) == (nvidia ? 0 : 8));
+        CHECK(limits.ForFrame(false, true, true) == (nvidia ? 0 : 5));
+        CHECK(limits.ForFrame(false, false, true) == (nvidia ? 0 : 2));
+    }
+    SECTION("new pipelines are needed") {
+        CHECK(limits.ForFrame(true, true, false) == 8);
+        CHECK(limits.ForFrame(false, true, false) == 5);
+        CHECK(limits.ForFrame(false, false, false) == (nvidia ? 0 : 2));
+        CHECK(limits.ForFrame(true, false, false) == 8);
+    }
+}
+
+TEST_CASE("NVN keeps preparing programs when missing pipelines block draws",
+          "[nvn][program-warmup]") {
+    using Vulkan::Nvn::Detail::ProgramWarmup;
+    Vulkan::Nvn::PipelineCacheOptions options;
+    SECTION("synchronous compilation") {
+        options.async_compile = false;
+    }
+    SECTION("Mario Kart World waits even with async compilation") {
+        options.async_compile = true;
+        options.title_id = Settings::MarioKartWorldProgramId;
+    }
+    const auto limits = ProgramWarmup::WorkerLimits::ForDevice(11, true, options);
+    CHECK(limits.ForFrame(true, false, true) == 8);
+    CHECK(limits.ForFrame(false, true, true) == 5);
+    CHECK(limits.ForFrame(false, false, true) == 2);
+    CHECK(limits.ForFrame(false, false, false) == 2);
+}
+
 TEST_CASE("NVN warmup reports the first draw before or after a slow compile", "[nvn]") {
     using namespace Vulkan::Nvn;
     Detail::ProgramWarmup warmup;
@@ -72,6 +111,16 @@ TEST_CASE("NVN disk cache accepts compatible builds and rejects stale translatio
     Disk::Contents rejected;
     CHECK(Disk::Parse(image, header, rejected).status == Disk::LoadStatus::Rejected);
     CHECK(rejected.compute.empty());
+}
+
+TEST_CASE("NVN reloads the same pipeline libraries it built on NVIDIA", "[nvn][gpl-preload]") {
+    using Vulkan::Nvn::ShouldLinkPreload;
+    const auto driver = GENERATE(VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_MESA_RADV,
+                                 VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA);
+    CHECK(ShouldLinkPreload(driver, false, 30));
+    CHECK(ShouldLinkPreload(driver, true, 30) == (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY));
+    CHECK_FALSE(ShouldLinkPreload(driver, true, 0));
+    CHECK_FALSE(ShouldLinkPreload(driver, false, 0));
 }
 
 TEST_CASE("GPL: a busy worker cannot delay caller-completed parts or retry a failure", "[nvn]") {

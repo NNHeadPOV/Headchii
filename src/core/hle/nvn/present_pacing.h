@@ -11,6 +11,7 @@
 #include <string_view>
 
 #include "common/common_types.h"
+#include "core/hle/service/nx2_present_pacer.h"
 
 namespace Core::NvnHle {
 
@@ -40,6 +41,10 @@ struct PresentPaceInputs {
     bool use_speed_limit{true};
     u32 speed_limit_percent{100};
     bool video_framerate{};
+    u32 vsync_hz{ConsoleDisplayHz};
+    u32 fps_limit{};
+    bool frame_rate_unlocked{};
+    bool release_paced{};
 };
 
 enum class PaceMode {
@@ -65,7 +70,8 @@ struct PacePlan {
     }
     const s64 percent = in.video_framerate ? 100 : in.speed_limit_percent;
     const s64 swap = std::clamp<s64>(in.present_interval, 1, 4);
-    s64 ns = 100'000'000'000LL * swap / in.display_hz / percent;
+    const bool timer_paced = !in.video_framerate && in.vsync_hz != ConsoleDisplayHz;
+    s64 ns = timer_paced ? 0 : 100'000'000'000LL * swap / in.display_hz / percent;
     if (in.frame_rate_cap != 0) {
         ns = std::max<s64>(ns, 100'000'000'000LL / in.frame_rate_cap / percent);
     }
@@ -78,6 +84,24 @@ struct PacePlan {
         return period_ns;
     }
     return period_ns * 100 / in.speed_limit_percent;
+}
+
+[[nodiscard]] inline u64 DisplaySlotPeriodNs(const PresentPaceInputs& in) noexcept {
+    using std::chrono::nanoseconds;
+    if (!in.video_framerate) {
+        if (in.vsync_hz != ConsoleDisplayHz) {
+            const nanoseconds hold{in.release_paced ? 1'000'000'000LL / in.vsync_hz : 0};
+            return Service::PacedInterval(hold, in.fps_limit).count();
+        }
+        if ((!in.use_speed_limit || in.speed_limit_percent == 0) && in.fps_limit == 0) {
+            const u32 cap = Service::UnpacedFpsCap(in.frame_rate_unlocked, false, 0);
+            return Service::PacedInterval(nanoseconds{}, cap).count();
+        }
+    }
+    const u64 period = DisplayPeriodNs(in.display_hz) *
+                       static_cast<u64>(std::max(in.present_interval, 0));
+    return Service::PacedInterval(nanoseconds{ScaledDisplayPeriodNs(period, in)}, in.fps_limit)
+        .count();
 }
 
 class PresentDepthLimit {

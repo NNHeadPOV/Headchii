@@ -191,6 +191,20 @@
          </widget>
         </item>
         <item>
+         <widget class="QCheckBox" name="screenshot_flash">
+          <property name="text">
+           <string>Flash the screen</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QCheckBox" name="screenshot_sound">
+          <property name="text">
+           <string>Play a shutter sound</string>
+          </property>
+         </widget>
+        </item>
+        <item>
          <layout class="QHBoxLayout" name="horizontalLayout_4">
           <item>
            <widget class="QLabel" name="label">

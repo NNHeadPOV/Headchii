@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 the ScarletNX contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
 #include <tuple>
 #include "common/assert.h"
 #include "common/scope_exit.h"
@@ -200,15 +204,14 @@ void SM::GetServiceTipc(HLERequestContext& ctx) {
     rb.PushMoveObjects(ctx, result == ResultSuccess ? client_session : nullptr);
 }
 
+// Adapted from ScarletNX src/nx/hle/services/sm.c at e1ceb819bd2b48d11322bafc7852584c6c0a5c84.
 static std::string PopServiceName(IPC::RequestParser& rp) {
-    auto name_buf = rp.PopRaw<std::array<char, 8>>();
-    std::string result;
-    for (const auto& c : name_buf) {
-        if (c >= ' ' && c <= '~') {
-            result.push_back(c);
-        }
+    const auto name = rp.PopRaw<std::array<char, 8>>();
+    const auto end = std::find(name.begin(), name.end(), '\0');
+    if (std::any_of(end, name.end(), [](char c) { return c != '\0'; })) {
+        return {};
     }
-    return result;
+    return {name.begin(), end};
 }
 
 namespace {

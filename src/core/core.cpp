@@ -820,7 +820,8 @@ struct System::Impl {
         }
 
         GameSettings::LoadOverrides(program_id, gpu_core->Renderer());
-        if (auto room_member = Network::GetRoomMember().lock()) {
+        if (auto room_member = Network::GetRoomMember().lock();
+            room_member && !Network::LocalRedirect::Isolated()) {
             Network::GameInfo game_info;
             game_info.name = name;
             game_info.id = params.program_id;

@@ -12,6 +12,7 @@ TEST_CASE("Overlap write-backs stay on only for the tested titles",
     for (const RendererBackend backend : {RendererBackend::Vulkan, RendererBackend::Null}) {
         REQUIRE(WritebackDefault(DuskbloodsNetworkTestProgramId, backend));
         REQUIRE(WritebackDefault(KirbyForgottenLandNs2eProgramId, backend));
+        REQUIRE(WritebackDefault(KirbyAirRidersProgramId, backend));
         REQUIRE_FALSE(WritebackDefault(0, backend));
         REQUIRE_FALSE(WritebackDefault(0x01004D300C5AE000ULL, backend));
         // Ocarina of Time: write-backs regress Castle Town (#2038), and #818's stale-upload skip
@@ -21,6 +22,19 @@ TEST_CASE("Overlap write-backs stay on only for the tested titles",
     // Fortune's Weave: Vulkan only, stale-page uploads included.
     REQUIRE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Vulkan));
     REQUIRE_FALSE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Null));
+}
+
+TEST_CASE("Kirby Air Riders has no join write-backs", "[video_core][texture_cache][writeback]") {
+    using namespace VideoCommon::WritebackSwitches;
+    using Settings::RendererBackend;
+    for (const RendererBackend backend : {RendererBackend::Vulkan, RendererBackend::Null}) {
+        REQUIRE_FALSE(JoinWritebackDefault(KirbyAirRidersProgramId, backend));
+        REQUIRE_FALSE(JoinWritebackDefault(0, backend));
+        REQUIRE(JoinWritebackDefault(DuskbloodsNetworkTestProgramId, backend));
+        REQUIRE(JoinWritebackDefault(KirbyForgottenLandNs2eProgramId, backend));
+        REQUIRE(JoinWritebackDefault(FireEmblemFortunesWeaveProgramId, backend) ==
+                (backend == RendererBackend::Vulkan));
+    }
 }
 
 TEST_CASE("Only Kirby and the Forgotten Land resizes targets without write-backs",

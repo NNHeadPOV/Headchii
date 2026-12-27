@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <bit>
@@ -468,9 +472,28 @@ void EmitSetAttributeIndexed(EmitContext& ctx, Id offset, Id value, [[maybe_unus
     ctx.OpFunctionCall(ctx.void_id, ctx.indexed_store_func, offset, value);
 }
 
+namespace {
+Id TessLevelPointer(EmitContext& ctx, IR::Patch patch, bool output) {
+    const Id type{output ? ctx.output_f32 : ctx.input_f32};
+    if (patch <= IR::Patch::TessellationLodBottom) {
+        const Id array{output ? ctx.output_tess_level_outer : ctx.input_tess_level_outer};
+        const u32 index{static_cast<u32>(patch) - static_cast<u32>(IR::Patch::TessellationLodLeft)};
+        return ctx.OpAccessChain(type, array, ctx.Const(index));
+    }
+    if (patch <= IR::Patch::TessellationLodInteriorV) {
+        const Id array{output ? ctx.output_tess_level_inner : ctx.input_tess_level_inner};
+        const u32 index{static_cast<u32>(patch) -
+                        static_cast<u32>(IR::Patch::TessellationLodInteriorU)};
+        return ctx.OpAccessChain(type, array, ctx.Const(index));
+    }
+    throw NotImplementedException("Patch {}", patch);
+}
+} // Anonymous namespace
+
 Id EmitGetPatch(EmitContext& ctx, IR::Patch patch) {
     if (!IR::IsGeneric(patch)) {
-        throw NotImplementedException("Non-generic patch load");
+        const Id pointer{TessLevelPointer(ctx, patch, ctx.stage == Stage::TessellationControl)};
+        return ctx.OpLoad(ctx.F32[1], pointer);
     }
     const u32 index{IR::GenericPatchIndex(patch)};
     const Id element{ctx.Const(IR::GenericPatchElement(patch))};
@@ -486,23 +509,7 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
             const Id element{ctx.Const(IR::GenericPatchElement(patch))};
             return ctx.OpAccessChain(ctx.output_f32, ctx.patches.at(index), element);
         }
-        switch (patch) {
-        case IR::Patch::TessellationLodLeft:
-        case IR::Patch::TessellationLodRight:
-        case IR::Patch::TessellationLodTop:
-        case IR::Patch::TessellationLodBottom: {
-            const u32 index{static_cast<u32>(patch) - u32(IR::Patch::TessellationLodLeft)};
-            const Id index_id{ctx.Const(index)};
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_outer, index_id);
-        }
-        case IR::Patch::TessellationLodInteriorU:
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_inner,
-                                     ctx.u32_zero_value);
-        case IR::Patch::TessellationLodInteriorV:
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_inner, ctx.Const(1u));
-        default:
-            throw NotImplementedException("Patch {}", patch);
-        }
+        return TessLevelPointer(ctx, patch, true);
     }()};
     ctx.OpStore(pointer, value);
 }

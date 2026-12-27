@@ -8,6 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -76,6 +77,10 @@ constexpr u64 InstructionReads(u64 bytes) {
 // More reads than any bounded analysis makes: past it the analysis is running away, and the test
 // fails at once instead of walking the address space.
 constexpr u64 ReadCap = MAX_PROGRAM_SIZE / sizeof(u64) + 4096;
+
+/// The instructions the searches for a program's indirect branch tables may read, and the entries
+/// the tables may have, each on its own.
+constexpr u32 MaxTableReads = 4 * InstructionReads(MAX_PROGRAM_SIZE);
 
 // Guest memory filled with NOPs, with optional instructions at given addresses.
 class NopMemory final : public Shader::Environment {
@@ -259,8 +264,8 @@ TEST_CASE("Control flow analysis refuses a program whose exit is the first slot 
 TEST_CASE("Control flow analysis follows a branch to before the program's start",
           "[shader][control_flow]") {
     // The program's first instruction branches 0x100 bytes back, below its start. This only checks
-    // that the analysis follows it and ends: the structurizer lays the blocks out by address and
-    // runs the lowest first, so the translation of such a program is wrong.
+    // that the analysis follows it and ends: maxwell_entry_point.cpp covers the translation of such
+    // a program, which runs from its entry point.
     NopMemory env;
     env.words[0] = {0x108u, Branch(0x108, 0x8)};
     env.words[1] = {0x10u, Exit};
@@ -357,7 +362,6 @@ TEST_CASE("Functions that overlap share one analysis limit", "[shader][control_f
 
 TEST_CASE("The searches for a program's indirect branch tables share a limit",
           "[shader][control_flow]") {
-    constexpr u64 MaxTableReads = 4 * InstructionReads(MAX_PROGRAM_SIZE);
     NopMemory env;
     env.read_cap = 2 * MaxTableReads;
     SECTION("a distant branch with no table") {
@@ -369,14 +373,16 @@ TEST_CASE("The searches for a program's indirect branch tables share a limit",
     }
     SECTION("branches that share a distant table") {
         // The first instructions load the table, then a jump leads to 63 branches at the given
-        // distance. Each goes to the next one, 32 bytes on, or to an EXIT after them all.
+        // distance. Each goes to the next one, 32 bytes on, or to an EXIT after them all. The
+        // searches come near their limit, and the entries of the tables don't count in it.
         const auto distance = GENERATE(0x10000u, 0x40000u);
-        CAPTURE(distance);
-        env.code = [distance](u32 address) -> std::optional<u64> {
+        const auto entries = GENERATE(2u, 4u);
+        CAPTURE(distance, entries);
+        env.code = [distance, entries](u32 address) -> std::optional<u64> {
             constexpr u64 PT = 7ULL << 16;
             switch (address) {
-            case 0x8: // IMNMX R3, R4, 1
-                return 0x3820000000000000ULL | PT | (1ULL << 20) | (4ULL << 8) | 3;
+            case 0x8: // IMNMX R3, R4, entries - 1
+                return 0x3820000000000000ULL | PT | (u64{entries - 1} << 20) | (4ULL << 8) | 3;
             case 0x10: // SHL R2, R3, 2
                 return 0x3848000000000000ULL | PT | (2ULL << 20) | (3ULL << 8) | 2;
             case 0x18: // LDC R1, c[0x0][R2]
@@ -399,6 +405,255 @@ TEST_CASE("The searches for a program's indirect branch tables share a limit",
             CHECK_THROWS_AS(Analyze(env, 0), Shader::RuntimeError);
             CHECK(env.reads <= MaxTableReads + 256);
         }
+    }
+}
+
+TEST_CASE("The search for a table below the program's start counts in the limit",
+          "[shader][control_flow]") {
+    // The program jumps far below its start and back up to an indirect branch with no table. The
+    // search goes down to the lowest instruction analyzed, so only the limit stops it.
+    constexpr u32 Start = 0x7000'0000;
+    NopMemory env;
+    env.read_cap = 2 * MaxTableReads;
+    env.code = [](u32 address) -> std::optional<u64> {
+        switch (address) {
+        case Start + 0x8:
+            return AbsoluteJump(0x8);
+        case 0x8:
+            return AbsoluteJump(Start + 0x108);
+        case Start + 0x108:
+            return IndirectJump;
+        default:
+            return std::nullopt;
+        }
+    };
+    CHECK_THROWS_AS(Analyze(env, Start), Shader::RuntimeError);
+    // The jumps and the branch, which the search reads once more before it counts.
+    CHECK(env.reads == MaxTableReads + 4);
+}
+
+TEST_CASE("The indirect branch tables of a program share a limit of entries and targets",
+          "[shader][control_flow]") {
+    // Every 64 bytes, up to `end`, are a branch by a table of `entries`. EXITs follow.
+    const auto program = [](u32 entries, u32 end) {
+        return [entries, end](u32 address) -> std::optional<u64> {
+            constexpr u64 PT = 7ULL << 16;
+            if (address >= end) {
+                return Exit;
+            }
+            switch (address % 64) {
+            case 0x8: // IMNMX R3, R4, entries - 1
+                return 0x3820000000000000ULL | PT | (u64{entries - 1} << 20) | (4ULL << 8) | 3;
+            case 0x10: // SHL R2, R3, 2
+                return 0x3848000000000000ULL | PT | (2ULL << 20) | (3ULL << 8) | 2;
+            case 0x18: // LDC R1, c[0x0][R2]
+                return 0xEF90000000000000ULL | PT | (4ULL << 48) | (2ULL << 8) | 1;
+            case 0x28:
+                return IndirectBranch;
+            default:
+                return std::nullopt;
+            }
+        };
+    };
+    // Entry n leads to the nth instruction after the 64 bytes of the branch. It counts from the
+    // end of the branch.
+    const auto each_instruction = [](u32 offset) {
+        const u32 n = offset / 4;
+        return 64 + n / 3 * 32 + n % 3 * 8 + 8 - 0x30;
+    };
+    // Entry n leads to the table n + 1 times 64 bytes on.
+    const auto each_table = [](u32 offset) { return (offset / 4 + 1) * 64 - 0x28; };
+
+    u32 entries_read = 0;
+    NopMemory env;
+    const auto count = [&entries_read](auto targets) {
+        return [&entries_read, targets](u32 offset) {
+            if (++entries_read > MaxTableReads) {
+                throw std::runtime_error("the tables ran past the limit");
+            }
+            return targets(offset);
+        };
+    };
+    SECTION("as many targets as instructions fit the program") {
+        // The branch and the three instructions of its table count too.
+        constexpr u32 Targets = InstructionReads(MAX_PROGRAM_SIZE) - 4;
+        env.code = program(Targets, 64);
+        env.cbuf = count(each_instruction);
+        Shader::ObjectPool<Shader::Maxwell::Flow::Block> blocks{32};
+        const Shader::Maxwell::Flow::CFG cfg{env, blocks, 0};
+        REQUIRE(cfg.Functions().size() == 1);
+        CHECK(cfg.Functions().front().blocks.size() == 1 + Targets);
+        CHECK(entries_read == Targets);
+    }
+    SECTION("more targets than a program has instructions") {
+        env.code = program(InstructionReads(MAX_PROGRAM_SIZE) + 1, 64);
+        env.cbuf = count(each_instruction);
+        CHECK_THROWS_AS(Analyze(env, 0), Shader::RuntimeError);
+        // Refused at the branch, before any target is analyzed
+        CHECK(env.reads < 16);
+    }
+    SECTION("a table at the limit whose entries repeat a target") {
+        env.code = program(MaxTableReads, 64);
+        env.cbuf = count([](u32) { return 64 - 0x28; });
+        CHECK_NOTHROW(Analyze(env, 0));
+        CHECK(entries_read == MaxTableReads);
+    }
+    SECTION("a table past the limit") {
+        env.code = program(MaxTableReads + 1, 64);
+        env.cbuf = count(each_table);
+        CHECK_THROWS_AS(Analyze(env, 0), Shader::RuntimeError);
+        CHECK(entries_read == 0);
+    }
+    SECTION("tables that pass the limit together") {
+        STATIC_REQUIRE(MaxTableReads % 0x1000 == 0);
+        env.code = program(0x1000, MAX_PROGRAM_SIZE);
+        env.cbuf = count(each_table);
+        CHECK_THROWS_AS(Analyze(env, 0), Shader::RuntimeError);
+        // The searches don't count: the tables read take the whole limit.
+        CHECK(entries_read == MaxTableReads);
+    }
+}
+
+TEST_CASE("A stack of pushed addresses finds the nearest of each token", "[shader][control_flow]") {
+    using Shader::Maxwell::Flow::Token;
+    Shader::ObjectPool<Shader::Maxwell::Flow::StackEntry> pool{2};
+    Shader::Maxwell::Flow::Stack stack;
+    CHECK_FALSE(stack.Peek(Token::SSY));
+    CHECK_FALSE(stack.Remove(Token::SSY).Peek(Token::SSY));
+
+    stack.Push(pool, Token::SSY, 0x108);
+    stack.Push(pool, Token::PBK, 0x208);
+    stack.Push(pool, Token::PCNT, 0x308);
+    // A copy goes on without changing the stack it comes from.
+    auto copy{stack};
+    copy.Push(pool, Token::SSY, 0x408);
+    CHECK(copy.Peek(Token::SSY)->Offset() == 0x408);
+    CHECK(copy.Remove(Token::SSY).Peek(Token::SSY)->Offset() == 0x108);
+
+    // Under entries of other tokens, which go with it when it is removed
+    CHECK(stack.Peek(Token::SSY)->Offset() == 0x108);
+    CHECK(stack.Peek(Token::PBK)->Offset() == 0x208);
+    const auto [target, rest]{stack.Pop(Token::PBK)};
+    CHECK(target.Offset() == 0x208);
+    CHECK(rest.Peek(Token::SSY)->Offset() == 0x108);
+    CHECK_FALSE(rest.Peek(Token::PBK));
+    CHECK_FALSE(rest.Peek(Token::PCNT));
+
+    // A token that isn't there: removing it leaves nothing.
+    CHECK_FALSE(stack.Peek(Token::PEXIT));
+    const auto none{stack.Remove(Token::PEXIT)};
+    CHECK_FALSE(none.Peek(Token::SSY));
+    CHECK_FALSE(none.Peek(Token::PCNT));
+    CHECK_THROWS_AS(stack.Pop(Token::PEXIT), Shader::LogicError);
+}
+
+TEST_CASE("Branches share the stack of pushed addresses", "[shader][control_flow]") {
+    // Every block keeps a stack, and a program can push as many addresses as it has instructions:
+    // a copy must not take memory for each of them. Required, for the program near the limit below
+    // would take 19 GB.
+    REQUIRE(std::is_trivially_copyable_v<Shader::Maxwell::Flow::Stack>);
+
+    constexpr u64 SSY = 0xE290000000000000ULL;
+    constexpr u64 PBK = 0xE2A0000000000000ULL;
+    constexpr u64 SYNC = 0xF0F800000007000FULL;
+    constexpr u64 BRK = 0xE34000000007000FULL;
+    const auto push = [](u64 opcode, u32 pc, u32 target) {
+        return opcode | (u64{(target - (pc + 8)) & 0xFFFFFF} << 20);
+    };
+    NopMemory env;
+    Shader::ObjectPool<Shader::Maxwell::Flow::Block> blocks{32};
+
+    SECTION("a deep stack and many targets") {
+        // An SSY under PBKs, then a branch to SYNCs that all go to its address
+        static constexpr u32 Depth = 49'000;
+        static constexpr u32 Targets = 49'000;
+        static constexpr u32 First = 0x200000, End = 0x400008;
+        const auto address_of = [](u32 n) { return n / 3 * 32 + n % 3 * 8 + 8; };
+        env.code = [&](u32 address) -> std::optional<u64> {
+            constexpr u64 PT = 7ULL << 16;
+            if (address >= First) {
+                return address < End ? SYNC : Exit;
+            }
+            const u32 slot = address / 32 * 3 + address % 32 / 8 - 1;
+            if (slot <= Depth) {
+                return push(slot == 0 ? SSY : PBK, address, End);
+            }
+            switch (slot - Depth) {
+            case 1: // IMNMX R3, R4, Targets - 1
+                return 0x3820000000000000ULL | PT | (u64{Targets - 1} << 20) | (4ULL << 8) | 3;
+            case 2: // SHL R2, R3, 2
+                return 0x3848000000000000ULL | PT | (2ULL << 20) | (3ULL << 8) | 2;
+            case 3: // LDC R1, c[0x0][R2]
+                return 0xEF90000000000000ULL | PT | (4ULL << 48) | (2ULL << 8) | 1;
+            default:
+                return IndirectBranch;
+            }
+        };
+        env.cbuf = [&](u32 offset) {
+            return First + address_of(offset / 4) - (address_of(Depth + 4) + 8);
+        };
+        const Shader::Maxwell::Flow::CFG cfg{env, blocks, 0};
+        REQUIRE(cfg.Functions().size() == 1);
+        // The branch's, one for each target and the one they go to
+        const auto& all = cfg.Functions().front().blocks;
+        CHECK(all.size() == Targets + 2);
+        CHECK(std::ranges::count_if(all, [](const auto& block) {
+                  return block.branch_true && block.branch_true->begin.Offset() == End;
+              }) == Targets);
+    }
+    SECTION("two paths that part") {
+        // They push their own address on the same stack and pop down to its start.
+        constexpr u32 Other = 0x108, FirstSync = 0x208, Break = 0x308;
+        constexpr u32 Sync = 0x408, OtherSync = 0x508;
+        env.code = [&](u32 address) -> std::optional<u64> {
+            switch (address) {
+            case 0x8:
+                return push(SSY, address, FirstSync);
+            case 0x10:
+                return push(PBK, address, Break);
+            case 0x18: // @P0
+                return Branch(address, Other) & ~0xF0000ULL;
+            case 0x28:
+                return push(SSY, address, Sync);
+            case 0x30:
+            case Sync:
+            case Break:
+                return SYNC;
+            case Other:
+                return push(SSY, address, OtherSync);
+            case Other + 8:
+                return SYNC;
+            case OtherSync:
+                return BRK;
+            case FirstSync:
+                return Exit;
+            default:
+                return std::nullopt;
+            }
+        };
+        const Shader::Maxwell::Flow::CFG cfg{env, blocks, 0};
+        REQUIRE(cfg.Functions().size() == 1);
+        // The entries go away with the analysis: no block keeps any.
+        for (const auto& block : cfg.Functions().front().blocks) {
+            CHECK_FALSE(block.stack.Peek(Shader::Maxwell::Flow::Token::SSY));
+        }
+        const auto next = [&cfg](u32 address) -> u32 {
+            for (const auto& block : cfg.Functions().front().blocks) {
+                if (block.begin.Offset() == address && block.branch_true) {
+                    return block.branch_true->begin.Offset();
+                }
+            }
+            return 0;
+        };
+        CHECK(next(0x8) == Other);
+        // The first SYNC takes the path's own address, the second drops the PBK above the shared
+        // one.
+        CHECK(next(0x28) == Sync);
+        CHECK(next(Sync) == FirstSync);
+        // The other path takes its own, then the shared PBK, then the shared SSY.
+        CHECK(next(Other) == OtherSync);
+        CHECK(next(OtherSync) == Break);
+        CHECK(next(Break) == FirstSync);
     }
 }
 

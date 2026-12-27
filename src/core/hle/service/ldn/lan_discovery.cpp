@@ -5,6 +5,7 @@
 
 #include "core/hle/service/ldn/lan_discovery.h"
 #include "common/random.h"
+#include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
 #include "core/internal_network/network_interface.h"
 
@@ -114,6 +115,7 @@ DisconnectReason LANDiscovery::GetDisconnectReason() const {
 
 Result LANDiscovery::Scan(std::span<NetworkInfo> out_networks, s16& out_count,
                           const ScanFilter& filter) {
+    R_UNLESS(!Network::LocalRedirect::Isolated(), ResultAirplaneModeEnabled);
     {
         std::scoped_lock lock{packet_mutex};
         scan_results.clear();
@@ -535,6 +537,9 @@ void LANDiscovery::SendBroadcast(Network::LDNPacketType type) {
 }
 
 void LANDiscovery::SendPacket(const Network::LDNPacket& packet) {
+    if (Network::LocalRedirect::Isolated()) {
+        return;
+    }
     if (direct_lan) {
         direct_lan->Send(packet);
         return;

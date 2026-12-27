@@ -426,16 +426,61 @@ void Recorder::CallCommands(u64 cmd_va, std::span<const u64> handles) {
     }
 }
 
-void Recorder::CallCommands(u64 cmd_va, s32 count, u64 handles_va) {
+namespace {
+
+std::vector<u64> ReadCommandHandles(Recorder::Impl& impl, s32 count, u64 handles_va) {
     if (count < 0 || count > 4096) {
-        NVN_BAD_ARGUMENT(impl->stats, "{} called command lists (limit 4096)", count);
-        return;
+        NVN_BAD_ARGUMENT(impl.stats, "{} command lists (limit 4096)", count);
+        return {};
     }
     std::vector<u64> handles(static_cast<size_t>(count));
-    if (count > 0 && !impl->GuestRead(handles_va, handles.data(), handles.size() * sizeof(u64))) {
-        return;
+    if (count > 0 && !impl.GuestRead(handles_va, handles.data(), handles.size() * sizeof(u64))) {
+        return {};
     }
-    CallCommands(cmd_va, handles);
+    return handles;
+}
+
+}
+
+void Recorder::CallCommands(u64 cmd_va, s32 count, u64 handles_va) {
+    CallCommands(cmd_va, ReadCommandHandles(*impl, count, handles_va));
+}
+
+void Recorder::CopyCommands(u64 cmd_va, s32 count, u64 handles_va) {
+    RECORDING(cb)
+    for (const u64 handle : ReadCommandHandles(*impl, count, handles_va)) {
+        std::shared_ptr<const List> source;
+        {
+            std::lock_guard lock{impl->lists_mutex};
+            const auto it = impl->lists.find(handle);
+            if (it == impl->lists.end()) {
+                NVN_WARN_LIMITED(impl->stats.unknown_call_handle,
+                                 "[nvn] CopyCommands of unknown command handle {:#x}", handle);
+                continue;
+            }
+            source = it->second.list;
+            for (const u64 serial : source->refs) {
+                impl->AddRef(*cb, serial);
+            }
+        }
+        const size_t base = cb->words.size();
+        RecordReader reader{source->words.data(), source->words.size()};
+        while (const RecordHeader* header = reader.Next()) {
+            const Op op = RecordOp(header);
+            const u32 size = RecordPayloadSize(header);
+            u64* copy = impl->AllocRecord(*cb, op, header->flags, size, COMMAND_RESERVE);
+            std::memcpy(copy + 1, header + 1, size);
+            if ((op == Op::SetTexturePool || op == Op::SetSamplerPool) &&
+                size >= sizeof(SetPoolPayload)) {
+                const auto* pool = RecordPayload<SetPoolPayload>(header);
+                (op == Op::SetTexturePool ? cb->tex_base : cb->samp_base) = pool->base;
+            }
+        }
+        for (Action action : source->actions) {
+            action.word += static_cast<u32>(base);
+            cb->actions.push_back(action);
+        }
+    }
 }
 
 void Recorder::EmitRaw(u64 cmd_va, u16 op, u16 flags, const void* payload, u32 payload_bytes) {

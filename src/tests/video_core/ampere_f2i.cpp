@@ -2,10 +2,34 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
+
+TEST_CASE("Ampere F2I.FTZ.U32.TRUNC.NTZ converts an immediate", "[video_core][ampere]") {
+    using Shader::Ampere::Instruction;
+    using Shader::Ampere::LowerToMaxwell;
+    const Instruction exit{{0x0000794d, 0, 0x03800000, 0}};
+    const std::pair<u32, u32> cases[]{
+        {0x7fc00000, 0}, {0xffc00001, 0}, {0x00000001, 0}, {0xbf800000, 0},
+        {0x40700000, 3}, {0x4f7fffff, 0xffffff00}, {0x4f800000, ~0U}, {0x7f800000, ~0U},
+    };
+    for (const auto& [bits, expected] : cases) {
+        const Instruction convert{{0x0006a905, bits, 0x0021f000, 0}};
+        const auto lowered = LowerToMaxwell(std::array{convert, exit});
+        REQUIRE(static_cast<bool>(lowered));
+        REQUIRE(lowered.instructions.front() == (0x01000000000af006ULL | (u64{expected} << 20)));
+    }
+
+    const Instruction other_mode{{0x00067905, 0x7fc00000, 0x0021d000, 0}};
+    REQUIRE_FALSE(LowerToMaxwell(std::array{other_mode, exit}));
+    const Instruction nonzero_ra{{0x01067905, 0x7fc00000, 0x0021f000, 0}};
+    REQUIRE_FALSE(LowerToMaxwell(std::array{nonzero_ra, exit}));
+    const Instruction reserved_bit{{0x00067905, 0x7fc00000, 0x0021f000, 1}};
+    REQUIRE_FALSE(LowerToMaxwell(std::array{reserved_bit, exit}));
+}
 
 TEST_CASE("Ampere F2I round up preserves conversion mode", "[video_core][ampere]") {
     using Shader::Ampere::Instruction;

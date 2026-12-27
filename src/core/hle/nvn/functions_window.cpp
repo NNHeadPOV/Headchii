@@ -25,6 +25,7 @@
 #include "core/hle/nvn/hle_runtime.h"
 #include "core/hle/nvn/present_pacing.h"
 #include "core/hle/service/nx2_frame_interval_driver.h"
+#include "core/hle/service/nx2_present_settings.h"
 #include "core/perf_stats.h"
 
 namespace Core::NvnHle::Hle {
@@ -609,6 +610,7 @@ PresentPaceInputs PaceInputsFor(Call& c, s32 present_interval) {
     const bool fixed_step = process == nullptr || is_mkw;
     const s32 interval = AdaptivePresentInterval(present_interval, mkw_adaptive, video);
     const u32 cap = Settings::HostFrameRateCap(true);
+    const bool online = Settings::OnlineSpeedLocked();
     return {
         .present_interval = interval,
         .display_hz = EmulatedDisplayHz(cap, interval, fixed_step, video),
@@ -616,6 +618,10 @@ PresentPaceInputs PaceInputsFor(Call& c, s32 present_interval) {
         .use_speed_limit = Settings::SpeedLimitEnabled(),
         .speed_limit_percent = Settings::SpeedLimit(),
         .video_framerate = Settings::values.use_video_framerate.GetValue() && video,
+        .vsync_hz = Service::Nx2VsyncRateHz(online),
+        .fps_limit = online ? Settings::OnlineFrameRate : Service::Nx2ConfiguredFpsLimit(),
+        .frame_rate_unlocked = !online && process && process->IsFrameRateUnlocked(),
+        .release_paced = process && Service::Nx2ReleasePaced(process->GetProgramId()),
     };
 }
 
@@ -718,10 +724,7 @@ void nvnQueuePresentTexture(Call& c) {
             state.acquired_mask &= ~(1u << slot);
             ++state.presents;
             const u64 now = HostNanoseconds();
-            const u64 period = ScaledDisplayPeriodNs(
-                DisplayPeriodNs(pace.display_hz) *
-                    static_cast<u64>(std::max(pace.present_interval, 0)),
-                pace);
+            const u64 period = DisplaySlotPeriodNs(pace);
             const u64 display = state.last_display_ns == 0 ? now : std::max(state.last_display_ns + period, now);
             if (state.displayed_slot >= 0 && state.displayed_slot != slot &&
                 state.displayed_slot < 4) {

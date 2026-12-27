@@ -796,6 +796,11 @@ std::optional<IR::Value> SpilledWord(const IR::Inst& load);
 // branches included, is given up whole (g_handle_too_deep); the handle takes the earlier search
 // unless MakeInst's index-allowed pass builds it within the bound.
 constexpr int MaxHandleDepth = 256;
+// Each level leaves at most three values on the evaluator's stack while it builds an operand (the
+// second mask of a BitFieldInsert), and the deepest one keeps at most four itself, so every
+// program a build within the bound gives can be evaluated.
+constexpr size_t MaxHandlePending = 3;
+static_assert(MaxHandleDepth * MaxHandlePending + 1 <= MAX_HANDLE_PROGRAM_STACK);
 
 bool BuildHandleProgram(const IR::Value& value, std::vector<u32>& code, int& budget,
                         const IR::Block* block) {
@@ -1687,7 +1692,8 @@ void WarnDroppedImageWrite(const IR::Inst& inst) {
     if (warnings.fetch_add(1, std::memory_order_relaxed) < 32) {
         LOG_WARNING(
             Shader,
-            "Bindless {} indexed by a value defined after it or by a dropped atomic: dropped",
+            "Bindless {} indexed by a value defined after it or by one that isn't the shader's: "
+            "dropped",
             inst.GetOpcode());
     }
 }
@@ -1699,7 +1705,8 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
     if (IsBindless(inst)) {
         const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
 
-        const bool writes_image{WritesStorageImage(IndexedInstruction(inst))};
+        const IR::Opcode opcode{IndexedInstruction(inst)};
+        const bool writes_image{WritesStorageImage(opcode)};
         if (track_addr && DynamicOffsetEmittedBefore(*track_addr, inst)) {
             addr = *track_addr;
         } else if (track_addr && writes_image) {
@@ -1737,6 +1744,19 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                 index = built ? g_handle_index : IR::Value{};
                 g_handle_index = IR::Value{};
             }
+            if (const size_t need{built ? HandleProgramStackNeed(code) : 0};
+                need > MAX_HANDLE_PROGRAM_STACK) {
+                // Can't happen while MaxHandlePending holds
+                static std::atomic<int> refusals{};
+                if (refusals.fetch_add(1, std::memory_order_relaxed) < 32) {
+                    LOG_WARNING(Shader,
+                                "Bindless {} handle program needs {} stack entries, over {}: "
+                                "not used",
+                                inst.GetOpcode(), need, MAX_HANDLE_PROGRAM_STACK);
+                }
+                g_handle_failure = IR::Opcode::Void; // No operation stopped the build
+                built = false;
+            }
             if (!built) {
                 // Not computable for a whole draw (a handle that changes in a loop): keep the
                 // earlier search through loads, which at least gives the shader a texture.
@@ -1756,7 +1776,10 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                 }
                 ConstBufferAddr cbuf{*legacy};
                 const bool index_dropped{!DynamicOffsetEmittedBefore(cbuf, inst)};
-                if (index_dropped && writes_image) {
+                // The word the search found may be the pointer a load reads the handle through
+                // (a light table's address): that binds no texture and accesses no image.
+                const bool pointer_word{!ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
+                if (index_dropped && writes_image && !pointer_word) {
                     WarnDroppedImageWrite(inst);
                     return std::nullopt;
                 }
@@ -1765,9 +1788,6 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                     cbuf.dynamic_offset = {};
                     cbuf.count = 1;
                 }
-                // The word the search found may be the pointer a load reads the handle through
-                // (a light table's address): that binds no texture.
-                const bool pointer_word{!ReachesOutsideLoads(inst.Arg(0), legacy_inst, block)};
                 static std::atomic<int> warnings{};
                 if (warnings.fetch_add(1, std::memory_order_relaxed) < 32) {
                     LOG_WARNING(Shader,
@@ -1775,8 +1795,12 @@ std::optional<TextureInst> MakeInst(Environment& env, IR::Block* block, IR::Inst
                                 "taking cbuf{}+{:#x}{}{}",
                                 inst.GetOpcode(), g_handle_failure, legacy->index, legacy->offset,
                                 index_dropped ? ", the first element (index defined after it)" : "",
-                                pointer_word ? ", a pointer: no texture"
-                                             : ", likely not the texture the shader reads");
+                                !pointer_word ? ", likely not the texture the shader reads"
+                                : !IsStorageImageOpcode(opcode)
+                                    ? ", a pointer: no texture, reads zero"
+                                : opcode == IR::Opcode::ImageWrite ? ", a pointer: write dropped"
+                                : writes_image ? ", a pointer: atomic dropped, reads zero"
+                                               : ", a pointer: reads zero");
                 }
                 return TextureInst{
                     .cbuf = cbuf, .inst = &inst, .block = block, .pointer_word = pointer_word};
@@ -1851,16 +1875,47 @@ void DropImageWrite(IR::Inst& inst) {
 
 using DroppedImageWrites = boost::container::small_vector<IR::Inst*, 4>;
 
-// Moves to to_drop the image writes and atomics whose array index depends on an atomic in it: its
-// result becomes zero, which would select another element. The search goes on through the
-// operands of other atomics, their handles among them, so it also finds what an access moved here
-// selects in turn. An array of storage images is always indexed by its tracked offset; only
-// sampled textures take the index of a handle program, and reading the wrong one changes no image.
+// Makes the result of an image or texel buffer read zero, what a null descriptor gives, and its
+// texels resident.
+void ReadZero(const TextureInst& texture_inst) {
+    IR::Inst& inst{*texture_inst.inst};
+    if (IR::Inst* const sparse{inst.GetAssociatedPseudoOperation(IR::Opcode::GetSparseFromOp)}) {
+        sparse->ReplaceUsesWith(IR::Value{true});
+    }
+    IR::IREmitter ir{*texture_inst.block, IR::Block::InstructionList::s_iterator_to(inst)};
+    if (inst.Type() == IR::Type::F32x4) {
+        const IR::F32 zero{ir.Imm32(0.0f)};
+        inst.ReplaceUsesWith(ir.CompositeConstruct(zero, zero, zero, zero));
+    } else {
+        const IR::U32 zero{ir.Imm32(0)};
+        inst.ReplaceUsesWith(ir.CompositeConstruct(zero, zero, zero, zero));
+    }
+}
+
+// Whether the program binds the pointer at a constant buffer word as a storage buffer.
+bool IsBoundStoragePointer(const Info& info, const ConstBufferAddr& cbuf) {
+    return std::ranges::any_of(info.storage_buffers_descriptors, [&cbuf](const auto& storage) {
+        return storage.cbuf_index == cbuf.index && cbuf.offset >= storage.cbuf_offset &&
+               cbuf.offset - storage.cbuf_offset < sizeof(u64);
+    });
+}
+
+// Moves to to_drop the image writes and atomics whose array index depends on an atomic in it, or on
+// a read through a pointer word: neither gives the shader's value, and another one would select
+// another element. The search goes on through the operands of other atomics, their handles among
+// them, so it also finds what an access moved here selects in turn. An array of storage images is
+// always indexed by its tracked offset; only sampled textures take the index of a handle program,
+// and reading the wrong one changes no image.
 void DropImageWritesIndexedByDropped(TextureInstVector& to_replace, DroppedImageWrites& to_drop) {
-    if (to_drop.empty()) {
+    std::unordered_set<const IR::Inst*> dropped(to_drop.begin(), to_drop.end());
+    for (const TextureInst& texture_inst : to_replace) {
+        if (texture_inst.pointer_word) {
+            dropped.insert(texture_inst.inst);
+        }
+    }
+    if (dropped.empty()) {
         return;
     }
-    const std::unordered_set<const IR::Inst*> dropped(to_drop.begin(), to_drop.end());
     const auto is_dropped = [&dropped](const IR::Inst* inst) {
         return dropped.contains(inst) ? std::optional{true} : std::nullopt;
     };
@@ -2122,6 +2177,8 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     TextureInstVector to_replace;
     // Dropped once the pass is done: a tracked address can hold an atomic's result as its index.
     DroppedImageWrites to_drop;
+    // Also done at the end: the image and texel buffer reads whose handle is a pointer.
+    TextureInstVector to_zero;
     g_handle_programs = &program.info.handle_programs;
     g_program = &program;
     g_dominance.reset();
@@ -2137,7 +2194,14 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             if (!IsTextureInstruction(inst)) {
                 continue;
             }
-            if (const std::optional texture_inst{MakeInst(env, block, inst, host_info)}) {
+            const std::optional texture_inst{MakeInst(env, block, inst, host_info)};
+            if (texture_inst && texture_inst->pointer_word &&
+                !IsBoundStoragePointer(program.info, texture_inst->cbuf)) {
+                program.info.binds_unmapped_pointer_word = true;
+            }
+            // A pointer is no handle: writing through it would change an unrelated image.
+            if (texture_inst &&
+                !(texture_inst->pointer_word && WritesStorageImage(IndexedInstruction(inst)))) {
                 to_replace.push_back(*texture_inst);
             } else {
                 to_drop.push_back(&inst);
@@ -2145,8 +2209,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         }
     }
     DropImageWritesIndexedByDropped(to_replace, to_drop);
-    // Sort instructions to visit textures by constant buffer index, then by offset
-    std::ranges::sort(to_replace, [](const auto& a, const auto& b) {
+    // Sort instructions to visit textures by constant buffer index, then by offset. The ones that
+    // share both stay in order: the numbers of their descriptors and the type of a size query
+    // depend on it, and must not on the standard library.
+    std::ranges::stable_sort(to_replace, [](const auto& a, const auto& b) {
         if (a.cbuf.index != b.cbuf.index) return a.cbuf.index < b.cbuf.index;
         return a.cbuf.offset < b.cbuf.offset;
     });
@@ -2156,23 +2222,19 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         program.info.texture_descriptors,
         program.info.image_descriptors,
     };
-    bool has_last_is_integer{false};
-    u32 last_cbuf_index{};
-    u32 last_cbuf_offset{};
+    std::optional<u32> last_handle;
     bool last_is_integer{false};
     const auto is_texture_pixel_format_integer{[&](const ConstBufferAddr& cbuf_addr) {
         if (cbuf_addr.handle_program != ~0U) {
-            // Every handle program is at cbuf 0 offset 0: the cache below can't tell them apart.
+            // Every handle program is at cbuf 0 offset 0: there is no handle to read there.
             return IsTexturePixelFormatIntegerCached(env, cbuf_addr);
         }
-        if (has_last_is_integer && last_cbuf_index == cbuf_addr.index &&
-            last_cbuf_offset == cbuf_addr.offset) {
-            return last_is_integer;
+        // By handle: textures read with one sampler can share the constant buffer word of it.
+        const u32 handle{GetTextureHandleCached(env, cbuf_addr)};
+        if (last_handle != handle) {
+            last_is_integer = env.IsTexturePixelFormatInteger(handle);
+            last_handle = handle;
         }
-        last_is_integer = IsTexturePixelFormatIntegerCached(env, cbuf_addr);
-        last_cbuf_index = cbuf_addr.index;
-        last_cbuf_offset = cbuf_addr.offset;
-        has_last_is_integer = true;
         return last_is_integer;
     }};
     // A handle program has no descriptor to read a type from, and ImageQueryDimensions carries
@@ -2252,6 +2314,11 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             break;
         default:
             break;
+        }
+        if (texture_inst.pointer_word &&
+            (flags.type == TextureType::Buffer || IsStorageImageOpcode(inst->GetOpcode()))) {
+            to_zero.push_back(texture_inst);
+            continue;
         }
         u32 index;
         const u32 size_shift{DescriptorSizeShift(cbuf)};
@@ -2388,15 +2455,6 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .is_descriptor_array = cbuf.count > 1,
                     .handle_is_pointer_word = texture_inst.pointer_word,
                 });
-                if (texture_inst.pointer_word &&
-                    std::ranges::none_of(program.info.storage_buffers_descriptors,
-                                         [&cbuf](const auto& storage) {
-                                             return storage.cbuf_index == cbuf.index &&
-                                                    cbuf.offset >= storage.cbuf_offset &&
-                                                    cbuf.offset - storage.cbuf_offset < sizeof(u64);
-                                         })) {
-                    program.info.binds_unmapped_pointer_word = true;
-                }
                 flags.is_integer.Assign(is_integer ? 1 : 0);
             }
             break;
@@ -2432,6 +2490,9 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 PatchTexelFetch(*texture_inst.block, *texture_inst.inst, pixel_format);
             }
         }
+    }
+    for (const TextureInst& texture_inst : to_zero) {
+        ReadZero(texture_inst);
     }
     for (IR::Inst* const inst : to_drop) {
         DropImageWrite(*inst);

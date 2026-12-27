@@ -154,6 +154,30 @@ TEST_CASE("NVN present pacing: the speed limit scales the display's slot period"
     }
 }
 
+TEST_CASE("NVN present pacing: only one clock holds a display slot", "[nvn][present]") {
+    using Core::NvnHle::DisplaySlotPeriodNs;
+    SECTION("a non-default vsync timer replaces the swap interval, not an explicit cap") {
+        const PresentPaceInputs pace{.present_interval = 2, .frame_rate_cap = 90, .vsync_hz = 120};
+        CHECK(DisplaySlotPeriodNs(pace) == 0);
+        CHECK(PlanPresentPacing(pace).interval == nanoseconds{11'111'111});
+        CHECK(DisplaySlotPeriodNs({.present_interval = 2, .vsync_hz = 30}) == 0);
+        CHECK(DisplaySlotPeriodNs({.vsync_hz = 120, .release_paced = true}) == 8'333'333);
+    }
+    SECTION("FPS Unlock keeps its safety cap with no other pacing") {
+        CHECK(DisplaySlotPeriodNs({.use_speed_limit = false, .frame_rate_unlocked = true}) ==
+              4'166'666);
+        CHECK(DisplaySlotPeriodNs({.speed_limit_percent = 0}) == 0);
+    }
+    SECTION("a synced video stays at normal speed") {
+        const PresentPaceInputs pace{.present_interval = 2,
+                                     .use_speed_limit = false,
+                                     .video_framerate = true,
+                                     .vsync_hz = 240};
+        CHECK(DisplaySlotPeriodNs(pace) == 33'333'334);
+        CHECK(PlanPresentPacing(pace).interval == nanoseconds{33'333'333});
+    }
+}
+
 TEST_CASE("NVN present depth limit: a present waits for the one n frames before it",
           "[nvn][present]") {
     using Core::NvnHle::PresentDepthLimit;

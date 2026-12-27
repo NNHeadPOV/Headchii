@@ -37,22 +37,26 @@ bool RendererBase::IsScreenshotPending() const {
     return renderer_settings.screenshot_requested;
 }
 
-void RendererBase::RequestScreenshot(void* data, std::function<void(bool)> callback,
+bool RendererBase::RequestScreenshot(void* data, std::function<void(bool)> callback,
                                      const Layout::FramebufferLayout& layout,
-                                     Service::Nvnflinger::LayerStackId layer_stack) {
+                                     Service::Nvnflinger::LayerStackId layer_stack,
+                                     std::function<void()> on_failure) {
+    std::scoped_lock lock{screenshot_request_mutex};
     if (renderer_settings.screenshot_requested) {
         LOG_ERROR(Render, "A screenshot is already requested or in progress, ignoring the request");
-        return;
+        return false;
     }
     auto async_callback{[callback_ = std::move(callback)](bool invert_y) {
         std::thread t{callback_, invert_y};
         t.detach();
     }};
     renderer_settings.screenshot_bits = data;
-    renderer_settings.screenshot_complete_callback = async_callback;
+    renderer_settings.screenshot_complete_callback = std::move(async_callback);
+    renderer_settings.screenshot_failed_callback = std::move(on_failure);
     renderer_settings.screenshot_framebuffer_layout = layout;
     renderer_settings.screenshot_layer_stack = layer_stack;
     renderer_settings.screenshot_requested = true;
+    return true;
 }
 
 } // namespace VideoCore

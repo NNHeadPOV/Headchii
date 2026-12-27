@@ -33,7 +33,7 @@ private:
     void GetNetworkProfile(HLERequestContext& ctx);
     void SetNetworkProfile(HLERequestContext& ctx);
     void RemoveNetworkProfile(HLERequestContext& ctx);
-    void GetScanData(HLERequestContext& ctx);
+    void ReplyEmptyList(HLERequestContext& ctx);
     void GetCurrentIpAddress(HLERequestContext& ctx);
     void CreateTemporaryNetworkProfile(HLERequestContext& ctx);
     void GetCurrentIpConfigInfo(HLERequestContext& ctx);

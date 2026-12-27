@@ -244,6 +244,8 @@ void ConfigureUi::ApplyConfiguration() {
     UISettings::values.steamgriddb_auto_art = steamgriddb_auto_art->isChecked();
 
     UISettings::values.enable_screenshot_save_as = ui->enable_screenshot_save_as->isChecked();
+    UISettings::values.screenshot_flash = ui->screenshot_flash->isChecked();
+    UISettings::values.screenshot_sound = ui->screenshot_sound->isChecked();
     Common::FS::SetEdenPath(Common::FS::EdenPath::ScreenshotsDir,
                             ui->screenshot_path_edit->text().toStdString());
 
@@ -283,6 +285,8 @@ void ConfigureUi::SetConfiguration() {
 
     ui->enable_screenshot_save_as->setChecked(
         UISettings::values.enable_screenshot_save_as.GetValue());
+    ui->screenshot_flash->setChecked(UISettings::values.screenshot_flash.GetValue());
+    ui->screenshot_sound->setChecked(UISettings::values.screenshot_sound.GetValue());
     ui->screenshot_path_edit->setText(QString::fromStdString(
         Common::FS::GetEdenPathString(Common::FS::EdenPath::ScreenshotsDir)));
 

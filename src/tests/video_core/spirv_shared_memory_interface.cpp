@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -16,9 +21,12 @@
 namespace {
 using namespace Shader;
 
+constexpr u32 OpExtension = 10;
 constexpr u32 OpEntryPoint = 15;
+constexpr u32 OpCapability = 17;
 constexpr u32 OpVariable = 59;
 constexpr u32 StorageClassWorkgroup = 4;
+constexpr u32 CapabilityWorkgroupMemoryExplicitLayoutKHR = 4428;
 
 /// The storage classes of the variables the module's entry point lists as its interface
 std::vector<u32> InterfaceStorageClasses(const std::vector<u32>& code) {
@@ -47,6 +55,50 @@ std::vector<u32> InterfaceStorageClasses(const std::vector<u32>& code) {
         result.push_back(storage_classes.at(id));
     }
     return result;
+}
+
+/// Whether the module declares `capability`
+bool HasCapability(const std::vector<u32>& code, u32 capability) {
+    for (size_t offset = 5; offset < code.size();) {
+        const u32 word_count = code[offset] >> 16;
+        REQUIRE(word_count > 0);
+        REQUIRE(offset + word_count <= code.size());
+        if ((code[offset] & 0xffff) == OpCapability && code[offset + 1] == capability) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+/// Whether the module declares the extension `name`
+bool HasExtension(const std::vector<u32>& code, std::string_view name) {
+    for (size_t offset = 5; offset < code.size();) {
+        const u32 word_count = code[offset] >> 16;
+        REQUIRE(word_count > 0);
+        REQUIRE(offset + word_count <= code.size());
+        if ((code[offset] & 0xffff) == OpExtension &&
+            std::string_view{reinterpret_cast<const char*>(&code[offset + 1])} == name) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+// EDEN_SHARED_MEMORY_TEST_OUTPUT=<dir>: write the modules for spirv-val.
+void Dump(const std::vector<u32>& code, std::string_view name) {
+    const char* const directory{std::getenv("EDEN_SHARED_MEMORY_TEST_OUTPUT")};
+    if (!directory) {
+        return;
+    }
+    std::filesystem::create_directories(directory);
+    std::ofstream file{std::filesystem::path{directory} / (std::string{name} + ".spv"),
+                       std::ios::binary};
+    file.write(reinterpret_cast<const char*>(code.data()),
+               static_cast<std::streamsize>(code.size() * sizeof(u32)));
+    file.close();
+    REQUIRE(file.good());
 }
 
 std::vector<u32> EmitSharedMemoryProgram(u32 spirv_version, bool explicit_layout) {
@@ -87,5 +139,20 @@ TEST_CASE("Shared memory joins the entry point interface only from SPIR-V 1.4",
             listed |= storage_class == StorageClassWorkgroup;
         }
         CHECK(listed);
+    }
+}
+
+// VK_KHR_workgroup_memory_explicit_layout needs only Vulkan 1.1, so a device without
+// VK_KHR_spirv_1_4 can advertise it, but SPV_KHR_workgroup_memory_explicit_layout requires
+// SPIR-V 1.4. Below 1.4 shared memory stays a plain word array.
+TEST_CASE("Shared memory has an explicit layout only from SPIR-V 1.4", "[spirv_emission]") {
+    for (const u32 spirv_version : {0x00010300U, 0x00010400U, 0x00010600U}) {
+        CAPTURE(spirv_version);
+        const std::vector<u32> code = EmitSharedMemoryProgram(spirv_version, true);
+        Dump(code, "explicit_layout_" + std::to_string((spirv_version >> 8) & 0xff));
+        REQUIRE(code[1] == spirv_version);
+        const bool explicit_layout = spirv_version >= 0x00010400;
+        CHECK(HasCapability(code, CapabilityWorkgroupMemoryExplicitLayoutKHR) == explicit_layout);
+        CHECK(HasExtension(code, "SPV_KHR_workgroup_memory_explicit_layout") == explicit_layout);
     }
 }

@@ -201,6 +201,8 @@ struct Values {
     Setting<bool> enable_screenshot_save_as{linkage, false, "enable_screenshot_save_as",
                                             Category::Screenshots};
     Setting<u32> screenshot_height{linkage, 0, "screenshot_height", Category::Screenshots};
+    Setting<bool> screenshot_flash{linkage, false, "screenshot_flash", Category::Screenshots};
+    Setting<bool> screenshot_sound{linkage, false, "screenshot_sound", Category::Screenshots};
 
     std::string roms_path;
     std::string game_dir_deprecated;

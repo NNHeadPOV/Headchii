@@ -202,7 +202,7 @@ bool PipelineCache::Impl::MayOptimize(std::chrono::steady_clock::time_point requ
     constexpr std::chrono::seconds LONGEST_HOLD{60};
     constexpr float BUSY_GPU = 0.6f;
     if (Common::Loading::GpuLoad() < BUSY_GPU && MayWarmPrograms() && warmup_ready.load() &&
-        warmup_backlog.load() != 0 &&
+        warmup_backlog.load() != 0 && WarmWorkerLimit() != 0 &&
         std::chrono::steady_clock::now() - requested < LONGEST_HOLD) {
         return false;
     }

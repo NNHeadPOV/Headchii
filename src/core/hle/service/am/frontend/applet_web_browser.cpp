@@ -30,6 +30,7 @@
 #include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/ns/platform_service_manager.h"
+#include "core/internal_network/local_redirect.h"
 #include "core/loader/loader.h"
 
 namespace Service::AM::Frontend {
@@ -270,9 +271,9 @@ void WebBrowser::Initialize() {
     LOG_DEBUG(Service_AM, "WebArgHeader: total_tlv_entries={}, shim_kind={}",
               web_arg_header.total_tlv_entries, web_arg_header.shim_kind);
 
-    if (Settings::values.disable_web_applet &&
-        web_arg_header.shim_kind != ShimKind::Web &&
-        web_arg_header.shim_kind != ShimKind::Lhub) {
+    if (Network::LocalRedirect::Isolated() ||
+        (Settings::values.disable_web_applet && web_arg_header.shim_kind != ShimKind::Web &&
+         web_arg_header.shim_kind != ShimKind::Lhub)) {
         return;
     }
 
@@ -318,6 +319,11 @@ void WebBrowser::ExecuteInteractive() {
 }
 
 void WebBrowser::Execute() {
+    if (Network::LocalRedirect::Isolated()) {
+        WebBrowserExit(WebExitReason::WindowClosed);
+        return;
+    }
+
     if (web_arg_header.shim_kind == ShimKind::Web) {
         ExecuteWeb();
         return;

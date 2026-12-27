@@ -459,7 +459,8 @@ fs::path CacheDirectory(u64 title_id) {
 }
 
 void PrepareForGame(u64 title_id) {
-    if (!Common::Nextendo::OnlinePlayActive() || title_id <= LastSystemTitle) {
+    if (Settings::values.block_game_network.GetValue() || !Common::Nextendo::OnlinePlayActive() ||
+        title_id <= LastSystemTitle) {
         return;
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};

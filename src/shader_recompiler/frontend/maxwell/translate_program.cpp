@@ -44,11 +44,9 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
 }
 
 void RemoveUnreachableBlocks(IR::Program& program) {
-    // Some blocks might be unreachable if a function call exists unconditionally
-    // If this happens the number of blocks and post order blocks will mismatch
-    if (program.blocks.size() == program.post_order_blocks.size()) {
-        return;
-    }
+    // Some blocks might be unreachable if a function call exists unconditionally. BuildASL left
+    // them empty; the ones that nothing comes before go. The number of blocks doesn't tell whether
+    // there are any: the pass that joins demotes takes reached blocks out of the syntax list.
     const auto begin{program.blocks.begin() + 1};
     const auto end{program.blocks.end()};
     const auto pred{[](IR::Block* block) { return block->ImmPredecessors().empty(); }};

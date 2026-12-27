@@ -33,6 +33,7 @@
 #include <fmt/ostream.h>
 
 #include "common/driver_shader_cache.h"
+#include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
@@ -748,17 +749,26 @@ extern "C" SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
             LOG_ERROR(Frontend, "Invalid user argument '{}'", lp.selected_user_name);
         }
     }
-    if (Common::Nextendo::OnlinePlayActive()) {
-        Common::Nextendo::MigrateAccountFile(
-            Service::Account::Nextendo::CurrentProfile(state->system));
+    const bool online_play = Common::Nextendo::OnlinePlayActive();
+    const auto game_configs = Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "custom";
+    if (online_play || Common::FS::IsDir(game_configs)) {
         const auto loader = Loader::GetLoader(
             state->system, Core::GetGameFileFromPath(state->system.GetFilesystem(), lp.filepath),
             load_parameters.program_id, load_parameters.program_index);
         u64 title_id{};
-        if (loader && loader->ReadProgramId(title_id) == Loader::ResultStatus::Success) {
-            Common::NplnPatchCatalog::PrepareForGame(
-                title_id, [&] { return loader->ReadMainBuildIdHex(state->system); });
-            Service::BCAT::Nextendo::PrepareForGame(title_id);
+        const bool has_title =
+            loader && loader->ReadProgramId(title_id) == Loader::ResultStatus::Success;
+        if (loader) {
+            Config::LoadGameNetworkBlock(has_title ? title_id : 0, lp.filepath);
+        }
+        if (online_play && !Settings::values.block_game_network.GetValue()) {
+            Common::Nextendo::MigrateAccountFile(
+                Service::Account::Nextendo::CurrentProfile(state->system));
+            if (has_title) {
+                Common::NplnPatchCatalog::PrepareForGame(
+                    title_id, [&] { return loader->ReadMainBuildIdHex(state->system); });
+                Service::BCAT::Nextendo::PrepareForGame(title_id);
+            }
         }
     }
     const Core::SystemResultStatus load_result = state->system.TryLoad(*state->emu_window, lp.filepath, load_parameters);

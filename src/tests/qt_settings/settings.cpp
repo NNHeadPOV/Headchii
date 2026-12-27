@@ -638,6 +638,67 @@ private slots:
         QVERIFY(file.readAll().contains("keep=1"));
     }
 
+    void BlockGameNetworkPersistence() {
+        using namespace Common::FS;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const std::filesystem::path root{temp.path().toStdU16String()};
+        const auto eden = GetEdenPath(EdenPath::EdenDir);
+        const auto config = GetEdenPath(EdenPath::ConfigDir);
+        auto& setting = Settings::values.block_game_network;
+        const bool previous = setting.GetValue(true);
+        SCOPE_EXIT {
+            Settings::SetConfiguringGlobal(true);
+            Settings::RestoreGlobalState(false);
+            setting.SetValue(previous);
+            SetEdenPath(EdenPath::EdenDir, eden);
+            SetEdenPath(EdenPath::ConfigDir, config);
+        };
+        QVERIFY(std::filesystem::create_directories(root / "config"));
+        SetEdenPath(EdenPath::EdenDir, root);
+        SetEdenPath(EdenPath::ConfigDir, root / "config");
+        Common::FS::ProfileMigration::MarkFresh(FrontendCommon::ProfileImportStateDirectory());
+
+        QVERIFY(!setting.RuntimeModifiable());
+        {
+            QtConfig global;
+            QVERIFY(!setting.GetValue());
+            setting.SetValue(true);
+        }
+        setting.SetValue(false);
+        QtConfig global;
+        QVERIFY(setting.GetValue());
+        Settings::SetConfiguringGlobal(false);
+        {
+            QtConfig game{"game", Config::ConfigType::PerGameConfig};
+            QVERIFY(setting.UsingGlobal());
+            QWidget source;
+            ConfigurationShared::Builder builder(&source, true);
+            std::vector<std::function<void(bool)>> apply;
+            auto* editor = builder.BuildWidget(&setting, apply);
+            QVERIFY(editor && editor->checkbox && editor->checkbox->isChecked());
+            QCOMPARE(editor->checkbox->text(), QStringLiteral("Block game network access"));
+            editor->checkbox->click();
+            for (const auto& save : apply) {
+                save(false);
+            }
+            game.SaveAllValues();
+        }
+        Settings::RestoreGlobalState(false);
+        QVERIFY(setting.GetValue());
+        {
+            QtConfig game{"game", Config::ConfigType::PerGameConfig};
+            QVERIFY(!setting.UsingGlobal());
+            QVERIFY(!setting.GetValue());
+            QVERIFY(setting.GetValue(true));
+            setting.SetGlobal(true);
+            game.SaveAllValues();
+        }
+        QtConfig restored{"game", Config::ConfigType::PerGameConfig};
+        QVERIFY(setting.UsingGlobal());
+        QVERIFY(setting.GetValue());
+    }
+
     void ShowLibraryBannerPersistence() {
         QTemporaryDir temp_dir;
         QVERIFY(temp_dir.isValid());

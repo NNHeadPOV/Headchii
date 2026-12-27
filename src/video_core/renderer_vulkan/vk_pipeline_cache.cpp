@@ -1818,8 +1818,8 @@ void PipelineCache::StopBackgroundJobs() {
 }
 
 // Set while this thread translates a cached graphics record: CreateGraphicsPipeline drops one
-// that binds a pointer word its capture saw unmapped (Shader::Info::binds_unmapped_pointer_word)
-// before it constructs the pipeline, and sets the flag
+// that reads a texture or image handle through a pointer its capture saw unmapped
+// (Shader::Info::binds_unmapped_pointer_word) before it constructs the pipeline, and sets the flag
 static thread_local bool* t_dropped_unmapped_pointer_word{};
 
 std::unique_ptr<GraphicsPipeline> PipelineCache::TranslateCachedGraphics(
@@ -1856,7 +1856,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::TranslateCachedGraphics(
         // The record froze a storage pointer the capture saw null (graphics translations aren't
         // rebuilt when it fills, compute ones are): captured again when the game draws it.
         LOG_INFO(Render_Vulkan,
-                 "Pipeline record {:016x} binds a pointer as a texture handle; capturing it again",
+                 "Pipeline record {:016x} reads a texture or image handle through a pointer it saw "
+                 "unmapped; capturing it again",
                  key.Hash());
         incomplete = true;
         return nullptr;

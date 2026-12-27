@@ -141,7 +141,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         case 0x208: case 0x808: case 0xa08: case 0xc08:
         case 0x220: case 0xa20: case 0x221: case 0x421: case 0x621:
         case 0x223: case 0x423: case 0x623: case 0x823: case 0xa23:
-        case 0x243: case 0x245: case 0x306:
+        case 0x243: case 0x245: case 0x306: case 0x905:
         case 0x919: case 0xc12: case 0x300: case 0x210: case 0x308:
             return instruction.Bits(16, 8) == 255 ? 0U : 1U;
         case 0x225: case 0x625: case 0x825: case 0xe25:
@@ -630,7 +630,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         };
         // Stores half2 texture results from F32 values in R250..: the first two in one register, the
         // rest in the other. An odd last value pairs with RZ.
-        const auto store_halves = [&](u32 count, u32 first, u32 second) {
+        const auto store_halves = [&](u32 count, u64 first, u64 second) {
             for (u32 i = 0; i * 2 < count; ++i) {
                 emit(0x5ca8000000000000ULL | predicate | 246 | (u64{1} << 8) | (u64{2} << 10) |
                      (u64{250 + i * 2} << 20));
@@ -2545,6 +2545,15 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             break;
         }
 
+        case 0x905: {
+            if (insn.Bits(24, 8) || insn.words[2] != 0x0021f000U || (insn.words[3] & 0xc00001ffU))
+                return fail(index, "native immediate float-to-integer conversion mode");
+            const u32 bits = insn.words[1];
+            const u32 value = bits > 0x7f800000U ? 0U : bits >= 0x4f800000U ? ~0U
+                                                   : static_cast<u32>(std::bit_cast<float>(bits));
+            mov_imm(static_cast<u32>(dest), value);
+            break;
+        }
         case 0x243:
             // F2IP.U8.F32 Rd, Ra, Rb, RZ: Rb's byte in bits 0-7 and Ra's in bits 8-15. The default
             // rounding (bits 78-79 clear) packs unorm values already scaled by 255.

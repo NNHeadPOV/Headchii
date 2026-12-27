@@ -3,19 +3,24 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <optional>
 #include <span>
 #include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sockets/bsd.h"
+#include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
+#include "core/internal_network/sockets.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 namespace {
@@ -29,9 +34,15 @@ struct Reply {
 
 TEST_CASE("BSD keeps TCP sockets on loopback in airplane mode", "[sockets][ipc]") {
     const bool airplane_mode = Settings::values.airplane_mode.GetValue();
-    Settings::values.airplane_mode.SetValue(true);
+    const bool previous_block = Settings::values.block_game_network.GetValue();
+    const bool isolated = GENERATE(false, true);
+    Settings::values.airplane_mode.SetValue(!isolated);
+    Settings::values.block_game_network.SetValue(isolated);
+    Network::LocalRedirect::Configure();
     SCOPE_EXIT {
         Settings::values.airplane_mode.SetValue(airplane_mode);
+        Settings::values.block_game_network.SetValue(previous_block);
+        Network::LocalRedirect::Configure();
     };
 
     Network::NetworkInstance network_instance;
@@ -140,7 +151,70 @@ TEST_CASE("BSD keeps TCP sockets on loopback in airplane mode", "[sockets][ipc]"
     REQUIRE(call(14, std::array{peer}, bound, 0).ret == 0);
     const Reply accepted = call(12, std::array{listener}, {}, 0x80);
     REQUIRE(accepted.ret >= 0);
+    if (isolated) {
+        const auto client_socket = service->GetSocket(peer).value();
+        const auto server_socket = service->GetSocket(accepted.ret).value();
+        CHECK_FALSE(client_socket->IsOpened());
+        CHECK_FALSE(server_socket->IsOpened());
+        const std::array<u8, 3> sent{1, 2, 3};
+        std::array<u8, 3> received{};
+        CHECK(client_socket->Send(sent, 0).first == 3);
+        CHECK(server_socket->Recv(0, received).first == 3);
+        CHECK(sent == received);
+        for (const auto domain : {Inet, 28u}) {
+            CAPTURE(domain);
+            for (const auto command : {2u, 3u}) {
+                const auto raw = call(command, std::array{domain, 3u, domain == Inet ? 1u : 58u}, {}, 0);
+                CHECK(raw.ret == -1);
+                CHECK(raw.bsd_errno == NetUnreach);
+            }
+            const auto udp = call(2, std::array{domain, 2u, 17u}, {}, 0);
+            REQUIRE(udp.ret >= 0);
+            const auto socket = service->GetSocket(udp.ret).value();
+            CHECK_FALSE(socket->IsOpened());
+            Network::SockAddrIn target{Network::Domain::INET, {192, 0, 2, 1}, 443};
+            if (domain != Inet) {
+                target = {.family = Network::Domain::INET6, .portno = 443, .ip6 = {0x20, 1, 0xd, 0xb8}};
+            }
+            CHECK(socket->Connect(target) == Network::Errno::NETUNREACH);
+            CHECK(socket->SendTo(0, sent, &target).second == Network::Errno::NETUNREACH);
+            CHECK(socket->Bind(target) == Network::Errno::ADDRNOTAVAIL);
+            close(udp.ret);
+        }
+    }
     close(static_cast<u32>(accepted.ret));
+    if (isolated) {
+        REQUIRE(service->GetSocket(peer).value()->Shutdown(Network::ShutdownHow::RDWR) ==
+                Network::Errno::SUCCESS);
+        const std::array<u8, 8> pollfd{static_cast<u8>(peer)};
+        CHECK(call(6, std::array{1u, 0u}, pollfd, 8).ret == 1);
+        CHECK(out_bytes[6] == 0x10);
+
+        const u32 pending = open();
+        REQUIRE(call(14, std::array{pending}, bound, 0).ret == 0);
+        const auto writer = service->GetSocket(pending).value();
+        std::vector<s32> duplicates;
+        SCOPE_EXIT {
+            for (const auto fd : duplicates) {
+                service->CloseImpl(fd);
+            }
+            close(pending);
+        };
+        for (;;) {
+            auto result = service->DuplicateSocketImpl(peer);
+            if (!std::holds_alternative<s32>(result)) {
+                break;
+            }
+            duplicates.push_back(std::get<s32>(result));
+        }
+        const std::vector<u8> full(1024 * 1024);
+        REQUIRE(writer->SetSndTimeo(1000) == Network::Errno::SUCCESS);
+        REQUIRE(writer->Send(full, 0).first == static_cast<s32>(full.size()));
+        auto sending = std::async(std::launch::async, [&] { return writer->Send(full, 0); });
+        REQUIRE(sending.wait_for(std::chrono::milliseconds{50}) == std::future_status::timeout);
+        REQUIRE(call(12, std::array{listener}, {}, 0x80).ret == -1);
+        CHECK(sending.get().second == Network::Errno::PIPE);
+    }
 
     const u32 other = open();
     SCOPE_EXIT {

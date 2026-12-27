@@ -12,6 +12,7 @@
 #include <utility>
 
 #include <QByteArray>
+#include <QFuture>
 #include <QImage>
 #include <QObject>
 #include <QPoint>
@@ -117,7 +118,7 @@ public:
 
     bool IsLoadingComplete() const;
 
-    void CaptureScreenshot(const QString& screenshot_path);
+    QFuture<QString> CaptureScreenshot(const QString& screenshot_path);
 
     /**
      * Instructs the window to re-launch the application using the specified program_index.
@@ -162,9 +163,6 @@ private:
     // If this is used in a shared context setting, then this should not be used directly, but
     // should instead be shared from
     std::shared_ptr<Core::Frontend::GraphicsContext> main_context;
-
-    /// Temporary storage of the screenshot taken
-    QImage screenshot_image;
 
     QByteArray geometry;
 

@@ -137,11 +137,17 @@ std::string NameOf(const Block& block) {
 }
 } // Anonymous namespace
 
-void Stack::Push(Token token, Location target) {
-    entries.push_back({
-        .token = token,
+void Stack::Push(ObjectPool<StackEntry>& pool, Token token, Location target) {
+    StackEntry* const entry{pool.Create(StackEntry{
         .target{target},
-    });
+        .below = top,
+        .nearest{},
+    })};
+    if (top) {
+        entry->nearest = top->nearest;
+    }
+    entry->nearest[static_cast<size_t>(token)] = entry;
+    top = entry;
 }
 
 std::pair<Location, Stack> Stack::Pop(Token token) const {
@@ -153,21 +159,19 @@ std::pair<Location, Stack> Stack::Pop(Token token) const {
 }
 
 std::optional<Location> Stack::Peek(Token token) const {
-    const auto it{std::find_if(entries.rbegin(), entries.rend(),
-                               [token](const auto& entry) { return entry.token == token; })};
-    if (it == entries.rend()) {
-        return std::nullopt;
-    }
-    return it->target;
+    const StackEntry* const entry{Find(token)};
+    return entry ? std::optional{entry->target} : std::nullopt;
 }
 
 Stack Stack::Remove(Token token) const {
-    const auto it{std::find_if(entries.rbegin(), entries.rend(),
-                               [token](const auto& entry) { return entry.token == token; })};
-    const auto pos{std::distance(entries.rbegin(), it)};
+    const StackEntry* const entry{Find(token)};
     Stack result;
-    result.entries.insert(result.entries.end(), entries.begin(), entries.end() - pos - 1);
+    result.top = entry ? entry->below : nullptr;
     return result;
+}
+
+const StackEntry* Stack::Find(Token token) const {
+    return top ? top->nearest[static_cast<size_t>(token)] : nullptr;
 }
 
 bool Block::Contains(Location pc) const noexcept {
@@ -179,12 +183,14 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
     Label& label{labels.emplace_back()};
     label.address = start_address;
     label.block = block_pool.Create(Block{});
+    entry_block = label.block;
     label.block->begin = start_address;
     label.block->end = start_address;
     label.block->end_class = EndClass::Branch;
     label.block->cond = IR::Condition(true);
     label.block->branch_true = nullptr;
     label.block->branch_false = nullptr;
+    label_blocks.emplace(label.address.Offset(), label.block);
 }
 
 // The instructions in this many bytes of code: every fourth 8-byte word is a scheduling word.
@@ -194,7 +200,8 @@ static constexpr u32 NumInstructions(u32 bytes) {
 
 // The instructions the searches for a program's indirect branch tables may read. Each walks back
 // from its branch to the table's load, usually a few instructions, but many branches can share one
-// far above them: that takes more reads than the program has instructions.
+// far above them: that takes more reads than the program has instructions. The tables may have as
+// many entries in all, counted apart: the program sets their size, and entries can repeat a target.
 static constexpr u32 MaxTableReads(u32 program_size_limit) {
     constexpr u64 factor = 4;
     return static_cast<u32>((std::min)(NumInstructions(program_size_limit) * factor,
@@ -203,10 +210,12 @@ static constexpr u32 MaxTableReads(u32 program_size_limit) {
 
 CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_address,
          bool exits_to_dispatcher_)
-    : env{env_}, block_pool{block_pool_}, program_start{start_address},
+    : env{env_}, block_pool{block_pool_}, program_start{start_address}, lowest_read{start_address},
       program_size_limit{env_.ProgramSizeLimit()},
       instructions_left{NumInstructions(program_size_limit)},
+      labels_left{NumInstructions(program_size_limit)},
       table_reads_left{MaxTableReads(program_size_limit)},
+      table_entries_left{MaxTableReads(program_size_limit)},
       exits_to_dispatcher{exits_to_dispatcher_} {
     if (exits_to_dispatcher) {
         dispatch_block = block_pool.Create(Block{});
@@ -224,6 +233,7 @@ CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_addre
             Function& function{functions[function_id]};
             Label label{function.labels.back()};
             function.labels.pop_back();
+            function.label_blocks.erase(label.address.Offset());
             AnalyzeLabel(function_id, label);
         }
     }
@@ -232,6 +242,12 @@ CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_addre
         dispatch_block->begin = last_block->end + 1;
         dispatch_block->end = last_block->end + 1;
         functions[0].blocks.insert(*dispatch_block);
+    }
+    // The blocks can outlive the entries of their stacks, and only the analysis reads them
+    for (Function& function : functions) {
+        for (Block& block : function.blocks) {
+            block.stack = {};
+        }
     }
 }
 
@@ -302,6 +318,7 @@ CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Locati
                            NumInstructions(program_size_limit));
     }
     --instructions_left;
+    lowest_read = (std::min)(lowest_read, pc);
     const Instruction inst{env.ReadInstruction(pc.Offset())};
     const Opcode opcode{Decode(inst.raw)};
     switch (opcode) {
@@ -348,7 +365,7 @@ CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Locati
     case Opcode::PEXIT:
     case Opcode::PLONGJMP:
     case Opcode::SSY:
-        block->stack.Push(OpcodeToken(opcode), BranchOffset(pc, inst));
+        block->stack.Push(stack_pool, OpcodeToken(opcode), BranchOffset(pc, inst));
         return AnalysisState::Continue;
     case Opcode::BRX:
     case Opcode::JMX:
@@ -467,7 +484,7 @@ void CFG::AnalyzeBRA(Block* block, FunctionId function_id, Location pc, Instruct
 CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, bool is_absolute,
                                    FunctionId function_id) {
     const std::optional brx_table{
-        TrackIndirectBranchTable(env, pc, program_start, table_reads_left)};
+        TrackIndirectBranchTable(env, pc, lowest_read, table_reads_left)};
     if (!brx_table) {
         if (table_reads_left == 0) {
             throw RuntimeError("Program analysis from {:#x} read more than {} instructions looking "
@@ -487,6 +504,14 @@ CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, 
     if (flow_test != IR::FlowTest::T || pred != Predicate{true}) {
         throw NotImplementedException("Conditional indirect branch");
     }
+    // Counted before any is read
+    if (brx_table->num_entries > table_entries_left) {
+        throw RuntimeError("Program analysis from {:#x} found a table of {} entries for the "
+                           "indirect branch at {:#x}, with {} left of the {} for all its tables",
+                           program_start.Offset(), brx_table->num_entries, pc.Offset(),
+                           table_entries_left, MaxTableReads(program_size_limit));
+    }
+    table_entries_left -= brx_table->num_entries;
     std::vector<u32> targets;
     targets.reserve(brx_table->num_entries);
     for (u32 i = 0; i < brx_table->num_entries; ++i) {
@@ -567,7 +592,7 @@ CFG::AnalysisState CFG::AnalyzeEXIT(Block* block, FunctionId function_id, Locati
     return AnalysisState::Branch;
 }
 
-Block* CFG::AddLabel(Block* block, Stack stack, Location pc, FunctionId function_id) {
+Block* CFG::AddLabel(Block* block, const Stack& stack, Location pc, FunctionId function_id) {
     Function& function{functions[function_id]};
     if (block->begin == pc) {
         // Jumps to itself
@@ -588,10 +613,19 @@ Block* CFG::AddLabel(Block* block, Stack stack, Location pc, FunctionId function
         return &*it;
     }
     // Make sure we don't insert the same layer twice
-    const auto label_it{std::ranges::find(function.labels, pc, &Label::address)};
-    if (label_it != function.labels.end()) {
-        return label_it->block;
+    if (const auto it{function.label_blocks.find(pc.Offset())}; it != function.label_blocks.end()) {
+        return it->second;
     }
+    // Analyzing a label counts at least the instruction it starts at, unless the function already
+    // counted it, and a function has one label for each address. So a program with more labels than
+    // instructions is always refused: do it before they take the memory.
+    if (labels_left == 0) {
+        throw RuntimeError("Program analysis from {:#x} found more than {} branch targets, the "
+                           "last at {:#x}",
+                           program_start.Offset(), NumInstructions(program_size_limit),
+                           pc.Offset());
+    }
+    --labels_left;
     Block* const new_block{block_pool.Create()};
     new_block->begin = pc;
     new_block->end = pc;
@@ -603,8 +637,8 @@ Block* CFG::AddLabel(Block* block, Stack stack, Location pc, FunctionId function
     function.labels.push_back(Label{
         .address{pc},
         .block = new_block,
-        .stack{std::move(stack)},
     });
+    function.label_blocks.emplace(pc.Offset(), new_block);
     return new_block;
 }
 
@@ -680,7 +714,7 @@ std::string CFG::Dot() const {
         if (function.blocks.empty()) {
             dot += "Start;\n";
         } else {
-            dot += fmt::format("\tStart -> {};\n", NameOf(*function.blocks.begin()));
+            dot += fmt::format("\tStart -> {};\n", NameOf(*function.entry_block));
         }
         dot += fmt::format("\tStart [shape=diamond];\n");
     }

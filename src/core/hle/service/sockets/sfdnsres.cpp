@@ -219,7 +219,7 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
     std::string host = Common::StringFromBuffer(host_buffer);
     // Nextendo needs the names NSD gives even when a title asks for plain DNS (its /integration
     // page: the system rewrites the Nintendo Account names before DNS).
-    if (parameters.use_nsd_resolve || Common::Nextendo::OnlinePlayActive()) {
+    if (parameters.use_nsd_resolve || Network::LocalRedirect::OnlinePlayAllowed()) {
         host = Nextendo::ResolveFqdn(std::move(host));
     }
     // For now, ignore options, which are in input buffer 1 for GetHostByNameRequestWithOptions.
@@ -403,7 +403,7 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
 
     const auto host_buffer = ctx.ReadBuffer(0);
     std::string host = Common::StringFromBuffer(host_buffer);
-    if (parameters.use_nsd_resolve || Common::Nextendo::OnlinePlayActive()) {
+    if (parameters.use_nsd_resolve || Network::LocalRedirect::OnlinePlayAllowed()) {
         host = Nextendo::ResolveFqdn(std::move(host));
     }
 
@@ -417,7 +417,7 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
         ctx.CanReadBuffer(2) ? ctx.ReadBuffer(2) : std::span<const u8>{};
     const Network::Domain family = HintsFamily(hints);
 
-    if (Common::Nextendo::OnlinePlayActive() && family != Network::Domain::INET6) {
+    if (Network::LocalRedirect::OnlinePlayAllowed() && family != Network::Domain::INET6) {
         if (const auto literal = LiteralAddrInfo(host, service, hints)) {
             const std::vector<u8> data = SerializeAddrInfo({*literal}, host);
             ctx.WriteBuffer(data, 0);
@@ -433,10 +433,23 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
         return {0, GetAddrInfoError::AGAIN};
     }
 
-    // Serialized hints otherwise pick only the family.
-
     auto res_v = Network::GetAddressInfo(redirect.value_or(host), service, family);
     if (auto* res = std::get_if<std::vector<Network::AddrInfo>>(&res_v)) {
+        std::array<u32_be, 5> header{};
+        if (Network::LocalRedirect::Isolated() && hints.size() >= sizeof(header)) {
+            std::memcpy(header.data(), hints.data(), sizeof(header));
+            if (header[0] == 0xBEEFCAFE) {
+                const u32 type = header[3];
+                const u32 protocol = header[4];
+                std::erase_if(*res, [&](const Network::AddrInfo& entry) {
+                    return (type && type != static_cast<u32>(Translate(entry.socket_type))) ||
+                           (protocol && protocol != static_cast<u32>(Translate(entry.protocol)));
+                });
+                if (res->empty()) {
+                    return {0, GetAddrInfoError::BADHINTS};
+                }
+            }
+        }
         RememberNextendoAddresses(*res, host, program_id, redirect.has_value());
         const std::vector<u8> data = SerializeAddrInfo(*res, host);
         const u32 data_size = u32(data.size());

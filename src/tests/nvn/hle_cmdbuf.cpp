@@ -565,6 +565,62 @@ TEST_CASE("nvn hle cmdbuf: CallCommands and CopyCommands arrays", "[nvn]") {
     CHECK(Payload<ResetCounterPayload>(list, Op::ResetCounter, 1)->counter_type == 2);
 }
 
+TEST_CASE("nvn hle cmdbuf: CopyCommands survives source reuse but preserves nested calls", "[nvn]") {
+    Fx f;
+    REQUIRE(f.recorder.SyncInitialize(SYNC));
+    const auto barrier = [&](u32 bits) {
+        f.Call("nvnCommandBufferBarrier", {Rig::I(CMD), Rig::I(bits)});
+    };
+    const u64 nested = f.Record(0, [&] { barrier(1); });
+    f.memory.Put<u64>(Rig::SCRATCH, nested);
+    const u64 source = f.Record(0x2000, [&] {
+        barrier(2);
+        f.Call("nvnCommandBufferCallCommands", {Rig::I(CMD), Rig::I(1), Rig::I(Rig::SCRATCH)});
+        f.Call("nvnCommandBufferFenceSync", {Rig::I(CMD), Rig::I(SYNC), Rig::I(0), Rig::I(0)});
+    });
+    f.memory.Put<u64>(Rig::SCRATCH, source);
+    const u64 parent = f.Record(0x4000, [&] {
+        barrier(4);
+        f.Call("nvnCommandBufferCopyCommands", {Rig::I(CMD), Rig::I(1), Rig::I(Rig::SCRATCH)});
+        barrier(8);
+    });
+    REQUIRE(f.Record(0x2000, [&] { barrier(16); }) == source);
+    REQUIRE(f.Record(0, [&] { barrier(32); }) == nested);
+    const auto list = f.Submit(parent);
+    REQUIRE(Ops(list) == std::vector<Op>{Op::Barrier, Op::Barrier, Op::Barrier, Op::FenceSync,
+                                         Op::Barrier});
+    CHECK(Payload<BarrierPayload>(list, Op::Barrier, 1)->bits == 2);
+    CHECK(Payload<BarrierPayload>(list, Op::Barrier, 2)->bits == 32);
+    CHECK(Payload<BarrierPayload>(list, Op::Barrier, 3)->bits == 8);
+    CHECK(f.recorder.GetSyncState(SYNC)->fenced);
+}
+
+TEST_CASE("nvn hle cmdbuf: copied pools rebase subsequent texture bindings", "[nvn]") {
+    Fx f;
+    REQUIRE(f.recorder.TexturePoolInitialize(Rig::Obj(20), POOL, 0x20000, 64));
+    REQUIRE(f.recorder.TexturePoolInitialize(Rig::Obj(21), POOL, 0x30000, 64));
+    REQUIRE(f.recorder.SamplerPoolInitialize(Rig::Obj(22), POOL, 0x40000, 16));
+    REQUIRE(f.recorder.SamplerPoolInitialize(Rig::Obj(23), POOL, 0x50000, 16));
+    const auto source = f.Record(0, [&] {
+        f.recorder.SetTexturePool(CMD, Rig::Obj(21));
+        f.recorder.SetSamplerPool(CMD, Rig::Obj(23));
+    });
+    f.memory.Put<u64>(Rig::SCRATCH, source);
+    const auto list = f.Run([&] {
+        f.recorder.SetTexturePool(CMD, Rig::Obj(20));
+        f.recorder.SetSamplerPool(CMD, Rig::Obj(22));
+        f.Call("nvnCommandBufferCopyCommands", {Rig::I(CMD), Rig::I(1), Rig::I(Rig::SCRATCH)});
+        f.Call("nvnCommandBufferBindTexture",
+               {Rig::I(CMD), Rig::I(4), Rig::I(0), Rig::I(4 | (u64{3} << 20))});
+    });
+    const u32 texture = Payload<SetPoolPayload>(list, Op::SetTexturePool, 1)->base;
+    const u32 sampler = Payload<SetPoolPayload>(list, Op::SetSamplerPool, 1)->base;
+    REQUIRE(texture != 0);
+    REQUIRE(sampler != 0);
+    const auto* binding = Payload<BindHandlesPayload>(list, Op::BindTextures);
+    CHECK(TrailingArray<u64>(binding)[0] == ((texture + 4) | ((u64{3} + sampler) << 20)));
+}
+
 TEST_CASE("nvn hle cmdbuf: ClearTexture masks, views and integer variants", "[nvn]") {
     Fx f;
     f.InitTextures();
@@ -774,6 +830,18 @@ TEST_CASE("nvn hle cmdbuf: UpdateUniformBuffer copies its data at record time", 
     CHECK(update->address == Rig::STORAGE + 0x2010);
     CHECK(update->size == 24);
     CHECK(std::memcmp(update + 1, data.data(), 24) == 0);
+}
+
+TEST_CASE("nvn hle cmdbuf: release checkpoints succeed without recording commands", "[nvn]") {
+    Fx f;
+    const auto list = f.Run([&] {
+        for (const auto name : {"nvnCommandBufferInsertCheckpointStatic",
+                                "nvnCommandBufferInsertCheckpointDynamic"}) {
+            CAPTURE(name);
+            CHECK(f.Call(name, {Rig::I(CMD), Rig::I(Rig::SCRATCH)}) == 1);
+        }
+    });
+    CHECK(Ops(list).empty());
 }
 
 TEST_CASE("nvn hle cmdbuf: hints record nothing and commands outside a recording are dropped",

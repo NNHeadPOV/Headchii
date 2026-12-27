@@ -16,6 +16,7 @@
 
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nextendo.h"
 #include "common/settings.h"
 #include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
@@ -97,6 +98,7 @@ struct Config {
     std::vector<std::string> hosts;
     std::optional<SockAddrIn> server;
     bool loopback_only{};
+    bool isolated{};
     std::vector<u8> test_ca;
 };
 
@@ -141,7 +143,11 @@ std::vector<std::string> ParseHosts(std::string_view text) {
 
 void Configure() {
     auto config = std::make_shared<Config>();
-    if (Settings::values.online_service_redirect.GetValue()) {
+    config->isolated = Settings::values.block_game_network.GetValue();
+    if (config->isolated) {
+        config->loopback_only = true;
+        LOG_INFO(Network, "Game network access blocked");
+    } else if (Settings::values.online_service_redirect.GetValue()) {
         config->hosts = ParseHosts(Settings::values.online_redirect_hosts.GetValue());
         if (const auto& text = Settings::values.online_redirect_server.GetValue(); !text.empty()) {
             config->server = ParseServer(text);
@@ -233,6 +239,14 @@ bool Allowed(const SockAddrIn& address) {
 
 bool LoopbackOnly() {
     return Get()->loopback_only;
+}
+
+bool Isolated() {
+    return Get()->isolated;
+}
+
+bool OnlinePlayAllowed() {
+    return Common::Nextendo::OnlinePlayActive() && !Isolated();
 }
 
 std::vector<u8> TestCa() {

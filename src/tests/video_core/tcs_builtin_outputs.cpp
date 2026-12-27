@@ -13,6 +13,7 @@
 #include <fstream>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -44,6 +45,10 @@ constexpr u32 PositionXAddress = 0x070;
 constexpr u32 Generic0Address = 0x080;
 constexpr u32 ClipDistance0Address = 0x2c0;
 constexpr u32 ViewportMaskAddress = 0x3a0;
+
+constexpr u64 LoadPatchR0(u32 address) {
+    return 0xEFD87F808007FF00ULL | (static_cast<u64>(address) << 20);
+}
 
 /// AST.32 a[address], RZ of vertex RZ
 constexpr u64 StoreZero(u32 address) {
@@ -81,11 +86,16 @@ constexpr u32 OpAccessChain = 65;
 constexpr u32 OpDecorate = 71;
 constexpr u32 OpLoad = 61;
 constexpr u32 DecorationBuiltIn = 11;
+constexpr u32 DecorationPatch = 15;
+constexpr u32 StorageClassInput = 1;
+constexpr u32 StorageClassOutput = 3;
 constexpr u32 BuiltInPointSize = 1;
 constexpr u32 BuiltInClipDistance = 3;
 constexpr u32 BuiltInInvocationId = 8;
 constexpr u32 BuiltInLayer = 9;
 constexpr u32 BuiltInViewportIndex = 10;
+constexpr u32 BuiltInTessLevelOuter = 11;
+constexpr u32 BuiltInTessLevelInner = 12;
 constexpr u32 BuiltInViewportMaskNV = 5326;
 
 class HandWrittenEnvironment final : public Shader::Environment {
@@ -305,6 +315,50 @@ bool HasBuiltIn(const std::vector<u32>& code, u32 built_in) {
     return false;
 }
 
+void CheckTessLevelLoad(const std::vector<u32>& code, u32 built_in, u32 storage, u32 index) {
+    std::unordered_map<u32, u32> constants;
+    std::unordered_map<u32, u32> lengths;
+    std::unordered_map<u32, u32> pointees;
+    std::unordered_set<u32> patches;
+    u32 variable{};
+    u32 pointer{};
+    bool loaded{};
+    for (std::size_t word = 5; word < code.size();) {
+        const u32 opcode{code[word] & 0xffff};
+        const u32 count{code[word] >> 16};
+        if (count == 0 || word + count > code.size()) {
+            FAIL("Invalid SPIR-V instruction at word " << word);
+        }
+        if (opcode == OpDecorate && count == 4 && code[word + 2] == DecorationBuiltIn &&
+            code[word + 3] == built_in) {
+            variable = code[word + 1];
+        } else if (opcode == OpDecorate && count == 3 && code[word + 2] == DecorationPatch) {
+            patches.insert(code[word + 1]);
+        } else if (opcode == OpConstant && count == 4) {
+            constants[code[word + 2]] = code[word + 3];
+        } else if (opcode == OpTypeArray && count == 4) {
+            lengths[code[word + 1]] = code[word + 3];
+        } else if (opcode == OpTypePointer && count == 4) {
+            pointees[code[word + 1]] = code[word + 3];
+        } else if (opcode == OpVariable && count >= 4 && code[word + 2] == variable) {
+            CHECK(patches.contains(variable));
+            CHECK(code[word + 3] == storage);
+            const u32 array{pointees.at(code[word + 1])};
+            CHECK(constants.at(lengths.at(array)) == (built_in == BuiltInTessLevelOuter ? 4u : 2u));
+        } else if (opcode == OpAccessChain && count >= 4 && code[word + 3] == variable) {
+            REQUIRE(count == 5);
+            CHECK(constants.at(code[word + 4]) == index);
+            pointer = code[word + 2];
+        } else if (opcode == OpLoad && count >= 4 && code[word + 3] == pointer) {
+            loaded = true;
+        }
+        word += count;
+    }
+    CHECK(variable != 0);
+    CHECK(pointer != 0);
+    CHECK(loaded);
+}
+
 /// Whether the program stores to this attribute
 bool StoresAttribute(const Shader::IR::Program& program, Shader::IR::Attribute attribute) {
     for (const Shader::IR::Block* const block : program.blocks) {
@@ -319,6 +373,28 @@ bool StoresAttribute(const Shader::IR::Program& program, Shader::IR::Attribute a
 }
 
 } // Anonymous namespace
+
+TEST_CASE("Maxwell patch loads read tessellation levels from control outputs and evaluation inputs",
+          "[shader][tessellation][tess_level_load]") {
+    for (const Stage stage : {Stage::TessellationControl, Stage::TessellationEval}) {
+        const bool control{stage == Stage::TessellationControl};
+        for (u32 offset = 0; offset < 0x18; offset += 4) {
+            const auto name{fmt::format("{}_level_{}", control ? "tcs" : "tes", offset)};
+            DYNAMIC_SECTION(name) {
+                Translation translation;
+                auto program = translation.Translate(
+                    stage, {LoadPatchR0(offset), StoreR0(Generic0Address), Exit});
+                const auto code{EmitSpirv(program, name.c_str())};
+                const bool outer{offset < 0x10};
+                const u32 unused{outer ? BuiltInTessLevelInner : BuiltInTessLevelOuter};
+                CHECK_FALSE(HasBuiltIn(code, unused));
+                CheckTessLevelLoad(code, outer ? BuiltInTessLevelOuter : BuiltInTessLevelInner,
+                                   control ? StorageClassOutput : StorageClassInput,
+                                   (offset % 16) / 4);
+            }
+        }
+    }
+}
 
 TEST_CASE("A tessellation control program writes its point size and clip distances per vertex",
           "[shader][tessellation]") {

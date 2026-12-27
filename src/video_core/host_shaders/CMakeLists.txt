@@ -251,6 +251,12 @@ set(SHADER_TYPE_VARIANTS
     "convert_non_msaa_to_msaa.frag|sint|isampler2D|ivec4"
     "convert_non_msaa_to_msaa.frag|uint|usampler2D|uvec4"
 )
+if (LICHII_ENABLE_VTX_HLE)
+    list(APPEND SHADER_TYPE_VARIANTS
+        "nvn_clear.frag|sint|none|ivec4"
+        "nvn_clear.frag|uint|none|uvec4"
+    )
+endif()
 
 foreach(VARIANT IN ITEMS ${SHADER_TYPE_VARIANTS})
     string(REPLACE "|" ";" VARIANT_PARTS ${VARIANT})

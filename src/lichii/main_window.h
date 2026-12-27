@@ -694,6 +694,7 @@ private:
     Spotlight::StoppingOverlay* shutdown_dialog{};
     BugReporter* bug_reporter{};
     PerformanceOverlay* perf_overlay = nullptr;
+    Spotlight::FullscreenHint* screenshot_notice = nullptr;
 #ifdef HAS_RESHADE
     ConfigurePostProcessing* post_processing_dialog = nullptr;
 #endif

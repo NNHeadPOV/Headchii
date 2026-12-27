@@ -89,6 +89,15 @@ SDL_AudioDeviceID FindAudioDeviceByName(const std::string& device_name, bool cap
 }
 } // Anonymous namespace
 
+u32 GetSDLPlaybackDevice(const std::string& device_name) {
+    if (!AcquireAudio()) {
+        return 0;
+    }
+    return device_name.empty() || device_name == auto_device_name
+               ? SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK
+               : FindAudioDeviceByName(device_name, false);
+}
+
 /**
  * SDL sink stream, responsible for sinking samples to hardware.
  */

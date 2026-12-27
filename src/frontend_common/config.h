@@ -57,6 +57,8 @@ public:
     static void SaveGameValue(const std::string& config_name, const Settings::BasicSetting& setting,
                               const std::string& value);
 
+    static void LoadGameNetworkBlock(u64 title_id, const std::string& filepath);
+
     /// Switchable settings that desktop Game settings has no row for. A desktop game config
     /// ignores the value an older build saved for them and follows the global one.
     static constexpr auto desktop_global_only_settings = std::to_array<std::string_view>({

@@ -19,6 +19,7 @@
 
 #include "common/fs/path_util.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/frontend/applets/cabinet.h"
@@ -38,6 +39,7 @@
 #include "core/hle/service/am/frontend/applet_software_keyboard.h"
 #include "core/hle/service/am/frontend/applet_web_browser.h"
 #include "core/hle/service/am/service/storage.h"
+#include "core/internal_network/local_redirect.h"
 #include "hid_core/hid_types.h"
 #include "tests/common/restore_eden_path.h"
 #include "tests/core/system_test_context.h"
@@ -92,12 +94,25 @@ struct CabinetWindow final : Core::Frontend::CabinetApplet {
 struct WebWindow final : Core::Frontend::WebBrowserApplet {
     void Close() const override {}
     void OpenLocalWebPage(const std::string&, ExtractROMFSCallback,
-                          OpenWebPageCallback) const override {}
+                          OpenWebPageCallback callback) const override {
+        reply = [callback] { callback(WebExitReason::WindowClosed, {}); };
+    }
     void OpenExternalWebPage(const std::string&, OpenWebPageCallback callback) const override {
         reply = [callback] { callback(WebExitReason::WindowClosed, {}); };
     }
     mutable std::function<void()> reply;
 };
+
+void PrepareWebFonts(const std::filesystem::path& directory) {
+    // The applet decrypts the shared fonts it does not find, which needs a content provider.
+    std::filesystem::create_directory(directory / "fonts");
+    for (const auto* font :
+         {"FontStandard.ttf", "FontChineseSimplified.ttf", "FontExtendedChineseSimplified.ttf",
+          "FontChineseTraditional.ttf", "FontKorean.ttf", "FontNintendoExtended.ttf",
+          "FontNintendoExtended2.ttf"}) {
+        std::ofstream{directory / "fonts" / font};
+    }
+}
 
 struct KeyboardWindow final : Core::Frontend::SoftwareKeyboardApplet {
     void Close() const override {}
@@ -246,6 +261,65 @@ TEST_CASE("An amiibo window that changes nothing gives one cancelled result",
     CHECK(value.result == CabinetResult::Cancel);
 }
 
+TEST_CASE("An isolated game opens neither external nor local HTML", "[core][am][applets]") {
+    AppletRunner runner;
+    const auto cache = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir);
+    const bool blocked = Settings::values.block_game_network.GetValue();
+    const bool disabled = Settings::values.disable_web_applet.GetValue();
+    SCOPE_EXIT {
+        Tests::RestoreEdenPath(Common::FS::EdenPath::CacheDir, cache);
+        Settings::values.disable_web_applet.SetValue(disabled);
+        Settings::values.block_game_network.SetValue(blocked);
+        Network::LocalRedirect::Configure();
+    };
+    Common::FS::SetEdenPath(Common::FS::EdenPath::CacheDir, runner.Directory());
+    PrepareWebFonts(runner.Directory());
+    Settings::values.disable_web_applet.SetValue(false);
+
+    const auto kind = GENERATE(ShimKind::Web, ShimKind::Offline);
+    WebArgHeader header{};
+    header.shim_kind = kind;
+    header.total_tlv_entries = kind == ShimKind::Web ? 1 : 2;
+    std::vector<u8> arguments = Bytes(header);
+    const auto append = [&](WebArgInputTLVType type, const auto& value) {
+        WebArgInputTLV tlv{};
+        tlv.input_tlv_type = type;
+        tlv.arg_data_size = sizeof(value);
+        std::ranges::copy(Bytes(tlv), std::back_inserter(arguments));
+        std::ranges::copy(Bytes(value), std::back_inserter(arguments));
+    };
+    if (kind == ShimKind::Web) {
+        append(WebArgInputTLVType::InitialURL, "https://example.org/");
+    } else {
+        const auto manual = runner.Directory() / "offline_web_applet_manual" /
+                            "0000000000000000" / "html-document";
+        std::filesystem::create_directories(manual);
+        std::ofstream{manual / "index.html"} << "<img src='https://example.org/image'>";
+        append(WebArgInputTLVType::DocumentPath, "index.html");
+        append(WebArgInputTLVType::DocumentKind, DocumentKind::OfflineHtmlPage);
+    }
+
+    for (const bool isolated : {true, false}) {
+        CAPTURE(kind, isolated);
+        Settings::values.block_game_network.SetValue(isolated);
+        Network::LocalRedirect::Configure();
+        Settings::values.block_game_network.SetValue(!isolated);
+        WebWindow window;
+        const auto applet = runner.Start<WebBrowser>(
+            window, static_cast<u32>(WebAppletVersion::Version131072), {arguments});
+        REQUIRE(static_cast<bool>(window.reply) == !isolated);
+        if (window.reply) {
+            window.reply();
+        }
+        CHECK(applet->is_completed);
+        const auto output = runner.TakeOutput(*applet->caller_applet_broker);
+        REQUIRE(output.size() == 1);
+        WebCommonReturnValue result{};
+        ReadArgument(result, output.front()->GetData());
+        CHECK(result.exit_reason == WebExitReason::WindowClosed);
+    }
+}
+
 TEST_CASE("Late and repeated window replies reach no applet", "[core][am][applets]") {
     AppletRunner runner;
     const auto check = [&](std::shared_ptr<Applet> applet, const std::function<void()>& reply) {
@@ -283,19 +357,12 @@ TEST_CASE("Late and repeated window replies reach no applet", "[core][am][applet
         check(std::move(applet), window.reply);
     }
     SECTION("web") {
-        // The applet decrypts the shared fonts it does not find, which needs a content provider.
         const auto cache = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir);
         Common::FS::SetEdenPath(Common::FS::EdenPath::CacheDir, runner.Directory());
         SCOPE_EXIT {
             Tests::RestoreEdenPath(Common::FS::EdenPath::CacheDir, cache);
         };
-        std::filesystem::create_directory(runner.Directory() / "fonts");
-        for (const auto* font :
-             {"FontStandard.ttf", "FontChineseSimplified.ttf", "FontExtendedChineseSimplified.ttf",
-              "FontChineseTraditional.ttf", "FontKorean.ttf", "FontNintendoExtended.ttf",
-              "FontNintendoExtended2.ttf"}) {
-            std::ofstream{runner.Directory() / "fonts" / font};
-        }
+        PrepareWebFonts(runner.Directory());
         WebWindow window;
         WebArgHeader header{};
         header.total_tlv_entries = 1;

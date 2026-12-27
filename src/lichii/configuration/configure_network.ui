@@ -43,6 +43,16 @@
          </widget>
         </item>
         <item row="3" column="0" colspan="2">
+         <widget class="QCheckBox" name="block_game_network">
+          <property name="toolTip">
+           <string>Blocks internet, LAN and local wireless access the next time a game starts. You can still join rooms in Lichii, but games can't use them.</string>
+          </property>
+          <property name="text">
+           <string>Block game network access</string>
+          </property>
+         </widget>
+        </item>
+        <item row="4" column="0" colspan="2">
          <widget class="QCheckBox" name="lan_play">
           <property name="toolTip">
            <string>Plays local wireless games with other Lichii instances or ldn_mitm consoles on the same network, without a room. If you are in a room when a game starts local play, the room is used instead.</string>

@@ -317,6 +317,7 @@ add_executable(tests
     video_core/rasterizer_lend_hooks.cpp
     video_core/safe_command_reads.cpp
     video_core/pending_maps.cpp
+    video_core/maxwell_entry_point.cpp
     video_core/maxwell_fast_method.cpp
     video_core/dma_copy_split.cpp
     video_core/dma_line_tail.cpp
@@ -485,6 +486,7 @@ add_executable(tests
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
+    core/block_game_network.cpp
     core/bsd_nosf_nomem_ipc.cpp
     core/bsd_sockets_stop.cpp
     core/ipv6_sockets.cpp
@@ -902,6 +904,7 @@ add_executable(shader_translation_tests
     video_core/tcs_builtin_outputs.cpp
     ../video_core/shader_jobs.cpp
     video_core/texture_handle_program_depth.cpp
+    video_core/texture_handle_program_stack.cpp
     video_core/storage_atomic_exchange64.cpp
     video_core/tess_indexed_attribute_load.cpp
     video_core/indexed_stores_direct_outputs.cpp
@@ -909,10 +912,12 @@ add_executable(shader_translation_tests
     ../video_core/shader_stage_translation.cpp
     ../video_core/stage_cache.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/unreachable_software_hmma.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/unreached_code.cpp)
 target_link_libraries(shader_translation_tests PRIVATE common shader_recompiler
     Catch2::Catch2WithMain Threads::Threads)
 target_sources(shader_translation_tests PRIVATE video_core/storage_image_sampled_type.cpp)
 target_sources(shader_translation_tests PRIVATE video_core/shader_call_recursion.cpp)
+target_sources(shader_translation_tests PRIVATE video_core/shader_goto_statement_limit.cpp)
 target_compile_definitions(shader_translation_tests PRIVATE
     SHADER_SWEEP_FIXTURES="${PROJECT_SOURCE_DIR}/tools/shader-sweep/fixtures")
 target_sources(shader_translation_tests PRIVATE video_core/isberd_unhandled_fields.cpp)

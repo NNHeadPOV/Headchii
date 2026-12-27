@@ -7,6 +7,8 @@
 #include <fmt/format.h>
 
 #include "common/logging.h"
+#include "video_core/host_shaders/nvn_clear_sint_frag_spv.h"
+#include "video_core/host_shaders/nvn_clear_uint_frag_spv.h"
 #include "video_core/host_shaders/vulkan_color_clear_frag_spv.h"
 #include "video_core/host_shaders/vulkan_color_clear_vert_spv.h"
 #include "video_core/host_shaders/vulkan_depthstencil_clear_frag_spv.h"
@@ -42,6 +44,14 @@ VkPipeline ClearPipelines::Get(const Device& device, const ClearPipelineKey& key
             return *pipeline;
         }
     }
+    VkShaderModule fragment = key.stencil ? *stencil_frag : *color_frag;
+    vk::ShaderModule integer_frag;
+    if (VideoCore::Surface::IsPixelFormatInteger(key.color_format)) {
+        integer_frag = VideoCore::Surface::IsPixelFormatSignedInteger(key.color_format)
+                           ? BuildShader(device, NVN_CLEAR_SINT_FRAG_SPV)
+                           : BuildShader(device, NVN_CLEAR_UINT_FRAG_SPV);
+        fragment = *integer_frag;
+    }
     const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
         {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -57,7 +67,7 @@ VkPipeline ClearPipelines::Get(const Device& device, const ClearPipelineKey& key
             .pNext = nullptr,
             .flags = 0,
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-            .module = key.stencil ? *stencil_frag : *color_frag,
+            .module = fragment,
             .pName = "main",
             .pSpecializationInfo = nullptr,
         },
@@ -189,11 +199,28 @@ VkPipeline ClearPipelines::Get(const Device& device, const ClearPipelineKey& key
     return *pipelines.back().second;
 }
 
+void ClearPipelines::Draw(vk::CommandBuffer cmd, VkPipeline pipeline, VkRect2D rect,
+                          const VkClearColorValue& push) const {
+    cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkViewport viewport{
+        .x = static_cast<f32>(rect.offset.x),
+        .y = static_cast<f32>(rect.offset.y),
+        .width = static_cast<f32>(rect.extent.width),
+        .height = static_cast<f32>(rect.extent.height),
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    cmd.SetViewport(0, std::span{&viewport, 1});
+    cmd.SetScissor(0, std::span{&rect, 1});
+    cmd.PushConstants(*layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    cmd.Draw(3, 1, 0, 0);
+}
+
 namespace {
 
-bool DrawClearTriangle(DrawHost& host, Context::Impl& impl, VkRenderPass render_pass, VkImageView view,
-                       VkExtent2D target_extent, VkRect2D rect, VkPipeline pipeline,
-                       VkPipelineLayout layout, const std::array<f32, 4>& push, bool gated) {
+bool DrawClearTriangle(DrawHost& host, Context::Impl& impl, VkRenderPass render_pass,
+                       VkImageView view, VkExtent2D target_extent, VkRect2D rect,
+                       VkPipeline pipeline, const VkClearColorValue& push, bool gated) {
     try {
         auto framebuffer = std::make_shared<vk::Framebuffer>(impl.device.GetLogical().CreateFramebuffer({
             .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
@@ -229,19 +256,7 @@ bool DrawClearTriangle(DrawHost& host, Context::Impl& impl, VkRenderPass render_
         if (gated) {
             host.HostResumeCondition();
         }
-        cmd.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        const VkViewport viewport{
-            .x = static_cast<f32>(rect.offset.x),
-            .y = static_cast<f32>(rect.offset.y),
-            .width = static_cast<f32>(rect.extent.width),
-            .height = static_cast<f32>(rect.extent.height),
-            .minDepth = 0.0f,
-            .maxDepth = 1.0f,
-        };
-        cmd.SetViewport(0, std::span{&viewport, 1});
-        cmd.SetScissor(0, std::span{&rect, 1});
-        cmd.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push.data());
-        cmd.Draw(3, 1, 0, 0);
+        impl.draw_resources->clears.Draw(cmd, pipeline, rect, push);
         if (gated) {
             host.HostEndRenderCondition();
         }
@@ -293,8 +308,8 @@ bool DrawContext::MaskedColorClear(const VC::ClearColorPayload& p, VkRect2D rect
         .stencil_reference = 0,
     };
     const VkPipeline clear_pipeline = resources.clears.Get(impl.device, pipeline_key);
-    std::array<f32, 4> color;
-    std::memcpy(color.data(), p.color, sizeof(color));
+    VkClearColorValue color;
+    std::memcpy(color.float32, p.color, sizeof(color.float32));
     if (storage.pending_unrestricted_formats || !storage.FormatListAllows(shape.key.format)) {
         if (!host->HostUpgradeImageCaps(storage, false, true)) {
             return false;
@@ -310,7 +325,7 @@ bool DrawContext::MaskedColorClear(const VC::ClearColorPayload& p, VkRect2D rect
             return false;
         }
         if (!DrawClearTriangle(*host, impl, render_pass, view, shape.extent, rect, clear_pipeline,
-                               *resources.clears.layout, color, gated)) {
+                               color, gated)) {
             return false;
         }
     }
@@ -342,7 +357,7 @@ bool DrawContext::MaskedStencilClear(const VC::ClearDepthStencilPayload& p, VkRe
         .stencil_reference = static_cast<u32>(p.stencil) & 0xFF,
     };
     const VkPipeline clear_pipeline = resources.clears.Get(impl.device, pipeline_key);
-    const std::array<f32, 4> depth{p.depth, 0.0f, 0.0f, 0.0f};
+    const VkClearColorValue depth{.float32 = {p.depth, 0.0f, 0.0f, 0.0f}};
     for (u32 i = 0; i < shape.layer_count; ++i) {
         ViewKey view_key = shape.key;
         view_key.type = VK_IMAGE_VIEW_TYPE_2D;
@@ -354,7 +369,7 @@ bool DrawContext::MaskedStencilClear(const VC::ClearDepthStencilPayload& p, VkRe
             return false;
         }
         if (!DrawClearTriangle(*host, impl, render_pass, view, shape.extent, rect, clear_pipeline,
-                               *resources.clears.layout, depth, gated)) {
+                               depth, gated)) {
             return false;
         }
     }

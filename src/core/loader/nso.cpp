@@ -18,6 +18,7 @@
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/npln_patch_catalog.h"
+#include "core/internal_network/local_redirect.h"
 #include "common/npln_patch_manifest.h"
 #include "common/lz4_compression.h"
 #include "common/random.h"
@@ -357,7 +358,7 @@ std::optional<VAddr> AppLoader_NSO::LoadModule(
 
     // The signed Nextendo patch fixed for this launch, applied after mods as citron-nextendo does.
     static_assert(sizeof(NSOHeader) == Common::NplnPatchCatalog::NsoHeaderSize);
-    if (pm) {
+    if (pm && !Network::LocalRedirect::Isolated()) {
         const auto build_id = Common::HexToString(nso_header.build_id);
         if (const auto applied = Common::NplnPatchCatalog::Apply(
                 pm->GetTitleID(), build_id, name,

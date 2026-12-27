@@ -10,17 +10,18 @@ class QTimer;
 
 namespace Spotlight {
 
-/// The fullscreen overlays of Paper 1307-0: the first-fullscreen hint and the shader toast.
+/// Game overlays for fullscreen controls, shader compilation and screenshots.
 class FullscreenHint final : public QWidget {
     Q_OBJECT
 
 public:
-    enum class Kind { Controls, Shaders };
+    enum class Kind { Controls, Shaders, Screenshot, EmbeddedScreenshot };
     explicit FullscreenHint(Kind kind, QWidget* parent);
     void ShowControls(QWidget* anchor, const QString& menu, const QString& controller,
                       const QString& fullscreen);
     void ShowShaders(QWidget* anchor, int count);
     void SetShaderCount(int count);
+    void ShowScreenshot(QWidget* anchor, const QString& error);
     QRect DismissRect() const;
 
 signals:
@@ -45,6 +46,7 @@ private:
     QString controller_key;
     QString exit_key;
     bool dismiss_hovered = false;
+    bool screenshot_failed = false;
     qreal scale = 1.0;
     QTimer* timer;
     QPropertyAnimation* fade;

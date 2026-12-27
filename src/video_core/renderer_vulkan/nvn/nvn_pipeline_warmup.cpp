@@ -143,14 +143,12 @@ bool PipelineCache::Impl::DrawPipelinesMissing() const {
 
 bool PipelineCache::Impl::WarmupMustYield() const {
     return stopping.load() || DrawPipelinesMissing() ||
-           live_recipe_compiles.load() >= warm_worker_limit;
+           live_recipe_compiles.load() >= warm_limits.play;
 }
 
 size_t PipelineCache::Impl::WarmWorkerLimit() const {
-    if (Common::Loading::Active()) {
-        return loading_warm_worker_limit;
-    }
-    return Common::Loading::LightFrames() ? light_warm_worker_limit : warm_worker_limit;
+    return warm_limits.ForFrame(Common::Loading::Active(), Common::Loading::LightFrames(),
+                                stat_loaded.load() != 0 && stat_compiled.load() == 0);
 }
 
 bool PipelineCache::Impl::MayWarmPrograms() const {
