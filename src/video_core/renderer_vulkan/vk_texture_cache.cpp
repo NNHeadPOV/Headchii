@@ -4406,14 +4406,23 @@ Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu
     current_image = &Image::original_image;
     const s32 host_levels =
         static_cast<s32>(HostMipCount(info)) - static_cast<s32>(host_level_offset);
-    storage_image_views.resize(host_levels);
-    if (WillUseAcceleratedAstcDecode(runtime->device, info)) {
+    const auto create_views = [&] {
+        storage_image_views.resize(host_levels);
+        if (!WillUseAcceleratedAstcDecode(runtime->device, info)) {
+            return;
+        }
         const auto& logical = device.GetLogical();
         const VkFormat storage_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
         for (s32 level = 0; level < host_levels; ++level) {
             storage_image_views[level] =
                 MakeStorageView(logical, level, *original_image, storage_format);
         }
+    };
+    if (preparation_limit != 0) {
+        runtime_.memory_allocator.PrepareImageViews(original_image, storage_image_views,
+                                                   create_views);
+    } else {
+        create_views();
     }
 }
 

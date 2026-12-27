@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Vortex727 (FUKKO)
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <new>
 #include <string_view>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -90,4 +92,66 @@ TEST_CASE("Vulkan keeps secondary allocations out of the device's pools",
         CHECK(allocations(device.GetAllocator()) == original);
     }
     CHECK(allocations(secondary) == 0);
+}
+
+TEST_CASE("Vulkan abandons a prepared image if a later storage view runs out of memory",
+          "[vulkan_allocation_spills]") {
+    VideoCore::Tests::VulkanTestDevice test;
+    const auto& device = *test.device;
+    Vulkan::MemoryAllocator allocator{device};
+    SCOPE_EXIT { Common::MemoryNumbers::ForgetRefused(); };
+    VkImageCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {32, 32, 1};
+    ci.mipLevels = 2;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+
+    for (const auto result : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                              VK_SUCCESS}) {
+        auto image = allocator.CreateImage(ci);
+        std::vector<Vulkan::vk::ImageView> views;
+        const auto before = allocator.FailedPreparations();
+        bool first_view_created{};
+        allocator.PrepareImageViews(image, views, [&] {
+            VkImageViewCreateInfo view{};
+            view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            view.image = *image;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            view.format = ci.format;
+            view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            views.push_back(device.GetLogical().CreateImageView(view));
+            first_view_created = true;
+            Vulkan::vk::Check(result);
+            view.subresourceRange.baseMipLevel = 1;
+            views.push_back(device.GetLogical().CreateImageView(view));
+        });
+        REQUIRE(first_view_created);
+        if (result == VK_SUCCESS) {
+            REQUIRE(image);
+            CHECK(views.size() == 2);
+            CHECK(allocator.FailedPreparations() == before);
+        } else {
+            CHECK(views.empty());
+            CHECK_FALSE(image);
+            CHECK(allocator.FailedPreparations() == before + 1);
+        }
+    }
+
+    auto image = allocator.CreateImage(ci);
+    std::vector<Vulkan::vk::ImageView> views;
+    CHECK_THROWS_AS(allocator.PrepareImageViews(image, views, [] {
+                        Vulkan::vk::Check(VK_ERROR_FORMAT_NOT_SUPPORTED);
+                    }),
+                    Vulkan::vk::Exception);
+    CHECK(image);
+    CHECK(allocator.FailedPreparations() == 2);
+    allocator.PrepareImageViews(image, views, [] { throw std::bad_alloc{}; });
+    CHECK_FALSE(image);
+    CHECK(allocator.FailedPreparations() == 3);
+    CHECK(allocator.FailedImages() == 0);
+    CHECK(allocator.MemoryPressureEvents() == 0);
 }

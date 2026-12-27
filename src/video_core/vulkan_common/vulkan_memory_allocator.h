@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -188,6 +189,26 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         /// does not count, and a failed preparation is not a failed draw.
         u32 FailedPreparations() const noexcept {
             return failed_preparations.load(std::memory_order_relaxed);
+        }
+
+        /// Finish a speculative image before the cache registers it. A later mip can
+        /// run out of memory after earlier views have already been created.
+        template <typename CreateViews>
+        void PrepareImageViews(vk::Image& image, std::vector<vk::ImageView>& views,
+                               CreateViews&& create_views) const {
+            try {
+                create_views();
+                return;
+            } catch (const vk::Exception& error) {
+                if (!vk::IsMemoryError(error.GetResult())) {
+                    throw;
+                }
+            } catch (const std::bad_alloc&) {
+                // Allocating the view array can also exhaust host memory.
+            }
+            views.clear();
+            image.reset();
+            failed_preparations.fetch_add(1, std::memory_order_relaxed);
         }
 
         /// Registers a callback that reclaims cached transient images before VMA relaxes
