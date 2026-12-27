@@ -934,6 +934,7 @@ public:
     u64 allocation_tick;
 
     friend class BlockLinearUnswizzle3DPass;
+    friend struct ImageViewReuseTestAccess;
 
 private:
     [[nodiscard]] VkFormat PackedDepthStencilHostFormat() const;

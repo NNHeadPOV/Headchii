@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -25,6 +27,19 @@
 #include "video_core/texture_cache/image_view_info.h"
 #include "video_core/vulkan_common/image_view_reuse.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
+
+namespace Vulkan {
+
+struct ImageViewReuseTestAccess {
+    static bool ViewsFollowImages(const Image& image) {
+        const auto* views = std::addressof(image.kept_views);
+        const std::less<const void*> before;
+        return before(std::addressof(image.original_image), views) &&
+               before(std::addressof(image.scaled_image), views);
+    }
+};
+
+} // namespace Vulkan
 
 namespace {
 
@@ -671,7 +686,10 @@ TEST_CASE("The transient pool hands an image's views on and destroys them before
 
 TEST_CASE("An image whose constructor throws destroys the views it was given first",
           "[video_core][image_view_reuse]") {
-    // The member order of Vulkan::Image.
+    // Constructor unwinding destroys members in reverse declaration order.
+    const Vulkan::Image null_image{VideoCommon::NullImageParams{}};
+    REQUIRE(Vulkan::ImageViewReuseTestAccess::ViewsFollowImages(null_image));
+
     struct Holder {
         Fake image;
         KeptViews views;
