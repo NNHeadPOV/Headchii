@@ -14,6 +14,27 @@
 
 namespace Vulkan {
 
+/// Ocarina programs that hang NVIDIA's Linux driver when their accesses are routed differently (#619)
+[[nodiscard]] constexpr bool HangsOnRoutes(u64 shader_hash) noexcept {
+    return shader_hash == 0xf98012dc9a4465ffULL || shader_hash == 0xe78efceda31f97a8ULL;
+}
+
+/// Keeps the programs of HangsOnRoutes off the storage buffer array, before their info is copied
+inline void KeepKnownRouting(Shader::IR::Program& program, u64 shader_hash) {
+    if (HangsOnRoutes(shader_hash)) {
+        program.info.storage_buffer_array = false;
+    }
+}
+
+/// The stages whose accesses with one possible buffer go straight to it on NVIDIA. Searching every
+/// bound buffer at each access took its driver 9 to 13 s per Ocarina tree pipeline, against 2 s,
+/// and up to 4.5 s per vertex and fragment pipeline, against 1 s.
+[[nodiscard]] constexpr bool RoutesSingleCandidates(Shader::Stage stage) noexcept {
+    return stage == Shader::Stage::Compute || stage == Shader::Stage::Task ||
+           stage == Shader::Stage::Mesh || stage == Shader::Stage::VertexB ||
+           stage == Shader::Stage::Fragment;
+}
+
 inline std::vector<u32> EmitPipelineShader(const Shader::Profile& profile,
                                            const Shader::RuntimeInfo& runtime_info,
                                            Shader::IR::Program& program,
@@ -22,10 +43,8 @@ inline std::vector<u32> EmitPipelineShader(const Shader::Profile& profile,
                                            bool* used_reference = nullptr) {
     Shader::Profile routed_profile;
     const Shader::Profile* used{&profile};
-    const bool hangs_on_routes{shader_hash == 0xf98012dc9a4465ffULL ||
-                               shader_hash == 0xe78efceda31f97a8ULL};
-    if (profile.select_global_memory_buffer && program.stage == Shader::Stage::Compute &&
-        !hangs_on_routes) {
+    if (profile.select_global_memory_buffer && RoutesSingleCandidates(program.stage) &&
+        !HangsOnRoutes(shader_hash)) {
         routed_profile = profile;
         routed_profile.route_single_candidates = true;
         used = &routed_profile;

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <QDialog>
 #include "core/frontend/applets/controller.h"
@@ -168,16 +169,11 @@ public:
 
     void Close() const override;
     void ReconfigureControllers(
-        ReconfigureCallback callback_,
+        ReconfigureCallback callback,
         const Core::Frontend::ControllerParameters& parameters) const override;
 
 signals:
-    void MainWindowReconfigureControllers(
-        const Core::Frontend::ControllerParameters& parameters) const;
+    void MainWindowReconfigureControllers(const Core::Frontend::ControllerParameters& parameters,
+                                          const std::function<void(bool)>& callback) const;
     void MainWindowRequestExit() const;
-
-private:
-    void MainWindowReconfigureFinished(bool is_success);
-
-    mutable ReconfigureCallback callback;
 };

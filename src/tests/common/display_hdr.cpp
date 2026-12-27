@@ -41,7 +41,7 @@ TEST_CASE("An SDR replacement can use its first 4K scene before handoff", "[disp
     Common::DisplayHdrMonitor monitor;
     Common::GuestHdrSession first{monitor};
     first.ApplyAnswer(true);
-    first.Composited(true);
+    first.Presented(true);
     auto next = std::make_shared<Common::GuestHdrSession>(monitor);
     next->ApplyAnswer(false);
     Tegra::FramebufferConfig layer{};
@@ -62,29 +62,55 @@ TEST_CASE("An SDR replacement can use its first 4K scene before handoff", "[disp
     CHECK(monitor.ToldGuestHdr() == true);
 }
 
-TEST_CASE("HDR handoff waits for a completed presentation", "[display_hdr]") {
+TEST_CASE("A delayed HDR handoff uses the latest answer of a live session", "[display_hdr]") {
     Common::DisplayHdrMonitor monitor;
     Common::GuestHdrSession first{monitor};
     first.ApplyAnswer(false);
-    first.Composited(false);
+    first.Presented(false);
     auto second = std::make_shared<Common::GuestHdrSession>(monitor);
     second->ApplyAnswer(true);
-    const auto complete = [weak = std::weak_ptr{second}] {
-        if (const auto session = weak.lock()) {
-            session->Composited(true);
-        }
-    };
-    // A refused or pending presentation does not invoke the completion.
-    CHECK(monitor.ToldGuestHdr() == false);
-    complete();
+    Common::GuestHdrPresentation pending{second, true};
+    REQUIRE(monitor.ToldGuestHdr() == false);
+
+    SECTION("a later answer wins over the queued layer") {
+        second->ApplyAnswer(false);
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+        second->ApplyAnswer(true);
+        CHECK(monitor.ToldGuestHdr() == true);
+        first.Close();
+        CHECK(monitor.ToldGuestHdr() == true);
+        second.reset();
+        CHECK_FALSE(monitor.ToldGuestHdr().has_value());
+    }
+    SECTION("the queued frame cannot keep a session alive") {
+        second.reset();
+        REQUIRE(pending.session.expired());
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+    }
+    SECTION("close wins even if the presenter already locked the weak reference") {
+        const auto held = pending.session.lock();
+        REQUIRE(held);
+        second->Close();
+        second.reset();
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+    }
+    SECTION("a refused handoff cannot leak into a later untagged present") {
+        pending.Complete(false);
+        pending.Complete(true);
+        CHECK(monitor.ToldGuestHdr() == false);
+    }
+}
+
+TEST_CASE("Presentation uses the layer mode before the session's first query", "[display_hdr]") {
+    Common::DisplayHdrMonitor monitor;
+    auto session = std::make_shared<Common::GuestHdrSession>(monitor);
+    Common::GuestHdrPresentation pending{session, true};
+    REQUIRE_FALSE(monitor.ToldGuestHdr().has_value());
+    pending.Complete(true);
     CHECK(monitor.ToldGuestHdr() == true);
-    second->ApplyAnswer(false);
-    CHECK(monitor.ToldGuestHdr() == false);
-    complete();
-    CHECK(monitor.ToldGuestHdr() == false);
-    second.reset();
-    complete();
-    CHECK_FALSE(monitor.ToldGuestHdr().has_value());
 }
 
 TEST_CASE("A suspended command list retains its HDR answer across another channel",

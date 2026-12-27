@@ -27,6 +27,8 @@ The window is a `VK_EXT_headless_surface` surface (`WindowSystemType::Headless`)
 
 `eden-cli --gpu-trace-sample-uploads <trace>` writes the same draws with new vertex and index data written before every eighth of a frame, so the buffer cache uploads between draws.
 
+`eden-cli --gpu-trace-sample-readback <trace>` writes six frames whose main draw needs an image read back from the host GPU while its render target is set up. That submits in the middle of the draw. The vertices it reads are replaced right after it.
+
 ## Recording
 
 A recording starts at the GPU thread's next command boundary where no channel waits on a semaphore, and ends after a number of presents (180 by default: 3 s at 60 fps). Start it with:

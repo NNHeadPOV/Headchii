@@ -7,10 +7,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 #include <boost/container/small_vector.hpp>
@@ -187,6 +189,13 @@ struct CommandList final {
     /// The snapshot copier's job that copies the words again (DmaPusher::QueueSnapshotCopy), 0
     /// for none: the GPU thread waits for it before it parses or copies the list itself.
     u64 copy_job = 0;
+    /// When the game submitted the list and its words were last copied (ReportBadCommands).
+    std::chrono::steady_clock::time_point submitted_at{};
+    std::chrono::steady_clock::time_point copied_at{};
+    size_t copied_from = 0; ///< The first entry that copy covered
+    /// The entries copied on their own once their GPU map had run (RefreshDeferredEntries).
+    std::vector<u32> mapped_entries;
+    std::chrono::steady_clock::time_point mapped_copied_at{};
 };
 
 /// FNV-1a over pushbuffer words (EDEN_NX2_PB_CHECK).
@@ -250,6 +259,21 @@ public:
 
 private:
     friend struct DmaPusherTestAccess;
+    friend struct BadCommandsTestAccess;
+
+    /// Keeps what ReportBadCommands needs of the words being parsed.
+    class ParseScope {
+    public:
+        ParseScope(DmaPusher& pusher, std::span<const CommandHeader> words, size_t word_offset,
+                   const size_t& index, std::string_view source);
+        ~ParseScope();
+        ParseScope(const ParseScope&) = delete;
+        ParseScope& operator=(const ParseScope&) = delete;
+
+    private:
+        DmaPusher* previous;
+    };
+    void LogBadCommands(std::string_view what, size_t batch_offset = 0);
 
     static bool IsMemoryWriter(const Engines::EngineInterface& engine, Engines::EngineTypes type,
                                u32 method);
@@ -279,6 +303,17 @@ public:
     /// Logs the GPFIFO entry being processed (and the one before it), read through the GPU MMU
     /// and straight from guest memory, to find pushbuffer desyncs. Debug aid for Switch 2.
     void DumpCurrentEntry(const char* reason);
+    /// Switch 2: logs once per session how the command list this thread parses came to hold
+    /// commands that make no sense: its position and age, whether its words changed since, the
+    /// channel's last waits and the lists before it. Does nothing on other threads, nor in stable
+    /// builds (VideoCore::g_reports_bad_commands).
+    static void ReportBadCommands(std::string_view what);
+    void NoteSemaphoreAddress(const Engines::Puller::MethodCall& call);
+    void ReportUnmappedAcquire(GPUVAddr address, u32 expected, u32 word, u32 methods_pending);
+    /// A new session may report again.
+    static void ResetBadCommandsReport();
+    void NoteAcquire(const Engines::Puller::PendingAcquire& acquire);
+    void NoteAcquireResumed();
     void CheckSubmitHash(const CommandListHeader& header, u64 submit_hash);
     void RecordParsedEntry(const CommandListHeader& header, std::span<const CommandHeader> commands);
     /// Whether the entry lies on device pages the GPU has written (NX2).
@@ -412,6 +447,34 @@ public:
     };
     std::array<ParsedEntry, 64> parsed_entries{};
     size_t parsed_entry_count{};
+
+    struct RecentParse {
+        GPUVAddr address;
+        std::span<const CommandHeader> words; ///< Only the current one's may be read
+        size_t word_offset;                   ///< Words of the list done before a wait
+        const size_t* index;                  ///< Only the current one's may be read
+        std::string_view source;
+        u32 method; ///< The parser's state before these words
+        u32 subchannel;
+        u32 method_count;
+    };
+    std::array<RecentParse, 8> recent_parses{};
+    size_t parse_count{};
+    struct AddressWriter {
+        GPUVAddr list;
+        size_t word;
+        std::string_view source;
+    };
+    AddressWriter semaphore_high{}, semaphore_low{};
+    struct RecentAcquire {
+        GPUVAddr address;
+        u32 value;
+        std::chrono::steady_clock::time_point reached;
+        std::chrono::steady_clock::time_point resumed{};
+    };
+    std::array<RecentAcquire, 4> recent_acquires{};
+    size_t acquire_count{};
+    static inline std::vector<std::string> bad_commands_report; ///< GPU thread only
     std::vector<ParkedMethod> parked_methods;
     GPUVAddr split_method_end{}; ///< Expected contiguous address for the unfinished method
 

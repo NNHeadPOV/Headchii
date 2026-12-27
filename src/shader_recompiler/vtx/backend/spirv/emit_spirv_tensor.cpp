@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <optional>
+#include <vector>
+
+#include "shader_recompiler/vtx/backend/spirv/emit_spirv.h"
+#include "shader_recompiler/vtx/backend/spirv/emit_spirv_instructions.h"
+#include "shader_recompiler/vtx/backend/spirv/spirv_emit_context.h"
+#include "common/common_types.h"
+#include "shader_recompiler/vtx/frontend/ir/program.h"
+
+namespace VtxShader::Backend::SPIRV {
+namespace {
+
+constexpr u32 GUEST_WARP_LANES = 32;
+
+bool SupportsCooperativeHmma(const IR::Program& program) {
+    return program.stage == Stage::Compute && program.workgroup_size[0] != 0 &&
+           program.workgroup_size[0] % GUEST_WARP_LANES == 0 &&
+           !program.info.requires_coherent_global_memory &&
+           !program.info.requires_coherent_image_memory;
+}
+
+CooperativeHmmaTypes DefineCooperativeHmmaTypes(Sirit::Module& module, Id u32_type,
+                                                u32 spirv_version) {
+    module.AddExtension("SPV_KHR_cooperative_matrix");
+    module.AddCapability(spv::Capability::CooperativeMatrixKHR);
+    module.AddCapability(spv::Capability::Float16);
+    if (spirv_version < 0x00010500) {
+        module.AddExtension("SPV_KHR_vulkan_memory_model");
+    }
+    module.AddCapability(spv::Capability::VulkanMemoryModel);
+    module.AddCapability(spv::Capability::VulkanMemoryModelDeviceScope);
+    module.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::Vulkan);
+    const Id float16{module.TypeFloat(16)};
+    const auto constant{[&](u32 value) { return module.Constant(u32_type, value); }};
+    const Id scope{constant(static_cast<u32>(spv::Scope::Subgroup))};
+    const auto matrix{[&](u32 columns, spv::CooperativeMatrixUse use) {
+        return module.TypeStruct(float16, scope, constant(16), constant(columns),
+                                 constant(static_cast<u32>(use)));
+    }};
+    return CooperativeHmmaTypes{
+        .float16 = float16,
+        .float16x2 = module.TypeVector(float16, 2),
+        .matrix_a = matrix(16, spv::CooperativeMatrixUse::MatrixAKHR),
+        .matrix_b = matrix(8, spv::CooperativeMatrixUse::MatrixBKHR),
+        .matrix_c = matrix(8, spv::CooperativeMatrixUse::MatrixAccumulatorKHR),
+    };
+}
+
+Id EmitCooperativeHmma(Sirit::Module& module, const CooperativeHmmaTypes& types, Id u32_type,
+                       Id u32x2_type, Id a, Id b, Id c) {
+    const auto insert_word{[&](Id matrix_type, Id matrix, Id vector, u32 word, u32 slot) {
+        const Id halves{module.OpBitcast(types.float16x2,
+                                         module.OpCompositeExtract(u32_type, vector, word))};
+        for (u32 half = 0; half < 2; ++half) {
+            matrix = module.OpCompositeInsert(
+                matrix_type, module.OpCompositeExtract(types.float16, halves, half), matrix,
+                slot * 2 + half);
+        }
+        return matrix;
+    }};
+    constexpr std::array<u32, 4> a_words{0, 2, 1, 3};
+    Id matrix_a{module.OpUndef(types.matrix_a)};
+    for (u32 slot = 0; slot < a_words.size(); ++slot) {
+        matrix_a = insert_word(types.matrix_a, matrix_a, a, a_words[slot], slot);
+    }
+    Id matrix_b{module.OpUndef(types.matrix_b)};
+    Id matrix_c{module.OpUndef(types.matrix_c)};
+    for (u32 slot = 0; slot < 2; ++slot) {
+        matrix_b = insert_word(types.matrix_b, matrix_b, b, slot, slot);
+        matrix_c = insert_word(types.matrix_c, matrix_c, c, slot, slot);
+    }
+    const Id matrix_d{module.OpSelect(types.matrix_c, matrix_a, matrix_b, matrix_c)};
+    const auto extract_word{[&](u32 word) {
+        return module.OpBitcast(
+            u32_type,
+            module.OpCompositeConstruct(
+                types.float16x2, module.OpCompositeExtract(types.float16, matrix_d, word * 2),
+                module.OpCompositeExtract(types.float16, matrix_d, word * 2 + 1)));
+    }};
+    return module.OpCompositeConstruct(u32x2_type, extract_word(0), extract_word(1));
+}
+
+}
+
+void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program) {
+    const bool cooperative{ctx.profile.support_cooperative_hmma && SupportsCooperativeHmma(program)};
+    std::array<bool, 2> needed{};
+    for (const auto* block : program.blocks) {
+        for (const auto& inst : block->Instructions()) {
+            if (inst.GetOpcode() != IR::Opcode::TensorMulAdd || inst.Flags<u32>() == 0) continue;
+            const u32 depth = inst.Flags<u32>();
+            if (depth != 8 && depth != 16) {
+                ctx.error.emplace(EmitError::Kind::Logic, "Invalid software HMMA depth");
+                return;
+            }
+            if (depth == 16 && cooperative) {
+                if (!ctx.cooperative_hmma) {
+                    ctx.cooperative_hmma =
+                        DefineCooperativeHmmaTypes(ctx, ctx.U32[1], ctx.profile.supported_spirv);
+                }
+                continue;
+            }
+            needed[depth == 16] = true;
+        }
+    }
+    for (u32 variant = 0; variant < 2; ++variant) {
+        if (!needed[variant]) continue;
+        ctx.AddCapability(spv::Capability::GroupNonUniform);
+        ctx.AddCapability(spv::Capability::GroupNonUniformShuffle);
+        if (!ctx.SupportsSubgroups() || ctx.profile.has_broken_spirv_subgroup_shuffle) {
+            ctx.error.emplace(EmitError::Kind::NotImplemented,
+                              "Software HMMA requires subgroup shuffle support");
+            return;
+        }
+        const Id u32ty = ctx.U32[1], f32ty = ctx.F32[1];
+        const auto imm = [&](u32 v) { return ctx.Const(v); };
+        const auto add = [&](Id a, Id b) { return ctx.OpIAdd(u32ty, a, b); };
+        const auto and_ = [&](Id a, u32 b) { return ctx.OpBitwiseAnd(u32ty, a, imm(b)); };
+        const auto unpack = [&](Id v) { return ctx.OpUnpackHalf2x16(ctx.F32[2], v); };
+        const auto round_half = [&](Id value) {
+            const Id bits = ctx.OpBitcast(u32ty, value);
+            const Id magnitude = and_(bits, 0x7fffffffU);
+            const Id tie = and_(ctx.OpShiftRightLogical(u32ty, magnitude, imm(13)), 1);
+            const Id rounded = and_(add(add(magnitude, imm(0xfff)), tie), ~0x1fffU);
+            const Id normal = ctx.OpSelect(u32ty,
+                ctx.OpUGreaterThanEqual(ctx.U1, rounded, imm(0x47800000)), imm(0x7f800000), rounded);
+            const Id scaled = ctx.OpFMul(f32ty, ctx.OpBitcast(f32ty, magnitude), ctx.Const(16777216.0f));
+            const Id subnormal = ctx.OpBitcast(u32ty,
+                ctx.OpFMul(f32ty, ctx.OpRoundEven(f32ty, scaled), ctx.Const(0x1p-24f)));
+            const Id finite = ctx.OpSelect(u32ty,
+                ctx.OpUGreaterThanEqual(ctx.U1, magnitude, imm(0x38800000)), normal, subnormal);
+            const Id result = ctx.OpSelect(u32ty,
+                ctx.OpUGreaterThanEqual(ctx.U1, magnitude, imm(0x7f800000)), magnitude, finite);
+            return ctx.OpBitcast(f32ty, ctx.OpBitwiseOr(u32ty, result, and_(bits, 0x80000000)));
+        };
+        const Id type = ctx.TypeFunction(ctx.U32[2], ctx.U32[4], ctx.U32[2], ctx.U32[2]);
+        const Id fn = ctx.OpFunction(ctx.U32[2], spv::FunctionControlMask::DontInline, type);
+        ctx.software_matrix_functions[variant] = fn;
+        const Id matrix_a = ctx.OpFunctionParameter(ctx.U32[4]);
+        const Id matrix_b = ctx.OpFunctionParameter(ctx.U32[2]);
+        const Id matrix_c = ctx.OpFunctionParameter(ctx.U32[2]);
+        ctx.AddLabel();
+        const Id counter = ctx.AddLocalVariable(ctx.TypePointer(spv::StorageClass::Function, u32ty),
+                                           spv::StorageClass::Function);
+        std::array<Id, 4> accumulators;
+        for (auto& acc : accumulators)
+            acc = ctx.AddLocalVariable(ctx.TypePointer(spv::StorageClass::Function, f32ty),
+                                 spv::StorageClass::Function);
+        std::array<Id, 8> inputs;
+        for (u32 i = 0; i < 4; ++i)
+            inputs[i] = ctx.OpCompositeExtract(u32ty, matrix_a, i);
+        for (u32 i = 0; i < 2; ++i) {
+            inputs[4 + i] = ctx.OpCompositeExtract(u32ty, matrix_b, i);
+            inputs[6 + i] = ctx.OpCompositeExtract(u32ty, matrix_c, i);
+        }
+        for (u32 row = 0; row < 2; ++row) {
+            const Id c = unpack(inputs[6 + row]);
+            for (u32 col = 0; col < 2; ++col)
+                ctx.OpStore(accumulators[row * 2 + col], ctx.OpCompositeExtract(f32ty, c, col));
+        }
+        ctx.OpStore(counter, imm(0));
+        const Id lane = ctx.OpLoad(u32ty, ctx.subgroup_local_invocation_id);
+        const Id warp_base = and_(lane, ~31U);
+        const Id row_base = and_(lane, 28);
+        const Id col_base = ctx.OpShiftLeftLogical(u32ty, and_(lane, 3), imm(3));
+        const Id a_base = add(warp_base, row_base);
+        const Id b_base = add(warp_base, col_base);
+        const auto emit_group = [&](auto pick) {
+            for (u32 component = 0; component < 4; ++component) {
+                const Id b = pick(inputs[4], inputs[5]);
+                std::array<Id, 2> bs;
+                for (u32 col = 0; col < 2; ++col)
+                    bs[col] = unpack(ctx.OpGroupNonUniformShuffle(
+                        u32ty, imm(3), b, add(b_base, imm(component + col * 4))));
+                for (u32 row = 0; row < 2; ++row) {
+                    const Id as = unpack(ctx.OpGroupNonUniformShuffle(
+                        u32ty, imm(3), pick(inputs[row], inputs[row + 2]),
+                        add(a_base, imm(component))));
+                    for (u32 col = 0; col < 2; ++col) {
+                        Id value = ctx.OpLoad(f32ty, accumulators[row * 2 + col]);
+                        for (u32 half = 0; half < 2; ++half) {
+                            value = ctx.OpFma(f32ty, ctx.OpCompositeExtract(f32ty, as, half),
+                                              ctx.OpCompositeExtract(f32ty, bs[col], half), value);
+                            ctx.Decorate(value, spv::Decoration::NoContraction);
+                        }
+                        ctx.OpStore(accumulators[row * 2 + col], value);
+                    }
+                }
+            }
+            for (const Id accumulator : accumulators)
+                ctx.OpStore(accumulator, round_half(ctx.OpLoad(f32ty, accumulator)));
+        };
+        if (variant == 0) {
+            emit_group([](Id low, Id) { return low; });
+        } else {
+            const Id header = ctx.OpLabel(), body = ctx.OpLabel(), next = ctx.OpLabel(),
+                     end = ctx.OpLabel();
+            ctx.OpBranch(header);
+            ctx.AddLabel(header);
+            const Id group = ctx.OpLoad(u32ty, counter);
+            const Id more = ctx.OpULessThan(ctx.U1, group, imm(2));
+            ctx.OpLoopMerge(end, next, spv::LoopControlMask::DontUnroll);
+            ctx.OpBranchConditional(more, body, end);
+            ctx.AddLabel(body);
+            const Id upper = ctx.OpIEqual(ctx.U1, group, imm(1));
+            emit_group([&](Id low, Id high) { return ctx.OpSelect(u32ty, upper, high, low); });
+            ctx.OpBranch(next);
+            ctx.AddLabel(next);
+            ctx.OpStore(counter, add(group, imm(1)));
+            ctx.OpBranch(header);
+            ctx.AddLabel(end);
+        }
+        std::array<Id, 2> packed;
+        for (u32 row = 0; row < 2; ++row)
+            packed[row] = ctx.OpPackHalf2x16(u32ty, ctx.OpCompositeConstruct(ctx.F32[2],
+                ctx.OpLoad(f32ty, accumulators[row * 2]), ctx.OpLoad(f32ty, accumulators[row * 2 + 1])));
+        ctx.OpReturnValue(ctx.OpCompositeConstruct(ctx.U32[2], packed[0], packed[1]));
+        ctx.OpFunctionEnd();
+    }
+}
+
+Id EmitTensorMulAdd(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c) {
+    const u32 depth = inst->Flags<u32>();
+    if (depth != 8 && depth != 16) {
+        throw NotImplementedException("Unsupported matrix multiply depth");
+    }
+    if (depth == 16 && ctx.cooperative_hmma) {
+        return EmitCooperativeHmma(ctx, *ctx.cooperative_hmma, ctx.U32[1], ctx.U32[2], a, b, c);
+    }
+    return ctx.OpFunctionCall(ctx.U32[2], ctx.software_matrix_functions[depth == 16], a, b, c);
+}
+
+void PatchCooperativeHmma(std::vector<u32>& code, const CooperativeHmmaTypes& types) {
+    for (size_t offset = 5; offset < code.size();) {
+        const u32 word_count{code[offset] >> 16};
+        if (word_count == 0) {
+            return;
+        }
+        const auto opcode{static_cast<spv::Op>(code[offset] & 0xFFFFu)};
+        std::optional<spv::Op> replacement;
+        if (opcode == spv::Op::OpTypeStruct) {
+            const u32 result{code[offset + 1]};
+            if (result == types.matrix_a.value || result == types.matrix_b.value ||
+                result == types.matrix_c.value) {
+                replacement = spv::Op::OpTypeCooperativeMatrixKHR;
+            }
+        } else if (opcode == spv::Op::OpSelect && code[offset + 1] == types.matrix_c.value) {
+            replacement = spv::Op::OpCooperativeMatrixMulAddKHR;
+        }
+        if (replacement) {
+            code[offset] = (code[offset] & 0xFFFF0000u) | static_cast<u32>(*replacement);
+        }
+        offset += word_count;
+    }
+}
+
+}

@@ -4,9 +4,11 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
@@ -111,32 +113,60 @@ private:
     std::jthread thread;
 };
 
-/// Transfer ownership only when the renderer finishes a composite. A delayed present
+/// Transfer ownership only when the swapchain accepts a frame. A delayed present
 /// must not undo a newer reply. Changes apply to subsequent command list submissions.
 class GuestHdrSession {
 public:
-    explicit GuestHdrSession(DisplayHdrMonitor& monitor_) : monitor{monitor_} {}
+    explicit GuestHdrSession(DisplayHdrMonitor& monitor_) : monitor{&monitor_} {}
     GuestHdrSession(const GuestHdrSession&) = delete;
     GuestHdrSession& operator=(const GuestHdrSession&) = delete;
     ~GuestHdrSession() {
-        monitor.SetToldGuestHdr(std::nullopt, this);
+        Close();
+    }
+
+    // VI2 can close while the presenter holds a temporary strong reference.
+    void Close() {
+        const std::scoped_lock lock{mutex};
+        if (monitor) {
+            monitor->SetToldGuestHdr(std::nullopt, this);
+            monitor = nullptr;
+        }
     }
 
     void ApplyAnswer(bool hdr) {
         const std::scoped_lock lock{mutex};
-        answer = hdr;
-        monitor.SetToldGuestHdr(hdr, this);
+        if (monitor) {
+            answer = hdr;
+            monitor->SetToldGuestHdr(hdr, this);
+        }
     }
 
-    void Composited(bool layer_hdr) {
+    void Presented(bool layer_hdr) {
         const std::scoped_lock lock{mutex};
-        monitor.SetToldGuestHdr(answer.value_or(layer_hdr), this, true);
+        if (monitor) {
+            monitor->SetToldGuestHdr(answer.value_or(layer_hdr), this, true);
+        }
     }
 
 private:
-    DisplayHdrMonitor& monitor;
+    DisplayHdrMonitor* monitor;
     std::mutex mutex;
     std::optional<bool> answer;
+};
+
+/// A queued frame outlives its layer list and may outlive its VI2 session.
+struct GuestHdrPresentation {
+    std::weak_ptr<GuestHdrSession> session;
+    bool layer_hdr{};
+
+    void Complete(bool accepted) {
+        const auto pending = std::move(session);
+        if (accepted) {
+            if (const auto owner = pending.lock()) {
+                owner->Presented(layer_hdr);
+            }
+        }
+    }
 };
 
 /// HDR output as reported to a guest that asks for the display's HDR status.

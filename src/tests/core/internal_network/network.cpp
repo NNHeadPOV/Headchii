@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -10,6 +11,7 @@
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -151,6 +153,58 @@ TEST_CASE("Network::UnconnectedUdpIgnoresPortUnreachable", "[core][sockets]") {
     REQUIRE(socket.SetRcvTimeo(2000) == Network::Errno::SUCCESS);
     CHECK(socket.RecvFrom(0, buffer, nullptr) == std::pair{1, Network::Errno::SUCCESS});
 }
+
+#ifndef _WIN32
+namespace {
+volatile std::sig_atomic_t broken_pipes = 0;
+} // namespace
+
+TEST_CASE("Network::SendAfterTheConnectionEnded", "[core][sockets]") {
+    // Both sends fail with EPIPE. SIGPIPE would end the emulator, so here it is only counted.
+    const bool send_to = GENERATE(false, true);
+    const bool peer_left = GENERATE(false, true);
+    CAPTURE(send_to, peer_left);
+    struct sigaction count{};
+    struct sigaction previous{};
+    count.sa_handler = [](int) { broken_pipes = broken_pipes + 1; };
+    REQUIRE(sigaction(SIGPIPE, &count, &previous) == 0);
+    SCOPE_EXIT {
+        sigaction(SIGPIPE, &previous, nullptr);
+    };
+    broken_pipes = 0;
+
+    Network::NetworkInstance network_instance;
+    Network::Socket listener;
+    Network::Socket socket;
+    for (Network::Socket* each : {&listener, &socket}) {
+        REQUIRE(each->Initialize(Network::Domain::INET, Network::Type::STREAM,
+                                 Network::Protocol::TCP) == Network::Errno::SUCCESS);
+    }
+    REQUIRE(listener.Bind({Network::Domain::INET, {127, 0, 0, 1}, 0}) == Network::Errno::SUCCESS);
+    REQUIRE(listener.Listen(1) == Network::Errno::SUCCESS);
+    REQUIRE(socket.Connect(listener.GetSockName().first) == Network::Errno::SUCCESS);
+    const auto accepted = listener.Accept();
+    REQUIRE(accepted.second == Network::Errno::SUCCESS);
+    if (peer_left) {
+        REQUIRE(accepted.first.socket->Close() == Network::Errno::SUCCESS);
+    } else {
+        REQUIRE(socket.Shutdown(Network::ShutdownHow::WR) == Network::Errno::SUCCESS);
+    }
+
+    // Once the peer has left, some sends can still succeed or fail another way first.
+    const std::array<u8, 1> data{'x'};
+    std::pair<s32, Network::Errno> result;
+    for (int i = 0; i < 200; ++i) {
+        result = send_to ? socket.SendTo(0, data, nullptr) : socket.Send(data, 0);
+        if (result.second == Network::Errno::PIPE) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    CHECK(result == std::pair{-1, Network::Errno::PIPE});
+    CHECK(broken_pipes == 0);
+}
+#endif
 
 TEST_CASE("Network::DefaultProtocol", "[core][sockets]") {
     // Protocol 0 (IP) asks the host for its default protocol: Ocarina of Time's boot probe opens

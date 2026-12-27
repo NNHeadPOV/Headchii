@@ -22,7 +22,6 @@
 #include "core/hle/service/am/display_layer_manager.h"
 #include "core/hle/service/am/hid_registration.h"
 #include "core/hle/service/am/lifecycle_manager.h"
-#include "core/hle/service/am/process_holder.h"
 #include "core/hle/service/am/service/storage.h"
 
 namespace Service::AM {
@@ -42,7 +41,6 @@ struct Applet {
 
     // Process
     std::unique_ptr<Process> process;
-    std::optional<ProcessHolder> process_holder;
     bool is_process_running{};
 
     // Creation state

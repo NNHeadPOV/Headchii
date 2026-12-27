@@ -6,10 +6,50 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <optional>
+#include <utility>
 
 #include "common/common_types.h"
 
 namespace Service::Nx2FrameInterval {
+
+// Mario Kart World's 60 FPS mode with the 30 FPS fallback (loader/nso.cpp): the game reads its
+// frame mode from the mode word each frame. Three frames in a row over 19 ms at 60 switch it to 30
+// (one 1/30 s step a frame, so it keeps normal speed); 60 is tried again after 2 s, and after
+// up to 16 s while tries keep failing within 5 s. A single hitch doesn't switch.
+class MkwFrameMode {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    [[nodiscard]] std::optional<u32> Update(Clock::time_point now) {
+        using namespace std::chrono_literals;
+        const auto gap = now - std::exchange(last_present, now);
+        if (mode == 1) {
+            late = gap > 19ms ? late + 1 : 0;
+            if (late < 3) {
+                return std::nullopt;
+            }
+            backoff = now - since < 5s ? (std::min)(backoff * 2, 16s) : 2s;
+            mode = 2;
+            late = 0;
+            retry = now + backoff;
+        } else if (now >= retry) {
+            mode = 1;
+        } else {
+            return std::nullopt;
+        }
+        since = now;
+        return mode;
+    }
+
+private:
+    u32 mode{1};
+    u32 late{};
+    Clock::time_point last_present{};
+    Clock::time_point since{};
+    Clock::time_point retry{};
+    std::chrono::seconds backoff{2};
+};
 
 // Hyrule Warriors: Age of Imprisonment advances its simulation by a whole number of 60 Hz frames
 // per frame, read from a global, and waits that many vblanks itself. The global is 1 for one

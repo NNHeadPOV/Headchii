@@ -73,8 +73,7 @@ private:
 
 /// Whether DLSS takes Ocarina's picture in HDR, with the highlights above SDR white. The game does
 /// its own HDR tone mapping while it is told the display is HDR, so this follows the last status
-/// returned to this guest while HDR is allowed. EDEN_NX2_ZELDA_HDR=0 cuts the picture at
-/// SDR white as before.
+/// returned to this guest while HDR is allowed.
 [[nodiscard]] bool OcarinaTakesHdr();
 
 } // namespace Vulkan

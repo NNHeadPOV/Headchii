@@ -1,6 +1,10 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -37,6 +41,12 @@ namespace Tegra {
 class GPU;
 }
 
+#ifdef LICHII_ENABLE_VTX_HLE
+namespace Vulkan::Nvn {
+class Context;
+}
+#endif
+
 namespace Vulkan {
 
 /// Returns the device the settings choose, or the first one if the saved index is out of range.
@@ -56,6 +66,10 @@ public:
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    [[nodiscard]] VideoCommon::Nvn::Sink* NvnSink() override;
+#endif
 
     VideoCore::RasterizerInterface* ReadRasterizer() override {
         return &rasterizer;
@@ -156,6 +170,9 @@ private:
     FrameGen frame_gen;
 #endif
     std::optional<TurboMode> turbo_mode;
+#ifdef LICHII_ENABLE_VTX_HLE
+    std::unique_ptr<Nvn::Context> nvn_context;
+#endif
 
     Frame applet_frame;
 

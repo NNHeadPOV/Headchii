@@ -474,6 +474,12 @@ void WindowsWindowFrame::HandleEvent(QWidget& window, QEvent* event) {
         SetWindowPos(reinterpret_cast<HWND>(window.internalWinId()), nullptr, 0, 0, 0, 0,
                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    // Leaving fullscreen, Qt restores the style from before it. If a modal window blocked this one
+    // then, that style has WS_DISABLED, and nothing takes it off again.
+    if (event->type() == QEvent::WindowStateChange && window.internalWinId() &&
+        !window.isFullScreen() && QApplication::activeModalWidget() == nullptr) {
+        EnableWindow(reinterpret_cast<HWND>(window.internalWinId()), TRUE);
+    }
 }
 
 void WindowsWindowFrame::ScheduleGeometrySync(QWidget& window) {
