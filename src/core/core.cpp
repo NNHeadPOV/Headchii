@@ -18,6 +18,7 @@
 #include "common/cpu_features.h"
 #include "audio_core/audio_core.h"
 #include "common/fs/fs.h"
+#include "common/fs/path_util.h"
 #include "common/literals.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
@@ -62,6 +63,11 @@
 #include "core/hle/kernel/k_scheduler.h"
 #include "core/hle/kernel/k_system_control.h"
 #include "core/hle/kernel/kernel.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/hle/nvn/bridge.h"
+#include "core/hle/nvn/hle_running.h"
+#include "core/hle/nvn/hle_runtime.h"
+#endif
 #include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/service/acc/profile_manager.h"
@@ -601,6 +607,12 @@ struct System::Impl {
         if (profile_manager->IsScratch()) {
             return SystemResultStatus::ErrorSystemFiles;
         }
+        // All frontends must check before InitTempStorage opens the root for writing.
+        if (!Common::FS::CanUseSaveDirectory()) {
+            LOG_ERROR(Core, "Selected save directory unavailable: {}",
+                      Common::FS::GetEdenPathString(Common::FS::EdenPath::SaveDir));
+            return SystemResultStatus::ErrorSystemFiles;
+        }
 
         VideoCommon::StutterTrace::BootMarker("boot_start");
         EnsureFilesystem();
@@ -617,6 +629,9 @@ struct System::Impl {
         Nx2Debug::NoteSettings();
         Kernel::KSystemControl::SetApplicationProgramId(switch2_program_id.value_or(0));
         Settings::SetCurrentProgramIsSwitch2(switch2_program);
+#ifdef LICHII_ENABLE_VTX_HLE
+        Settings::SetNvnFallbackReason({});
+#endif
         Settings::SetAstcRecompressionOverride(std::nullopt);
         Network::LocalRedirect::Configure();
 
@@ -710,6 +725,13 @@ struct System::Impl {
         }
 
         kernel.SetApplicationProcess(process->GetHandle());
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (Settings::ResolveNvnHle().hle && !NvnHle::HleRenderEntryReady()) {
+            const char* reason = "This game has no supported NVN graphics entry point.";
+            Settings::SetNvnFallbackReason(reason);
+            LOG_WARNING(Core, "[nvn] Using the emulated GPU: {}", reason);
+        }
+#endif
 #ifdef HAS_HYPERVISOR
         const bool has_hypervisor = static_cast<bool>(process->GetHandle()->GetMemory().GetHypervisor());
         if (has_hypervisor && !cpu_manager.Initialize(process->GetHandle())) {
@@ -762,6 +784,11 @@ struct System::Impl {
             ShutdownMainProcess();
             return init_result;
         }
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (NvnHle::HleRenderEntryReady() && gpu_core->Renderer().NvnSink()) {
+            process->GetHandle()->GetMemory().EnablePageTracker();
+        }
+#endif
         // Waiting for GPU before initializing CPU
 #ifdef HAS_HYPERVISOR
         if (!has_hypervisor)
@@ -842,6 +869,12 @@ struct System::Impl {
         // every stop). Keep guest threads from running again first; the wait for running ones
         // comes after the GPU has released any that it holds in host code.
         kernel.RequestSuspendEmulation();
+#ifdef LICHII_ENABLE_VTX_HLE
+        const bool nvn_active = NvnHle::Bridge::Shutdown();
+        if (nvn_active) {
+            NvnHle::Hle::Runtime::Instance().Shutdown();
+        }
+#endif
         is_powered_on = false;
         exit_locked = false;
         exit_requested = false;
@@ -867,6 +900,11 @@ struct System::Impl {
             // a close during the boot shader load, the guest cores never started).
             service_manager->Close();
         }
+        if (guest_cores_started) {
+            kernel.WaitForStartingServices();
+            // AM may just have started the game.
+            kernel.SuspendEmulation(true);
+        }
         kernel.CloseServices();
         if (guest_cores_started) {
             // Services that are still starting wait for others on the host threads, so those give
@@ -876,6 +914,7 @@ struct System::Impl {
                 service_manager->Close();
             }
         }
+        kernel.WaitForHostServices();
         applet_manager.DropPendingProcess();
         kernel.ShutdownCores();
         // Each step done tells the frontend the teardown still moves (see
@@ -893,6 +932,11 @@ struct System::Impl {
         audio_core.reset();
         Common::NoteShutdownProgress();
         gpu_core.reset();
+#ifdef LICHII_ENABLE_VTX_HLE
+        if (nvn_active) {
+            NvnHle::Hle::Runtime::Instance().Release();
+        }
+#endif
         Common::NoteShutdownProgress();
         host1x_core.reset();
         perf_stats.reset();
@@ -1048,7 +1092,10 @@ System::~System() {
     if (!impl->kernel.FinishShutdown()) {
         // Leaked on purpose: a thread that never finished still uses it, and joining it hangs.
         static_cast<void>(impl.release());
+        return;
     }
+    // The timing thread registers with the kernel, which is destroyed before core_timing.
+    impl->core_timing.Reset();
 }
 
 CpuManager& System::GetCpuManager() {

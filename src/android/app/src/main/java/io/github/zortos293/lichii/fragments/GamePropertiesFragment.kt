@@ -51,6 +51,7 @@ import io.github.zortos293.lichii.utils.GameHelper
 import io.github.zortos293.lichii.utils.GameIconUtils
 import io.github.zortos293.lichii.utils.GpuDriverHelper
 import io.github.zortos293.lichii.utils.MemoryUtil
+import io.github.zortos293.lichii.utils.NativeConfig
 import io.github.zortos293.lichii.utils.collect
 import java.io.BufferedOutputStream
 import java.io.File
@@ -601,6 +602,12 @@ class GamePropertiesFragment : Fragment() {
                     }
 
                     if (savesFolderFile != null) {
+                        if (!NativeConfig.canUseSaveDirectory() ||
+                            savesFolder != File(args.game.saveDir)
+                        ) {
+                            cacheSaveDir.deleteRecursively()
+                            return@newInstance getString(R.string.import_failed)
+                        }
                         savesFolder.deleteRecursively()
                         savesFolder.mkdir()
                         savesFolderFile.copyRecursively(savesFolder)

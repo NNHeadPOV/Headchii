@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "data_dialog.h"
+#include "common/fs/path_util.h"
 #include "frontend_common/data_manager.h"
+#include "frontend_common/save_move.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
@@ -16,6 +18,7 @@
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
 #include <QPushButton>
@@ -320,6 +323,14 @@ void DataWidget::scan() {
 std::optional<std::string> DataWidget::selectProfile() {
     std::string user_id{};
     if (m_dir == FrontendCommon::DataManager::DataDir::Saves) {
+        const auto& root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+        if (!Common::FS::CanUseSaveDirectory() ||
+            !FrontendCommon::SaveTreeMark::Active().Acquire(root)) {
+            QMessageBox::warning(this, tr("Save Data Directory"),
+                                 tr("The selected save directory is unavailable. Reconnect "
+                                    "the drive or choose another directory in Settings."));
+            return std::nullopt;
+        }
         user_id = GetProfileIDString();
         if (user_id.empty())
             return std::nullopt;

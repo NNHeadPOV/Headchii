@@ -15,6 +15,7 @@
 #include "common/fs/path_util.h"
 #include "common/scope_exit.h"
 #include "frontend_common/data_manager.h"
+#include "frontend_common/save_move.h"
 #include "tests/common/restore_eden_path.h"
 
 namespace fs = std::filesystem;
@@ -80,6 +81,81 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("Data Manager never recreates a disconnected save root",
+          "[frontend_common][data_manager]") {
+    const SaveDirFixture fixture;
+    const std::string user_id = "00000000000000010000000000000000";
+    const auto root = Common::FS::GetEdenPath(EdenPath::SaveDir);
+    const auto offline = fixture.Root() / "offline";
+    const auto target = fixture.TargetDir(user_id);
+    SaveDirFixture::WriteFile(target / "save.bin", "original");
+    fs::rename(root, offline);
+    CHECK(DM::GetDataDirString(DM::DataDir::Saves, user_id) ==
+          Common::FS::PathToUTF8String(target));
+    REQUIRE_FALSE(fs::exists(root));
+    CHECK(DM::ClearDir(DM::DataDir::Saves, user_id) == 0);
+    REQUIRE_FALSE(fs::exists(root));
+    bool called = false;
+    CHECK_FALSE(DM::AtomicReplaceDataDir(DM::DataDir::Saves, user_id, [&](const fs::path&) {
+        called = true;
+        return true;
+    }));
+    CHECK_FALSE(called);
+    REQUIRE_FALSE(fs::exists(root));
+    fs::rename(offline, root);
+    CHECK(SaveDirFixture::ReadFile(target / "save.bin") == "original");
+    REQUIRE(DM::AtomicReplaceDataDir(DM::DataDir::Saves, user_id, [](const fs::path& stage) {
+        SaveDirFixture::WriteFile(stage / "save.bin", "replacement");
+        return true;
+    }));
+    CHECK(SaveDirFixture::ReadFile(target / "save.bin") == "replacement");
+    CHECK(DM::ClearDir(DM::DataDir::Saves, user_id) > 0);
+    CHECK(fs::is_empty(target));
+}
+
+#ifndef _WIN32
+TEST_CASE("Data Manager holds a reconnected save tree throughout each write",
+          "[frontend_common][data_manager]") {
+    const SaveDirFixture fixture;
+    const std::string user_id = "00000000000000010000000000000000";
+    const auto root = Common::FS::GetEdenPath(EdenPath::SaveDir);
+    const auto offline = fixture.Root() / "offline";
+    const auto target = fixture.TargetDir(user_id);
+    SaveDirFixture::WriteFile(target / "save.bin", "original");
+    fs::rename(root, offline);
+    FrontendCommon::SaveTreeMark startup;
+    REQUIRE(startup.Acquire(root));
+    fs::rename(offline, root);
+    {
+        FrontendCommon::SaveTreeMark migration;
+        REQUIRE(migration.BeginMove(root));
+        CHECK(DM::ClearDir(DM::DataDir::Saves, user_id) == 0);
+        bool called = false;
+        CHECK_FALSE(DM::AtomicReplaceDataDir(DM::DataDir::Saves, user_id, [&](const fs::path&) {
+            called = true;
+            return true;
+        }));
+        CHECK_FALSE(called);
+        CHECK(DM::GetDataDirString(DM::DataDir::Saves, "other") ==
+              Common::FS::PathToUTF8String(fixture.TargetDir("other")));
+        CHECK_FALSE(fs::exists(fixture.TargetDir("other")));
+        CHECK(SaveDirFixture::ReadFile(target / "save.bin") == "original");
+        CHECK_FALSE(SaveDirFixture::HasImportArtifacts(target.parent_path()));
+    }
+    bool blocked = false;
+    REQUIRE(DM::AtomicReplaceDataDir(DM::DataDir::Saves, user_id, [&](const fs::path& stage) {
+        FrontendCommon::SaveTreeMark migration;
+        blocked = !migration.BeginMove(root);
+        SaveDirFixture::WriteFile(stage / "save.bin", "replacement");
+        return true;
+    }));
+    CHECK(blocked);
+    CHECK(SaveDirFixture::ReadFile(target / "save.bin") == "replacement");
+    FrontendCommon::SaveTreeMark after;
+    CHECK(after.BeginMove(root));
+}
+#endif
 
 TEST_CASE("AtomicReplaceDataDir preserves live data when callback returns false",
           "[frontend_common][data_manager]") {

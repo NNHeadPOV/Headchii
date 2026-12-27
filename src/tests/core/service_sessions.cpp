@@ -1,15 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/scope_exit.h"
 #include "core/hle/ipc.h"
@@ -82,6 +85,22 @@ private:
     }
 };
 
+/// Writes its replies although the test's system isn't powered on.
+class AnsweringParent final : public Service::SessionRequestHandler {
+public:
+    explicit AnsweringParent(Core::System& system)
+        : SessionRequestHandler{system.Kernel(), "test:answering"}, parent{system} {}
+
+    Result HandleSyncRequest(Kernel::KServerSession&, Service::HLERequestContext& ctx) override {
+        parent.InvokeRequest(ctx);
+        (void)ctx.WriteToOutgoingCommandBuffer();
+        return ResultSuccess;
+    }
+
+private:
+    Parent parent;
+};
+
 struct Reply {
     Result result;
     Kernel::Handle handle;
@@ -147,6 +166,58 @@ public:
         return {Result{tls[10]}, tls[3], tls[4]};
     }
 
+    /// Leaves room for this many more handles.
+    void FillHandles(size_t left) {
+        auto& handles = context.process->GetHandleTable();
+        while (handles.GetCount() + left < handles.GetTableSize()) {
+            REQUIRE(handles.Add(kernel, &filling.emplace_back(), &thread).IsSuccess());
+        }
+    }
+
+    void DropFilling() {
+        for (const Kernel::Handle handle : filling) {
+            REQUIRE(Close(handle));
+        }
+        filling.clear();
+    }
+
+    size_t Handles() const {
+        return context.process->GetHandleTable().GetCount();
+    }
+
+    /// A session whose requests go through the kernel to the server.
+    Kernel::KClientSession& Connect(Service::SessionRequestHandlerPtr handler) {
+        auto session_manager = std::make_shared<Service::SessionRequestManager>(kernel, *server);
+        session_manager->SetSessionHandler(std::move(handler));
+        Kernel::KClientSession* session{};
+        REQUIRE(Service::CreateSession(&session, kernel, *server, std::move(session_manager))
+                    .IsSuccess());
+        return *session;
+    }
+
+    static std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> CmifRequest(u32 command) {
+        IPC::CommandHeader header{};
+        header.type.Assign(IPC::CommandType::Request);
+        header.data_size.Assign(8);
+        std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+        std::memcpy(words.data(), &header, sizeof(header));
+        words[4] = 0x49434653; // "SFCI"
+        words[6] = command;
+        return words;
+    }
+
+    /// Sends a request as a guest thread does. The reply is in Message().
+    Result Send(Kernel::KClientSession& session, u32 command) {
+        const auto words = CmifRequest(command);
+        tls.fill(0xa5a5a5a5);
+        std::memcpy(tls.data(), words.data(), sizeof(words));
+        return session.SendSyncRequest(kernel, 0, 0);
+    }
+
+    std::span<const u32, IPC::COMMAND_BUFFER_LENGTH> Message() const {
+        return std::span{tls}.first<IPC::COMMAND_BUFFER_LENGTH>();
+    }
+
     bool Close(Kernel::Handle handle) {
         return context.process->GetHandleTable().Remove(kernel, handle);
     }
@@ -158,8 +229,11 @@ public:
 
     /// The server drops its end of a closed session on its own thread.
     bool SessionsReturn() const {
+        return SessionsReturn(sessions_before);
+    }
+    bool SessionsReturn(s64 expected) const {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-        while (Sessions() != sessions_before) {
+        while (Sessions() != expected) {
             if (std::chrono::steady_clock::now() > deadline) {
                 return false;
             }
@@ -173,13 +247,7 @@ public:
 
 private:
     void SendCmif(Service::ServiceFrameworkBase& service, u32 command) {
-        IPC::CommandHeader header{};
-        header.type.Assign(IPC::CommandType::Request);
-        header.data_size.Assign(8);
-        std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
-        std::memcpy(words.data(), &header, sizeof(header));
-        words[4] = 0x49434653; // "SFCI"
-        words[6] = command;
+        auto words = CmifRequest(command);
         Send(words, [&](auto& request) { service.InvokeRequest(request); });
     }
 
@@ -200,6 +268,7 @@ private:
     std::jthread server_thread;
     std::shared_ptr<Service::SessionRequestManager> manager;
     s64 sessions_before{};
+    std::vector<Kernel::Handle> filling;
 };
 
 constexpr u32 OpenVideoDecoderSession = 902;
@@ -289,4 +358,44 @@ TEST_CASE("A service without a session left replies with the kernel's error",
         CHECK(child.handle == 0);
         CHECK(client.SessionsReturn());
     }
+}
+
+TEST_CASE("A reply whose handles the caller has no room for leaves nothing behind",
+          "[core][service][sessions]") {
+    Client client;
+    auto& session = client.Connect(std::make_shared<AnsweringParent>(client.context.system));
+    const s64 connected = client.Sessions();
+    struct Case {
+        u32 command;
+        size_t handles; ///< In the reply
+    };
+    // One session; an event to copy and a session; two sessions.
+    const Case tried = GENERATE(Case{0, 1}, Case{2, 2}, Case{3, 2});
+    CAPTURE(tried.command);
+
+    for (size_t left = 0; left < tried.handles; ++left) {
+        CAPTURE(left);
+        client.FillHandles(left);
+        const size_t handles = client.Handles();
+        // As from the kernel's own replies: the request itself fails. No reply is written.
+        CHECK(client.Send(session, tried.command) == Kernel::ResultOutOfHandles);
+        CHECK(std::ranges::equal(client.Message(), Client::CmifRequest(tried.command)));
+        CHECK(client.Handles() == handles);
+        CHECK(client.SessionsReturn(connected));
+        client.DropFilling();
+    }
+
+    // The session goes on, and the same command works once there is room.
+    client.FillHandles(tried.handles);
+    const size_t handles = client.Handles();
+    REQUIRE(client.Send(session, tried.command) == ResultSuccess);
+    CHECK(client.Handles() == handles + tried.handles);
+    for (size_t i = 0; i < tried.handles; ++i) {
+        CHECK(client.Close(client.Message()[3 + i]));
+    }
+    CHECK(client.SessionsReturn(connected));
+    client.DropFilling();
+
+    session.Close(client.kernel);
+    CHECK(client.SessionsReturn());
 }

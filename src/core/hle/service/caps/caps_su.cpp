@@ -74,12 +74,19 @@ void IScreenShotApplicationService::CaptureAndSaveScreenshot(AlbumReportOption r
     Layout::FramebufferLayout layout =
         Layout::DefaultFrameLayout(screenshot_width, screenshot_height);
 
-    Capture::ScreenShotAttribute attribute{};
-    attribute.orientation = Capture::AlbumImageOrientation::None;
+    AlbumFileDateTime date{};
+    if (manager->GetCurrentDate(date).IsError()) {
+        LOG_ERROR(Service_Capture, "Could not get the screenshot date");
+        return;
+    }
+    const u64 title_id = system.GetApplicationProcessProgramID();
+    using Pixels = std::array<u8, screenshot_width * screenshot_height * bytes_per_pixel>;
+    auto pixels = std::make_shared<Pixels>();
 
     renderer.RequestScreenshot(
-        image_data.data(),
-        [attribute, report_option, this](bool invert_y) {
+        pixels->data(),
+        [album = manager, pixels, date, title_id](bool invert_y) {
+            auto& image_data = *pixels;
             // Convert from BGRA to RGBA
             for (std::size_t i = 0; i < image_data.size(); i += bytes_per_pixel) {
                 const u8 temp = image_data[i];
@@ -88,11 +95,11 @@ void IScreenShotApplicationService::CaptureAndSaveScreenshot(AlbumReportOption r
             }
 
             Capture::ApplicationAlbumEntry entry{};
-            manager->FlipVerticallyOnWrite(invert_y);
+            album->FlipVerticallyOnWrite(invert_y);
             // This callback runs on a detached thread: an exception that escapes it ends the
             // process, so a failed save must only be logged (#2631).
             try {
-                manager->SaveScreenShot(entry, attribute, report_option, image_data, {});
+                album->SaveImage(entry, image_data, title_id, date);
             } catch (const std::exception& e) {
                 LOG_ERROR(Service_Capture, "Saving the screenshot failed: {}", e.what());
             } catch (...) {

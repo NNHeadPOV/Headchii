@@ -96,12 +96,6 @@ void Process::Terminate() {
     }
 }
 
-void Process::ResetSignal() {
-    if (m_process) {
-        m_process->Reset(m_system.Kernel());
-    }
-}
-
 bool Process::IsRunning() const {
     if (m_process) {
         const auto state = m_process->GetState();

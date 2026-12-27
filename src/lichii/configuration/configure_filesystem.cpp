@@ -330,12 +330,33 @@ void ConfigureFilesystem::ChangeSaveDirectory(const std::filesystem::path& from,
                     tr("This folder does not exist or cannot be opened:\n%1").arg(text(to)));
     }
 
+    // A reload may have selected a tree that was busy. Register it before
+    // inspecting or copying saves, even if the previous registration still exists.
+    if (!SaveTreeMark::Active().Acquire(from) && fs::is_directory(from, ec)) {
+        return stay(tr("Migrate Save Data"),
+                    tr("Could not lock the source. Close other windows using it "
+                       "and check folder permissions."));
+    }
+
     std::string error;
     switch (LookForSaves(from, error)) {
     case SavesFound::None:
         return use();
     case SavesFound::CannotCheck:
-        // Going on would look as if every save were gone.
+        if (!fs::is_directory(from, ec)) {
+            const auto reply = QMessageBox::warning(
+                parent, tr("Save Data Directory"),
+                tr("The current save directory is unavailable:\n%1\n\n"
+                   "Switch to this directory without copying any saves?\n%2\n\n"
+                   "Games will use only the saves at the new location. Reconnecting the "
+                   "old drive will not switch back automatically.")
+                    .arg(text(from), text(to)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (reply == QMessageBox::Yes) {
+                use();
+            }
+            return;
+        }
         return stay(tr("Migrate Save Data"),
                     tr("It could not be checked whether there is save data in the old location. If "
                        "it is on another drive, connect that drive.") +

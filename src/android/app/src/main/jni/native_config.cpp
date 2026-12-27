@@ -615,6 +615,10 @@ jstring Java_io_github_zortos293_lichii_utils_NativeConfig_getSaveDir(JNIEnv* en
         Common::FS::GetEdenPathString(Common::FS::EdenPath::SaveDir));
 }
 
+jboolean Java_io_github_zortos293_lichii_utils_NativeConfig_canUseSaveDirectory(JNIEnv*, jobject) {
+    return Common::FS::CanUseSaveDirectory();
+}
+
 jstring Java_io_github_zortos293_lichii_utils_NativeConfig_getDefaultSaveDir(JNIEnv* env, jobject obj) {
     return Common::Android::ToJString(env,
         Common::FS::GetEdenPathString(Common::FS::EdenPath::NANDDir));

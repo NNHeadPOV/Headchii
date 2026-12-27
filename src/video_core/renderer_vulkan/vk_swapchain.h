@@ -31,6 +31,21 @@ namespace Vulkan {
 class Device;
 class Scheduler;
 
+#ifdef LICHII_ENABLE_VTX_HLE
+struct SwapchainAcquire {
+    std::size_t semaphore;
+    bool wait_for_scheduler;
+};
+
+[[nodiscard]] constexpr SwapchainAcquire PlanSwapchainAcquire(
+    u32 frame_index, std::size_t image_count, std::optional<u32> external_frame) {
+    if (external_frame) {
+        return {image_count + *external_frame, false};
+    }
+    return {frame_index, true};
+}
+#endif
+
 /// The HDR swapchain pair the surface lists: the preferred encoding, else the other one, else
 /// nullopt (present SDR).
 std::optional<VkSurfaceFormatKHR> ChooseHdrSurfaceFormat(
@@ -64,7 +79,12 @@ public:
     /// `may_flush`: false on the async present thread (see Scheduler::Wait).
     /// `game_frame_presents`: how many presents show this game frame, its generated frames
     /// included; Frame Pacing Mode targets game frames.
+#ifdef LICHII_ENABLE_VTX_HLE
+    bool AcquireNextImage(bool may_flush = true, u32 game_frame_presents = 1,
+                          std::optional<u32> external_frame = std::nullopt);
+#else
     bool AcquireNextImage(bool may_flush = true, u32 game_frame_presents = 1);
+#endif
 
     /// The surface reports another size than the swapchain has (a display that changed under it).
     bool SurfaceExtentChanged() const;
@@ -214,7 +234,11 @@ public:
     }
 
     VkSemaphore CurrentPresentSemaphore() const {
+#ifdef LICHII_ENABLE_VTX_HLE
+        return *present_semaphores[acquire.semaphore];
+#else
         return *present_semaphores[frame_index];
+#endif
     }
 
     VkSemaphore CurrentRenderSemaphore() const {
@@ -270,6 +294,9 @@ private:
 
     u32 image_index{};
     u32 frame_index{};
+#ifdef LICHII_ENABLE_VTX_HLE
+    SwapchainAcquire acquire{0, true};
+#endif
 
     VkFormat image_view_format{};
     VkExtent2D extent{};

@@ -78,10 +78,22 @@ bool Ask(const SaveHook& hook, SaveStep step) {
     return !hook || hook(step);
 }
 
+// status follows links. An absent target is different from an absent entry,
+// including when "user" is the link and its "save" child cannot be reached.
+bool MissingSaveFolder(const fs::path& folder) {
+    std::error_code ec;
+    const auto missing = [&](const fs::path& path) {
+        return fs::symlink_status(path, ec).type() == fs::file_type::not_found &&
+               (!ec || ec == std::errc::no_such_file_or_directory);
+    };
+    const auto user = folder.parent_path();
+    return missing(user) || (fs::is_directory(user, ec) && missing(folder));
+}
+
 SavesFound LookInto(const fs::path& folder, std::string& error) {
     std::error_code ec;
     const fs::file_type type = fs::status(folder, ec).type();
-    if (type == fs::file_type::not_found) {
+    if (type == fs::file_type::not_found && MissingSaveFolder(folder)) {
         return SavesFound::None;
     }
     if (type == fs::file_type::directory) {
@@ -178,9 +190,10 @@ bool SyncCopy(const fs::path& path, bool directory, std::string& error) {
 
 bool CopyList(const SaveList& list, const fs::path& to, const SaveHook& hook, std::string& error) {
     std::error_code ec;
-    fs::create_directories(to, ec);
-    if (ec) {
-        return Fail(error, "Could not make the folder", to, ec);
+    // The caller already created the private staging directory. Never recreate
+    // its parents if the selected drive disappears during the copy.
+    if (!fs::is_directory(to, ec)) {
+        return Fail(error, "Could not read the folder", to, ec);
     }
     for (const fs::path& folder : list.folders) { // Sorted: a folder comes before those in it
         fs::create_directory(to / folder, ec);
@@ -319,7 +332,7 @@ bool RenameFolder(const fs::path& from, const fs::path& to, std::string& error) 
     return Fail(error, "Could not rename the copy to", to, ec);
 }
 
-// Match SaveDataFactory's spelling on both sides before merging. An empty source
+// Match SaveDataFactory's spelling before copying or merging. An empty source
 // parent and a destination's numbered save must use the same path in the copy
 // and in its verification list, even on case-sensitive volumes.
 fs::path CombinedName(const fs::path& name) {
@@ -339,12 +352,23 @@ fs::path CombinedName(const fs::path& name) {
         return fs::path{text};
     };
     auto it = name.begin();
-    if (it == name.end() || (*it != "account" && *it != "device")) {
+    if (it == name.end()) {
         return name;
     }
-    fs::path result = *it++;
-    if (result == "account" && it != name.end()) {
-        result /= hex(*it++, 32, false);
+    // The save namespace can come from a case-insensitive volume too.
+    // Only fold the factory's names, never names inside the save itself.
+    auto group = Common::FS::PathToUTF8String(*it++);
+    for (auto& c : group) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    if (group != "account" && group != "device" && group != "0000000000000000") {
+        return name;
+    }
+    fs::path result{group};
+    if (result != "device" && it != name.end()) {
+        result /= hex(*it++, 32, result == "0000000000000000");
     }
     if (it != name.end()) {
         result /= hex(*it++, 16, true);
@@ -357,19 +381,52 @@ fs::path CombinedName(const fs::path& name) {
 
 std::pair<std::string, std::string> SaveKeys(const fs::path& relative, bool directory);
 
-bool NormalizeSaveNames(SaveList& list, const std::set<std::string>& selected, std::string& error) {
+bool NormalizeSaveNames(const fs::path& root, SaveList& list, std::set<std::string>& selected,
+                        std::string& error) {
+    // A renamed future save must not shadow a legacy save. Protect the exact
+    // legacy ID too, so a renamed source cannot replace a canonical destination.
+    for (const auto& name : list.folders) {
+        const auto combined = CombinedName(name);
+        const auto [key, alias] = SaveKeys(combined, true);
+        if (key.starts_with("legacy/")) {
+            selected.insert(alias);
+        }
+        if (!key.starts_with("future/") && !key.starts_with("legacy/")) {
+            continue;
+        }
+        if (combined != name) {
+            // The destination may accept a spelling the source rejects. Protect
+            // the save whenever the factory already opens this exact folder.
+            std::error_code ec;
+            const auto factory = root / combined;
+            if (fs::symlink_status(factory, ec).type() == fs::file_type::not_found &&
+                (!ec || ec == std::errc::no_such_file_or_directory)) {
+                continue;
+            }
+            if (ec || !fs::equivalent(root / name, factory, ec)) {
+                return Fail(error, "Changing the case of this folder could hide another save",
+                            name, ec);
+            }
+        }
+        selected.insert(key);
+    }
     SaveList normalized;
     for (const auto& name : list.folders) {
         const auto combined = CombinedName(name);
-        if (combined != name && selected.contains(SaveKeys(name, true).first)) {
-            return Fail(error, "Changing the case of this folder could hide another save", name);
+        if (combined != name && selected.contains(SaveKeys(combined, true).first)) {
+            // On a case-insensitive tree the factory already opens this exact directory.
+            // Probe the actual pair since even sibling directories can have different policies.
+            std::error_code ec;
+            if (!fs::equivalent(root / name, root / combined, ec) || ec) {
+                return Fail(error, "Changing the case of this folder could hide another save", name);
+            }
         }
         if (!normalized.folders.insert(combined).second) {
             return Fail(error, "Two save folders differ only in case", name);
         }
     }
     for (const auto& [name, file] : list.files) {
-        const auto key = CombinedName(name);
+        const auto key = name.has_parent_path() ? CombinedName(name) : name;
         if (normalized.folders.contains(key) || !normalized.files.emplace(key, file).second) {
             return Fail(error, "Two save entries differ only in case", name);
         }
@@ -706,22 +763,34 @@ bool SaveTreeMark::Acquire([[maybe_unused]] const fs::path& path, bool* busy) {
     return true;
 }
 
-bool SaveTreeMark::PrepareForWrite([[maybe_unused]] const fs::path& path) {
-#ifndef _WIN32
+bool SaveTreeMark::PrepareForWrite(const fs::path& path) {
+#ifdef _WIN32
+    // The session lock covers other instances, but a drive can go offline.
+    std::error_code ec;
+    const auto folder = SaveFolder(path);
+    return fs::is_directory(path, ec) &&
+           (fs::is_directory(folder, ec) || MissingSaveFolder(folder));
+#else
     SaveTreeMark next;
     if (!next.Acquire(path) || next.root < 0) {
         return false;
     }
     if (next.saves < 0) {
+        if (!MissingSaveFolder(SaveFolder(path))) {
+            return false;
+        }
         std::error_code ec;
-        fs::create_directories(SaveFolder(path), ec);
+        fs::create_directory(path / "user", ec);
+        if (!ec) {
+            fs::create_directory(SaveFolder(path), ec);
+        }
         if (ec || !next.Acquire(path) || next.saves < 0) {
             return false;
         }
     }
     Swap(next);
-#endif
     return true;
+#endif
 }
 
 bool SaveTreeMark::BeginMove(const fs::path& path) {
@@ -824,6 +893,10 @@ SaveTarget LookAtSaveTarget(const fs::path& from, const fs::path& to, std::strin
         return SaveTarget::CannotCheck;
     }
 #endif
+    if (!fs::is_directory(to, ec)) {
+        error = Tell("Could not read the folder", to, ec);
+        return SaveTarget::CannotCheck;
+    }
     switch (LookInto(SaveFolder(to), error)) {
     case SavesFound::Some:
         return SaveTarget::Filled;
@@ -851,7 +924,7 @@ bool CopySaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
                    : Fail(error, "This is not a free place for a copy", target);
     }
     std::error_code ec;
-    fs::create_directories(target.parent_path(), ec);
+    fs::create_directory(target.parent_path(), ec);
     if (ec) {
         return Fail(error, "Could not make the folder", target.parent_path(), ec);
     }
@@ -859,9 +932,12 @@ bool CopySaves(const fs::path& from, const fs::path& to, const SaveHook& hook,
     if (copy.empty()) {
         return false;
     }
-    bool done = CopyUnchanged(
-        [&](SaveList& list) { return ListFolder(SaveFolder(from), {}, 0, list, error); }, copy,
-        hook, error);
+    const auto gather = [&](SaveList& list) {
+        std::set<std::string> selected;
+        return ListFolder(SaveFolder(from), {}, 0, list, error) &&
+               NormalizeSaveNames(SaveFolder(from), list, selected, error);
+    };
+    bool done = CopyUnchanged(gather, copy, hook, error);
     SaveTreeMark local;
     SaveTreeMark previous;
     auto& registration = destination ? *destination : local;
@@ -913,22 +989,11 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
         }
         // A renamed source can displace either side. A renamed destination
         // can only displace another destination save because the source wins.
-        const auto collect = [](const SaveList& side, std::set<std::string>& selected) {
-            for (const auto& name : side.folders) {
-                const auto [key, alias] = SaveKeys(name, true);
-                if (key.starts_with("legacy/") ||
-                    (key.starts_with("future/") && CombinedName(name) == name)) {
-                    selected.insert(alias);
-                }
-            }
-        };
         std::set<std::string> selected;
-        collect(there, selected);
-        if (!NormalizeSaveNames(there, selected, error)) {
+        if (!NormalizeSaveNames(SaveFolder(to), there, selected, error)) {
             return false;
         }
-        collect(list, selected);
-        if (!NormalizeSaveNames(list, selected, error)) {
+        if (!NormalizeSaveNames(SaveFolder(from), list, selected, error)) {
             return false;
         }
         std::set<std::string> taken;
@@ -978,7 +1043,9 @@ fs::path CombineSaves(const fs::path& from, const fs::path& to, const SaveHook& 
     }
     fs::path directory;
     std::error_code ec;
-    if (CopyUnchanged(gather, SaveFolder(copy), hook, error) &&
+    if (!fs::create_directory(copy / "user", ec) || !fs::create_directory(SaveFolder(copy), ec)) {
+        Fail(error, "Could not make the save folders in", copy, ec);
+    } else if (CopyUnchanged(gather, SaveFolder(copy), hook, error) &&
         SyncCopy(copy / "user", true, error) && SyncCopy(copy, true, error)) {
         for (int number = 1; number < 100 && directory.empty(); ++number) {
             const fs::path name = to / (number == 1 ? std::string{"Lichii saves"}

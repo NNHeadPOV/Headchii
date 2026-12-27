@@ -5,6 +5,7 @@ add_executable(zip_extract_tests
     zip_extract.cpp
     ../../frontend_common/data_manager.cpp
     ../../frontend_common/mod_manager.cpp
+    ../../frontend_common/save_move.cpp
     ../../qt_common/util/compress.cpp
     ../../qt_common/util/mod.cpp
 )

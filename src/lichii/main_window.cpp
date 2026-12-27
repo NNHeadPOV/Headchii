@@ -604,7 +604,6 @@ bool WriteNextendoProfile(Service::Account::ProfileManager& manager, const Commo
 // the old registration until the new one is held, as on Apply.
 std::unique_ptr<QtConfig> ReadWindowConfig(QWidget* window, bool startup = false) {
     using Common::FS::EdenPath;
-    const auto previous = Common::FS::GetEdenPath(EdenPath::SaveDir);
     auto loaded = std::make_unique<QtConfig>();
     const auto& selected = Common::FS::GetEdenPath(EdenPath::SaveDir);
     bool busy = false;
@@ -612,12 +611,8 @@ std::unique_ptr<QtConfig> ReadWindowConfig(QWidget* window, bool startup = false
         if (startup && busy) {
             throw std::runtime_error("Another Lichii is moving saves. Try again when it finishes.");
         }
-        if (!startup) {
-            Common::FS::SetEdenPath(EdenPath::SaveDir, previous);
-            if (Common::FS::GetEdenPath(EdenPath::SaveDir) != previous) {
-                LOG_ERROR(Frontend, "Previous save directory is unavailable after settings reload");
-            }
-        }
+        // Keep the selection even if another profile is moving saves. A later
+        // settings save would otherwise persist the old path over the restored one.
         // Let the caller replace the config and restore its lists before
         // the dialog runs its own event loop.
         QTimer::singleShot(0, window, [window] {
@@ -1076,19 +1071,23 @@ void MainWindow::AmiiboSettingsRequestExit() {
 }
 
 void MainWindow::ControllerSelectorReconfigureControllers(
-    const Core::Frontend::ControllerParameters& parameters) {
-    controller_applet =
+    const Core::Frontend::ControllerParameters& parameters,
+    const std::function<void(bool)>& callback) {
+    // A game that replaces the applet can open the next dialog from this one's event loop.
+    auto* const dialog =
         new QtControllerSelectorDialog(this, parameters, input_subsystem.get(), *QtCommon::system);
+    controller_applet = dialog;
     SCOPE_EXIT {
-        controller_applet->deleteLater();
-        controller_applet = nullptr;
+        dialog->deleteLater();
+        if (controller_applet == dialog) {
+            controller_applet = nullptr;
+        }
     };
 
-    controller_applet->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint |
-                                      Qt::WindowStaysOnTopHint | Qt::WindowTitleHint |
-                                      Qt::WindowSystemMenuHint);
-    controller_applet->setWindowModality(Qt::WindowModal);
-    bool is_success = controller_applet->exec() != QDialog::Rejected;
+    dialog->setWindowFlags(Qt::Dialog | Qt::CustomizeWindowHint | Qt::WindowStaysOnTopHint |
+                           Qt::WindowTitleHint | Qt::WindowSystemMenuHint);
+    dialog->setWindowModality(Qt::WindowModal);
+    const bool is_success = dialog->exec() != QDialog::Rejected;
 
     // Don't forget to apply settings.
     QtCommon::system->HIDCore().DisableAllControllerConfiguration();
@@ -1097,7 +1096,7 @@ void MainWindow::ControllerSelectorReconfigureControllers(
 
     UpdateStatusButtons();
 
-    emit ControllerSelectorReconfigureFinished(is_success);
+    callback(is_success);
 }
 
 void MainWindow::ControllerSelectorRequestExit() {
@@ -3169,16 +3168,16 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
     if (QtCommon::emu_thread != nullptr)
         ShutdownGame(tr("The next game starts when this finishes"));
 
-#ifndef _WIN32
     // Refresh the registration if a drive returned or settings were reloaded.
     const auto& location = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
     if (!FrontendCommon::SaveTreeMark::Active().PrepareForWrite(location)) {
-        QMessageBox::warning(this, tr("Save Data Directory"),
-                             tr("Could not lock the save directory. Check the location "
-                                "and close any Lichii moving saves."));
+        QMessageBox::warning(
+            this, tr("Save Data Directory"),
+            tr("The selected save directory is unavailable or in use:\n%1\n\n"
+               "Reconnect the drive or close any Lichii moving saves, then try again.")
+                .arg(QString::fromStdString(Common::FS::PathToUTF8String(location))));
         return false;
     }
-#endif
     if (!render_window->InitRenderTarget())
         return false;
 
@@ -3702,6 +3701,11 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         return;
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
+
+    if (const auto reason = ConfigurationShared::NvnFallbackMessage(); !reason.isEmpty()) {
+        Spotlight::StartupPrompt::Notify(this, Spotlight::StartupPrompt::Tone::Warning,
+                                         tr("Using Emulated GPU instead"), reason);
+    }
 
     const auto report_program_id = QtCommon::system->GetApplicationProcessProgramID();
     booted_program_id = report_program_id != 0 ? report_program_id : title_id;
@@ -4792,7 +4796,7 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         }
     } else if (loader->GetFileType() == Loader::FileType::NUP) {
         // A NUP is never installed either: its loader gives the RomFS with the newest update
-        // already merged over the base.
+        // left on in Add-Ons already merged over the base.
         title_id = program_id;
         if (loader->ReadRomFS(romfs) != Loader::ResultStatus::Success || romfs == nullptr) {
             failed();
@@ -4820,6 +4824,10 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         const FileSys::PatchManager pm{title_id, QtCommon::system->GetFileSystemController(),
                                        installed};
         romfs = pm.PatchRomFS(base_nca.get(), base_nca->GetRomFS(), type, packed_update_raw, false);
+    }
+    if (romfs == nullptr) {
+        failed();
+        return;
     }
 
     const auto dump_dir =
@@ -5851,9 +5859,10 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
             loading_screen->SetBigPictureMode(true);
         }
         game_list->SetBigPictureViewOverride(true);
-        ui->action_Grid_View->setChecked(true);
-        ui->action_Tree_View->setChecked(false);
-        ui->action_Carousel_View->setChecked(true);
+        const auto view = game_list->EffectiveViewMode();
+        ui->action_Grid_View->setChecked(view != Settings::GameListMode::TreeView);
+        ui->action_Tree_View->setChecked(view == Settings::GameListMode::TreeView);
+        ui->action_Carousel_View->setChecked(view == Settings::GameListMode::CarouselView);
         CheckIconSize();
         launcher->SetBigPictureMode(true);
         if (big_picture_nav != nullptr) {
@@ -6828,8 +6837,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
 
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied) {
         // Artwork saved before a failed save of the rest stays saved after Cancel: show it.
-        Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-        if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+        const bool is_powered_on = QtCommon::system->IsPoweredOn();
+        Settings::RestoreGlobalState(is_powered_on);
+        if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
             game_list->PopulateAsync(UISettings::values.game_dirs);
         }
         return;
@@ -6846,7 +6856,7 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     const bool is_powered_on = QtCommon::system->IsPoweredOn();
     Settings::RestoreGlobalState(is_powered_on);
     QtCommon::system->HIDCore().ReloadInputDevices();
-    if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+    if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
         game_list->PopulateAsync(UISettings::values.game_dirs);
     }
 

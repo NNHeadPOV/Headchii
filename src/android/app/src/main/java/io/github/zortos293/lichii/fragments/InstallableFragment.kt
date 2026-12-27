@@ -293,6 +293,10 @@ class InstallableFragment : Fragment() {
                                     continue
                                 }
 
+                                if (!NativeConfig.canUseSaveDirectory()) {
+                                    cacheSaveDir.deleteRecursively()
+                                    return@newInstance getString(R.string.import_failed)
+                                }
                                 val internalSaveFolder = File(
                                     "${NativeConfig.getSaveDir()}$baseSaveDir"
                                 )

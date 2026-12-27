@@ -91,6 +91,8 @@ void AndroidConfig::ReadPathValues() {
     }
     EndArray();
 
+    const bool using_nand = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir) ==
+                            Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir);
     const auto nand_dir_setting = ReadStringSetting(std::string("nand_directory"));
     if (!nand_dir_setting.empty()) {
         Common::FS::SetEdenPath(Common::FS::EdenPath::NANDDir, nand_dir_setting);
@@ -102,11 +104,11 @@ void AndroidConfig::ReadPathValues() {
     }
 
     const auto save_dir_setting = ReadStringSetting(std::string("save_directory"));
-    if (save_dir_setting.empty()) {
-        Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir,
-            Common::FS::GetEdenPathString(Common::FS::EdenPath::NANDDir));
-    } else {
-        Common::FS::SetEdenPath(Common::FS::EdenPath::SaveDir, save_dir_setting);
+    if (!save_dir_setting.empty()) {
+        Common::FS::LoadSaveDirectory(save_dir_setting);
+    } else if (using_nand) {
+        // An absent Android override must not erase the shared configuration's selection.
+        Common::FS::LoadSaveDirectory(Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir));
     }
 
     EndGroup();

@@ -206,6 +206,10 @@ add_library(shader_recompiler STATIC
 
 target_link_libraries(shader_recompiler PUBLIC common fmt::fmt sirit::sirit)
 
+if (LICHII_ENABLE_VTX_HLE)
+    add_subdirectory(vtx)
+endif()
+
 if (MSVC)
     target_compile_options(shader_recompiler PRIVATE
         /we4242 # 'identifier': conversion from 'type1' to 'type2', possible loss of data

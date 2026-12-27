@@ -5,6 +5,7 @@ add_executable(mod_install_error_tests
     mod_install_errors.cpp
     ../../frontend_common/data_manager.cpp
     ../../frontend_common/mod_manager.cpp
+    ../../frontend_common/save_move.cpp
     ../../qt_common/util/compress.cpp
     ../../qt_common/util/mod.cpp
 )

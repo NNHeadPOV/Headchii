@@ -22,6 +22,7 @@
 #include "common/settings.h"
 #include "frontend_common/config.h"
 #include "frontend_common/recommended_settings.h"
+#include "frontend_common/save_move.h"
 #include "tests/common/restore_eden_path.h"
 #include "tests/common/test_log.h"
 
@@ -101,7 +102,7 @@ public:
     const std::filesystem::path path;
 };
 
-TEST_CASE("A committed save directory survives reopening the global config", "[config]") {
+TEST_CASE("A disconnected save directory survives restart and reconnection", "[config]") {
     using namespace Common::FS;
     const ConfigDirectory directory;
     const auto original = GetEdenPath(EdenPath::SaveDir);
@@ -115,9 +116,98 @@ TEST_CASE("A committed save directory survives reopening the global config", "[c
         REQUIRE(config.CommitSaveDirectory(saves));
         CHECK(GetEdenPath(EdenPath::SaveDir) == saves);
     }
+    const auto disconnected = directory.path / "offline";
+    std::filesystem::rename(saves, disconnected);
+    {
+        SetEdenPath(EdenPath::SaveDir, directory.path);
+        FileConfig offline{std::string{"qt-config"}};
+        CHECK(GetEdenPath(EdenPath::SaveDir) == saves);
+        CHECK_FALSE(CanUseSaveDirectory());
+        offline.SaveValues();
+        CHECK_FALSE(std::filesystem::exists(saves));
+    }
+    std::filesystem::rename(disconnected, saves);
     SetEdenPath(EdenPath::SaveDir, directory.path);
     FileConfig reopened{std::string{"qt-config"}};
     CHECK(GetEdenPath(EdenPath::SaveDir) == saves);
+    CHECK(CanUseSaveDirectory());
+}
+
+#ifndef _WIN32
+TEST_CASE("A busy save directory survives a settings reload and a later save", "[config]") {
+    using namespace Common::FS;
+    using FrontendCommon::SaveTreeMark;
+    const ConfigDirectory directory;
+    const auto original = GetEdenPath(EdenPath::SaveDir);
+    const auto nand = GetEdenPath(EdenPath::NANDDir);
+    SCOPE_EXIT {
+        Tests::RestoreEdenPath(EdenPath::SaveDir, original);
+        Tests::RestoreEdenPath(EdenPath::NANDDir, nand);
+    };
+    const auto fallback = directory.path / "nand";
+    const auto saves = directory.path / "selected";
+    REQUIRE(std::filesystem::create_directory(fallback));
+    REQUIRE(std::filesystem::create_directories(FrontendCommon::SaveFolder(saves)));
+    SetEdenPath(EdenPath::NANDDir, fallback);
+    SetEdenPath(EdenPath::SaveDir, fallback);
+    {
+        FileConfig config{std::string{"qt-config"}};
+        REQUIRE(config.CommitSaveDirectory(saves));
+    }
+
+    // A reload selects the busy tree while the window still holds its earlier registration.
+    SetEdenPath(EdenPath::SaveDir, fallback);
+    SaveTreeMark window;
+    REQUIRE(window.Acquire(fallback));
+    {
+        SaveTreeMark mover;
+        REQUIRE(mover.BeginMove(saves));
+        FileConfig reloaded{std::string{"qt-config"}};
+        const auto& selected = GetEdenPath(EdenPath::SaveDir);
+        REQUIRE(selected == saves);
+        bool busy = false;
+        REQUIRE_FALSE(window.Acquire(selected, &busy));
+        REQUIRE(busy);
+        CHECK_FALSE(window.PrepareForWrite(selected));
+        CHECK_FALSE(window.BeginMove(selected));
+        CHECK(selected == saves);
+        reloaded.SaveValues();
+        CHECK_FALSE(std::filesystem::exists(FrontendCommon::SaveFolder(fallback)));
+    }
+
+    SetEdenPath(EdenPath::SaveDir, fallback);
+    FileConfig reopened{std::string{"qt-config"}};
+    REQUIRE(GetEdenPath(EdenPath::SaveDir) == saves);
+    CHECK(window.PrepareForWrite(GetEdenPath(EdenPath::SaveDir)));
+    CHECK_FALSE(std::filesystem::exists(FrontendCommon::SaveFolder(fallback)));
+}
+#endif
+
+TEST_CASE("An unavailable save directory can be explicitly replaced", "[config]") {
+    using namespace Common::FS;
+    const ConfigDirectory directory;
+    const auto original = GetEdenPath(EdenPath::SaveDir);
+    const auto nand = GetEdenPath(EdenPath::NANDDir);
+    SCOPE_EXIT {
+        Tests::RestoreEdenPath(EdenPath::SaveDir, original);
+        Tests::RestoreEdenPath(EdenPath::NANDDir, nand);
+    };
+    SetEdenPath(EdenPath::NANDDir, directory.path);
+    const auto offline = directory.path / "offline";
+    {
+        FileConfig config{std::string{"qt-config"}};
+        LoadSaveDirectory(offline);
+        REQUIRE_FALSE(CanUseSaveDirectory());
+        CHECK_FALSE(config.CommitSaveDirectory(directory.path / "missing"));
+        CHECK(GetEdenPath(EdenPath::SaveDir) == offline);
+        REQUIRE(config.CommitSaveDirectory(directory.path));
+        config.SaveValues();
+    }
+    LoadSaveDirectory(offline);
+    FileConfig reopened{std::string{"qt-config"}};
+    CHECK(GetEdenPath(EdenPath::SaveDir) == directory.path);
+    CHECK(CanUseSaveDirectory());
+    CHECK_FALSE(std::filesystem::exists(offline));
 }
 
 TEST_CASE("A failed save location write leaves the live path alone", "[config]") {
@@ -885,6 +975,76 @@ TEST_CASE("Desktop game configs keep Quick settings but ignore the hidden backgr
         CHECK(values.bg_blue.UsingGlobal());
         Settings::RestoreGlobalState(false);
     }
+}
+
+TEST_CASE("VTX-HLE is opt-in and a game's graphics path overrides the global config",
+          "[config][renderer][vtxhle]") {
+    using Settings::GraphicsPath;
+    ConfigDirectory directory;
+    auto& path = Settings::values.graphics_path;
+    SCOPE_EXIT {
+        Settings::RestoreGlobalState(false);
+        path.SetValue(path.GetDefault());
+    };
+    {
+        FileConfig global{std::string{"qt-config"}};
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK_FALSE(path.RuntimeModifiable());
+        path.SetValue(GraphicsPath::Hle);
+        global.SaveValues();
+    }
+    path.SetValue(GraphicsPath::Emulated);
+    FileConfig global{std::string{"qt-config"}};
+    REQUIRE(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Hle);
+        path.SetGlobal(false);
+        path.SetValue(GraphicsPath::Emulated);
+        game.SaveValues();
+    }
+    Settings::RestoreGlobalState(false);
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    {
+        FileConfig game{std::string{"game"}, Config::ConfigType::PerGameConfig, true};
+        CHECK_FALSE(path.UsingGlobal());
+        CHECK(path.GetValue() == GraphicsPath::Emulated);
+        CHECK(path.GetValue(true) == GraphicsPath::Hle);
+    }
+    Settings::RestoreGlobalState(false);
+    path.SetValue(GraphicsPath::Emulated);
+    directory.Write("custom/other.ini",
+                    "[Renderer]\ngraphics_path\\use_global=false\n"
+                    "graphics_path\\default=false\ngraphics_path=0\n");
+    FileConfig other{std::string{"other"}, Config::ConfigType::PerGameConfig, true};
+    CHECK(path.GetValue() == GraphicsPath::Hle);
+    CHECK(path.GetValue(true) == GraphicsPath::Emulated);
+}
+
+TEST_CASE("VTX-HLE resolves the environment, graphics path and title at boot",
+          "[config][renderer][vtxhle]") {
+    using Settings::ChooseNvnHle;
+    using Settings::GraphicsPath;
+    using Settings::NvnHleReason;
+    CHECK_FALSE(ChooseNvnHle(nullptr, GraphicsPath::Emulated, true).hle);
+    CHECK(ChooseNvnHle(nullptr, GraphicsPath::Hle, true).hle);
+    for (const char* value : {"", "false", "2"}) {
+        CHECK_FALSE(ChooseNvnHle(value, GraphicsPath::Emulated, true).hle);
+        CHECK(ChooseNvnHle(value, GraphicsPath::Hle, true).reason == NvnHleReason::SettingHle);
+    }
+    const auto unsupported = ChooseNvnHle(nullptr, GraphicsPath::Hle, false);
+    CHECK_FALSE(unsupported.hle);
+    CHECK(unsupported.reason == NvnHleReason::NotSwitch2);
+    const auto disabled = ChooseNvnHle("0", GraphicsPath::Hle, true);
+    CHECK_FALSE(disabled.hle);
+    CHECK(disabled.reason == NvnHleReason::EnvironmentOff);
+    const auto enabled = ChooseNvnHle("1", GraphicsPath::Emulated, true);
+    CHECK(enabled.hle);
+    CHECK(enabled.reason == NvnHleReason::EnvironmentOn);
+    const auto forced_switch1 = ChooseNvnHle("1", GraphicsPath::Emulated, false);
+    CHECK_FALSE(forced_switch1.hle);
+    CHECK(forced_switch1.reason == NvnHleReason::NotSwitch2);
 }
 
 TEST_CASE("Legacy OpenGL renderer_backend configs fall back to Vulkan without shifting enum values",

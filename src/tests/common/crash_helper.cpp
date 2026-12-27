@@ -54,8 +54,11 @@ void Fail(std::string_view how) {
         // Nothing more can be allocated, also in the crash handler.
         const rlimit none{};
         setrlimit(RLIMIT_AS, &none);
-        while (std::malloc(16) != nullptr) {
-        }
+        // Clang removes a malloc whose result goes nowhere.
+        void* volatile block;
+        do {
+            block = std::malloc(16);
+        } while (block != nullptr);
         std::abort();
 #endif
     } else if (how == "recovered") {

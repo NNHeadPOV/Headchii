@@ -274,6 +274,13 @@ void SetAppDirectory(const std::string& app_directory);
  */
 void SetEdenPath(EdenPath eden_path, const std::filesystem::path& new_path);
 
+/// Load a saved selection even while its drive is offline. A new selection must
+/// still pass the directory check in SetEdenPath.
+void LoadSaveDirectory(const std::filesystem::path& path);
+
+/// A custom save root must already exist before creating anything below it.
+[[nodiscard]] bool CanUseSaveDirectory();
+
 /**
  * Creates all necessary Eden paths in the filesystem.
  */

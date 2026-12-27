@@ -18,6 +18,11 @@
 #include "core/hardware_properties.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/nx2_thread_stats.h"
+#ifdef LICHII_ENABLE_VTX_HLE
+#include "core/arm/dynarmic/nvn_scalar_svc.h"
+#include "core/hle/kernel/k_thread.h"
+#include "core/hle/nvn/bridge.h"
+#endif
 #include "dynarmic/interface/A64/config.h"
 #include "video_core/nx2_stutter_trace.h"
 
@@ -291,6 +296,25 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
 }
 
 void DynarmicCallbacks64::CallSVC(u32 svc) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    if (svc >= NvnHle::Thunk::SvcBase && m_parent.m_uses_wall_clock && !m_debugger_enabled) {
+        auto& system = m_parent.m_system;
+        auto* bridge = NvnHle::Bridge::ScalarCandidate(svc);
+        if (bridge && NvnHle::Bridge::CanRunScalar(
+                          system, m_parent, Kernel::GetCurrentThreadPointer(system.Kernel()),
+                          m_process, static_cast<u32>(m_parent.m_core_index)) &&
+            TryNvnScalarSvc(
+                *m_parent.m_jit, svc,
+                [&](u64 pc, auto& words) {
+                    return m_memory.TryReadNormalPage(pc, words.data(), sizeof(words));
+                },
+                [&](u64 pc, u64& cmd_va, const auto& values) {
+                    return bridge->TryHandleScalar(system, m_process, svc, pc, cmd_va, values);
+                })) {
+            return;
+        }
+    }
+#endif
     m_parent.m_svc = svc;
     m_parent.m_jit->HaltExecution(SupervisorCall);
 }

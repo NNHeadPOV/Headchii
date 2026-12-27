@@ -34,6 +34,12 @@
 #include <winioctl.h>
 #else
 #include <sys/stat.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 #endif
 
 namespace {
@@ -179,6 +185,37 @@ bool LinkFolder(const fs::path& folder, const fs::path& link) {
 
 } // Anonymous namespace
 
+TEST_CASE("A copy cannot recreate a disconnected save destination",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto before = SaveDirs::Read(dirs.from);
+    std::string error;
+    REQUIRE(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) == SaveTarget::Free);
+    const auto offline = dirs.root / "offline";
+    fs::rename(dirs.to, offline);
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) == SaveTarget::CannotCheck);
+    CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+    CHECK_FALSE(fs::exists(dirs.to));
+    CHECK(SaveDirs::Read(dirs.from) == before);
+
+    fs::rename(offline, dirs.to);
+    error.clear();
+    REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+    CHECK(SaveDirs::Read(dirs.to) == before);
+}
+
+TEST_CASE("A missing save root blocks play until it returns", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto disconnected = dirs.root / "offline";
+    fs::rename(dirs.from, disconnected);
+    FrontendCommon::SaveTreeMark active;
+    CHECK_FALSE(active.PrepareForWrite(dirs.from));
+    REQUIRE_FALSE(fs::exists(dirs.from));
+    fs::rename(disconnected, dirs.from);
+    REQUIRE(active.PrepareForWrite(dirs.from));
+    CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
+}
+
 TEST_CASE("Saves are copied to a place without any", "[frontend_common][save_move]") {
     const SaveDirs dirs;
     SECTION("Nothing there") {}
@@ -192,6 +229,116 @@ TEST_CASE("Saves are copied to a place without any", "[frontend_common][save_mov
     CHECK(SaveDirs::Read(dirs.to) == dirs.Old);
     CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
     CHECK(SaveDirs::Names(dirs.to / "user") == Names{"save"});
+}
+
+TEST_CASE("Migration uses the factory spelling for account and device folders",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const std::string title = "0100000000012300/0/Device/Keep.bin";
+    const std::string user = "abcdef01000000000000000000000000/";
+    SaveDirs::Write(dirs.from, "DEVICE/" + title, "device");
+    SaveDirs::Write(dirs.from, "Account/" + user + title, "account");
+    const auto before = SaveDirs::Read(dirs.from);
+    std::string error;
+    fs::path result;
+    SECTION("Copy") {
+        REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        result = dirs.to;
+    }
+    SECTION("Combine") {
+        dirs.FillTarget();
+        result = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        REQUIRE_FALSE(result.empty());
+        CHECK(SaveDirs::Read(dirs.to) == dirs.There);
+    }
+    const auto copied = SaveDirs::Read(result);
+    CHECK(copied.at("device/" + title) == "device");
+    CHECK(copied.at("account/" + user + title) == "account");
+    CHECK(SaveDirs::Read(dirs.from) == before);
+}
+
+TEST_CASE("A renamed device folder cannot hide the current destination save",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const std::string title = "0100000000012300/0/data";
+    SaveDirs::Write(dirs.from, "DEVICE/" + title, "source");
+    SaveDirs::Write(dirs.to, "device/" + title, "current");
+    const auto before = SaveDirs::Read(dirs.from);
+    const auto there = SaveDirs::Read(dirs.to);
+    std::string error;
+    const auto result = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+    if (fs::exists(FrontendCommon::SaveFolder(dirs.from) / "device" / title)) {
+        REQUIRE_FALSE(result.empty());
+        CHECK(SaveDirs::Read(result).at("device/" + title) == "source");
+    } else {
+        CHECK(result.empty());
+        CHECK(error.find("hide another save") != std::string::npos);
+    }
+    CHECK(SaveDirs::Read(dirs.from) == before);
+    CHECK(SaveDirs::Read(dirs.to) == there);
+}
+
+TEST_CASE("Migration spells save IDs as the factory opens them", "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const std::string legacy = "0000000000000000/abcdef01000000000000000000000000/";
+    const std::string canonical = "0000000000000000/ABCDEF01000000000000000000000000/";
+    const std::string mixed = "0400486024dec000/";
+    const std::string game = "0400486024DEC000/";
+    const std::string payload = "abcdef0100000000/Mixed.bin";
+    SaveDirs::Write(dirs.from, legacy + mixed + payload, "legacy");
+    SaveDirs::Write(dirs.from, "device/" + mixed + "0/" + payload, "device");
+    SaveDirs::Write(dirs.from, "account/ABCDEF01000000000000000000000000/" + mixed + "0/data",
+                    "account");
+    const auto before = SaveDirs::Read(dirs.from);
+    std::string error;
+    fs::path result;
+    SECTION("Copy") {
+        REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+        result = dirs.to;
+    }
+    SECTION("Combine") {
+        dirs.FillTarget();
+        result = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        REQUIRE_FALSE(result.empty());
+        CHECK(SaveDirs::Read(dirs.to) == dirs.There);
+    }
+    SECTION("A renamed legacy source cannot displace a canonical destination") {
+        SaveDirs::Write(dirs.to, canonical + game + "current.bin", "current");
+        const auto there = SaveDirs::Read(dirs.to);
+        const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        if (fs::exists(FrontendCommon::SaveFolder(dirs.from) / (canonical + game + payload))) {
+            REQUIRE_FALSE(both.empty());
+            const auto saved = SaveDirs::Read(both);
+            CHECK(saved.at(canonical + game + payload) == "legacy");
+            CHECK_FALSE(saved.contains(canonical + game + "current.bin"));
+        } else {
+            CHECK(both.empty());
+            CHECK(error.find("hide another save") != std::string::npos);
+        }
+        CHECK(SaveDirs::Read(dirs.from) == before);
+        CHECK(SaveDirs::Read(dirs.to) == there);
+        return;
+    }
+    SECTION("A copied future save cannot become active over a legacy save") {
+        SaveDirs::Write(dirs.from, "0000000000000000/00000000000000000000000000000000/" +
+                                       game + "current.bin", "current");
+        const auto active = "device/" + game + "0/" + payload;
+        if (fs::exists(FrontendCommon::SaveFolder(dirs.from) / active)) {
+            REQUIRE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+            CHECK(SaveDirs::Read(dirs.to).at(active) == "device");
+        } else {
+            CHECK_FALSE(FrontendCommon::CopySaves(dirs.from, dirs.to, {}, error));
+            CHECK(error.find("hide another save") != std::string::npos);
+            CHECK_FALSE(fs::exists(FrontendCommon::SaveFolder(dirs.to)));
+        }
+        return;
+    }
+    // Check the actual entries even when the local filesystem ignores case.
+    const auto copied = SaveDirs::Read(result);
+    CHECK(copied.at(canonical + game + payload) == "legacy");
+    CHECK(copied.at("device/" + game + "0/" + payload) == "device");
+    CHECK(copied.at("account/abcdef01000000000000000000000000/" + game + "0/data") == "account");
+    CHECK(SaveDirs::Read(dirs.from) == before);
 }
 
 TEST_CASE("A save move that fails at any step changes nothing", "[frontend_common][save_move]") {
@@ -276,6 +423,55 @@ TEST_CASE("A same-size rewrite with its old time is caught before installation",
     CHECK(SaveDirs::Read(dirs.from).at(name) == "new zelda");
 }
 
+TEST_CASE("An inactive source cannot displace an active mixed-case destination",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const std::string game = "0400486024DEC000";
+    std::string error;
+    // Change only an empty directory in the disposable fixture. Check actual
+    // lookups below since per-directory case policies are optional.
+    const auto source = FrontendCommon::SaveFolder(dirs.from) / "device";
+    const auto target = FrontendCommon::SaveFolder(dirs.to) / "device";
+    REQUIRE(fs::create_directories(source));
+    REQUIRE(fs::create_directories(target));
+#if defined(_WIN32) && defined(NTDDI_WIN10_19H1) && NTDDI_VERSION >= NTDDI_WIN10_19H1 && \
+    defined(FILE_CS_FLAG_CASE_SENSITIVE_DIR)
+    const HANDLE folder = CreateFileW(source.c_str(), FILE_WRITE_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (folder != INVALID_HANDLE_VALUE) {
+        FILE_CASE_SENSITIVE_INFO info{FILE_CS_FLAG_CASE_SENSITIVE_DIR};
+        (void)SetFileInformationByHandle(folder, FileCaseSensitiveInfo, &info, sizeof(info));
+        CloseHandle(folder);
+    }
+#elif defined(__linux__) && defined(FS_CASEFOLD_FL)
+    const int fd = ::open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        int flags{};
+        if (::ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0) {
+            flags |= FS_CASEFOLD_FL;
+            (void)::ioctl(fd, FS_IOC_SETFLAGS, &flags);
+        }
+        ::close(fd);
+    }
+#endif
+    const std::string mixed = "device/0400486024dec000/0/";
+    SaveDirs::Write(dirs.from, mixed + "stale.bin", "stale");
+    SaveDirs::Write(dirs.to, mixed + "current.bin", "current");
+    const auto before = SaveDirs::Read(dirs.from);
+    const auto there = SaveDirs::Read(dirs.to);
+    REQUIRE(before.at(mixed + "stale.bin") == "stale");
+    REQUIRE(there.at(mixed + "current.bin") == "current");
+    if (fs::exists(source / game / "0") || !fs::exists(target / game / "0")) {
+        SKIP("The temporary volume does not provide these two case policies");
+    }
+    CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
+    CHECK(error.find("hide another save") != std::string::npos);
+    CHECK(SaveDirs::Read(dirs.from) == before);
+    CHECK(SaveDirs::Read(dirs.to) == there);
+    CHECK(SaveDirs::Names(dirs.to) == Names{"user"});
+}
+
 TEST_CASE("Combine respects the source game across save layouts", "[frontend_common][save_move]") {
     const SaveDirs dirs;
     const std::string account = "account/00000000000000000100000000000000/";
@@ -306,15 +502,29 @@ TEST_CASE("Combine respects the source game across save layouts", "[frontend_com
     }
     SECTION("Changing case cannot activate a stale save over a legacy save") {
         const std::string legacy = "0000000000000000/00000000000000000000000000000000/";
-        for (const auto& side : {dirs.from, dirs.to}) {
+        const auto check_side = [&](const fs::path& side) {
             SaveDirs::Write(side, legacy + game + "current.bin", "current");
             SaveDirs::Write(side, "device/0400486024dec000/0/stale.bin", "stale");
             const auto before = SaveDirs::Read(side);
-            CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
-            CHECK(error.find("hide another save") != std::string::npos);
+            const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+            const auto active = "device/" + game + "0/stale.bin";
+            if (fs::exists(FrontendCommon::SaveFolder(side) / active)) {
+                REQUIRE_FALSE(both.empty());
+                const auto saved = SaveDirs::Read(both);
+                CHECK(saved.at(active) == "stale");
+                CHECK(saved.at(legacy + game + "current.bin") == "current");
+            } else {
+                CHECK(both.empty());
+                CHECK(error.find("hide another save") != std::string::npos);
+                CHECK(SaveDirs::Names(dirs.to) == Names{"user"});
+            }
             CHECK(SaveDirs::Read(side) == before);
-            CHECK(SaveDirs::Names(dirs.to) == Names{"user"});
-            fs::remove_all(FrontendCommon::SaveFolder(side) / "device");
+        };
+        SECTION("Both saves at the source") {
+            check_side(dirs.from);
+        }
+        SECTION("Both saves at the destination") {
+            check_side(dirs.to);
         }
     }
     SECTION("A canonical source wins over a stale lowercase destination") {
@@ -337,8 +547,19 @@ TEST_CASE("Combine respects the source game across save layouts", "[frontend_com
             SaveDirs::Write(dirs.to, "device/" + game + "0/current.bin", "current");
         }
         const auto before = SaveDirs::Read(dirs.to);
-        CHECK(FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error).empty());
-        CHECK(error.find("hide another save") != std::string::npos);
+        const auto both = FrontendCommon::CombineSaves(dirs.from, dirs.to, {}, error);
+        const auto active = "device/" + game + "0/stale.bin";
+        if (fs::exists(FrontendCommon::SaveFolder(dirs.from) / active)) {
+            REQUIRE_FALSE(both.empty());
+            const auto saved = SaveDirs::Read(both);
+            CHECK(saved.at(active) == "stale");
+            CHECK_FALSE(saved.contains("device/" + game + "0/current.bin"));
+            CHECK_FALSE(saved.contains("0000000000000000/00000000000000000000000000000000/" +
+                                       game + "current.bin"));
+        } else {
+            CHECK(both.empty());
+            CHECK(error.find("hide another save") != std::string::npos);
+        }
         CHECK(SaveDirs::Read(dirs.to) == before);
     }
     SECTION("Mixed case title parents keep the numbered save at the factory path") {
@@ -840,6 +1061,35 @@ TEST_CASE("Combining saves leaves a whole folder or none", "[frontend_common][sa
             CHECK(SaveDirs::Read(dirs.from) == dirs.Old);
         }
     }
+}
+
+TEST_CASE("An offline linked save tree is unavailable until it returns",
+          "[frontend_common][save_move]") {
+    const SaveDirs dirs;
+    const auto disk = dirs.root / "disk";
+    const auto offline = dirs.root / "offline";
+    fs::create_directory(disk);
+    auto link = dirs.to / "user";
+    SECTION("Linked user folder") {}
+    SECTION("Linked save folder") {
+        fs::create_directory(link);
+        link /= "save";
+    }
+    REQUIRE(LinkFolder(disk, link));
+    std::string error;
+    CHECK(FrontendCommon::LookForSaves(dirs.to, error) == SavesFound::None);
+    SaveDirs::Write(dirs.to, Profile + "0400486024DEC000/data", "live");
+    fs::rename(disk, offline);
+    CHECK(FrontendCommon::LookForSaves(dirs.to, error) == SavesFound::CannotCheck);
+    CHECK_FALSE(error.empty());
+    CHECK(FrontendCommon::LookAtSaveTarget(dirs.from, dirs.to, error) == SaveTarget::CannotCheck);
+    FrontendCommon::SaveTreeMark mark;
+    CHECK_FALSE(mark.PrepareForWrite(dirs.to));
+    REQUIRE_FALSE(fs::exists(disk));
+    fs::rename(offline, disk);
+    CHECK(FrontendCommon::LookForSaves(dirs.to, error) == SavesFound::Some);
+    CHECK(mark.PrepareForWrite(dirs.to));
+    CHECK(SaveDirs::Read(dirs.to).at(Profile + "0400486024DEC000/data") == "live");
 }
 
 TEST_CASE("Saves that can't be looked at are not taken for none", "[frontend_common][save_move]") {

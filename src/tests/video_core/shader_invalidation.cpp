@@ -131,7 +131,10 @@ TEST_CASE("Shader batch invalidation matches sequential cache contents", "[shade
         }
         std::vector<std::pair<DAddr, size_t>> writes;
         for (unsigned i = 0, count = random() % 24; i < count; ++i) {
-            writes.emplace_back(base + random() % (128 * 4096), random() % 32768);
+            // In two statements: the order a call's arguments are evaluated in is unspecified
+            const DAddr address = base + random() % (128 * 4096);
+            const size_t size = random() % 32768;
+            writes.emplace_back(address, size);
             if (i % 4 == 0) {
                 writes.push_back(writes.back());
             }

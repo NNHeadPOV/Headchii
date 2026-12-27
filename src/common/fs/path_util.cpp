@@ -95,7 +95,10 @@ public:
 
     void CreateEdenPaths() {
         std::for_each(eden_paths.begin(), eden_paths.end(), [](auto &path) {
-            void(FS::CreateDirs(path.second));
+            // NAND is created separately. Never recreate a disconnected save root.
+            if (path.first != EdenPath::SaveDir) {
+                void(FS::CreateDirs(path.second));
+            }
         });
     }
 
@@ -324,6 +327,16 @@ void SetEdenPath(EdenPath eden_path, const fs::path& new_path) {
     } else {
         LOG_ERROR(Common_Filesystem, "Filesystem object at new_path={} is not a directory", PathToUTF8String(new_path));
     }
+}
+
+void LoadSaveDirectory(const fs::path& path) {
+    PathManagerImpl::GetInstance().SetEdenPathImpl(EdenPath::SaveDir, path);
+}
+
+bool CanUseSaveDirectory() {
+    const auto& path = GetEdenPath(EdenPath::SaveDir);
+    // First-run frontends may still need to create the default NAND directory.
+    return path == GetEdenPath(EdenPath::NANDDir) || IsDir(path);
 }
 
 void CreateEdenPaths() {

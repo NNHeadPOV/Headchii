@@ -487,7 +487,9 @@ void Config::ReadDataStorageValues() {
     if (save_dir_setting.empty()) {
         SetEdenPath(EdenPath::SaveDir, GetEdenPathString(EdenPath::NANDDir));
     } else {
-        SetEdenPath(EdenPath::SaveDir, save_dir_setting);
+        // Reload immediately saves these values. Falling back to NAND here would
+        // erase the selection before the user could reconnect the drive.
+        LoadSaveDirectory(std::filesystem::path{ToU8String(save_dir_setting)});
     }
 
     ReadCategory(Settings::Category::DataStorage);

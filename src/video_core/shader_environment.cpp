@@ -1784,6 +1784,9 @@ u32 FileEnvironment::LocalMemorySize() const {
 
 u32 FileEnvironment::LocalMemoryHighSize() {
     if (!local_memory_high_size) {
+        if (guess && guess->low_only_local_memory && local_memory_size != 0) {
+            return 0;
+        }
         // Older captures kept only low + high, which cannot identify either address range.
         lacks_local_memory_layout = true;
         throw MissingLocalMemoryLayout{};

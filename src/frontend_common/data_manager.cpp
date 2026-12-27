@@ -11,6 +11,7 @@
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "frontend_common/save_move.h"
 #include <fmt/format.h>
 
 namespace FrontendCommon::DataManager {
@@ -18,6 +19,23 @@ namespace FrontendCommon::DataManager {
 namespace fs = std::filesystem;
 
 namespace {
+
+fs::path ProfilePath(const fs::path& root, const std::string& user_id) {
+    return SaveFolder(root) / "0000000000000000" / user_id;
+}
+
+// A disconnected drive may have had no registration at startup. Use the same
+// root for the path and the mark, held through staging and backup cleanup on
+// the import worker without modifying the main window's registration.
+bool PrepareDataWrite(DataDir dir, const std::string& user_id, fs::path& path, SaveTreeMark& mark) {
+    if (dir != DataDir::Saves) {
+        path = GetDataDir(dir, user_id);
+        return true;
+    }
+    const auto root = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    path = ProfilePath(root, user_id);
+    return mark.PrepareForWrite(root);
+}
 
 bool RemoveDisposableDir(const fs::path& dir) {
     std::error_code ec;
@@ -124,7 +142,7 @@ const fs::path GetDataDir(DataDir dir, const std::string &user_id)
 
     switch (dir) {
     case DataDir::Saves:
-        return (save_dir / "user" / "save" / "0000000000000000" / user_id).string();
+        return ProfilePath(save_dir, user_id);
     case DataDir::UserNand:
         return (nand_dir / "user" / "Contents" / "registered").string();
     case DataDir::SysNand:
@@ -144,21 +162,29 @@ const fs::path GetDataDir(DataDir dir, const std::string &user_id)
 
 const std::string GetDataDirString(DataDir dir, const std::string &user_id)
 {
-    auto dirString = GetDataDir(dir, user_id).string();
-    // A failed create only means the directory is absent or read-only, so the
-    // caller still gets the path and its own error handling decides what to do.
-    std::error_code ec;
-    std::filesystem::create_directories(dirString, ec);
-    return dirString;
+    fs::path path;
+    SaveTreeMark mark;
+    // Return the configured path even if it cannot be created or registered.
+    if (PrepareDataWrite(dir, user_id, path, mark)) {
+        std::error_code ec;
+        fs::create_directories(path, ec);
+    }
+    return Common::FS::PathToUTF8String(path);
 }
 
 u64 ClearDir(DataDir dir, const std::string &user_id)
 {
-    fs::path data_dir = GetDataDir(dir, user_id);
+    fs::path data_dir;
+    SaveTreeMark mark;
+    if (!PrepareDataWrite(dir, user_id, data_dir, mark)) {
+        return 0;
+    }
     std::error_code ec;
     u64 result = fs::remove_all(data_dir, ec);
     // mkpath at the end just so it actually exists
-    fs::create_directories(data_dir, ec);
+    if (dir != DataDir::Saves || Common::FS::CanUseSaveDirectory()) {
+        fs::create_directories(data_dir, ec);
+    }
     return result;
 }
 
@@ -166,11 +192,13 @@ AtomicReplaceResult AtomicReplaceDataDirWithStatus(
     DataDir dir, const std::string& user_id,
     const std::function<bool(const std::filesystem::path& staging_dir)>& populate_staging) {
     AtomicReplaceResult result{};
-    if (!populate_staging) {
+    fs::path path;
+    SaveTreeMark mark;
+    if (!populate_staging || !PrepareDataWrite(dir, user_id, path, mark)) {
         return result;
     }
 
-    const fs::path target_dir = ResolveImportTarget(GetDataDir(dir, user_id));
+    const fs::path target_dir = ResolveImportTarget(path);
     if (target_dir.empty()) {
         return result;
     }
@@ -189,8 +217,8 @@ AtomicReplaceResult AtomicReplaceDataDirWithStatus(
     const fs::path backup_dir =
         parent_dir / Common::FS::ToU8String(fmt::format(".lichii_import_backup_{:016x}", suffix));
 
-    fs::create_directories(staging_dir, ec);
-    if (ec) {
+    // Never recreate a parent that went offline or reuse an existing staging directory.
+    if (!fs::create_directory(staging_dir, ec)) {
         return result;
     }
 
