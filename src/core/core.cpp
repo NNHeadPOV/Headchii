@@ -1054,7 +1054,10 @@ System::~System() {
     if (!impl->kernel.FinishShutdown()) {
         // Leaked on purpose: a thread that never finished still uses it, and joining it hangs.
         static_cast<void>(impl.release());
+        return;
     }
+    // The timing thread registers with the kernel, which is destroyed before core_timing.
+    impl->core_timing.Reset();
 }
 
 CpuManager& System::GetCpuManager() {

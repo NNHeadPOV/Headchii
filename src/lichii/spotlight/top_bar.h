@@ -46,7 +46,7 @@ class WindowsWindowFrame {
 public:
     bool HandleMessage(QWidget& window, void* message, qintptr* result);
     /// Call from the window's event(): a new native window has its frame computed again, now
-    /// that HandleMessage sees its messages.
+    /// that HandleMessage sees its messages, and a window that leaves fullscreen takes input again.
     static void HandleEvent(QWidget& window, QEvent* event);
 
 private:
