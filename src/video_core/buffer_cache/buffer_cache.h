@@ -297,7 +297,7 @@ void BufferCache<P>::TickFrame() {
             // World's race kept 21-80 MiB of menu, video and loading buffers nothing used again,
             // as the cache was under 512 MiB. Their contents are in guest memory, as for any
             // collected buffer; GPU-written ones stay.
-            RunGarbageCollector(false, 3600);
+            CollectCleanBuffers(3600, 32, 32);
         }
     } else if (total_used_memory >= minimum_memory) {
         RunGarbageCollector(total_used_memory >= critical_memory);
@@ -330,7 +330,8 @@ bool BufferCache<P>::NeedsFullFrameTick() const noexcept {
         return true;
     }
     if constexpr (requires { runtime.MemoryShortages(); }) {
-        if (buffer_keep.NeedsUpdate(runtime.MemoryShortages(), textures_hint)) {
+        if (gpu_memory != nullptr && gpu_memory->UsesNativeTiling() &&
+            buffer_keep.NeedsUpdate(runtime.MemoryShortages(), textures_hint)) {
             return true;
         }
     }

@@ -188,9 +188,13 @@ TEST_CASE("BufferKeep: memory that ran short ends the room and starts the pause 
     CHECK(keep.NoteShortages(5, 1));
     CHECK(keep.Limits() == Usual);
     CHECK(keep.Releases(5));
-    CHECK_FALSE(keep.NeedsUpdate(2, Roomy.hint)); // nothing is kept
-    CHECK_FALSE(keep.NoteShortages(6, 1));        // the same one
+    CHECK_FALSE(keep.NeedsUpdate(1, Roomy.hint));
+    CHECK_FALSE(keep.NoteShortages(6, 1));
+    CHECK_FALSE(keep.Releases(300));
+    CHECK(keep.NeedsUpdate(2, Roomy.hint));
     CHECK_FALSE(keep.NoteShortages(300, 2));
+    CHECK(keep.Releases(300 + BufferKeep::ReleaseFrames - 1));
+    CHECK_FALSE(keep.Releases(300 + BufferKeep::ReleaseFrames));
     CHECK_FALSE(keep.Update(5 + BufferKeep::PauseFrames, Roomy));
     CHECK_FALSE(keep.Update(300 + BufferKeep::PauseFrames - 1, Roomy));
     CHECK(keep.Update(300 + BufferKeep::PauseFrames, Roomy));

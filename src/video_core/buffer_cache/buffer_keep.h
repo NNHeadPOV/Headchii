@@ -47,7 +47,7 @@ public:
     static constexpr u64 NoRoom = 0;
     /// Frames without raised limits once there was no room: no growing and collecting in turns.
     static constexpr u64 PauseFrames = 600;
-    /// Frames after the room ended in which the collector sheds kept buffers faster.
+    /// Frames after losing room or a new shortage in which kept buffers are shed faster.
     static constexpr u64 ReleaseFrames = 180;
 
     /// Packs the texture cache's budget and expected threshold into one lock-free u64. Rounds the
@@ -110,6 +110,7 @@ public:
         }
         seen_shortages = count;
         paused_until = frame + PauseFrames;
+        release_until = frame + ReleaseFrames;
         return End(frame);
     }
 
@@ -134,13 +135,10 @@ public:
 
     /// Whether raised limits need a new look before the next periodic full tick.
     [[nodiscard]] bool NeedsUpdate(u64 shortages, u64 hint) const noexcept {
-        if (!room) {
-            return false;
-        }
         if (shortages != seen_shortages) {
             return true;
         }
-        if (hint == seen_hint) {
+        if (!room || hint == seen_hint) {
             return false;
         }
         const u64 pub_budget = PublishedBudget(hint);
