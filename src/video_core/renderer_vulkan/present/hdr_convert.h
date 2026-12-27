@@ -5,6 +5,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 
 #include <vector>
 
@@ -31,13 +32,22 @@ struct HdrPresent {
     VkColorSpaceKHR color_space{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
     f32 reference_white{203.0f};
     f32 peak{1000.0f};
-    /// The picture tuning controls of this frame: one whole set, taken once for the frame
-    /// (ReadHdrTuningControls), so every layer of a frame is tuned by the same set. Off as here.
+    /// The first producer's controls. A single producer needs no extra storage.
     VideoCommon::HdrTuning::Controls tuning{};
 
     [[nodiscard]] bool IsHdr() const {
         return color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     }
+
+    struct LayerTuning {
+        VideoCommon::HdrTuning::FrameProgram owner;
+        VideoCommon::HdrTuning::Controls controls;
+    };
+    std::vector<LayerTuning> other_producers{};
+
+    void ReadTuning(std::span<const Tegra::FramebufferConfig> layers, bool capture);
+    [[nodiscard]] const VideoCommon::HdrTuning::Controls& TuningFor(
+        VideoCommon::HdrTuning::FrameProgram owner) const;
 };
 
 struct HdrConvertParams {
@@ -54,14 +64,6 @@ struct HdrConvertParams {
 
 [[nodiscard]] HdrEncoding EncodingOf(Tegra::ColorSpace color_space);
 [[nodiscard]] HdrEncoding EncodingOf(VkColorSpaceKHR color_space);
-
-/// The picture tuning controls for a frame: the set last published from the settings
-/// (VideoCommon::HdrTuning::PublishSettings, on the thread that applies settings), or the set a
-/// settings window is showing over it (VideoCommon::HdrTuning::ShowPreview), taken whole under
-/// its lock. The settings themselves are not read here: they can change on another thread
-/// while a game runs.
-[[nodiscard]] VideoCommon::HdrTuning::Controls ReadHdrTuningControls(
-    VideoCommon::HdrTuning::FrameProgram program = {});
 
 /// The conversion of a layer with framebuffer's encoding into a frame presented as output, with
 /// the picture tuning output carries. The tuning is part of the layer's conversion, so each

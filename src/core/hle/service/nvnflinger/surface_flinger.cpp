@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "core/core.h"
+#include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/kernel.h"
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/hle/service/nvdrv/nvdrv_interface.h"
 #include "core/hle/service/nvnflinger/display.h"
@@ -138,10 +140,16 @@ std::shared_ptr<Layer> SurfaceFlinger::FindLayer(s32 consumer_binder_id) {
     return nullptr;
 }
 
-void SurfaceFlinger::CreateBufferQueue(s32* out_consumer_binder_id, s32* out_producer_binder_id) {
+void SurfaceFlinger::CreateBufferQueue(s32* out_consumer_binder_id, s32* out_producer_binder_id,
+                                       u64 producer_pid) {
     auto& nvmap = nvdrv->GetContainer().GetNvMapFile();
     auto core = std::make_shared<android::BufferQueueCore>();
-    auto producer = std::make_shared<android::BufferQueueProducer>(m_context, core, nvmap);
+    // Resolve the layer's process once. Keep only its IDs, never a process reference
+    // in the buffer queue or a lookup of the foreground application during composition.
+    auto process = m_system.Kernel().GetProcessByProcessId(producer_pid);
+    const VideoCommon::HdrTuning::FrameProducer owner{
+        process.IsNull() ? 0 : process->GetProgramId(), producer_pid};
+    auto producer = std::make_shared<android::BufferQueueProducer>(m_context, core, nvmap, owner);
     auto consumer = std::make_shared<android::BufferQueueConsumer>(core);
 
     *out_consumer_binder_id = m_server.RegisterBinder(std::move(consumer));

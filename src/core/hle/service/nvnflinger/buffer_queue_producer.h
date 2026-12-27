@@ -21,6 +21,7 @@
 #include "core/hle/service/nvnflinger/pixel_format.h"
 #include "core/hle/service/nvnflinger/status.h"
 #include "core/hle/service/nvnflinger/window.h"
+#include "video_core/hdr_tuning_frame.h"
 
 namespace Kernel {
 class KernelCore;
@@ -46,7 +47,8 @@ class BufferQueueProducer final : public IBinder {
 public:
     explicit BufferQueueProducer(Service::KernelHelpers::ServiceContext& service_context_,
                                  std::shared_ptr<BufferQueueCore> buffer_queue_core_,
-                                 Service::Nvidia::NvCore::NvMap& nvmap_);
+                                 Service::Nvidia::NvCore::NvMap& nvmap_,
+                                 VideoCommon::HdrTuning::FrameProducer owner_);
     ~BufferQueueProducer() override;
 
     void Transact(u32 code, std::span<const u8> parcel_data, std::span<u8> parcel_reply,
@@ -84,6 +86,7 @@ private:
     BufferQueueDefs::SlotsType& slots;
     u32 sticky_transform{};
     Service::Nvidia::NvCore::NvMap& nvmap;
+    const VideoCommon::HdrTuning::FrameProducer owner;
 };
 
 } // namespace Service::android

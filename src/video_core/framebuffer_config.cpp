@@ -7,8 +7,22 @@
 
 #include "common/assert.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/hdr_tuning.h"
 
 namespace Tegra {
+
+void SetMissingTuningOwners(std::span<FramebufferConfig> layers) {
+    VideoCommon::HdrTuning::FrameProgram fallback{};
+    for (auto& layer : layers) {
+        if (layer.tuning_program.generation != 0) {
+            continue;
+        }
+        if (fallback.generation == 0) {
+            fallback = VideoCommon::HdrTuning::FrameOwner();
+        }
+        layer.tuning_program = fallback;
+    }
+}
 
 std::span<const FramebufferConfig> FilterLayerStack(
     std::span<const FramebufferConfig> layers, Service::Nvnflinger::LayerStackId stack,

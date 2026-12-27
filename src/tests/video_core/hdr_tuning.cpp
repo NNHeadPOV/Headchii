@@ -26,6 +26,12 @@
 #include "lichii/configuration/settings_entry.h"
 #include "video_core/hdr_tuning.h"
 #include "video_core/hdr_tuning_settings.h"
+#include "video_core/renderer_vulkan/present/hdr_convert.h"
+
+// The Windows SDK aliases the settings method name to LoadStringA or LoadStringW.
+#ifdef LoadString
+#undef LoadString
+#endif
 
 namespace {
 
@@ -970,14 +976,14 @@ TEST_CASE("HDR tuning: RenoDRT with the curve RenoDX's template uses", "[video_c
     c.scaling = ScalingMaxChannel;
     c.hue_processor = HueIctcp;
     const Color blue2020 = From2020({0.0f, 0.0f, 10000.0f});
-    std::array<Color, 3> near{};
+    std::array<Color, 3> saturation_samples{};
     for (const u32 k : {0U, 1U, 2U}) {
         c.saturation = 99 + k;
-        near[k] = Apply(GameStage(c), blue2020);
+        saturation_samples[k] = Apply(GameStage(c), blue2020);
     }
     for (std::size_t i = 0; i < 3; ++i) {
-        CHECK(std::abs(near[0][i] - near[1][i]) < 3.0f);
-        CHECK(std::abs(near[1][i] - near[2][i]) < 3.0f);
+        CHECK(std::abs(saturation_samples[0][i] - saturation_samples[1][i]) < 3.0f);
+        CHECK(std::abs(saturation_samples[1][i] - saturation_samples[2][i]) < 3.0f);
     }
 }
 
@@ -2353,6 +2359,7 @@ struct PreviewCase {
             global = Detail::global_controls;
             owner = Detail::settings_owner;
             current = Detail::current_program;
+            pid = Detail::current_pid;
             running = Detail::program_running;
             changing = Detail::program_changing;
             Detail::program_changing = false;
@@ -2366,6 +2373,7 @@ struct PreviewCase {
         Detail::global_controls = global;
         Detail::settings_owner = owner;
         Detail::current_program = current;
+        Detail::current_pid = pid;
         Detail::program_running = running;
         Detail::program_changing = changing;
     }
@@ -2373,6 +2381,7 @@ struct PreviewCase {
     Controls global;
     u64 owner;
     u64 current;
+    u64 pid;
     bool running;
     bool changing;
 };
@@ -2607,6 +2616,127 @@ TEST_CASE("HDR tuning preview: queued frames retain their program across a hando
     CHECK(PublishedControls(FrameOwner()).exposure == 190);
     CHECK(PublishedControls(between).exposure == 125);
     CHECK(AppliedControls(between).exposure == 125);
+}
+
+TEST_CASE("HDR tuning preview: closing another editor restores active rows",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    const SelectionsRestore selections;
+    auto& values = Settings::values;
+    const SettingRestore exposure{values.hdr_exposure};
+    const SettingRestore profile{values.hdr_profile};
+    Settings::RestoreGlobalState(false);
+    values.hdr_exposure.SetValue(105);
+    ProgramStarted(1);
+    PublishSettings();
+
+    ProgramChanging();
+    ProgramChanged(2);
+    SettingsLoaded(2);
+    values.hdr_exposure.SetGlobal(false);
+    values.hdr_exposure.SetValue(140);
+    values.hdr_profile.SetGlobal(false);
+    values.hdr_profile.SetValue(Settings::HdrProfile::Neutral);
+    SECTION("Cancel before returning to the global editor") {
+        Settings::RestoreGlobalState(true);
+        RestoreActiveTuning();
+        ProgramChanging();
+        ProgramChanged(1);
+        REQUIRE(RestoreActiveTuning() == PreviewProgram());
+        CHECK(values.hdr_exposure.UsingGlobal());
+        CHECK(values.hdr_profile.UsingGlobal());
+        CHECK(values.hdr_exposure.GetValue() == 105);
+        CHECK(TuningUsesGlobalValues());
+        CHECK(ShowPreview(PreviewProgram(), WithExposure(175)));
+    }
+    SECTION("Apply while another title is presenting, then revisit both titles") {
+        ProgramChanging();
+        ProgramChanged(1);
+        PublishSettings();
+        RestoreActiveTuning();
+        CHECK(values.hdr_exposure.UsingGlobal());
+        CHECK(TuningUsesGlobalValues());
+        values.hdr_exposure.SetValue(110);
+        PublishSettings();
+        ProgramChanging();
+        ProgramChanged(2);
+        RestoreActiveTuning();
+        CHECK_FALSE(TuningUsesGlobalValues());
+        CHECK_FALSE(values.hdr_exposure.UsingGlobal());
+        CHECK(values.hdr_exposure.GetValue() == 140);
+        CHECK(values.hdr_exposure.GetValue(true) == 110);
+        CHECK_FALSE(values.hdr_profile.UsingGlobal());
+        CHECK(values.hdr_profile.GetValue() == Settings::HdrProfile::Neutral);
+        ProgramStopping();
+        Settings::RestoreGlobalState(false);
+        CHECK(RestoreActiveTuning() == 0);
+        CHECK(values.hdr_exposure.UsingGlobal());
+    }
+}
+
+TEST_CASE("HDR tuning preview: producers retain ownership across acquire and composition",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    ProgramStarted(1);
+    PublishControls(WithExposure(125), WithExposure(105));
+    const FrameProducer game{1, 11};
+    const FrameProducer home{2, 22};
+    const auto queued = FrameOwner(game);
+    ProgramChanging();
+    const auto during = FrameOwner(home);
+    CHECK(PublishedControls(during).exposure == 105);
+    ProgramChanged(2, 22);
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(180)));
+    const auto active = FrameOwner(home);
+    const auto late = FrameOwner(game);
+    CHECK(PublishedControls(late).exposure == 125);
+
+    std::array<Tegra::FramebufferConfig, 3> layers{};
+    layers[0].tuning_program = queued;
+    layers[1].tuning_program = during;
+    layers[2].tuning_program = active;
+    Vulkan::HdrPresent display;
+    display.ReadTuning(layers, false);
+    CHECK(display.TuningFor(queued).exposure == 125);
+    CHECK(display.TuningFor(during).exposure == 105);
+    CHECK(display.TuningFor(active).exposure == 180);
+    Vulkan::HdrPresent capture;
+    capture.ReadTuning(std::span{layers}.subspan(1), true);
+    CHECK(capture.TuningFor(active).exposure == 105);
+
+    ProgramChanging();
+    ProgramChanged(2, 33);
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(190)));
+    CHECK(PublishedControls(FrameOwner(home)).exposure == 105);
+    CHECK(PublishedControls(FrameOwner({2, 33})).exposure == 190);
+    CHECK(display.TuningFor(active).exposure == 180);
+}
+
+TEST_CASE("HDR tuning preview: a native present keeps its caller across a fence wait",
+          "[video_core][hdr_tuning]") {
+    const PreviewCase preview_case;
+    ProgramStarted(1);
+    PublishControls(WithExposure(125), WithExposure(105));
+    const auto before_wait = FrameOwner({1, 11});
+    ProgramChanging();
+    ProgramChanged(2, 22);
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(180)));
+
+    // VI2 constructs its layer after waiting. Only untagged trace layers need a fallback.
+    std::array<Tegra::FramebufferConfig, 3> layers{};
+    layers[0].tuning_program = before_wait;
+    Tegra::SetMissingTuningOwners(layers);
+    CHECK(layers[0].tuning_program == before_wait);
+    CHECK(layers[1].tuning_program == FrameOwner());
+    CHECK(layers[2].tuning_program == layers[1].tuning_program);
+    CHECK(PublishedControls(layers[0].tuning_program).exposure == 125);
+    CHECK(AppliedControls(layers[0].tuning_program).exposure == 125);
+    CHECK(PublishedControls(layers[1].tuning_program).exposure == 180);
+    ProgramChanging();
+    ProgramChanged(2, 33);
+    REQUIRE(ShowPreview(PreviewProgram(), WithExposure(190)));
+    Tegra::SetMissingTuningOwners(layers);
+    CHECK(PublishedControls(layers[1].tuning_program).exposure == 105);
 }
 
 TEST_CASE("HDR tuning preview: no number, no preview", "[video_core][hdr_tuning]") {

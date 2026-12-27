@@ -1399,6 +1399,7 @@ inline std::map<u64, TitleControls> overrides;
 inline Controls global_controls{};
 inline u64 settings_owner{};
 inline u64 current_program{};
+inline u64 current_pid{};
 
 inline Controls AppliedLocked(u64 id) {
     const auto it = overrides.find(id);
@@ -1448,24 +1449,42 @@ inline void PublishControls(const Controls& controls) {
 
 [[nodiscard]] inline FrameProgram FrameOwner() {
     std::scoped_lock lock{Detail::published_mutex};
-    return {Detail::current_program, Detail::program_number};
+    return {Detail::current_program, Detail::program_number, Detail::current_pid};
+}
+
+// The producer belongs to the layer, even if another application is now active.
+// Take the generation at queue time under the same lock as the AM handover.
+[[nodiscard]] inline FrameProgram FrameOwner(FrameProducer producer) {
+    std::scoped_lock lock{Detail::published_mutex};
+    return {producer.id, Detail::program_number, producer.pid};
 }
 
 // An old frame can outlive a switch and even a return to the same title. Never
 // apply a later window's preview to it. Untagged callers read the active program.
-[[nodiscard]] inline Controls PublishedControls(FrameProgram frame = {}) {
-    std::scoped_lock lock{Detail::published_mutex};
+namespace Detail {
+[[nodiscard]] inline Controls ForFrameLocked(FrameProgram frame, bool capture) {
+    if (capture) {
+        return AppliedLocked(frame.generation ? frame.id : current_program);
+    }
     if (frame.generation != 0 && (frame.generation != Detail::program_number ||
-                                  frame.id != Detail::current_program)) {
+                                  frame.id != Detail::current_program ||
+                                  (Detail::current_pid && frame.pid != Detail::current_pid))) {
         return Detail::AppliedLocked(frame.id);
     }
     return Detail::preview_shown ? Detail::preview_controls
                                  : Detail::AppliedLocked(Detail::current_program);
 }
 
+} // namespace Detail
+
+[[nodiscard]] inline Controls PublishedControls(FrameProgram frame = {}) {
+    std::scoped_lock lock{Detail::published_mutex};
+    return Detail::ForFrameLocked(frame, false);
+}
+
 [[nodiscard]] inline Controls AppliedControls(FrameProgram frame = {}) {
     std::scoped_lock lock{Detail::published_mutex};
-    return Detail::AppliedLocked(frame.generation ? frame.id : Detail::current_program);
+    return Detail::ForFrameLocked(frame, true);
 }
 
 /// The number of the running program's present state, for ShowPreview and EndPreview. 0 while
@@ -1504,6 +1523,7 @@ inline bool EndPreview(u64 program) {
 inline void ProgramStarted(u64 program_id = 0) {
     std::scoped_lock lock{Detail::published_mutex};
     Detail::overrides.clear();
+    Detail::current_pid = 0;
     Detail::settings_owner = program_id;
     Detail::current_program = program_id;
     Detail::NewProgramStateLocked();
@@ -1519,12 +1539,13 @@ inline void ProgramChanging() {
 }
 
 /// The other program is the running one now. A stop asked for in between stays asked for.
-inline void ProgramChanged(u64 program_id = 0) {
+inline void ProgramChanged(u64 program_id = 0, u64 pid = 0) {
     std::scoped_lock lock{Detail::published_mutex};
     // A replacement process can have the same title ID. Frames submitted in
     // the transition must never pick up its new preview.
     Detail::NewProgramStateLocked();
     Detail::current_program = program_id;
+    Detail::current_pid = pid;
     Detail::program_changing = false;
 }
 

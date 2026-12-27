@@ -56,7 +56,8 @@ private:
 
 public:
     // TODO: these don't belong here
-    void CreateBufferQueue(s32* out_consumer_binder_id, s32* out_producer_binder_id);
+    void CreateBufferQueue(s32* out_consumer_binder_id, s32* out_producer_binder_id,
+                           u64 producer_pid);
     void DestroyBufferQueue(s32 consumer_binder_id, s32 producer_binder_id);
 
 private:

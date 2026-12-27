@@ -50,6 +50,9 @@ struct FramebufferConfig {
     VideoCommon::HdrTuning::FrameProgram tuning_program{};
 };
 
+/// Tag only layers without a producer, such as those loaded from a GPU trace.
+void SetMissingTuningOwners(std::span<FramebufferConfig> layers);
+
 Common::Rectangle<f32> NormalizeCrop(const FramebufferConfig& framebuffer, u32 texture_width,
                                      u32 texture_height);
 

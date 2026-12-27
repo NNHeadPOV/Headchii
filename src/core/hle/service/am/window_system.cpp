@@ -100,7 +100,7 @@ void WindowSystem::UpdateCurrentApplicationLocked() {
     VideoCommon::HdrTuning::ProgramChanging();
     m_system.Kernel().SetApplicationProcess(process);
     Settings::SetCurrentProgramID(candidate->program_id);
-    VideoCommon::HdrTuning::ProgramChanged(candidate->program_id);
+    VideoCommon::HdrTuning::ProgramChanged(candidate->program_id, candidate->aruid.pid);
 
     m_pending_application_notification = candidate->program_id;
 }

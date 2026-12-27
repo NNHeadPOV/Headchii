@@ -10,6 +10,7 @@
 #include "core/hle/service/nvnflinger/buffer_transform_flags.h"
 #include "core/hle/service/nvnflinger/pixel_format.h"
 #include "core/hle/service/nvnflinger/ui/fence.h"
+#include "video_core/hdr_tuning_frame.h"
 
 namespace Service::Nvnflinger {
 
@@ -57,6 +58,7 @@ struct HwcLayer {
     Common::Rectangle<int> crop_rect;
     android::Fence acquire_fence;
     u32 layer_stack_mask;
+    VideoCommon::HdrTuning::FrameProgram tuning_program{};
 };
 
 } // namespace Service::Nvnflinger

@@ -59,7 +59,8 @@ public:
 
     // Stray layers are created by non-applet sysmodules. Their lifetime ends
     // with the lifetime of the IApplicationDisplayService which created them.
-    Result CreateStrayLayer(s32* out_producer_binder_id, u64* out_layer_id, u64 display_id);
+    Result CreateStrayLayer(s32* out_producer_binder_id, u64* out_layer_id, u64 display_id,
+                            u64 producer_pid);
     Result DestroyStrayLayer(u64 layer_id);
 
     Result SetLayerVisibility(u64 layer_id, bool visible);
@@ -73,7 +74,7 @@ public:
     void UnlinkVsyncEvent(u64 display_id, Event* event);
 
 private:
-    Result CreateLayerLocked(u64* out_layer_id, u64 display_id, u64 owner_aruid);
+    Result CreateLayerLocked(u64* out_layer_id, u64 display_id, u64 owner_aruid, u64 producer_pid);
     Result DestroyLayerLocked(u64 layer_id);
     Result OpenLayerLocked(s32* out_producer_binder_id, u64 layer_id, u64 aruid);
     Result CloseLayerLocked(u64 layer_id);

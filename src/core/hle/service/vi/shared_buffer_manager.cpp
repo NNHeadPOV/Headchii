@@ -319,7 +319,7 @@ Result SharedBufferManager::CreateSession(Kernel::KProcess* owner_process, u64* 
         // Create and open a layer for the display.
         s32 producer_binder_id;
         R_TRY(m_container.CreateStrayLayer(std::addressof(producer_binder_id),
-                                           std::addressof(session.layer_id), display_id));
+                                           std::addressof(session.layer_id), display_id, aruid));
 
         // Configure blending and z-index
         R_ASSERT(m_container.SetLayerBlending(session.layer_id, enable_blending));

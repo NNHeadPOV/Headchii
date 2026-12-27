@@ -20,15 +20,18 @@
 #include "core/hle/service/nvnflinger/parcel.h"
 #include "core/hle/service/nvnflinger/ui/graphic_buffer.h"
 #include "core/hle/service/nvnflinger/window.h"
+#include "video_core/hdr_tuning.h"
 
 namespace Service::android {
 
 BufferQueueProducer::BufferQueueProducer(Service::KernelHelpers::ServiceContext& service_context_,
                                          std::shared_ptr<BufferQueueCore> buffer_queue_core_,
-                                         Service::Nvidia::NvCore::NvMap& nvmap_)
+                                         Service::Nvidia::NvCore::NvMap& nvmap_,
+                                         VideoCommon::HdrTuning::FrameProducer owner_)
     : service_context{service_context_}, core{std::move(buffer_queue_core_)}
     , slots(core->slots)
     , nvmap(nvmap_)
+    , owner(owner_)
 {
     buffer_wait_event = service_context.CreateEvent("BufferQueue:WaitEvent");
 }
@@ -490,6 +493,7 @@ Status BufferQueueProducer::QueueBuffer(s32 slot, const QueueBufferInput& input,
         slots[slot].presentation_time = Common::g_wall_clock.GetTimeNS().count();
         slots[slot].fence = fence;
 
+        item.tuning_program = VideoCommon::HdrTuning::FrameOwner(owner);
         item.slot = slot;
         item.graphic_buffer = slots[slot].graphic_buffer;
         item.frame_number = core->frame_counter;

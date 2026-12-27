@@ -14,6 +14,7 @@
 #include "common/math_util.h"
 #include "core/hle/service/nvnflinger/ui/fence.h"
 #include "core/hle/service/nvnflinger/window.h"
+#include "video_core/hdr_tuning_frame.h"
 
 namespace Service::android {
 
@@ -43,6 +44,7 @@ public:
     bool acquire_called{};
     bool transform_to_display_inverse{};
     s32 swap_interval{};
+    VideoCommon::HdrTuning::FrameProgram tuning_program{};
 };
 
 } // namespace Service::android

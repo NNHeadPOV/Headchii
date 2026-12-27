@@ -216,11 +216,11 @@ Result IApplicationDisplayService::CloseLayer(u64 layer_id) {
 
 Result IApplicationDisplayService::CreateStrayLayer(
     Out<u64> out_layer_id, Out<u64> out_size, OutBuffer<BufferAttr_HipcMapAlias> out_native_window,
-    u32 flags, u64 display_id) {
+    u32 flags, u64 display_id, CallerAppletResourceUserId caller) {
     LOG_DEBUG(Service_VI, "called. flags={}, display_id={}", flags, display_id);
 
     s32 producer_binder_id;
-    R_TRY(m_container->CreateStrayLayer(&producer_binder_id, out_layer_id, display_id));
+    R_TRY(m_container->CreateStrayLayer(&producer_binder_id, out_layer_id, display_id, caller.pid));
 
     std::scoped_lock lk{m_lock};
     m_stray_layer_ids.insert(*out_layer_id);

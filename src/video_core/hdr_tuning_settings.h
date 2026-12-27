@@ -8,6 +8,7 @@
 
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 #include "common/common_types.h"
@@ -57,7 +58,7 @@ inline std::mutex settings_mutex;
 
 namespace Detail {
 [[nodiscard]] inline Controls ReadControlsLocked(const auto& read) {
-    const auto& values = Settings::values;
+    auto& values = Settings::values;
     const Controls custom{
         .enabled = true,
         .tone_mapper = static_cast<u32>(read(values.hdr_tone_mapper)),
@@ -104,6 +105,33 @@ namespace Detail {
 }
 
 } // namespace Detail
+
+// A per-game dialog loads the whole set of switchable settings. Restore just the
+// tuning rows from the last applied values, without publishing a cancelled edit.
+// Call this on the settings thread after the editor closes and before building
+// global rows, since the active program may have changed in between.
+inline u64 RestoreActiveTuning() {
+    std::scoped_lock lock{Detail::settings_mutex, Detail::published_mutex};
+    if (!Detail::program_running) {
+        return 0;
+    }
+    Detail::settings_owner = Detail::current_program;
+    const auto title = Detail::overrides.find(Detail::settings_owner);
+    (void)Detail::ReadControlsLocked([&](auto& setting) {
+        if (title != Detail::overrides.end()) {
+            const auto& own = title->second.own;
+            if (const auto it = own.find(setting.Id()); it != own.end()) {
+                setting.SetGlobal(false);
+                using Value = std::remove_cvref_t<decltype(setting.GetValue())>;
+                setting.SetValue(static_cast<Value>(it->second));
+                return setting.GetValue();
+            }
+        }
+        setting.SetGlobal(true);
+        return setting.GetValue();
+    });
+    return Detail::program_changing ? 0 : Detail::program_number;
+}
 
 /// A global preview needs global rows and a running title without retained overrides.
 [[nodiscard]] inline bool TuningUsesGlobalValues() {

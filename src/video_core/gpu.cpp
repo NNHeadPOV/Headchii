@@ -49,7 +49,6 @@
 #include "video_core/pending_maps.h"
 #include "video_core/gpu_thread.h"
 #include "video_core/gpu_timestamp.h"
-#include "video_core/hdr_tuning.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
 #include "video_core/memory_manager.h"
@@ -542,12 +541,7 @@ struct GPU::Impl {
         if (sync_request_failed.load(std::memory_order_acquire)) {
             return;
         }
-        // Tag before waiting on fences. Filtering a layer stack for capture can
-        // discard the first layer, so every layer carries the same owner.
-        const auto owner = VideoCommon::HdrTuning::FrameOwner();
-        for (auto& layer : layers) {
-            layer.tuning_program = owner;
-        }
+        Tegra::SetMissingTuningOwners(layers);
         VideoCommon::GpuTrace::NotePresent(layers, fences);
         const size_t num_fences{fences.size()};
         size_t current_request_counter{};

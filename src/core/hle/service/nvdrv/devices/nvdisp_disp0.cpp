@@ -79,6 +79,7 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
             .crop_rect = layer.crop_rect,
             .blending = ConvertBlending(layer.blending),
             .layer_stack_mask = layer.layer_stack_mask,
+            .tuning_program = layer.tuning_program,
         });
 
         // The count comes from the guest's queued buffer: no more than the fences it holds.

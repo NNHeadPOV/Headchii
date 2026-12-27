@@ -65,7 +65,7 @@ ConfigureGraphics::ConfigureGraphics(
     // Before any row reads a setting: the rows belong to the running program's present state.
     // Only the window for all games previews; a game's own values keep to its own window.
     tuning_program =
-        Settings::IsConfiguringGlobal() ? VideoCommon::HdrTuning::PreviewProgram() : 0;
+        Settings::IsConfiguringGlobal() ? VideoCommon::HdrTuning::RestoreActiveTuning() : 0;
     vulkan_device = Settings::values.vulkan_device.GetValue();
     RetrieveVulkanDevices();
 

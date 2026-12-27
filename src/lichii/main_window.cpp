@@ -295,6 +295,7 @@ static void KeepOnScreen(QWidget* window) {
 
 // Video Core //
 #include "video_core/gpu.h"
+#include "video_core/hdr_tuning_settings.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
 #ifdef EGLANTINE_STREAMLINE
@@ -6771,6 +6772,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
         return;
     }
     Settings::SetConfiguringGlobal(false);
+    SCOPE_EXIT {
+        VideoCommon::HdrTuning::RestoreActiveTuning();
+    };
     ConfigurePerGame dialog(this, title_id, file_name, vk_device_records, *QtCommon::system);
     dialog.LoadFromFile(Core::GetGameFileFromPath(QtCommon::vfs, file_name));
     connect(&dialog, &ConfigurePerGame::GlobalSettingsRequested, this, [this](bool profiles) {

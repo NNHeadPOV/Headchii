@@ -89,7 +89,7 @@ Result Container::CloseDisplay(u64 display_id) {
 
 Result Container::CreateManagedLayer(u64* out_layer_id, u64 display_id, u64 owner_aruid) {
     std::scoped_lock lk{m_lock};
-    R_RETURN(this->CreateLayerLocked(out_layer_id, display_id, owner_aruid));
+    R_RETURN(this->CreateLayerLocked(out_layer_id, display_id, owner_aruid, owner_aruid));
 }
 
 Result Container::DestroyManagedLayer(u64 layer_id) {
@@ -195,9 +195,11 @@ void Container::UnlinkVsyncEvent(u64 display_id, Event* event) {
     m_conductor->UnlinkVsyncEvent(display_id, event);
 }
 
-Result Container::CreateStrayLayer(s32* out_producer_binder_id, u64* out_layer_id, u64 display_id) {
+Result Container::CreateStrayLayer(s32* out_producer_binder_id, u64* out_layer_id, u64 display_id,
+                                   u64 producer_pid) {
     std::scoped_lock lk{m_lock};
-    R_TRY(this->CreateLayerLocked(out_layer_id, display_id, {}));
+    // Stray layers still use an empty ARUID for access checks.
+    R_TRY(this->CreateLayerLocked(out_layer_id, display_id, {}, producer_pid));
     R_RETURN(this->OpenLayerLocked(out_producer_binder_id, *out_layer_id, {}));
 }
 
@@ -207,12 +209,13 @@ Result Container::DestroyStrayLayer(u64 layer_id) {
     R_RETURN(this->DestroyLayerLocked(layer_id));
 }
 
-Result Container::CreateLayerLocked(u64* out_layer_id, u64 display_id, u64 owner_aruid) {
+Result Container::CreateLayerLocked(u64* out_layer_id, u64 display_id, u64 owner_aruid,
+                                    u64 producer_pid) {
     auto* const display = m_displays.GetDisplayById(display_id);
     R_UNLESS(display != nullptr, VI::ResultNotFound);
 
     s32 consumer_binder_id, producer_binder_id;
-    m_surface_flinger->CreateBufferQueue(&consumer_binder_id, &producer_binder_id);
+    m_surface_flinger->CreateBufferQueue(&consumer_binder_id, &producer_binder_id, producer_pid);
 
     auto* const layer =
         m_layers.CreateLayer(owner_aruid, display, consumer_binder_id, producer_binder_id);

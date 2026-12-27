@@ -336,10 +336,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                 : std::chrono::steady_clock::time_point{};
 
     HdrPresent output = UpdateHdrPresent();
-    // One whole set of the picture tuning controls for every layer of this frame.
-    if (!framebuffers.empty()) {
-        output.tuning = ReadHdrTuningControls(framebuffers.front().tuning_program);
-    }
+    output.ReadTuning(framebuffers, false);
     frame->color_space = output.color_space;
 
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -464,15 +461,15 @@ HdrPresent RendererVulkan::UpdateHdrPresent() {
 
 HdrPresent RendererVulkan::CaptureHdrPresent(
     std::span<const Tegra::FramebufferConfig> layers) const {
-    const auto program = layers.empty() ? VideoCommon::HdrTuning::FrameProgram{}
-                                        : layers.front().tuning_program;
     // The luminances the game was told (nx2:vi2 QueryDisplayHdrStatus / PaperWhite).
     const auto told = Common::ResolveHdrOutput(Common::DisplayHdrMonitor::Instance().Current(),
                                                Settings::HdrMode::On,
                                                Settings::values.hdr_peak_luminance.GetValue(),
                                                Settings::values.hdr_reference_white.GetValue());
-    return {VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, static_cast<f32>(told.reference_white),
-            static_cast<f32>(told.peak_luminance), VideoCommon::HdrTuning::AppliedControls(program)};
+    HdrPresent output{VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, static_cast<f32>(told.reference_white),
+                      static_cast<f32>(told.peak_luminance)};
+    output.ReadTuning(layers, true);
+    return output;
 }
 
 VkSurfaceKHR RendererVulkan::PresentationSurface() {

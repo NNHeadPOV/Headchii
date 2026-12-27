@@ -58,7 +58,7 @@ public:
     Result CloseLayer(u64 layer_id);
     Result CreateStrayLayer(Out<u64> out_layer_id, Out<u64> out_size,
                             OutBuffer<BufferAttr_HipcMapAlias> out_native_window, u32 flags,
-                            u64 display_id);
+                            u64 display_id, CallerAppletResourceUserId caller);
     Result DestroyStrayLayer(u64 layer_id);
     Result GetDisplayVsyncEvent(OutCopyHandle<Kernel::KReadableEvent> out_vsync_event,
                                 u64 display_id);

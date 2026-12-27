@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstddef>
+#include <mutex>
 
 #include "common/common_types.h"
 
@@ -35,9 +37,31 @@ static_assert(sizeof(PushConstants) == 96); // Vulkan guarantees 128 bytes of pu
 
 } // Anonymous namespace
 
-VideoCommon::HdrTuning::Controls ReadHdrTuningControls(
-    VideoCommon::HdrTuning::FrameProgram program) {
-    return VideoCommon::HdrTuning::PublishedControls(program);
+void HdrPresent::ReadTuning(std::span<const Tegra::FramebufferConfig> layers, bool capture) {
+    namespace Hdr = VideoCommon::HdrTuning;
+    other_producers.clear();
+    if (layers.empty()) {
+        tuning = {};
+        return;
+    }
+    // A cached layer can be composed alongside the next program's first buffer.
+    // Snapshot all owners together so edits cannot split the controls of one frame.
+    const auto first = layers.front().tuning_program;
+    std::scoped_lock lock{Hdr::Detail::published_mutex};
+    tuning = Hdr::Detail::ForFrameLocked(first, capture);
+    for (const auto& layer : layers.subspan(1)) {
+        const auto owner = layer.tuning_program;
+        if (owner != first &&
+            std::ranges::find(other_producers, owner, &LayerTuning::owner) == other_producers.end()) {
+            other_producers.push_back({owner, Hdr::Detail::ForFrameLocked(owner, capture)});
+        }
+    }
+}
+
+const VideoCommon::HdrTuning::Controls& HdrPresent::TuningFor(
+    VideoCommon::HdrTuning::FrameProgram owner) const {
+    const auto it = std::ranges::find(other_producers, owner, &LayerTuning::owner);
+    return it == other_producers.end() ? tuning : it->controls;
 }
 
 HdrEncoding EncodingOf(Tegra::ColorSpace color_space) {
@@ -81,9 +105,9 @@ HdrConvertParams MakeHdrConvertParams(const Tegra::FramebufferConfig& framebuffe
                              ? static_cast<f32>(framebuffer.linear_unit_luminance)
                              : ScrgbNits,
         .premultiplied = framebuffer.blending == Tegra::BlendMode::Premultiplied,
-        .tuning = VideoCommon::HdrTuning::MakeParams(output.tuning, game_layer,
-                                                     input == HdrEncoding::Srgb,
-                                                     encoding != HdrEncoding::Srgb),
+        .tuning = VideoCommon::HdrTuning::MakeParams(
+            output.TuningFor(framebuffer.tuning_program), game_layer, input == HdrEncoding::Srgb,
+            encoding != HdrEncoding::Srgb),
     };
     VideoCommon::HdrTuning::ResolveWhiteClip(params.tuning, input == HdrEncoding::Srgb,
                                              output.reference_white, output.peak);

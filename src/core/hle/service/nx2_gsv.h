@@ -49,6 +49,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/framebuffer_config.h"
+#include "video_core/hdr_tuning.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_session.h"
 #include "core/hle/kernel/k_process.h"
@@ -2285,6 +2286,12 @@ private:
     // client may acquire next (changes.patch's default mask is 0x7fff), then the presented
     // buffer's release fence (~syncpoint, 0, value, 0), or four zero words when it is free now.
     void PresentClientBuffer(HLERequestContext& ctx) {
+        // Native presents bypass the Android buffer queue. Keep the caller's identity
+        // and generation across the fence and pacing waits below.
+        const auto* const caller = ctx.GetThread().GetOwnerProcess();
+        const auto tuning_program = caller
+            ? VideoCommon::HdrTuning::FrameOwner({caller->GetProgramId(), caller->GetProcessId()})
+            : VideoCommon::HdrTuning::FrameOwner();
         const auto* w = ctx.CommandBuffer();
         ++m_presents;
         if (Kernel::Nx2ThreadStats::g_enabled) {
@@ -2351,7 +2358,7 @@ private:
         m_previous_fence_id = ~w[22];
         m_previous_fence_value = w[24];
         const auto waited = std::chrono::steady_clock::now();
-        const auto pacing = PresentInterval(w[12], ctx.GetThread().GetOwnerProcess());
+        const auto pacing = PresentInterval(w[12], caller);
         // With this frame's fence reached, return before its deadline and release the buffer
         // through a fence instead. Not on a wait that can return with the frame unfinished, and
         // not with timestamp recorders, which record after the pacing as before (a release-paced
@@ -2366,7 +2373,7 @@ private:
         if (queueable) {
             release = QueueRelease(pacing, !release_paced, hold_until);
         }
-        if (!Composite(w[5], ~w[22], w[24], w[7], w[8],
+        if (!Composite(w[5], ~w[22], w[24], w[7], w[8], tuning_program,
                        release ? release->on_composited : std::function<void()>{}) &&
             release) {
             // Nothing will read the image.
@@ -3063,6 +3070,7 @@ private:
     // on_composited runs once the renderer has composited the image. Returns whether a composite
     // was requested.
     bool Composite(u32 image_id, u32 fence_id, u32 fence_value, u32 shown_size, u32 flags,
+                   VideoCommon::HdrTuning::FrameProgram tuning_program,
                    std::function<void()> on_composited) {
         NotifyHdrChange();
         u64 address{};
@@ -3188,6 +3196,7 @@ private:
             .linear_unit_luminance = image_format == Nx2NativeImageFormat::Rgba16Float
                                          ? static_cast<u16>((image_word7 >> 8) & 0xFFFF)
                                          : u16{},
+            .tuning_program = tuning_program,
         }};
         std::vector<Nvidia::NvFence> fences;
         if (fence_id < 192) {
