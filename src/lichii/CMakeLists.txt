@@ -25,6 +25,7 @@ if(LICHII_TESTS)
         add_subdirectory(../tests/qt_close_confirmation ${CMAKE_BINARY_DIR}/qt_close_confirmation_tests)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_file_open ${CMAKE_BINARY_DIR}/qt_file_open_tests)
+        add_subdirectory(../tests/qt_game_list ${CMAKE_BINARY_DIR}/qt_game_list_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
         add_subdirectory(../tests/qt_mod ${CMAKE_BINARY_DIR}/qt_mod_tests)
         add_subdirectory(../tests/qt_mod_store ${CMAKE_BINARY_DIR}/qt_mod_store_tests)
@@ -151,6 +152,7 @@ add_executable(lichii
     configuration/configure_per_game.cpp
     configuration/configure_per_game.h
     configuration/configure_per_game.ui
+    configuration/per_game_artwork_policy.h
     configuration/configure_per_game_addons.cpp
     configuration/configure_per_game_addons.h
     configuration/configure_per_game_addons.ui

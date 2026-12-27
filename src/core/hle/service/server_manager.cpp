@@ -446,7 +446,8 @@ Result ServerManager::CompleteSyncRequest(Session* session) {
     }
 
     // Send the reply.
-    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed);
+    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed,
+                                       session->GetContext()->GetDeliveryResult());
 
     // The reply is written: release the context, and with it the client thread, before another
     // thread may receive the next request on this session.

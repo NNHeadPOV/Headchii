@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/assert.h"
-#include "common/settings.h"
 #include "video_core/host1x/codecs/decoder.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/memory_manager.h"
@@ -33,6 +32,11 @@ void Decoder::Decode() {
     }
 
     const auto packet_data = ComposeFrame();
+    if (packet_data.empty()) {
+        // The codecs drop frames whose guest sizes do not check out; a zero-length packet
+        // would flush the decoder.
+        return;
+    }
     FFmpeg::FrameOffsets offsets{};
     offsets.hidden = vp9_hidden_frame;
     offsets.interlaced = IsInterlaced();

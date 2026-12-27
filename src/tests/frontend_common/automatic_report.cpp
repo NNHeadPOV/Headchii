@@ -13,6 +13,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common/memory_numbers.h"
+#include "common/scope_exit.h"
 #include "common/settings.h"
 #include "frontend_common/automatic_report.h"
 
@@ -92,6 +93,42 @@ TEST_CASE("A report tells a lost device from query results that never came",
         REQUIRE(report);
         CHECK(report->body["failure"]["code"] == code);
     }
+}
+
+TEST_CASE("Automatic reports distinguish the graphics path setting from the running path",
+          "[frontend_common][automatic_report][privacy][vtxhle]") {
+    auto& path = Settings::values.graphics_path;
+    const auto previous = path.GetValue();
+    const auto fallback = Settings::GetNvnFallbackReason();
+    SCOPE_EXIT {
+        path.SetValue(previous);
+        Settings::SetNvnFallbackReason(fallback);
+    };
+    path.SetValue(Settings::GraphicsPath::Hle);
+    Settings::SetNvnFallbackReason(fmt::format("VTX-HLE initialization failed: {}", Secret));
+    auto facts = Facts();
+    const auto launch = BugReports::LaunchFailure(facts, "video_core");
+    CHECK(launch.body.at("settings").value("graphics_path", -1) == 0);
+    CHECK_FALSE(launch.body.at("settings").contains("vtx_hle_active"));
+    CHECK(launch.body.dump().find(Secret) == std::string::npos);
+    for (const bool active : {false, true}) {
+        facts.vtx_hle_active = active;
+        const auto record = Record(facts, "kind crash\ncode SIGSEGV\npresented\nend\n");
+        path.SetValue(Settings::GraphicsPath::Emulated);
+        const auto crash = BugReports::ReadCrashRecord(record);
+        REQUIRE(crash);
+        const auto body = BugReports::Sendable(*crash, false).body;
+        const auto& settings = body.at("settings");
+        CHECK(settings.value("graphics_path", -1) == 0);
+        CHECK(settings.contains("vtx_hle_active"));
+        CHECK(settings.value("vtx_hle_active", !active) == active);
+        CHECK(body.dump().find(Secret) == std::string::npos);
+        path.SetValue(Settings::GraphicsPath::Hle);
+    }
+    facts.in_game = false;
+    const auto menu = BugReports::ReadCrashRecord(Record(facts, "kind crash\ncode SIGSEGV\nend\n"));
+    REQUIRE(menu);
+    CHECK_FALSE(menu->body.at("settings").contains("vtx_hle_active"));
 }
 
 TEST_CASE("A crash report has the memory numbers of its record",

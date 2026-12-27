@@ -883,7 +883,9 @@ std::unique_ptr<Common::Input::InputDevice> InputFactory::CreateButtonDevice(
     const auto button_id = params.Get("button", 0);
     const auto keyboard_key = params.Get("code", 0);
     const auto toggle = params.Get("toggle", false) != 0;
-    const auto inverted = params.Get("inverted", false) != 0;
+    // Code 0 is no key. Inverted, it would hold the button down all the time.
+    const bool no_key = params.Has("code") && keyboard_key == 0;
+    const auto inverted = !no_key && params.Get("inverted", false) != 0;
     const auto turbo = params.Get("turbo", false) != 0;
     input_engine->PreSetController(identifier);
     input_engine->PreSetButton(identifier, button_id);

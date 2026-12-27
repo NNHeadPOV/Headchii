@@ -21,6 +21,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "video_core/dirty_flags.h"
+#include "video_core/dma_pusher.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
@@ -1868,6 +1869,9 @@ Texture::TSCEntry Maxwell3D::GetTSCEntry(u32 tsc_index) const {
 
 u32 Maxwell3D::GetRegisterValue(u32 method) const {
     ASSERT(method < Regs::NUM_REGS && "Invalid Maxwell3D register");
+    if (method >= Regs::NUM_REGS) {
+        return 0;
+    }
     return regs.reg_array[method];
 }
 
@@ -2961,6 +2965,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             engine.native_execution_failed = true;
             LOG_ERROR(HW_GPU, "Native MME (split front) failed: start={:#x}, consumed={}/{}, error={}",
                       start, result.consumed, parameter_count, result.error);
+            DmaPusher::ReportBadCommands("3D macro failed");
         }
     }
     if (trace != nullptr) {

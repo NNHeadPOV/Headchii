@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -11,6 +12,7 @@
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/scope_exit.h"
 #include "core/hle/ipc.h"
@@ -20,6 +22,7 @@
 #include "core/hle/service/server_manager.h"
 #include "core/hle/service/sockets/bsd.h"
 #include "core/internal_network/network.h"
+#include "core/internal_network/sockets.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 #ifdef _WIN32
@@ -59,6 +62,10 @@ NoMemRequest MakeNoMemRequest(s32 socket, s32 protocol, s32 flags) {
     std::memset(request.messages.data(), 0xff, sizeof(request.messages));
     return request;
 }
+
+#ifndef _WIN32
+volatile std::sig_atomic_t broken_pipes = 0;
+#endif
 
 } // namespace
 
@@ -155,6 +162,66 @@ TEST_CASE("BSD Switch 2 NoSf eventfds and NoMem messages", "[sockets][ipc]") {
     };
     u8* const memory = context.backing;
     constexpr u64 Base = SysmixTests::Context::Base;
+
+#ifndef _WIN32
+    SECTION("a send on a finished connection only fails") {
+        // Send, SendTo or Write, after the game's own shutdown or once the peer has left
+        const u32 command = GENERATE(10u, 11u, 24u);
+        const bool peer_left = GENERATE(false, true);
+        CAPTURE(command, peer_left);
+        // SIGPIPE would end the emulator, so here it is only counted.
+        struct sigaction count{};
+        struct sigaction previous{};
+        count.sa_handler = [](int) { broken_pipes = broken_pipes + 1; };
+        REQUIRE(sigaction(SIGPIPE, &count, &previous) == 0);
+        SCOPE_EXIT {
+            sigaction(SIGPIPE, &previous, nullptr);
+        };
+        broken_pipes = 0;
+
+        Network::Socket listener;
+        REQUIRE(listener.Initialize(Network::Domain::INET, Network::Type::STREAM,
+                                    Network::Protocol::TCP) == Network::Errno::SUCCESS);
+        REQUIRE(listener.Bind({Network::Domain::INET, {127, 0, 0, 1}, 0}) ==
+                Network::Errno::SUCCESS);
+        REQUIRE(listener.Listen(1) == Network::Errno::SUCCESS);
+        const u16 port = listener.GetSockName().first.portno;
+        const Reply socket = call(2, std::array{2u, 1u, 6u}, {}, {});
+        REQUIRE(socket.ret() >= 0);
+        const u32 fd = static_cast<u32>(socket.ret());
+        SCOPE_EXIT {
+            call(26, std::array{fd}, {}, {});
+        };
+        const std::array<u8, 16> address{
+            16, 2, static_cast<u8>(port >> 8), static_cast<u8>(port), 127, 0, 0, 1};
+        std::copy(address.begin(), address.end(), memory);
+        REQUIRE(call(14, std::array{fd}, std::array{Buffer{Base, 16}}, {}).ret() == 0);
+        const auto accepted = listener.Accept();
+        REQUIRE(accepted.second == Network::Errno::SUCCESS);
+        if (peer_left) {
+            REQUIRE(accepted.first.socket->Close() == Network::Errno::SUCCESS);
+        } else {
+            constexpr u32 ShutdownWrite = 1;
+            REQUIRE(call(22, std::array{fd, ShutdownWrite}, {}, {}).ret() == 0);
+        }
+
+        // Once the peer has left, some sends can still succeed or fail another way first.
+        constexpr u32 Pipe = 32;
+        const std::array in{Buffer{Base, 1}, Buffer{Base, 0}};
+        Reply sent{};
+        for (int i = 0; i < 200; ++i) {
+            sent = call(command, std::array{fd, 0u},
+                        std::span{in}.first(command == 11 ? size_t{2} : size_t{1}), {});
+            if (sent.bsd_errno() == Pipe) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        CHECK(sent.ret() == -1);
+        CHECK(sent.bsd_errno() == Pipe);
+        CHECK(broken_pipes == 0);
+    }
+#endif
 
     SECTION("a signal on a NoSf entry's event adds 1 to its eventfd") {
         constexpr u32 NonBlocking = 4;

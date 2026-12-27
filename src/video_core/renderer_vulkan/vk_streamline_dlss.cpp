@@ -14,6 +14,7 @@
 #include <optional>
 #include <stop_token>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 #include "common/logging.h"
@@ -812,8 +813,7 @@ void WarmOcarinaDlss(const Device& device, Scheduler& scheduler,
                      MemoryAllocator& memory_allocator) {
     // Frame generation shares frame tokens and constants between DLSS and the presenter: the first
     // scene sets DLSS up there.
-    if (EnvInt("EDEN_NX2_DLSS_WARM", 1) == 0 || !Streamline::IsDlssAvailable() ||
-        Streamline::FrameGenSession()) {
+    if (!Streamline::IsDlssAvailable() || Streamline::FrameGenSession()) {
         return;
     }
     const auto& disabled = Settings::values.disabled_addons;
@@ -830,12 +830,18 @@ void WarmOcarinaDlss(const Device& device, Scheduler& scheduler,
     // The driver compile cannot be cancelled once it starts. Note progress while it runs so a
     // stop waits for it, instead of treating the emulation thread as stuck after ten seconds.
     Common::NoteShutdownProgress();
-    std::jthread keep_stop_wait{[](std::stop_token stop) {
-        // Wakes at once when the warm-up is done, so the start does not wait for the second to end.
-        while (Common::StoppableTimedWait(stop, std::chrono::seconds{1})) {
-            Common::NoteShutdownProgress();
-        }
-    }};
+    std::jthread keep_stop_wait;
+    try {
+        keep_stop_wait = std::jthread{[](std::stop_token stop) {
+            while (Common::StoppableTimedWait(stop, std::chrono::seconds{1})) {
+                Common::NoteShutdownProgress();
+            }
+        }};
+    } catch (const std::system_error& error) {
+        LOG_WARNING(Render_Vulkan, "Skipping DLSS warm-up, progress thread failed to start ({})",
+                    error.what());
+        return;
+    }
     const VkExtent2D render{sizes->render_width, sizes->render_height};
 
     // Colour, depth and motion as OcarinaUpscaler hands them over.

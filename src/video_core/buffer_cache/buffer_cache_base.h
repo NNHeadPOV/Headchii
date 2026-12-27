@@ -33,7 +33,6 @@
 #include "common/lru_cache.h"
 #include "common/range_sets.h"
 #include "common/scope_exit.h"
-#include "common/settings.h"
 #include "common/slot_vector.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
@@ -698,6 +697,10 @@ public:
     template <typename Func>
     void ForEachWrittenComputeStorageBuffer(Func&& func) const;
 
+    /// Calls func(device_addr, size) for each range of stray_writes, and empties it.
+    template <typename Func>
+    void TakeStrayWrites(Func&& func);
+
     void UnbindComputeTextureBuffers();
 
     void BindComputeTextureBuffer(size_t tbo_index, GPUVAddr gpu_addr, u32 size, PixelFormat format,
@@ -751,7 +754,10 @@ public:
                  boost::container::small_vector<std::pair<DAddr, size_t>, 4>* gpu_written_dest =
                      nullptr);
 
-    bool DMAClear(GPUVAddr src_address, u64 amount, u32 value);
+    /// Fills `amount` words with `value` in the buffers over them. `dst_address` must be a multiple
+    /// of four. Returns false if there are none, the words are too many for the host, or the range
+    /// leaves the GPU's address space, which guest memory writes refuse too.
+    bool DMAClear(GPUVAddr dst_address, u64 amount, u32 value);
 
     /// Switch 2 GPU-written command lists (nx2.h, g_nx2_command_list_pages). While collecting (a
     /// compute dispatch or a DMA copy being recorded), writes to command list pages are noted;
@@ -1117,6 +1123,10 @@ private:
 
     void MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u32 size, bool needs_sync = false);
 
+    /// Notes the part of a GPU write that may miss its pages: it goes to one span of device memory
+    /// from device_addr, whether or not the pages at gpu_addr are together there.
+    void NoteStrayWrite(GPUVAddr gpu_addr, DAddr device_addr, u32 size);
+
     /// Counts a GPU write to the command list pages in the range (invalidating their copies) and,
     /// while collecting, asks for new copies.
     void Nx2NoteListWrite(BufferId buffer_id, DAddr device_addr, u64 size);
@@ -1403,11 +1413,11 @@ private:
         u32 offset{};
         u32 size{};
         u64 deletions{};
-        u64 tick{~u64{0}};
+        u64 stamp{~u64{0}};
     };
     IndexUsageMemo index_usage_memo{};
     /// Per-slot cached bind memo (adapted from Eglantine c6d2acd37a): skips TouchBuffer,
-    /// SynchronizeBuffer, and MarkUsage when the same binding re-binds in the same tick/frame
+    /// SynchronizeBuffer, and MarkUsage when the same binding re-binds under the same stamp/frame
     /// with unchanged CPU/GPU dirty serials (surviving unrelated tracked cbuf writes and
     /// unrelated GPU writes on non-GPU-written pages) and no owed list words.
     struct BindMemo {
@@ -1421,7 +1431,7 @@ private:
         u64 gpu_serial{};
         u64 gpu_written_gen{};
         u64 frame{};
-        u64 tick{};
+        u64 stamp{};
         bool may_be_gpu_written{};
         bool valid{};
         bool usage_marked{};
@@ -1431,6 +1441,16 @@ private:
     std::array<std::array<BindMemo, NUM_STORAGE_BUFFERS>, NUM_STAGES> storage_bind_memo{};
     std::array<BindMemo, NUM_COMPUTE_UNIFORM_BUFFERS> compute_uniform_bind_memo{};
     std::array<BindMemo, NUM_STORAGE_BUFFERS> compute_storage_bind_memo{};
+    /// What MarkUsage marks a range with now. A mark answers only for its own stamp: a draw that
+    /// keeps a binding from an earlier one may go in a later submission, and an upload could be
+    /// moved ahead of it once the earlier draw's is done.
+    [[nodiscard]] u64 UsageStamp() const noexcept {
+        if constexpr (requires { runtime.UsageStamp(); }) {
+            return runtime.UsageStamp();
+        } else {
+            return runtime.CurrentTick();
+        }
+    }
     [[nodiscard]] bool BindMemoSyncHit(BindMemo& memo, BufferId buffer_id, DAddr device_addr,
                                        u32 size) const noexcept {
         if (!memo.valid || memo.channel != channel_state || memo.buffer_id != buffer_id ||
@@ -1477,7 +1497,7 @@ private:
             .gpu_serial = memory_tracker.GpuDirtySerial(),
             .gpu_written_gen = written_gen,
             .frame = frame_tick,
-            .tick = runtime.CurrentTick(),
+            .stamp = UsageStamp(),
             .may_be_gpu_written = may_gpu,
             .valid = true,
             .usage_marked = usage_marked,
@@ -1772,6 +1792,10 @@ private:
     Common::RangeSet<DAddr> cpu_read_ranges;
     std::atomic<bool> download_cpu_read_ranges{};
     Common::RangeSet<DAddr> gpu_modified_ranges;
+    /// Where buffers may have lost bytes to GPU writes meant for other pages (NoteStrayWrite),
+    /// since a dispatch, DMA fill or DMA copy last took them (TakeStrayWrites). Only those empty
+    /// it, but it merges ranges that touch: writing to the same pages again doesn't make it grow.
+    Common::RangeSet<DAddr> stray_writes;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 
     // Async Buffers
@@ -1981,6 +2005,8 @@ private:
     u64 frame_tick = 0;
     /// Buffers created since the last TickFrame; ResolveOverlaps does not cut these
     std::vector<BufferId> frame_created_buffers;
+    /// Addresses survive further joins in the same frame; buffer IDs do not.
+    std::vector<DAddr> deferred_cuts;
     /// EDEN_NX2_TABLE_POINTER_TRACE: last table entry and size bound per table pointer slot.
     std::unordered_map<u64, std::pair<GPUVAddr, u32>> traced_table_pointers;
     u64 total_used_memory = 0;

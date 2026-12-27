@@ -587,7 +587,7 @@ void GpuSplit::Stop() {
     played.store(0, std::memory_order_relaxed);
     back_idle_at.store(~u64{0}, std::memory_order_relaxed);
     back_waiting.store(false, std::memory_order_relaxed);
-    front_waiting.store(false, std::memory_order_relaxed);
+    front_sleep.Reset();
 }
 
 u64* GpuSplit::ReserveSlow(size_t words) {
@@ -1444,16 +1444,13 @@ void GpuSplit::SleepForBack(u64 target, bool wait_for_idle, bool on_engine) {
         std::this_thread::yield();
         return;
     }
-    // The back checks front_waiting after publishing progress or going quiet. Recheck after
-    // registering and taking the wake snapshot so progress before or during registration counts.
-    front_waiting.store(true, std::memory_order_seq_cst);
-    const u32 seen = front_wake.load(std::memory_order_seq_cst);
-    if (back_running.load(std::memory_order_seq_cst) &&
-        (!Reached(target, on_engine, std::memory_order_seq_cst) ||
-         (wait_for_idle && !back_quiet.load(std::memory_order_seq_cst)))) {
-        front_wake.wait(seen, std::memory_order_seq_cst);
-    }
-    front_waiting.store(false, std::memory_order_relaxed);
+    // The back and GPURender look for a sleeping front after publishing progress or going quiet
+    // (NotifyFront), and the front looks again once it is known to sleep.
+    front_sleep.Sleep({target, wait_for_idle, on_engine}, [this](const FrontSleep::For& wait) {
+        return !back_running.load(std::memory_order_seq_cst) ||
+               (Reached(wait.target, wait.on_engine, std::memory_order_seq_cst) &&
+                (!wait.idle || back_quiet.load(std::memory_order_seq_cst)));
+    });
 }
 
 void GpuSplit::FlushStateSlow() {
@@ -2165,7 +2162,7 @@ void GpuSplit::RenderLoop() {
                  query_sync.missing.load(std::memory_order_relaxed));
     }
     if (unlend_mesh) {
-        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: must be 0: {} on an emulated mesh pipeline",
+        LOG_INFO(HW_GPU, "GPU render unlent mesh draws: {} on the compute fallback",
                  unlent_emulated_mesh.load(std::memory_order_relaxed));
     }
     if (unlend_clear) {
@@ -2666,8 +2663,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         RaisePlayed();
     }
     back_running.store(false, std::memory_order_seq_cst);
-    front_wake.fetch_add(1, std::memory_order_seq_cst);
-    front_wake.notify_all();
+    front_sleep.WakeAll();
 }
 
 void GpuSplit::ReportAcquire() {

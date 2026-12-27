@@ -256,6 +256,9 @@ struct Values {
     Setting<u8> row_2_text_id{linkage, 2, "row_2_text_id", Category::UiGameList};
     Setting<Settings::GameListMode> game_list_mode{linkage, Settings::GameListMode::GridView,
                                                    "game_list_mode", Category::UiGameList};
+    Setting<Settings::GameListMode> big_picture_list_mode{
+        linkage, Settings::GameListMode::CarouselView, "big_picture_list_mode",
+        Category::UiGameList};
     Setting<bool> show_game_name{linkage, false, "show_game_name", Category::UiGameList};
     // The new design's banner height in pixels; 0 sizes it with the window.
     Setting<u16, true> banner_height{linkage, 0, 0, 1024, "banner_height", Category::UiGameList};

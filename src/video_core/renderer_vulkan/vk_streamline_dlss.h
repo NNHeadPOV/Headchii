@@ -122,7 +122,6 @@ private:
 /// everything again. The first evaluation on a PC makes the driver compile the DLSS model, for
 /// seconds: here the loading screen shows it, later the game would stand still. Only before the
 /// GPU thread and the guest start: the scheduler and Streamline then have no other user.
-/// EDEN_NX2_DLSS_WARM=0 leaves it to the first scene.
 void WarmOcarinaDlss(const Device& device, Scheduler& scheduler, MemoryAllocator& memory_allocator);
 
 } // namespace Vulkan
