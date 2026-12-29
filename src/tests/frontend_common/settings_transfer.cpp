@@ -888,6 +888,13 @@ TEST_CASE("Undo keeps restored games and profiles with differently cased live na
             }};
             REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
         }
+        if (alias) {
+            // A case-only rename between interruption and recovery must not
+            // turn the journal's before-image into an apparently new file.
+            const auto folder = install.Config() / "custom";
+            fs::rename(folder / "game.ini", folder / "rename.tmp");
+            fs::rename(folder / "rename.tmp", folder / "GAME.ini");
+        }
         REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
         CHECK(install.Read("custom/game.ini") == One);
         CHECK(install.Read("input/pad.ini") == One);
@@ -1020,6 +1027,12 @@ TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings
     }
     SECTION("Undo in the same session retries only the failed rollback") {
         REQUIRE(ST::RestoreBackup());
+    }
+    SECTION("Desktop preflight and Undo share one lock") {
+        const ST::TransferLock lock;
+        REQUIRE(ST::RecoverInterruptedUndo(lock) == ST::RecoveryResult::Ready);
+        REQUIRE(ST::RestoreWithDetails(lock) == ST::RestoreResult::Restored);
+        CHECK(ST::HasBackup());
     }
     CHECK(install.Read("custom/A.ini") == One);
     CHECK(install.Read("qt-config.ini") == Two);

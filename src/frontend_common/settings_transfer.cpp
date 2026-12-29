@@ -1475,7 +1475,7 @@ bool RecoverLocked() {
         return true;
     }
     const Location live{ConfigDir(), {}};
-    const auto before = ReadFiles({journal, {}}, true);
+    auto before = ReadFiles({journal, {}}, true);
     auto target = ReadFiles({copy->root, {}}, true);
     // A link, directory or other non-file replacing a setting is a later edit.
     // Never follow it or recreate the previous file over it.
@@ -1483,6 +1483,7 @@ bool RecoverLocked() {
     const auto current = ReadFiles(live, true, nullptr, &protected_edits);
     if (!before || !target || !current || !ConfirmMarker(copy->root / CopyMarker, ResetCopy) ||
         !ConfirmMarker(journal / CopyMarker, ResetCopy) ||
+        !MatchDestinations(live, *current, *before, &protected_edits) ||
         !MatchDestinations(live, *current, *target, &protected_edits)) {
         return false;
     }
@@ -1531,16 +1532,19 @@ bool RecoverLocked() {
     return ClearJournal(journal);
 }
 
-thread_local bool owns_transfer = false;
+// The desktop preflights recovery and then performs the requested action
+// under the same exclusive lock. Count a recovered import as that lock's Undo.
+enum class TransferState { Idle, Locked, ImportRecovered };
+thread_local TransferState transfer_state = TransferState::Idle;
 
 } // namespace
 
 bool TransferLock::OwnsTransfer() {
-    return owns_transfer;
+    return transfer_state != TransferState::Idle;
 }
 
 TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save} {
-    if (owns_transfer) {
+    if (OwnsTransfer()) {
         return;
     }
     const auto path = ConfigDir() / "settings_undo.lock";
@@ -1562,7 +1566,7 @@ TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         if (*this) {
             if (exclusive) {
-                owns_transfer = true;
+                transfer_state = TransferState::Locked;
             } else if (RecoveryPending()) {
                 CloseHandle(reinterpret_cast<HANDLE>(handle));
                 handle = -1;
@@ -1580,7 +1584,7 @@ TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save
         if (::flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) {
             handle = fd;
             if (exclusive) {
-                owns_transfer = true;
+                transfer_state = TransferState::Locked;
             } else if (RecoveryPending()) {
                 ::close(fd);
                 handle = -1;
@@ -1599,7 +1603,7 @@ TransferLock::TransferLock(Purpose purpose) : exclusive{purpose != Purpose::Save
 TransferLock::~TransferLock() {
     if (*this) {
         if (exclusive) {
-            owns_transfer = false;
+            transfer_state = TransferState::Idle;
         }
 #ifdef _WIN32
         CloseHandle(reinterpret_cast<HANDLE>(handle));
@@ -1618,9 +1622,13 @@ RecoveryResult RecoverInterruptedUndo(const TransferLock& lock) {
     if (!lock.Exclusive()) {
         return RecoveryResult::Busy;
     }
+    const bool pending_import = !MarkerAbsent(Backup().root / PendingImport / CopyMarker);
     if (!RecoverLocked()) {
         LOG_ERROR(Config, "Could not recover the interrupted settings Undo");
         return RecoveryResult::Failed;
+    }
+    if (pending_import) {
+        transfer_state = TransferState::ImportRecovered;
     }
     return RecoveryResult::Ready;
 }
@@ -1653,6 +1661,7 @@ ResetResult PrepareReset(const TransferLock& lock, const std::string* saved,
     if (!lock.Exclusive() || !RecoverLocked()) {
         return ResetResult::Failed;
     }
+    transfer_state = TransferState::Locked;
     const auto files = ReadFiles(live, true, saved);
     if (!files) {
         return ResetResult::Failed;
@@ -1743,6 +1752,7 @@ bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_fail
         return false;
     }
     const auto live = Live();
+    transfer_state = TransferState::Locked;
     // Recovery treats linked folders as later edits. Do not start an import
     // through one and then lose the ability to reverse its writes.
     const auto before = ReadFiles(live, false, nullptr, nullptr, true);
@@ -1808,15 +1818,11 @@ RestoreResult RestoreWithDetails() {
 }
 
 RestoreResult RestoreWithDetails(const TransferLock& lock) {
-    if (!lock.Exclusive()) {
+    if (RecoverInterruptedUndo(lock) != RecoveryResult::Ready) {
         return RestoreResult::Failed;
     }
-    // A direct retry after a failed rollback must not also spend the older Undo.
-    const bool retry_import = !MarkerAbsent(Backup().root / PendingImport / CopyMarker);
-    if (!RecoverLocked()) {
-        return RestoreResult::Failed;
-    }
-    if (retry_import) {
+    if (transfer_state == TransferState::ImportRecovered) {
+        transfer_state = TransferState::Locked;
         return RestoreResult::Restored;
     }
     const auto copy = ActiveCopy();
