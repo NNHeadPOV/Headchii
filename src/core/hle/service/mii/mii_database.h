@@ -23,7 +23,7 @@ public:
     bool IsFull() const;
 
     /// Returns the mii of the specified index.
-    StoreData Get(std::size_t index) const;
+    const StoreData& Get(std::size_t index) const;
 
     /// Returns the total mii count. Ignoring special mii.
     u32 GetCount(const DatabaseSessionMetadata& metadata) const;

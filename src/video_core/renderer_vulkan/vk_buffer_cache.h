@@ -387,8 +387,8 @@ public:
 
     void ClearBuffer(VkBuffer dest_buffer, u32 offset, size_t size, u32 value);
 
-    void BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format, u32 num_indices,
-                         u32 base_vertex, VkBuffer buffer, u32 offset, u32 size);
+    void BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format, u32 first,
+                         u32 num_indices, VkBuffer buffer, u32 offset, u32 size, u32 restart);
 
     void BindQuadIndexBuffer(PrimitiveTopology topology, u32 first, u32 count);
 
@@ -559,7 +559,7 @@ public:
                 device_addr, size, buffer, offset, read, reader,
                 [this](VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> copies) {
                     arena.OutsideRenderPass();
-                    arena.Copy(src, dst, copies, BufferArena::CopyMode::Plain, true);
+                    arena.Copy(src, dst, copies, BufferArena::CopyMode::ListSlots, true);
                 });
             if (patched) {
                 VideoCommon::GpuSplit::Get().NoteUnlentPatch();
@@ -784,6 +784,9 @@ private:
     u32 vertex_repack_mask{};
     bool static_vertex_repack{};
     QuadIndexedPass quad_index_pass;
+    DescriptorPool& restart_descriptors;
+    ComputePassDescriptorQueue& restart_queue;
+    std::unique_ptr<RestartIndexPass> restart_pass;
 
     struct RetiredSparseSource {
         // Optional so a retirement slot can be allocated before the buffer moves

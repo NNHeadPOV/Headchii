@@ -148,7 +148,8 @@ NvResult WrapFixedInlOut(Self* self, F&& callable, std::span<const u8> input, st
     using InlOutVarArg = typename std::remove_reference_t<decltype(IoctlTwoArgTraits::GetSecondArgImpl(callable))>::value_type;
 
     const auto Callable = [&](auto& fixed, auto& var, auto& inl_in, auto& inl_out) -> NvResult {
-        return (self->*callable)(fixed, inl_out, std::forward<Rest>(rest)...);
+        return (self->*callable)(fixed, std::span{inl_out.data(), inl_out.size()},
+                                 std::forward<Rest>(rest)...);
     };
 
     return WrapGeneric<FixedArg, Null, Null, InlOutVarArg>(std::move(Callable), input, {}, output, inline_output);
@@ -159,7 +160,8 @@ NvResult WrapVariable(Self* self, F&& callable, std::span<const u8> input, std::
     using VarArg = typename std::remove_reference_t<decltype(IoctlOneArgTraits::GetFirstArgImpl(callable))>::value_type;
 
     const auto Callable = [&](auto& fixed, auto& var, auto& inl_in, auto& inl_out) -> NvResult {
-        return (self->*callable)(var, std::forward<Rest>(rest)...);
+        return (self->*callable)(std::span{var.data(), var.size()},
+                                 std::forward<Rest>(rest)...);
     };
 
     return WrapGeneric<Null, VarArg, Null, Null>(std::move(Callable), input, {}, output, {});

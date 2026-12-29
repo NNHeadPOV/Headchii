@@ -200,7 +200,7 @@ ENUM(MeshShaderMode, Automatic, Native, Compute);
 ENUM(GpuLogLevel, Off, Errors, Standard, Verbose, All)
 ENUM(GameListMode, TreeView, GridView, CarouselView);
 ENUM(SpeedMode, Standard, Turbo, Slow);
-ENUM(FrameGenType, Lsfg, OpticalFlow, NvidiaDlssG, FlyHigh);
+ENUM(FrameGenType, Lsfg, OpticalFlow, NvidiaDlssG, FlyHigh, Lsfg4);
 ENUM(UpdateChannel, Unset, Stable, Nightly);
 ENUM(GraphicsPath, Hle, Emulated);
 

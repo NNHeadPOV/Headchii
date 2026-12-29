@@ -286,6 +286,7 @@ private:
 
     // Process memory interfaces
 
+    std::mutex register_guard; ///< RegisterProcess and UnregisterProcess
     std::deque<size_t> id_pool;
     std::deque<Memory::Memory*> registered_processes;
     /// How many processes are registered right now. Atomic because unmapped-read reports read it

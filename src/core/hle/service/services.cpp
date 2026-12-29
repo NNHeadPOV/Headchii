@@ -96,18 +96,20 @@ Services::Services(std::shared_ptr<SM::ServiceManager>& sm, Core::System& system
 
     // BEGONE cold clones of lambdas, for I have merged you all into a SINGLE lambda instead of
     // spamming lambdas like it's some kind of lambda calculus class
-    // audio and vi wait in sm for services from the guest cores: they are kept, and joined before
-    // the service manager is destroyed (see ~Services).
+    // audio and vi wait in sm for services from the guest cores, and nvservices can own the last of
+    // the nvmap handles, which are unmapped from Host1x: they are kept, and joined before the
+    // service manager and the GPU are destroyed (see ~Services).
     audio_worker = kernel.RunOnHostCoreProcess("audio", [&system] { Audio::LoopProcess(system); });
     kernel.RunOnHostCoreProcess("FS", [&system, isolated_system_data, isolated_process_id] {
         FileSystem::LoopProcess(system, isolated_system_data, isolated_process_id);
     }).detach();
     for (auto const& e : std::vector<std::pair<std::string_view, void (*)(Core::System&)>>{
         {"ldn",        &LDN::LoopProcess},
-        {"nvservices", &Nvidia::LoopProcess},
         {"bsdsocket",  &Sockets::LoopProcess},
     })
         kernel.RunOnHostCoreProcess(std::string(e.first), [&system, f = e.second] { f(system); }).detach();
+    nvservices_worker =
+        kernel.RunOnHostCoreProcess("nvservices", [&system] { Nvidia::LoopProcess(system); });
     vi_worker = kernel.RunOnHostCoreProcess("vi", [&, token] { VI::LoopProcess(system, token); });
     // Avoid cold clones of lambdas -- succintly
     for (auto& [name, run] :

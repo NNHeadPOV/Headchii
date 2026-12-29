@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include <fmt/format.h>
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "core/crypto/ncz_cache.h"
 
@@ -39,7 +40,7 @@ std::optional<u64> FreeSpaceAt(const std::filesystem::path& folder) {
         return provider(folder);
     }
     std::error_code ec;
-    const auto info = std::filesystem::space(folder, ec);
+    const auto info = std::filesystem::space(Common::FS::NativePath(folder), ec);
     if (ec) {
         return std::nullopt;
     }
@@ -80,12 +81,12 @@ bool TemporaryFolderWasSet() {
 /// use are open without sharing and cannot be deleted.
 void RemoveLeftovers(const std::filesystem::path& folder) {
     std::error_code ec;
-    for (std::filesystem::directory_iterator it{folder, ec}, end; !ec && it != end;
+    for (std::filesystem::directory_iterator it{Common::FS::NativePath(folder), ec}, end; !ec && it != end;
          it.increment(ec)) {
         std::error_code entry_ec;
         if (it->path().filename().native().starts_with(L"lichii-ncz-") &&
             it->is_regular_file(entry_ec)) {
-            std::filesystem::remove(it->path(), entry_ec);
+            std::filesystem::remove(Common::FS::NativePath(it->path()), entry_ec);
         }
     }
 }
@@ -134,7 +135,7 @@ bool NczCache::Open() {
     std::vector<Candidate> candidates;
     for (const auto& folder : folders) {
         std::error_code ec;
-        std::filesystem::create_directories(folder, ec);
+        std::filesystem::create_directories(Common::FS::NativePath(folder), ec);
         if (ec) {
             continue;
         }
@@ -174,7 +175,7 @@ bool NczCache::CloseAfterFault() {
     faulted = current;
     return std::ranges::any_of(folders, [this](const std::filesystem::path& folder) {
         std::error_code ec;
-        return folder != faulted && std::filesystem::is_directory(folder, ec) &&
+        return folder != faulted && std::filesystem::is_directory(Common::FS::NativePath(folder), ec) &&
                FreeSpaceAt(folder).value_or(size) >= size && !WasRefused(folder, size);
     });
 }
@@ -205,7 +206,8 @@ bool NczCache::OpenIn(const std::filesystem::path& directory) {
             for (unsigned part = 0; part < 4; ++part) {
                 name += L"-" + std::to_wstring(random());
             }
-            handle = CreateFileW((directory / name).c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+            handle = CreateFileW(Common::FS::NativePath(directory / name).c_str(),
+                                 GENERIC_READ | GENERIC_WRITE | DELETE,
                                  0, &attributes, CREATE_NEW,
                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
             if (handle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS) {

@@ -590,8 +590,8 @@ public:
         return true;
     }
 
-    /// Forgets the deferred request of a context the server manager retires, as its client closed
-    /// the session.
+    /// Forgets the deferred request of a context that the server manager doesn't retry: its client
+    /// closed the session, or the request is refused.
     void Cancel(const HLERequestContext& ctx) {
         std::scoped_lock lock{mutex};
         const auto it = requests.find(&ctx);
@@ -835,7 +835,7 @@ std::shared_ptr<BSD_USA::SelectNotifier> BSD_USA::CreateSelectNotifier(
     Kernel::KEvent* deferral_event{};
     server_manager.ManageDeferral(&deferral_event);
     auto notifier = std::make_shared<SelectNotifier>(system, deferral_event);
-    // The services own the notifier; the server manager only tells it of the requests it retires.
+    // The services own the notifier; the server manager only tells it of the requests it drops.
     server_manager.SetDeferralCancelHandler(
         [weak_notifier = std::weak_ptr{notifier}](const HLERequestContext& ctx) {
             if (const auto locked_notifier = weak_notifier.lock()) {

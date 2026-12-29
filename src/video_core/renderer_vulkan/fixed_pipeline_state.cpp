@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 the ScarletNX contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -209,14 +210,17 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
     // The reference is part of the pipeline only while the test compares with it: title 1
     // animates the register with the test off (text fading in and out), which made a new
     // pipeline, translated on the GPU thread, for every value (~84% of its runtime pipelines).
-    // Other titles fade with the test on, moving the reference by less than one step of 8-bit
-    // alpha per frame. Rounding it to 1/255 keeps those fades to one pipeline per step that
-    // the textures can tell apart, instead of one per frame and a new set every run.
     const u32 packed_alpha_test = alpha_test_func.Value();
-    alpha_test_ref = packed_alpha_test != PackComparisonOp(Maxwell::ComparisonOp::Never_GL) &&
-                             packed_alpha_test != PackComparisonOp(Maxwell::ComparisonOp::Always_GL)
-                         ? std::bit_cast<u32>(std::round(regs.alpha_test_ref * 255.0f) / 255.0f)
-                         : 0;
+    if (packed_alpha_test == PackComparisonOp(Maxwell::ComparisonOp::Never_GL) ||
+        packed_alpha_test == PackComparisonOp(Maxwell::ComparisonOp::Always_GL)) {
+        alpha_test_ref = 0;
+    } else if (Settings::IsGPULevelHigh() && !Settings::CurrentProgramIsSwitch2()) {
+        // Adapted from ScarletNX src/nx/gpu/maxwell/draw_state.c at e1ceb819bd2b48d11322bafc7852584c6c0a5c84
+        alpha_test_ref = std::bit_cast<u32>(regs.alpha_test_ref);
+    } else {
+        // Keep Fast and Switch 2 fades to one pipeline per 8-bit alpha step.
+        alpha_test_ref = std::bit_cast<u32>(std::round(regs.alpha_test_ref * 255.0f) / 255.0f);
+    }
     point_size = std::bit_cast<u32>(regs.point_size);
 
     if (maxwell3d.dirty.flags[Dirty::VertexInput]) {

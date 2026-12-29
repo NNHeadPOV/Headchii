@@ -59,6 +59,9 @@
 #include "lichii/configuration/configure_filesystem.h"
 #include "lichii/configuration/configure_general.h"
 #include "lichii/configuration/configure_graphics.h"
+#ifdef HAS_LSFG4
+#include "lichii/configuration/lsfg4_panel.h"
+#endif
 #include "lichii/configuration/configure_graphics_advanced.h"
 #include "lichii/configuration/configure_graphics_extensions.h"
 #include "lichii/configuration/configure_hotkeys.h"
@@ -841,8 +844,12 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 tr("Frame generation"),
                 {},
                 {QStringLiteral("frame_gen|%1|%2")
-                     .arg(tr("Frame generation"), tr("Adds frames between rendered frames")),
+                     .arg(tr("Frame generation"),
+                          tr("Smoother motion, but controls may feel slower")),
                  QStringLiteral("frame_gen_type|%1").arg(tr("Type")),
+#ifdef HAS_LSFG4
+                 QStringLiteral("lsfg4_model"),
+#endif
                  QStringLiteral("frame_gen_multiplier|%1").arg(tr("Multiplier")),
                  QStringLiteral("frame_gen_target_rate|%1|%2")
                      .arg(tr("Target frame rate"),
@@ -2156,6 +2163,9 @@ void ConfigureDialog::BuildGraphics(int graphics) {
     }
 
     Spotlight::AddPictureAndFpsRows(settings_page, graphics, gfx, false);
+#ifdef HAS_LSFG4
+    Lsfg4Panel::AddToSettings(settings_page, graphics, gfx, system.IsPoweredOn());
+#endif
     if (auto* aa = SettingsPage::Editor(gfx, values.anti_aliasing); aa && aa->combobox) {
         QStringList names;
         for (int i = 0; i < aa->combobox->count(); ++i) {

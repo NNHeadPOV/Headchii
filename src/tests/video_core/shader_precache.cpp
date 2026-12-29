@@ -17,7 +17,10 @@
 #include <fmt/format.h>
 #include <zstd.h>
 
+#include "common/fs/fs.h"
+#include "common/scope_exit.h"
 #include "shader_recompiler/exception.h"
+#include "tests/common/restore_eden_path.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/shader_environment.h"
 #include "video_core/shader_warm/shader_archives.h"
@@ -226,6 +229,31 @@ TEST_CASE("ShaderPrecache: the precompile request is set, cleared and deleted", 
     REQUIRE(ShaderWarm::SetWarmRequested(warm, false));
     REQUIRE_FALSE(ShaderWarm::WarmRequested(warm));
     REQUIRE(ShaderWarm::SetWarmRequested(warm, false));
+}
+
+TEST_CASE("ShaderPrecache: a deep title directory is shared by requests, reads and cleanup",
+          "[video_core][long-path]") {
+    namespace FS = Common::FS;
+    TempDir dir;
+    const auto root = dir.path / std::string(140, 'a') / std::string(140, 'b');
+    REQUIRE(FS::CreateDirs(root));
+    const auto original = FS::GetEdenPath(FS::EdenPath::ShaderDir);
+    SCOPE_EXIT {
+        Tests::RestoreEdenPath(FS::EdenPath::ShaderDir, original);
+    };
+    FS::SetEdenPath(FS::EdenPath::ShaderDir, root);
+    REQUIRE(FS::GetEdenPath(FS::EdenPath::ShaderDir) == root);
+    constexpr u64 title_id = 0x0100000000001000;
+    const auto warm = ShaderWarm::ComputeWarmPath(title_id);
+    REQUIRE(ShaderWarm::SetWarmRequested(warm, true));
+    CHECK(ShaderWarm::WarmRequested(warm));
+    const auto file = root / "0100000000001000" / "warm-compute.bin";
+    REQUIRE(FS::NewFile(file, 12));
+    REQUIRE(ShaderWarm::WriteWarmMarker(warm, {}));
+    CHECK_FALSE(ShaderWarm::WarmPending(title_id));
+    REQUIRE(ShaderWarm::DeleteWarmFiles(title_id));
+    CHECK_FALSE(FS::Exists(file));
+    CHECK_FALSE(ShaderWarm::WarmRequested(warm));
 }
 
 TEST_CASE("ShaderPrecache: progress carries over only to the same file and driver",

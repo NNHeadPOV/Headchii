@@ -29,6 +29,18 @@
 #define VK_KHR_MAINTENANCE_8_EXTENSION_NAME "VK_KHR_maintenance8"
 #endif
 
+#ifndef VK_EXT_primitive_restart_index
+#define VK_EXT_PRIMITIVE_RESTART_INDEX_EXTENSION_NAME "VK_EXT_primitive_restart_index"
+inline constexpr auto VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT =
+    static_cast<VkStructureType>(1000678000);
+struct VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 primitiveRestartIndex;
+};
+using PFN_vkCmdSetPrimitiveRestartIndexEXT = void(VKAPI_PTR*)(VkCommandBuffer, uint32_t);
+#endif
+
 // Sanitize macros
 #undef CreateEvent
 #undef CreateSemaphore

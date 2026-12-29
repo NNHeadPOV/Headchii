@@ -16,6 +16,11 @@ namespace IPC {
 /// Size of the command buffer area, in 32-bit words.
 constexpr std::size_t COMMAND_BUFFER_LENGTH = 0x100 / sizeof(u32);
 
+/// Whether `words` words from `index` on are inside the command buffer area.
+constexpr bool IsInCommandBuffer(std::size_t index, std::size_t words) {
+    return words <= COMMAND_BUFFER_LENGTH && index <= COMMAND_BUFFER_LENGTH - words;
+}
+
 /// Must match bitfields
 constexpr std::size_t MAX_BUFFER_DESCRIPTORS = 16;
 constexpr std::size_t MAX_INCOMING_MOVE_HANDLERS = 16;

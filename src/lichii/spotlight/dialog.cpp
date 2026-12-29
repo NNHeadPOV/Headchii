@@ -870,7 +870,7 @@ private:
         if (dialog->hasHeightForWidth()) {
             height = dialog->heightForWidth(full_width);
         }
-        if (layout && !managed_size &&
+        if (layout && !managed_size && !dialog->property(ScrollableBodyProperty).toBool() &&
             ((Phone() && !IsMessage()) || height > full_limit ||
              layout->totalMinimumSize().width() > full_width)) {
             WrapBody(layout);

@@ -65,6 +65,7 @@ public:
 
         m_set_sys = system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>(
             "set:sys", true);
+        m_set_sys->GetMiiAuthorId(&metadata.author_id);
         manager->Initialize(metadata);
     }
 

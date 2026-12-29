@@ -18,6 +18,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "common/fs/path_util.h"
+#include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -42,6 +43,7 @@
 #include "core/internal_network/local_redirect.h"
 #include "hid_core/hid_types.h"
 #include "tests/common/restore_eden_path.h"
+#include "tests/common/test_log.h"
 #include "tests/core/system_test_context.h"
 
 namespace {
@@ -203,6 +205,49 @@ private:
 };
 
 } // namespace
+
+TEST_CASE("The controller applet logs the requested styles before filtering them",
+          "[core][am][applets]") {
+    const auto version = GENERATE(ControllerAppletVersion::Version5, ControllerAppletVersion::Version9);
+    Tests::InitializeTestLog();
+    AppletRunner runner;
+    ControllerWindow window;
+    const ControllerSupportArgHeader header{
+        .player_count_min = 1, .player_count_max = 4, .enable_single_mode = true};
+    const bool legacy = version == ControllerAppletVersion::Version5;
+    const auto user = legacy ? Bytes(ControllerSupportArgOld{.header = header})
+                             : Bytes(ControllerSupportArgNew{.header = header});
+    ControllerSupportArgPrivate args{};
+    args.arg_private_size = sizeof(args);
+    args.arg_size = static_cast<u32>(user.size());
+    args.style_set = static_cast<Core::HID::NpadStyleSet>(legacy ? 0x18 : 0x6000);
+    args.joy_hold_type = 1;
+
+    Common::Log::SetGlobalFilter(Common::Log::Filter{Common::Log::Level::Info});
+    Common::Log::SetRingCapacity(0);
+    Common::Log::SetRingCapacity(32);
+    SCOPE_EXIT {
+        Common::Log::SetRingCapacity(0);
+        Common::Log::Filter filter;
+        filter.ParseFilterString(Settings::values.log_filter.GetValue());
+        Common::Log::SetGlobalFilter(filter);
+    };
+    const auto applet =
+        runner.Start<Controller>(window, static_cast<u32>(version), {Bytes(args), user});
+    const auto mask = legacy ? "requested_styles=0x00000018" : "requested_styles=0x00006000";
+    int requests = 0;
+    for (const auto& line : Common::Log::ReadRing(0)) {
+        if (line.text.find("Initializing Controller Applet") != std::string::npos) {
+            ++requests;
+            INFO(line.text);
+            CHECK(line.text.find(mask) != std::string::npos);
+            CHECK(line.text.find("joy_hold_type=1") != std::string::npos);
+            CHECK(line.text.find("players=1-4") != std::string::npos);
+            CHECK(line.text.find("single_mode=true") != std::string::npos);
+        }
+    }
+    CHECK(requests == 1);
+}
 
 TEST_CASE("A controller applet takes one reply, from its own window", "[core][am][applets]") {
     AppletRunner runner;

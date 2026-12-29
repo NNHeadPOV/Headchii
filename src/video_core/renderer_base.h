@@ -60,6 +60,7 @@ enum class FrameGenState : u8 {
     MissingLosslessDll,
     NvidiaFrameGen,
     MissingFlyHigh,
+    Lsfg4Fallback,
 };
 
 struct FrameGenStatus {

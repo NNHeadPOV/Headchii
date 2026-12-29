@@ -68,7 +68,7 @@ bool RemoveFile(const fs::path& path, std::error_code& ec) {
         return false;
     }
 
-    const auto status = fs::status(path, ec);
+    const auto status = fs::status(NativePath(path), ec);
     if (status.type() == fs::file_type::not_found) {
         ec.clear();
         LOG_DEBUG(Common_Filesystem, "Filesystem object at path={} does not exist",
@@ -89,7 +89,7 @@ bool RemoveFile(const fs::path& path, std::error_code& ec) {
         return false;
     }
 
-    fs::remove(path, ec);
+    fs::remove(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to remove the file at path={}, ec_message={}",
@@ -131,7 +131,7 @@ bool RenameFile(const fs::path& old_path, const fs::path& new_path) {
 
     std::error_code ec;
 
-    fs::rename(old_path, new_path, ec);
+    fs::rename(NativePath(old_path), NativePath(new_path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem,
@@ -201,7 +201,7 @@ bool CreateDir(const fs::path& path) {
 
     std::error_code ec;
 
-    fs::create_directory(path, ec);
+    fs::create_directory(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to create the directory at path={}, ec_message={}",
@@ -229,7 +229,7 @@ bool CreateDirs(const fs::path& path) {
 
     std::error_code ec;
 
-    fs::create_directories(path, ec);
+    fs::create_directories(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to create the directories at path={}, ec_message={}",
@@ -271,7 +271,7 @@ bool RemoveDir(const fs::path& path) {
 
     std::error_code ec;
 
-    fs::remove(path, ec);
+    fs::remove(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to remove the directory at path={}, ec_message={}",
@@ -305,7 +305,7 @@ bool RemoveDirRecursively(const fs::path& path) {
 
     std::error_code ec;
 
-    fs::remove_all(path, ec);
+    fs::remove_all(NativePath(path, PathUsage::Tree), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem,
@@ -340,28 +340,11 @@ bool RemoveDirContentsRecursively(const fs::path& path) {
 
     std::error_code ec;
 
-    // TODO (Morph): Replace this with recursive_directory_iterator once it's fixed in MSVC.
-    for (const auto& entry : fs::directory_iterator(path, ec)) {
+    for (fs::directory_iterator it(NativePath(path, PathUsage::Tree), ec), end;
+         !ec && it != end; it.increment(ec)) {
+        fs::remove_all(it->path(), ec);
         if (ec) {
-            LOG_ERROR(Common_Filesystem,
-                      "Failed to completely enumerate the directory at path={}, ec_message={}",
-                      PathToUTF8String(path), ec.message());
             break;
-        }
-
-        fs::remove(entry.path(), ec);
-
-        if (ec) {
-            LOG_ERROR(Common_Filesystem,
-                      "Failed to remove the filesystem object at path={}, ec_message={}",
-                      PathToUTF8String(entry.path()), ec.message());
-            break;
-        }
-
-        // TODO (Morph): Remove this when MSVC fixes recursive_directory_iterator.
-        // recursive_directory_iterator throws an exception despite passing in a std::error_code.
-        if (entry.status().type() == fs::file_type::directory) {
-            return RemoveDirContentsRecursively(entry.path());
         }
     }
 
@@ -407,7 +390,7 @@ bool RenameDir(const fs::path& old_path, const fs::path& new_path) {
 
     std::error_code ec;
 
-    fs::rename(old_path, new_path, ec);
+    fs::rename(NativePath(old_path), NativePath(new_path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem,
@@ -440,7 +423,8 @@ void IterateDirEntries(const std::filesystem::path& path, const DirEntryCallable
     bool callback_error = false;
     // Range-for and status() use the throwing overloads, and nothing above the callers catches a
     // filesystem_error (the game list worker runs on a thread pool thread), so step with ec.
-    for (fs::directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(NativePath(path), fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
         std::error_code status_ec;
         const auto type = it->status(status_ec).type();
         if ((True(filter & DirEntryFilter::File) && type == fs::file_type::regular)
@@ -479,12 +463,20 @@ void IterateDirEntriesRecursively(const std::filesystem::path& path, const DirEn
     // MSVC should now be fixed... right... right?!?!?!
     // Skip directories we may not open (C:\System Volume Information and the like) instead of
     // throwing from the range-for increment when the iterator descends into one.
-    for (fs::recursive_directory_iterator it(path, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    const auto root = NativePath(path, PathUsage::Tree);
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
         std::error_code status_ec;
         const auto type = it->status(status_ec).type();
         if ((True(filter & DirEntryFilter::File) && type == fs::file_type::regular)
         || (True(filter & DirEntryFilter::Directory) && type == fs::file_type::directory)) {
+#ifdef _WIN32
+            const auto logical = path / it->path().lexically_relative(root);
+            const fs::directory_entry entry{NativePath(logical), status_ec};
+            if (!callback(status_ec ? *it : entry)) {
+#else
             if (!callback(*it)) {
+#endif
                 // The callback asks to stop (e.g. the game list worker is being stopped).
                 callback_error = true;
                 break;
@@ -505,12 +497,9 @@ bool Exists(const fs::path& path) {
 #ifdef __ANDROID__
     if (Android::IsContentUri(path)) {
         return Android::Exists(path);
-    } else {
-        return fs::exists(path, ec);
     }
-#else
-    return fs::exists(path, ec);
 #endif
+    return fs::exists(NativePath(path), ec);
 }
 
 bool IsFile(const fs::path& path) {
@@ -518,12 +507,9 @@ bool IsFile(const fs::path& path) {
 #ifdef __ANDROID__
     if (Android::IsContentUri(path)) {
         return !Android::IsDirectory(path);
-    } else {
-        return fs::is_regular_file(path, ec);
     }
-#else
-    return fs::is_regular_file(path, ec);
 #endif
+    return fs::is_regular_file(NativePath(path), ec);
 }
 
 bool IsDir(const fs::path& path) {
@@ -531,12 +517,9 @@ bool IsDir(const fs::path& path) {
 #ifdef __ANDROID__
     if (Android::IsContentUri(path)) {
         return Android::IsDirectory(path);
-    } else {
-        return fs::is_directory(path, ec);
     }
-#else
-    return fs::is_directory(path, ec);
 #endif
+    return fs::is_directory(NativePath(path), ec);
 }
 
 fs::path GetCurrentDir() {
@@ -555,7 +538,7 @@ fs::path GetCurrentDir() {
 bool SetCurrentDir(const fs::path& path) {
     std::error_code ec;
 
-    fs::current_path(path, ec);
+    fs::current_path(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to set the current path to path={}, ec_message={}",
@@ -569,7 +552,7 @@ bool SetCurrentDir(const fs::path& path) {
 fs::file_type GetEntryType(const fs::path& path) {
     std::error_code ec;
 
-    const auto file_status = fs::status(path, ec);
+    const auto file_status = fs::status(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to retrieve the entry type of path={}, ec_message={}",
@@ -589,7 +572,7 @@ u64 GetSize(const fs::path& path) {
 
     std::error_code ec;
 
-    const auto file_size = fs::file_size(path, ec);
+    const auto file_size = fs::file_size(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to retrieve the file size of path={}, ec_message={}",
@@ -603,7 +586,7 @@ u64 GetSize(const fs::path& path) {
 u64 GetFreeSpaceSize(const fs::path& path) {
     std::error_code ec;
 
-    const auto space_info = fs::space(path, ec);
+    const auto space_info = fs::space(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem,
@@ -618,7 +601,7 @@ u64 GetFreeSpaceSize(const fs::path& path) {
 u64 GetTotalSpaceSize(const fs::path& path) {
     std::error_code ec;
 
-    const auto space_info = fs::space(path, ec);
+    const auto space_info = fs::space(NativePath(path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem,

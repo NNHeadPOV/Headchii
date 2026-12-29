@@ -20,6 +20,7 @@
 #include "common/logging.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/nvn/thunk_encoding.h"
 #include "video_core/nvn/guest_layouts.h"
 #include "video_core/nvn/guest_memory.h"
 #include "video_core/nvn/sink.h"
@@ -108,6 +109,64 @@ constexpr s32 SWIZZLE_A = 5;
 constexpr u16 IDENTITY_SWIZZLE = SWIZZLE_R | SWIZZLE_G << 3 | SWIZZLE_B << 6 | SWIZZLE_A << 9;
 constexpr s32 DEPTH_STENCIL_MODE_STENCIL = 1;
 constexpr s32 FLAGS_LINEAR_ANY = 0x50;
+
+using Thunk::LeafWords;
+using Thunk::StoreField;
+constexpr auto TextureDeviceCode = LeafWords(StoreField<u64, TbDevice>);
+constexpr auto TextureFlagsCode = LeafWords(StoreField<u32, TbFlags>);
+constexpr auto TextureTargetCode = LeafWords(StoreField<u32, TbTarget>);
+constexpr auto TextureWidthCode = LeafWords(StoreField<u32, TbWidth>);
+constexpr auto TextureHeightCode = LeafWords(StoreField<u32, TbHeight>);
+constexpr auto TextureDepthCode = LeafWords(StoreField<u32, TbDepth>);
+constexpr auto TextureLevelsCode = LeafWords(StoreField<u32, TbLevels>);
+constexpr auto TextureFormatCode = LeafWords(StoreField<u32, TbFormat>);
+constexpr auto TextureSamplesCode = LeafWords(StoreField<u32, TbSamples>);
+constexpr auto TextureStorageCode = LeafWords(StoreField<u64, TbPool>, StoreField<u64, TbOffset, 2>);
+
+template <size_t Offset>
+constexpr u32 StoreZeroPair = [] {
+    static_assert(Offset % 8 == 0 && Offset / 8 < 64);
+    return 0xA9007C1Fu | (static_cast<u32>(Offset / 8) << 15);
+}();
+
+static_assert(TARGET_2D == 1 && TbTarget == 8 && TbDepth == 32 && TbLevels == 36);
+constexpr u32 MoveOneToW9 = 0x52800029u;
+constexpr auto TextureDefaultsCode = LeafWords(
+    MoveOneToW9, StoreField<u64, TbTarget, 9>, StoreZeroPair<TbFlags>, StoreField<u32, TbDepth, 31>,
+    StoreField<u32, TbLevels, 9>, StoreField<u64, TbStride, 31>, StoreZeroPair<TbPool>,
+    StoreZeroPair<TbHasLayout>, StoreZeroPair<TbPkgData>);
+
+static_assert(DEPTH_STENCIL_MODE_STENCIL == 1 && BitSetSwizzle == 1 && BitStencil == 2);
+constexpr u32 LoadBuilderBits = 0x39400009u | (TbBits << 10);
+constexpr auto TextureSwizzleCode = LeafWords(
+    LoadBuilderBits, 0x32000129u, StoreField<u8, TbBits, 9>, 0x12000829u, 0x331D0849u,
+    0x331A0869u, 0x33170889u, StoreField<u16, TbSwizzle, 9>);
+constexpr auto TextureDepthStencilCode = LeafWords(
+    LoadBuilderBits, 0x121E7929u, 0x5200002Au, 0x3500004Au, 0x321F0129u, StoreField<u8, TbBits, 9>);
+
+template <u8 Bit, typename... Words>
+consteval auto SetViewFields(Words... stores) {
+    static_assert(std::has_single_bit(Bit) && offsetof(GuestTextureView, set_bits) == 0);
+    constexpr u32 rotate = (32u - std::countr_zero(Bit)) & 31u;
+    return LeafWords(0x39400009u, 0x32000129u | (rotate << 16), StoreField<u8, 0, 9>, stores...);
+}
+
+constexpr auto ViewDefaultsCode = LeafWords(StoreZeroPair<0>);
+constexpr auto ViewLevelsCode = SetViewFields<VideoCommon::Nvn::GUEST_VIEW_SET_LEVELS>(
+    StoreField<u8, offsetof(GuestTextureView, base_level)>,
+    StoreField<u8, offsetof(GuestTextureView, nlevels), 2>);
+constexpr auto ViewLayersCode = SetViewFields<VideoCommon::Nvn::GUEST_VIEW_SET_LAYERS>(
+    StoreField<u16, offsetof(GuestTextureView, min_layer)>,
+    StoreField<u16, offsetof(GuestTextureView, nlayers), 2>);
+constexpr auto ViewFormatCode = SetViewFields<VideoCommon::Nvn::GUEST_VIEW_SET_FORMAT>(
+    StoreField<u16, offsetof(GuestTextureView, format)>);
+constexpr auto ViewTargetCode = SetViewFields<VideoCommon::Nvn::GUEST_VIEW_SET_TARGET>(
+    StoreField<u8, offsetof(GuestTextureView, target)>);
+constexpr auto ViewSwizzleCode = SetViewFields<VideoCommon::Nvn::GUEST_VIEW_SET_SWIZZLE>(
+    StoreField<u8, offsetof(GuestTextureView, swizzle)>,
+    StoreField<u8, offsetof(GuestTextureView, swizzle) + 1, 2>,
+    StoreField<u8, offsetof(GuestTextureView, swizzle) + 2, 3>,
+    StoreField<u8, offsetof(GuestTextureView, swizzle) + 3, 4>);
 
 u16 PackSwizzle(s32 r, s32 g, s32 b, s32 a) {
     return static_cast<u16>((r & 7) | (g & 7) << 3 | (b & 7) << 6 | (a & 7) << 9);
@@ -2029,22 +2088,27 @@ void ClearTextureBindings() {
 }
 
 void RegisterTextureFunctions(Registry& registry) {
-    NVN_HLE(registry, nvnTextureBuilderSetDefaults);
-    NVN_HLE(registry, nvnTextureBuilderSetDevice);
-    NVN_HLE(registry, nvnTextureBuilderSetFlags);
-    NVN_HLE(registry, nvnTextureBuilderSetTarget);
-    NVN_HLE(registry, nvnTextureBuilderSetWidth);
-    NVN_HLE(registry, nvnTextureBuilderSetHeight);
-    NVN_HLE(registry, nvnTextureBuilderSetDepth);
+    registry.AddGuest<&nvnTextureBuilderSetDefaults, TextureDefaultsCode>(
+        "nvnTextureBuilderSetDefaults");
+    registry.AddGuest<&nvnTextureBuilderSetDevice, TextureDeviceCode>("nvnTextureBuilderSetDevice");
+    registry.AddGuest<&nvnTextureBuilderSetFlags, TextureFlagsCode>("nvnTextureBuilderSetFlags");
+    registry.AddGuest<&nvnTextureBuilderSetTarget, TextureTargetCode>("nvnTextureBuilderSetTarget");
+    registry.AddGuest<&nvnTextureBuilderSetWidth, TextureWidthCode>("nvnTextureBuilderSetWidth");
+    registry.AddGuest<&nvnTextureBuilderSetHeight, TextureHeightCode>("nvnTextureBuilderSetHeight");
+    registry.AddGuest<&nvnTextureBuilderSetDepth, TextureDepthCode>("nvnTextureBuilderSetDepth");
     NVN_HLE(registry, nvnTextureBuilderSetSize1D);
     NVN_HLE(registry, nvnTextureBuilderSetSize2D);
     NVN_HLE(registry, nvnTextureBuilderSetSize3D);
-    NVN_HLE(registry, nvnTextureBuilderSetLevels);
-    NVN_HLE(registry, nvnTextureBuilderSetFormat);
-    NVN_HLE(registry, nvnTextureBuilderSetSamples);
-    NVN_HLE(registry, nvnTextureBuilderSetSwizzle);
-    NVN_HLE(registry, nvnTextureBuilderSetDepthStencilMode);
-    NVN_HLE(registry, nvnTextureBuilderSetStorage);
+    registry.AddGuest<&nvnTextureBuilderSetLevels, TextureLevelsCode>("nvnTextureBuilderSetLevels");
+    registry.AddGuest<&nvnTextureBuilderSetFormat, TextureFormatCode>("nvnTextureBuilderSetFormat");
+    registry.AddGuest<&nvnTextureBuilderSetSamples, TextureSamplesCode>(
+        "nvnTextureBuilderSetSamples");
+    registry.AddGuest<&nvnTextureBuilderSetSwizzle, TextureSwizzleCode>(
+        "nvnTextureBuilderSetSwizzle");
+    registry.AddGuest<&nvnTextureBuilderSetDepthStencilMode, TextureDepthStencilCode>(
+        "nvnTextureBuilderSetDepthStencilMode");
+    registry.AddGuest<&nvnTextureBuilderSetStorage, TextureStorageCode>(
+        "nvnTextureBuilderSetStorage");
     NVN_HLE(registry, nvnTextureBuilderSetPackagedTextureData);
     NVN_HLE(registry, nvnTextureBuilderSetPackagedTextureLayout);
     NVN_HLE(registry, nvnTextureBuilderSetStride);
@@ -2074,13 +2138,13 @@ void RegisterTextureFunctions(Registry& registry) {
     NVN_HLE(registry, nvnTextureBuilderGetSparseTileLayout);
     NVN_HLE(registry, nvnTextureBuilderGetViewOffset);
 
-    NVN_HLE(registry, nvnTextureViewSetDefaults);
-    NVN_HLE(registry, nvnTextureViewSetLevels);
-    NVN_HLE(registry, nvnTextureViewSetLayers);
-    NVN_HLE(registry, nvnTextureViewSetFormat);
-    NVN_HLE(registry, nvnTextureViewSetSwizzle);
+    registry.AddGuest<&nvnTextureViewSetDefaults, ViewDefaultsCode>("nvnTextureViewSetDefaults");
+    registry.AddGuest<&nvnTextureViewSetLevels, ViewLevelsCode>("nvnTextureViewSetLevels");
+    registry.AddGuest<&nvnTextureViewSetLayers, ViewLayersCode>("nvnTextureViewSetLayers");
+    registry.AddGuest<&nvnTextureViewSetFormat, ViewFormatCode>("nvnTextureViewSetFormat");
+    registry.AddGuest<&nvnTextureViewSetSwizzle, ViewSwizzleCode>("nvnTextureViewSetSwizzle");
     NVN_HLE(registry, nvnTextureViewSetDepthStencilMode);
-    NVN_HLE(registry, nvnTextureViewSetTarget);
+    registry.AddGuest<&nvnTextureViewSetTarget, ViewTargetCode>("nvnTextureViewSetTarget");
     NVN_HLE(registry, nvnTextureViewGetLevels);
     NVN_HLE(registry, nvnTextureViewGetLayers);
     NVN_HLE(registry, nvnTextureViewGetFormat);

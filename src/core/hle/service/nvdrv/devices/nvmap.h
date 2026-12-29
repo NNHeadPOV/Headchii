@@ -101,10 +101,10 @@ public:
     };
     static_assert(sizeof(IocGetIdParams) == 8, "IocGetIdParams has wrong size");
 
-    NvResult IocCreate(IocCreateParams& params);
+    NvResult IocCreate(IocCreateParams& params, DeviceFD fd);
     NvResult IocAlloc(IocAllocParams& params, DeviceFD fd);
     NvResult IocGetId(IocGetIdParams& params);
-    NvResult IocFromId(IocFromIdParams& params);
+    NvResult IocFromId(IocFromIdParams& params, DeviceFD fd);
     NvResult IocParam(IocParamParams& params);
     NvResult IocFree(IocFreeParams& params, DeviceFD fd);
 

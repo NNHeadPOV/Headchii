@@ -556,6 +556,7 @@ jobs:
             -DLICHII_ROOM=OFF
             -DLICHII_ROOM_STANDALONE=OFF
             -DLICHII_USE_BUNDLED_QT=OFF
+            -DENABLE_LSFG4=ON
             -DENABLE_QT_TRANSLATION=ON
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR"
             -DLICHII_USE_BUNDLED_SDL3=ON
@@ -675,6 +676,7 @@ jobs:
             -DLICHII_ROOM_STANDALONE=OFF \
             -DLICHII_USE_BUNDLED_QT=OFF \
             -DENABLE_FLYHIGH=ON \
+            -DENABLE_LSFG4=ON \
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_USE_BUNDLED_SDL3=ON \
             -DENABLE_UPDATE_CHECKER=ON \
@@ -956,6 +958,7 @@ jobs:
             cp build/release/bin/librenhdrum.so AppDir/usr/bin/
             cp -r build/release/bin/licenses/renhdrum AppDir/usr/share/licenses/
           fi
+          cp -r build/release/bin/licenses/lsfg4-vk AppDir/usr/share/licenses/
           cp build/release/bin/nx2_switches.txt AppDir/usr/bin/
           mkdir -p AppDir/usr/share/lichii
           cp -r build/release/bin/fonts AppDir/usr/share/lichii/
@@ -1000,6 +1003,13 @@ jobs:
           arch=$(uname -m)
           fsr4=amd_fidelityfx_upscaler_vk.so
           LDAI_OUTPUT="lichii-${GITHUB_SHA}-${{ matrix.platform }}.AppImage"
+          for notice in LICENSE NOTICE.md README.md third_party/dxbc/LICENSE.md third_party/dxbc/Khronos.txt third_party/picosha2/LICENSE; do
+            cmp "externals/lsfg4-vk/$notice" "lichii/usr/share/licenses/lsfg4-vk/$notice"
+          done
+          if find lichii -iname 'lossless.dll*' -print -quit | grep -q .; then
+            echo "::error::The package contains Lossless Scaling data"
+            exit 1
+          fi
           if tar -tzf "lichii-${GITHUB_SHA}-${{ matrix.platform }}.tar.gz" | grep '/libvulkan\.so'; then
             echo "::error::The package bundles the Vulkan loader"
             exit 1
@@ -1037,6 +1047,14 @@ jobs:
             Copy-Item "build/release/bin/$($pdb.BaseName).exe" build/release/symbols/
           }
           windeployqt --release --no-translations build/release/bin/lichii.exe
+          foreach ($notice in 'LICENSE', 'NOTICE.md', 'README.md', 'third_party/dxbc/LICENSE.md', 'third_party/dxbc/Khronos.txt', 'third_party/picosha2/LICENSE') {
+            if ((Get-FileHash "build/release/bin/licenses/lsfg4-vk/$notice" -ErrorAction Stop).Hash -ne (Get-FileHash "externals/lsfg4-vk/$notice" -ErrorAction Stop).Hash) {
+              throw "LSFG4-VK notice mismatch: $notice"
+            }
+          }
+          if (Get-ChildItem -Recurse build/release/bin -Filter 'Lossless.dll*') {
+            throw 'The package contains Lossless Scaling data'
+          }
           if (Get-ChildItem -Recurse build/release/bin -Filter 'GFSDK_*') {
             throw 'build/release/bin holds Nsight Aftermath files, which must not ship'
           }

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 
@@ -13,6 +14,11 @@
 #include "common/fs/path_util.h"
 #include "video_core/frame_gen/lossless_dll.h"
 #include "video_core/frame_gen/lsfg_translate.h"
+
+#ifdef HAS_LSFG4
+#include <ff4/session.hpp>
+#include <picosha2.h>
+#endif
 
 namespace VideoCore::FrameGen {
 
@@ -32,6 +38,9 @@ constexpr size_t DATA_DIRECTORY_OFFSET_PE32 = 96;
 constexpr size_t DATA_DIRECTORY_OFFSET_PE32_PLUS = 112;
 constexpr size_t RESOURCE_DATA_DIRECTORY_INDEX = 2;
 
+// Each resource leaf searches the section table. Match the LSFG4 reader's section limit.
+constexpr size_t MAX_PE_SECTIONS = 96;
+constexpr size_t MAX_RESOURCE_ENTRIES = 16'384;
 constexpr size_t RESOURCE_DIRECTORY_SIZE = 16;
 constexpr size_t RESOURCE_NAMED_COUNT_OFFSET = 12;
 constexpr size_t RESOURCE_ID_COUNT_OFFSET = 14;
@@ -135,7 +144,7 @@ private:
                                 std::vector<Section>& out_sections) {
     u16 section_count{};
     u16 optional_header_size{};
-    if (!reader.Read(pe_offset + 4 + 2, section_count) ||
+    if (!reader.Read(pe_offset + 4 + 2, section_count) || section_count > MAX_PE_SECTIONS ||
         !reader.Read(pe_offset + 4 + OPTIONAL_HEADER_SIZE_OFFSET, optional_header_size)) {
         return false;
     }
@@ -171,6 +180,7 @@ private:
 }
 
 [[nodiscard]] bool ReadResourceEntries(const ImageReader& reader, size_t directory_offset,
+                                       size_t& remaining_entries,
                                        std::vector<ResourceEntry>& out_entries) {
     u16 named_count{};
     u16 id_count{};
@@ -180,6 +190,10 @@ private:
     }
 
     const size_t total = size_t{named_count} + size_t{id_count};
+    if (total > remaining_entries) {
+        return false;
+    }
+    remaining_entries -= total;
     out_entries.clear();
     out_entries.reserve(total);
     for (size_t i = 0; i < total; ++i) {
@@ -219,8 +233,10 @@ using ResourceSpans = std::map<u32, std::span<const u8>>;
 
 [[nodiscard]] bool CollectRcData(const ImageReader& reader, std::span<const Section> sections,
                                  size_t resource_base, ResourceSpans& out_resources) {
+    // A directory can be referenced more than once. Count every visit across all three levels.
+    size_t remaining_entries = MAX_RESOURCE_ENTRIES;
     std::vector<ResourceEntry> type_entries;
-    if (!ReadResourceEntries(reader, resource_base, type_entries)) {
+    if (!ReadResourceEntries(reader, resource_base, remaining_entries, type_entries)) {
         return false;
     }
 
@@ -231,7 +247,8 @@ using ResourceSpans = std::map<u32, std::span<const u8>>;
         }
 
         std::vector<ResourceEntry> name_entries;
-        if (!ReadResourceEntries(reader, resource_base + type_entry.offset, name_entries)) {
+        if (!ReadResourceEntries(reader, resource_base + type_entry.offset, remaining_entries,
+                                 name_entries)) {
             return false;
         }
 
@@ -241,7 +258,8 @@ using ResourceSpans = std::map<u32, std::span<const u8>>;
             }
 
             std::vector<ResourceEntry> language_entries;
-            if (!ReadResourceEntries(reader, resource_base + name_entry.offset, language_entries)) {
+            if (!ReadResourceEntries(reader, resource_base + name_entry.offset, remaining_entries,
+                                     language_entries)) {
                 return false;
             }
 
@@ -277,25 +295,65 @@ template <typename Map>
     return std::ranges::all_of(ids, [&](u32 id) { return resources.contains(id); });
 }
 
-template <typename Map>
-[[nodiscard]] bool HasNativeShaders(const Map& resources) {
+constexpr u32 ShaderOffset(ShaderVariant variant) {
+    switch (variant) {
+    case ShaderVariant::NativeFp16:
+        return PerformanceShader::NATIVE_FP16_OFFSET;
+    case ShaderVariant::NativeFp32:
+        return PerformanceShader::NATIVE_FP32_OFFSET;
+    case ShaderVariant::ClassicDxbc:
+        return 0;
+    }
+    return 0;
+}
+
+[[nodiscard]] bool HasNativeShaders(const ResourceSpans& resources, ShaderVariant variant) {
+    const u32 offset = ShaderOffset(variant);
     return std::ranges::all_of(PerformanceShaderIds(), [&](u32 id) {
-        const auto hit = resources.find(id + PerformanceShader::NATIVE_FP16_OFFSET);
+        const auto hit = resources.find(id + offset);
         return hit != resources.end() && IsSpirvModule(hit->second);
     });
 }
 
+#ifdef HAS_LSFG4
+// Only translate the verified 3.1 performance set. Updates to unrelated resources, including
+// 4.0, do not invalidate it. Frame each payload with its little-endian byte length.
+[[nodiscard]] bool HasClassicDxbc(const ResourceSpans& resources) {
+    picosha2::hash256_one_by_one hash;
+    for (const u32 id : PerformanceShaderIds()) {
+        const auto it = resources.find(id);
+        if (it == resources.end() || it->second.size() > 1024 * 1024) {
+            return false;
+        }
+        const auto data = it->second;
+        const auto size = static_cast<u32>(data.size());
+        const std::array<u8, 4> length{static_cast<u8>(size), static_cast<u8>(size >> 8),
+                                       static_cast<u8>(size >> 16), static_cast<u8>(size >> 24)};
+        hash.process(length.begin(), length.end());
+        hash.process(data.begin(), data.end());
+    }
+    hash.finish();
+    return picosha2::get_hash_hex_string(hash) ==
+           "9e1ea0806a2fc02260073af99d752cd53dd71aa646fb1a8db1d8ad272556e0ad";
+}
+#endif
+
 [[nodiscard]] LosslessStatus TranslateAll(const ResourceSpans& resources, ShaderVariant variant,
                                           ShaderModules& out_modules) {
-    const u32 offset = variant == ShaderVariant::NativeFp16 ? PerformanceShader::NATIVE_FP16_OFFSET
-                                                            : PerformanceShader::NATIVE_FP32_OFFSET;
+    const u32 offset = ShaderOffset(variant);
+    auto convert = AdoptSpirvModule;
+#ifdef HAS_LSFG4
+    if (variant == ShaderVariant::ClassicDxbc) {
+        convert = TranslateClassicModule;
+    }
+#endif
     out_modules.clear();
     for (const u32 id : PerformanceShaderIds()) {
         const auto hit = resources.find(id + offset);
         if (hit == resources.end()) {
             return LosslessStatus::MissingShaders;
         }
-        std::vector<u32> adopted = AdoptSpirvModule(hit->second);
+        auto adopted = convert(hit->second);
         if (adopted.empty()) {
             return LosslessStatus::TranslationFailed;
         }
@@ -360,9 +418,13 @@ template <typename Map>
 }
 
 [[nodiscard]] LosslessStatus ReadImageFile(const std::filesystem::path& path,
-                                          std::vector<u8>& out_image) {
+                                          std::vector<u8>& out_image,
+                                          u64 limit = std::numeric_limits<size_t>::max()) {
     if (!Common::FS::Exists(path)) {
         return LosslessStatus::NotInstalled;
+    }
+    if (!Common::FS::IsFile(path)) {
+        return LosslessStatus::UnreadableFile;
     }
 
     Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read,
@@ -371,7 +433,11 @@ template <typename Map>
         return LosslessStatus::UnreadableFile;
     }
 
-    out_image.resize(static_cast<size_t>(file.GetSize()));
+    const u64 length = file.GetSize();
+    if (length > limit) {
+        return LosslessStatus::FileTooLarge;
+    }
+    out_image.resize(static_cast<size_t>(length));
     if (out_image.empty() || file.Read(out_image) != out_image.size()) {
         return LosslessStatus::UnreadableFile;
     }
@@ -379,7 +445,8 @@ template <typename Map>
 }
 
 [[nodiscard]] LosslessStatus ParseShaderSpans(std::span<const u8> image,
-                                              ResourceSpans& out_resources) {
+                                              ResourceSpans& out_resources,
+                                              ShaderVariant* requested = nullptr) {
     const ImageReader reader{image};
     const std::optional<size_t> pe_offset = FindPeHeader(reader);
     if (!pe_offset) {
@@ -414,10 +481,27 @@ template <typename Map>
         return LosslessStatus::MissingShaders;
     }
 
-    if (!HasNativeShaders(out_resources)) {
-        return LosslessStatus::MissingShaders;
+    const auto variant = requested ? *requested : ShaderVariant::NativeFp16;
+    if (variant != ShaderVariant::ClassicDxbc && HasNativeShaders(out_resources, variant)) {
+        return LosslessStatus::Ok;
     }
-    return LosslessStatus::Ok;
+#ifdef HAS_LSFG4
+    // A device with optional FP16 support can also use an FP32-only native model.
+    if (variant == ShaderVariant::NativeFp16 &&
+        HasNativeShaders(out_resources, ShaderVariant::NativeFp32)) {
+        if (requested) {
+            *requested = ShaderVariant::NativeFp32;
+        }
+        return LosslessStatus::Ok;
+    }
+    if (HasClassicDxbc(out_resources)) {
+        if (requested) {
+            *requested = ShaderVariant::ClassicDxbc;
+        }
+        return LosslessStatus::Ok;
+    }
+#endif
+    return LosslessStatus::MissingShaders;
 }
 
 } // Anonymous namespace
@@ -425,6 +509,43 @@ template <typename Map>
 std::filesystem::path GetLosslessDllPath() {
     return Common::FS::GetEdenPath(Common::FS::EdenPath::LosslessDir) / LOSSLESS_DLL_FILE;
 }
+
+#ifdef HAS_LSFG4
+LosslessStatus ReadLosslessModels(const std::filesystem::path& path, std::vector<u8>& image,
+                                  LosslessModels& models) {
+    models = {};
+    // Classic DLLs do not have the 4.0 size restriction. Bound each of the two buffers
+    // the importer may hold while comparing a Steam candidate with the installed file.
+    constexpr u64 max_import_bytes = 128 * 1024 * 1024;
+    const auto result = ReadImageFile(path, image, max_import_bytes);
+    if (result != LosslessStatus::Ok) {
+        return result;
+    }
+    ResourceSpans spans;
+    auto variant = ShaderVariant::NativeFp16;
+    models.classic = ParseShaderSpans(image, spans, &variant) == LosslessStatus::Ok;
+    models.native_fp16 = models.classic && variant == ShaderVariant::NativeFp16;
+    // A GPU without FP16 requests native FP32 and can fall back to verified DXBC.
+    if (models.classic && !HasNativeShaders(spans, ShaderVariant::NativeFp32)) {
+        models.needs_translation_without_fp16 =
+            variant == ShaderVariant::ClassicDxbc || HasClassicDxbc(spans);
+        models.fp16_only = models.native_fp16 && !models.needs_translation_without_fp16;
+    }
+    models.lsfg4 = image.size() <= ff4::maxFileBytes && ff4::accepts(image);
+    if (!models.classic && image.size() > ff4::maxFileBytes) {
+        return LosslessStatus::FileTooLarge;
+    }
+    return models.classic || models.lsfg4 ? LosslessStatus::Ok : LosslessStatus::MissingShaders;
+}
+
+LosslessStatus ReadLsfg4Model(const std::filesystem::path& path, std::vector<u8>& image) {
+    const auto result = ReadImageFile(path, image, ff4::maxFileBytes);
+    if (result != LosslessStatus::Ok) {
+        return result;
+    }
+    return ff4::accepts(image) ? LosslessStatus::Ok : LosslessStatus::MissingShaders;
+}
+#endif
 
 std::filesystem::path GetShaderCachePath() {
     return Common::FS::GetEdenPath(Common::FS::EdenPath::LosslessDir) / LOSSLESS_CACHE_FILE;
@@ -466,7 +587,7 @@ LosslessStatus GetInstalledLosslessStatus() {
     return ValidateLosslessDll(GetLosslessDllPath());
 }
 
-LosslessStatus LoadShaderModules(ShaderVariant variant, ShaderModules& out_modules) {
+LosslessStatus LoadShaderModules(ShaderVariant& variant, ShaderModules& out_modules) {
     std::vector<u8> image;
     const LosslessStatus read_status = ReadImageFile(GetLosslessDllPath(), image);
     if (read_status != LosslessStatus::Ok) {
@@ -479,7 +600,7 @@ LosslessStatus LoadShaderModules(ShaderVariant variant, ShaderModules& out_modul
     const std::filesystem::path cache_path = GetShaderCachePath();
 
     ResourceSpans spans;
-    const LosslessStatus parse_status = ParseShaderSpans(image, spans);
+    const LosslessStatus parse_status = ParseShaderSpans(image, spans, &variant);
     if (parse_status != LosslessStatus::Ok) {
         return parse_status;
     }
@@ -511,7 +632,8 @@ LosslessStatus LoadShaderModules(ShaderVariant variant, ShaderModules& out_modul
 
 LosslessStatus BuildShaderCache() {
     ShaderModules modules;
-    return LoadShaderModules(ShaderVariant::NativeFp16, modules);
+    auto variant = ShaderVariant::NativeFp16;
+    return LoadShaderModules(variant, modules);
 }
 
 bool RemoveInstalledLosslessDll() {

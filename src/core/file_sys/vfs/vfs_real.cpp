@@ -214,7 +214,8 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
 
     std::error_code ec;
 #ifdef _WIN32
-    if (!MoveFileExW(staging.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExW(FS::NativePath(staging).c_str(), FS::NativePath(destination).c_str(),
+                     MOVEFILE_REPLACE_EXISTING)) {
         ec = std::error_code{static_cast<int>(GetLastError()), std::system_category()};
     }
 #else
@@ -616,7 +617,7 @@ std::vector<VirtualFile> RealVfsDirectory::IterateEntries<RealVfsFile, VfsFile>(
 
     const FS::DirEntryCallable callback = [this,
                                            &out](const std::filesystem::directory_entry& entry) {
-        const auto full_path_string = FS::PathToUTF8String(entry.path());
+        const auto full_path_string = path + "/" + FS::PathToUTF8String(entry.path().filename());
 
         out.emplace_back(base.OpenFileFromEntry(full_path_string, entry.file_size(), perms));
 
@@ -638,7 +639,7 @@ std::vector<VirtualDir> RealVfsDirectory::IterateEntries<RealVfsDirectory, VfsDi
 
     const FS::DirEntryCallable callback = [this,
                                            &out](const std::filesystem::directory_entry& entry) {
-        const auto full_path_string = FS::PathToUTF8String(entry.path());
+        const auto full_path_string = path + "/" + FS::PathToUTF8String(entry.path().filename());
 
         out.emplace_back(base.OpenDirectory(full_path_string, perms));
 
@@ -724,7 +725,7 @@ FileTimeStampRaw RealVfsDirectory::GetFileTimeStamp(std::string_view path_) cons
 
 #ifdef _WIN32
     struct _stat64 file_status;
-    const auto stat_result = _wstat64(fs_path.c_str(), &file_status);
+    const auto stat_result = _wstat64(FS::NativePath(fs_path).c_str(), &file_status);
 #else
     struct stat file_status;
     const auto stat_result = stat(fs_path.c_str(), &file_status);

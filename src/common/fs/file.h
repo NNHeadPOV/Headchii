@@ -13,6 +13,7 @@
 #include "common/concepts.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 
 namespace Common::FS {
 
@@ -32,16 +33,16 @@ enum class SeekOrigin {
 template <typename FileStream>
 void OpenFileStream(FileStream& file_stream, const std::filesystem::path& path,
                     std::ios_base::openmode open_mode) {
-    file_stream.open(path, open_mode);
+    file_stream.open(NativePath(path), open_mode);
 }
 
 #ifdef _WIN32
 template <typename FileStream, typename Path>
 void OpenFileStream(FileStream& file_stream, const Path& path, std::ios_base::openmode open_mode) {
     if constexpr (IsChar<typename Path::value_type>) {
-        file_stream.open(std::filesystem::path{ToU8String(path)}, open_mode);
+        OpenFileStream(file_stream, std::filesystem::path{ToU8String(path)}, open_mode);
     } else {
-        file_stream.open(std::filesystem::path{path}, open_mode);
+        OpenFileStream(file_stream, std::filesystem::path{path}, open_mode);
     }
 }
 #endif

@@ -10,6 +10,7 @@
 #include "common/logging.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/nvn/thunk_encoding.h"
 
 namespace Core::NvnHle::Hle {
 
@@ -22,6 +23,13 @@ constexpr u64 BbPool = 0x08;
 constexpr u64 BbOffset = 0x10;
 constexpr u64 BbSize = 0x18;
 constexpr u64 BbBytes = 0x20;
+
+using Thunk::StoreField;
+constexpr auto BufferDefaultsCode = Thunk::LeafWords(
+    StoreField<u64, BbPool, 31>, StoreField<u64, BbOffset, 31>, StoreField<u64, BbSize, 31>);
+constexpr auto BufferDeviceCode = Thunk::LeafWords(StoreField<u64, BbDevice>);
+constexpr auto BufferStorageCode = Thunk::LeafWords(
+    StoreField<u64, BbPool>, StoreField<u64, BbOffset, 2>, StoreField<u64, BbSize, 3>);
 
 constexpr u32 PoolCpuNoAccess = 0x1;
 constexpr u32 PoolPhysical = 0x100;
@@ -180,9 +188,10 @@ void nvnBufferGetDebugID(Call& c) {
 }
 
 void RegisterBufferFunctions(Registry& registry) {
-    NVN_HLE(registry, nvnBufferBuilderSetDefaults);
-    NVN_HLE(registry, nvnBufferBuilderSetDevice);
-    NVN_HLE(registry, nvnBufferBuilderSetStorage);
+    registry.AddGuest<&nvnBufferBuilderSetDefaults, BufferDefaultsCode>(
+        "nvnBufferBuilderSetDefaults");
+    registry.AddGuest<&nvnBufferBuilderSetDevice, BufferDeviceCode>("nvnBufferBuilderSetDevice");
+    registry.AddGuest<&nvnBufferBuilderSetStorage, BufferStorageCode>("nvnBufferBuilderSetStorage");
     NVN_HLE(registry, nvnBufferBuilderGetDevice);
     NVN_HLE(registry, nvnBufferBuilderGetMemoryPool);
     NVN_HLE(registry, nvnBufferBuilderGetMemoryOffset);

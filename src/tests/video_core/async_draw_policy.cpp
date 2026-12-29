@@ -135,3 +135,14 @@ TEST_CASE("A native draw needs history on every render target it writes, through
     REQUIRE_FALSE(Vulkan::ColorWritesHaveHistory(2, identity, none, writes_all));
     REQUIRE_FALSE(Vulkan::ColorWritesHaveHistory(0, identity, writes_all, writes_all));
 }
+
+TEST_CASE("Kirby Air Riders always waits for the program that empties a particle emitter",
+          "[video_core][async_draw][native_pending]") {
+    constexpr u64 Reset = 0x7d63fb0c018396d9ULL;
+    constexpr u64 Return = 0xc7f20531bb0ce7ccULL;
+    using namespace Common::GameIds;
+    CHECK(Vulkan::DispatchMustRun(KirbyAirRidersProgramId, Reset));
+    CHECK_FALSE(Vulkan::DispatchMustRun(KirbyAirRidersProgramId, Return));
+    CHECK_FALSE(Vulkan::DispatchMustRun(MarioKartWorldProgramId, Reset));
+    CHECK_FALSE(Vulkan::DispatchMustRun(0, Reset));
+}

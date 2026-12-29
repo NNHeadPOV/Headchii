@@ -49,6 +49,7 @@
 #include "core/perf_stats.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/nx2_render_progress.h"
 #include "video_core/framebuffer_config.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_session.h"
@@ -192,6 +193,17 @@ private:
     }
 };
 
+/// What Nx2FrameWaitLimit looks at.
+inline Nx2FrameWaitLimit::Activity Nx2GpuActivity(Core::System& system) {
+    const auto& progress = VideoCommon::g_nx2_render_progress;
+    return {
+        .building = progress.building.load(std::memory_order_relaxed) != 0,
+        .suspended = system.GPU().HasSuspendedChannels(),
+        .built = progress.built.load(std::memory_order_relaxed),
+        .chunks = progress.chunks.load(std::memory_order_relaxed),
+    };
+}
+
 // Placeholder for the Switch 2 syncpoint server (nn::syncpt), handed out by gsv 202. TIPC 1
 // returns a u32 the SDK requires to be < 0x400 and then passes min(value, 63) to TIPC 21.
 // Everything else is auto-stubbed through the nx2: prefix.
@@ -269,6 +281,8 @@ private:
     // Map nodes are stable, so a registered action can hold a reference to its request.
     struct SlotRequest {
         u32 syncpoint{};
+        u32 value{};
+        std::chrono::steady_clock::time_point first_asked{};
         std::atomic<bool> pending{};
         Tegra::Host1x::SyncpointManager::ActionHandle handle{};
     };
@@ -305,9 +319,21 @@ private:
         // movie player got slot 0 after NVN's fence waits had left it signalled, took that as a
         // decoded frame and aborted when the decoder had none.
         event->Clear(system.Kernel());
-        request.syncpoint = syncpoint;
-        request.pending = true;
         auto& manager = system.Host1x().GetSyncpointManager();
+        request.syncpoint = syncpoint;
+        request.value = static_cast<u32>(value);
+        // The SDK asks for the same value again every 100 ms while it waits. Only FinishLongWait
+        // looks at the time of the first request.
+        if (Nx2PatientPresent(system.GetApplicationProcessProgramID())) {
+            std::erase_if(m_first_asked, [&manager](const auto& asked) {
+                return manager.IsReadyGuest(asked.first.first, asked.first.second);
+            });
+            request.first_asked = m_first_asked
+                                      .try_emplace({syncpoint, request.value},
+                                                   std::chrono::steady_clock::now())
+                                      .first->second;
+        }
+        request.pending = true;
         // The action runs on the thread that reaches the value, or inline if it is already
         // reached.
         request.handle = manager.RegisterGuestAction(
@@ -327,6 +353,7 @@ private:
         const u32 slot = ctx.CommandBuffer()[2];
         LOG_DEBUG(Service, "nx2:syncpt TIPC 202 slot={:#x}", slot);
         if (auto it = m_requests.find(slot); it != m_requests.end()) {
+            FinishLongWait(it->second, *m_events[slot]);
             Cancel(it->second);
         }
         // nn::syncpt::sdk's cancel always waits on the slot's event after this reply, so a cancel
@@ -341,6 +368,38 @@ private:
         }
         event->Signal(system.Kernel());
         TipcReplyWords(ctx, {});
+    }
+
+    /// Kirby Air Riders waits at most 3 s for its frame, then writes over data the GPU has not read
+    /// yet. While the GPU side still moves, a cancel close to that limit waits for the fence
+    /// instead: the client checks the counter again after the reply and finds it reached.
+    void FinishLongWait(const SlotRequest& request, Kernel::KEvent& event) {
+        const auto start = std::chrono::steady_clock::now();
+        if (!request.pending || !Nx2HoldsCancel(system.GetApplicationProcessProgramID(),
+                                                start - request.first_asked)) {
+            return;
+        }
+        auto& kernel = system.Kernel();
+        Nx2FrameWaitLimit limit{true, start, start, Nx2GpuActivity(system)};
+        Kernel::KSynchronizationObject* object = &event.GetReadableEvent();
+        while (request.pending && system.IsPoweredOn() &&
+               !limit.Expired(std::chrono::steady_clock::now(), Nx2GpuActivity(system))) {
+            s32 index = -1;
+            const auto timeout = kernel.HardwareTimer().GetTick() + 50'000'000;
+            const Result result =
+                Kernel::KSynchronizationObject::Wait(kernel, &index, &object, 1, timeout);
+            if (result == ResultSuccess || result == Kernel::ResultTerminationRequested) {
+                break;
+            }
+        }
+        if (m_long_waits++ < 256) {
+            const auto now = std::chrono::steady_clock::now();
+            LOG_INFO(Service, "nx2:syncpt fence ({}, {}) {} after {:.1f} s, {:.1f} s of it held here",
+                     request.syncpoint, request.value,
+                     request.pending ? "not reached" : "reached",
+                     std::chrono::duration<double>(now - request.first_asked).count(),
+                     std::chrono::duration<double>(now - start).count());
+        }
     }
 
     /// Returns true if the request was still pending.
@@ -360,6 +419,9 @@ private:
     KernelHelpers::ServiceContext m_context;
     std::map<u32, Kernel::KEvent*> m_events;
     std::map<u32, SlotRequest> m_requests;
+    /// When a (syncpoint, value) that is not reached yet was first asked for.
+    std::map<std::pair<u32, u32>, std::chrono::steady_clock::time_point> m_first_asked;
+    u32 m_long_waits{};
     std::shared_ptr<SharedState> m_shared = std::make_shared<SharedState>();
 };
 
@@ -2327,7 +2389,9 @@ private:
                                      ? 0
                                      : Nx2FramesAhead(frames_ahead_setting, app_program_id);
         const bool ahead_wait_yields = Nx2AheadWaitYields(frames_ahead_setting, app_program_id);
+        m_patient_waits = Nx2PatientPresent(app_program_id);
         const auto entered = std::chrono::steady_clock::now();
+        m_present_start = entered;
         static const bool fence_trace = [] {
             const char* value = std::getenv("EDEN_NX2_PRESENT_FENCE_TRACE");
             return value != nullptr && value[0] == '1';
@@ -2556,6 +2620,9 @@ private:
     // waits on the CPU) until Eden's GPU thread has processed the frame. Otherwise the game laps
     // the GPU thread and rewrites command memory it hasn't read yet.
     u32 m_wait_timeouts{};
+    u32 m_long_waits{};
+    bool m_patient_waits{};
+    std::chrono::steady_clock::time_point m_present_start{};
     struct PresentStats {
         long long frame_us{}, fence_us{}, composite_us{}, pace_us{}, max_fence_us{};
         long long max_frame_us{}, hitches{}, vblanks{}, requested_us{};
@@ -2955,8 +3022,12 @@ private:
         auto& syncpoints = system.Host1x().GetSyncpointManager();
         const auto start = std::chrono::steady_clock::now();
         // Long enough to cover shader/pipeline compile stalls: a game that gets more than a few
-        // command buffers ahead misses the equal-value gates its other channels acquire.
-        const auto deadline = start + std::chrono::milliseconds{4000};
+        // command buffers ahead misses the equal-value gates its other channels acquire. Where
+        // that isn't long enough: Nx2PatientPresent.
+        const auto activity = [this] { return Nx2GpuActivity(system); };
+        const u64 built_before =
+            VideoCommon::g_nx2_render_progress.built.load(std::memory_order_relaxed);
+        Nx2FrameWaitLimit limit{m_patient_waits, m_present_start, start, activity()};
         if (!syncpoints.IsReadyGuest(fence_id, fence_value)) {
             // Fixed waits suspend the guest service thread so its core can run other work.
             // Adaptive waits retain their semaphore escape path below.
@@ -2969,9 +3040,9 @@ private:
                     });
                 Kernel::KSynchronizationObject* event = &m_frame_wait_event->GetReadableEvent();
                 while (!syncpoints.IsReadyGuest(fence_id, fence_value) && system.IsPoweredOn() &&
-                       std::chrono::steady_clock::now() < deadline) {
+                       !limit.Expired(std::chrono::steady_clock::now(), activity())) {
                     s32 index = -1;
-                    // Retain bounded shutdown checks and the existing four-second deadline.
+                    // Retain bounded shutdown checks and the wait's time limit.
                     const auto timeout = kernel.HardwareTimer().GetTick() + 50'000'000;
                     const Result result =
                         Kernel::KSynchronizationObject::Wait(kernel, &index, &event, 1, timeout);
@@ -3003,7 +3074,7 @@ private:
                 // suspension counts, not only an unbroken one.
                 bool gpu_waited = false;
                 while (!wake->done && system.IsPoweredOn() &&
-                       std::chrono::steady_clock::now() < deadline) {
+                       !limit.Expired(std::chrono::steady_clock::now(), activity())) {
                     if (unless_gpu_waits) {
                         gpu_waited |= system.GPU().HasSuspendedChannels();
                         if (gpu_waited &&
@@ -3018,9 +3089,23 @@ private:
         if (unless_gpu_waits && !syncpoints.IsReadyGuest(fence_id, fence_value)) {
             return false;
         }
-        if (!syncpoints.IsReadyGuest(fence_id, fence_value) && m_wait_timeouts++ < 64) {
-            LOG_WARNING(Service, "nx2:vi2 present #{} fence ({}, {}) not reached in 4 s (now {})",
-                        m_presents, fence_id, fence_value, syncpoints.GetGuestSyncpointValue(fence_id));
+        const auto waited_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const u64 built_since =
+            VideoCommon::g_nx2_render_progress.built.load(std::memory_order_relaxed) - built_before;
+        if (!syncpoints.IsReadyGuest(fence_id, fence_value)) {
+            if (m_wait_timeouts++ < 64) {
+                LOG_WARNING(Service,
+                            "nx2:vi2 present #{} fence ({}, {}) not reached in {:.0f} s (now {}), "
+                            "{} pipelines built meanwhile",
+                            m_presents, fence_id, fence_value, waited_s,
+                            syncpoints.GetGuestSyncpointValue(fence_id), built_since);
+            }
+        } else if (waited_s >= 4.0 && m_long_waits++ < 256) {
+            LOG_INFO(Service,
+                     "nx2:vi2 present #{} fence ({}, {}) reached after a long wait of {:.1f} s, {} "
+                     "pipelines built meanwhile",
+                     m_presents, fence_id, fence_value, waited_s, built_since);
         }
         if (m_presents <= 8 || (m_presents % 600) == 0) {
             LOG_INFO(Service, "nx2:vi2 present #{} fence ({}, {}) now {}, waited {} us",

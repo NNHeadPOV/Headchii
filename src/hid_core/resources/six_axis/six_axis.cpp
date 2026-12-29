@@ -151,9 +151,17 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
                 break;
             case Core::HID::NpadStyleIndex::JoyconLeft:
                 set_motion_state(sixaxis_left_lifo_state, motion_state[0]);
+                if (i == 0 && shared_memory.internal_state.style_tag.RequestsJoyLeft2() &&
+                    (hid_core.GetJoycon2SensorsPlaced() & 1)) {
+                    ApplyJcmsPlacedPose(sixaxis_left_lifo_state, JcmsHand::Left);
+                }
                 break;
             case Core::HID::NpadStyleIndex::JoyconRight:
                 set_motion_state(sixaxis_right_lifo_state, motion_state[1]);
+                if (i == 0 && shared_memory.internal_state.style_tag.RequestsJoyRight2() &&
+                    (hid_core.GetJoycon2SensorsPlaced() & 2)) {
+                    ApplyJcmsPlacedPose(sixaxis_right_lifo_state, JcmsHand::Right);
+                }
                 break;
             case Core::HID::NpadStyleIndex::Pokeball:
                 using namespace std::literals::chrono_literals;

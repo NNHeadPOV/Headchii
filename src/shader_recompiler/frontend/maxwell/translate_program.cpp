@@ -11,6 +11,7 @@
 #include <vector>
 #include <queue>
 
+#include "common/game_presets.h"
 #include "common/settings.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/basic_block.h"
@@ -627,6 +628,13 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
     }
     // Before dead code elimination, so the values only those stores used go too
     RemoveTessellationControlRasterOutputs(program);
+    // The fault is known from Kirby Air Riders only. For other games the pass would change most
+    // shaders, and the driver would build them all again. The title is asked for here, since a
+    // game started from the home menu comes after the host info was made.
+    if (host_info.needs_merge_leftover_removal &&
+        Settings::GetCurrentProgramID() == Settings::KirbyAirRidersProgramId) {
+        Optimization::MergeLeftoverPass(program);
+    }
     Optimization::DeadCodeEliminationPass(program);
     // After dead code elimination, so loads it removes get no barrier
     Optimization::WarpSharedOrderPass(program);

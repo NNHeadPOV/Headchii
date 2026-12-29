@@ -482,6 +482,24 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             connect(frame_gen_type_combobox, &QComboBox::currentIndexChanged, this, update_visible);
         }
     }
+#ifdef HAS_LSFG4
+    if (frame_gen_type_combobox != nullptr) {
+        const int classic =
+            frame_gen_type_combobox->findData(static_cast<u32>(Settings::FrameGenType::Lsfg));
+        frame_gen_type_combobox->setItemText(classic, tr("Lossless Scaling (LSFG 3.1)"));
+        frame_gen_type_combobox->setItemData(
+            classic, tr("Requires Vulkan. Import Lossless.dll once to share it with LSFG 4.0."),
+            Qt::ToolTipRole);
+        const int index =
+            frame_gen_type_combobox->findData(static_cast<u32>(Settings::FrameGenType::Lsfg4));
+        frame_gen_type_combobox->setItemData(
+            index,
+            tr("Requires Vulkan and SDR. Uses the same Lossless.dll as LSFG 3.1. "
+               "Choose a fixed 2×, 3× or 4× multiplier. Target frame rate "
+               "uses up to 2×. If unavailable, Lichii uses Optical Flow."),
+            Qt::ToolTipRole);
+    }
+#endif
 #ifndef HAS_FLYHIGH
     if (frame_gen_type_combobox != nullptr) {
         frame_gen_type_combobox->removeItem(frame_gen_type_combobox->findData(

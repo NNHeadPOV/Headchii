@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "common/alignment.h"
 #include "common/div_ceil.h"
 
 #include "core/hle/service/cmif_types.h"
@@ -242,6 +243,24 @@ constexpr RequestLayout GetReplyOutLayout(bool is_domain) {
     return is_domain ? GetDomainReplyOutLayout<MethodArguments>() : GetNonDomainReplyOutLayout<MethodArguments>();
 }
 
+/// The words a request's raw data takes: the arguments, then the ids of the domain objects.
+template <typename MethodArguments>
+constexpr u32 GetInRawDataWords() {
+    return Common::DivCeil(GetInRawDataSize<MethodArguments>(), static_cast<u32>(sizeof(u32))) +
+           GetArgumentTypeCount<ArgumentType::InInterface, MethodArguments>();
+}
+
+/// The words of the longest reply, which is one on a domain: the message header, the handles, the
+/// alignment, the domain and payload headers, the result, the arguments and the domain objects.
+template <typename MethodArguments>
+constexpr u32 GetMaxReplyWords() {
+    constexpr RequestLayout layout = GetDomainReplyOutLayout<MethodArguments>();
+    constexpr u32 handles = layout.copy_handle_count + layout.move_handle_count;
+    return Common::AlignUp(2 + (handles != 0 ? 1 + handles : 0), 4) + 4 + 2 + 2 +
+           Common::DivCeil(layout.cmif_raw_data_size, static_cast<u32>(sizeof(u32))) +
+           layout.domain_interface_count;
+}
+
 using OutTemporaryBuffers = std::array<Common::ScratchBuffer<u8>, 3>;
 
 template <typename MethodArguments, typename CallArguments, size_t PrevAlign = 1, size_t DataOffset = 0, size_t HandleIndex = 0, size_t InBufferIndex = 0, size_t OutBufferIndex = 0, bool RawDataFinished = false, size_t ArgIndex = 0>
@@ -280,12 +299,11 @@ void ReadInArgument(bool is_domain, CallArguments& args, const u8* raw_data, HLE
             constexpr size_t ArgOffset = Common::AlignUp(DataOffset, ArgAlign);
             constexpr size_t ArgEnd = ArgOffset + ArgSize;
 
-            ASSERT(is_domain);
-            ASSERT(ctx.GetDomainMessageHeader().input_object_count > 0);
-
+            // Without an object, the caller doesn't run the command
             u32 value{};
             std::memcpy(&value, raw_data + ArgOffset, ArgSize);
-            std::get<ArgIndex>(args) = ctx.GetDomainHandler<typename ArgType::element_type>(value - 1);
+            std::get<ArgIndex>(args) =
+                ctx.GetDomainHandler<typename ArgType::element_type>(size_t{value} - 1);
 
             return ReadInArgument<MethodArguments, CallArguments, ArgAlign, ArgEnd, HandleIndex, InBufferIndex, OutBufferIndex, true, ArgIndex + 1>(is_domain, args, raw_data, ctx, temp);
         } else if constexpr (ArgumentTraits<ArgType>::Type == ArgumentType::InCopyHandle) {
@@ -469,9 +487,61 @@ void CmifReplyWrapImpl(HLERequestContext& ctx, T& t, Result (T::*f)(A...)) {
     OutTemporaryBuffers buffers{};
     auto call_arguments = std::tuple<typename UnwrapArg<A>::Type...>();
 
+    // The shortest request has eight words before its arguments
+    static_assert(IPC::IsInCommandBuffer(8, GetInRawDataWords<MethodArguments>()),
+                  "No request holds these arguments");
+    static_assert(IPC::IsInCommandBuffer(0, GetMaxReplyWords<MethodArguments>()),
+                  "No reply holds these arguments");
+
     // Read inputs.
     const size_t offset_plus_command_id = ctx.GetDataPayloadOffset() + 2;
+    if (!IPC::IsInCommandBuffer(offset_plus_command_id, GetInRawDataWords<MethodArguments>())) {
+        LOG_ERROR(IPC, "Command {} of {} is too short for its arguments", ctx.GetCommand(),
+                  t.GetServiceName());
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(IPC::ResultInvalidCmifRequest);
+        return;
+    }
+    constexpr u32 object_count = GetArgumentTypeCount<ArgumentType::InInterface, MethodArguments>();
+    if constexpr (object_count != 0) {
+        const u32 declared_count = is_domain && ctx.HasDomainMessageHeader()
+                                       ? ctx.GetDomainMessageHeader().input_object_count.Value()
+                                       : 0;
+        if (declared_count < object_count) {
+            LOG_ERROR(IPC, "Command {} of {} takes {} objects, but the request has {}",
+                      ctx.GetCommand(), t.GetServiceName(), object_count, declared_count);
+            IPC::ResponseBuilder rb{ctx, 2};
+            rb.Push(IPC::ResultInvalidNumInObjects);
+            return;
+        }
+    }
     ReadInArgument<MethodArguments>(is_domain, call_arguments, reinterpret_cast<u8*>(ctx.CommandBuffer() + offset_plus_command_id), ctx, buffers);
+
+    // The guest chooses the ids of the objects it passes. No command runs without its objects.
+    if constexpr (object_count != 0) {
+        const auto has_object = [&]<size_t Index>(std::integral_constant<size_t, Index>) {
+            using ArgType = std::tuple_element_t<Index, MethodArguments>;
+            if constexpr (ArgumentTraits<ArgType>::Type == ArgumentType::InInterface) {
+                return std::get<Index>(call_arguments) != nullptr;
+            } else {
+                return true;
+            }
+        };
+        const bool has_objects = [&]<size_t... Index>(std::index_sequence<Index...>) {
+            return (has_object(std::integral_constant<size_t, Index>{}) && ...);
+        }(std::make_index_sequence<sizeof...(A)>{});
+        if (!has_objects) {
+            if (ctx.HasMistypedObject()) {
+                t.ReportMistypedObject(ctx);
+            } else {
+                LOG_ERROR(IPC, "Command {} of {} takes an object that doesn't exist",
+                          ctx.GetCommand(), t.GetServiceName());
+            }
+            IPC::ResponseBuilder rb{ctx, 2};
+            rb.Push(IPC::ResultInvalidInObject);
+            return;
+        }
+    }
 
     // Call.
     const auto Callable = [&]<typename... CallArgs>(CallArgs&... args) {

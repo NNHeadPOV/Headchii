@@ -239,13 +239,18 @@ bool Replayer::ReadSnapshot(std::string& error) {
             }
             smmu_maps.push_back(record->As<SmmuMapRecord>());
             break;
-        case RecordType::Channel:
-            if (!HasPayload(*record, sizeof(ChannelRecord))) {
+        case RecordType::Channel: {
+            const size_t record_size =
+                reader.Version() < 3 ? ChannelRecordSizeV2 : sizeof(ChannelRecord);
+            if (!HasPayload(*record, record_size)) {
                 error = "short channel record";
                 return false;
             }
-            channel_records.push_back(record->As<ChannelRecord>());
+            ChannelRecord channel_record{};
+            std::memcpy(&channel_record, record->payload.data(), record_size);
+            channel_records.push_back(channel_record);
             break;
+        }
         case RecordType::State:
             states.push_back(std::move(*record));
             break;
@@ -369,8 +374,11 @@ bool Replayer::BringUp(std::string& error) {
         }
         auto channel = system.GPU().AllocateChannel();
         channel->memory_manager = manager;
+        channel->maxwell_process = record.maxwell_process != 0;
         system.GPU().InitChannel(*channel, program_id);
-        any_channel = channel.get();
+        if (any_channel == nullptr || channel->UsesAmpere()) {
+            any_channel = channel.get();
+        }
         channels.emplace(record.bind_id, std::move(channel));
     }
     auto& syncpoints = system.Host1x().GetSyncpointManager();

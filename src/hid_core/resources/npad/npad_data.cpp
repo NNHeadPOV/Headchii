@@ -155,9 +155,9 @@ bool NPadData::IsNpadStyleIndexSupported(Core::HID::NpadStyleIndex style_index) 
     case Core::HID::NpadStyleIndex::JoyconDual:
         return style.SupportsJoyDual();
     case Core::HID::NpadStyleIndex::JoyconLeft:
-        return bool(style.joycon_left);
+        return style.SupportsJoyLeft();
     case Core::HID::NpadStyleIndex::JoyconRight:
-        return bool(style.joycon_right);
+        return style.SupportsJoyRight();
     case Core::HID::NpadStyleIndex::GameCube:
         return bool(style.gamecube);
     case Core::HID::NpadStyleIndex::Pokeball:

@@ -24,7 +24,8 @@ public:
     static constexpr int CollapsedHeight = 16;
 
     explicit InGameBar(QWidget* parent);
-    void SetConfiguration(const QString& renderer, const QString& mode);
+    void SetConfiguration(const QString& renderer, const QString& mode, const QString& path,
+                          const QString& tooltip);
     void SetStats(double game_fps, double generated_fps, double frame_ms, bool at_target,
                   const QString& details);
     void SetSpeedStatus(const QString& description);

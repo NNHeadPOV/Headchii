@@ -23,6 +23,7 @@ enum class LosslessStatus : u32 {
     MissingShaders,
     TranslationFailed,
     CacheUnusable,
+    FileTooLarge,
 };
 
 using ShaderResources = std::map<u32, std::vector<u8>>;
@@ -31,6 +32,7 @@ using ShaderModules = std::map<u32, std::vector<u32>>;
 enum class ShaderVariant : u32 {
     NativeFp32 = 1,
     NativeFp16 = 2,
+    ClassicDxbc = 3,
 };
 
 namespace PerformanceShader {
@@ -47,6 +49,26 @@ constexpr u32 NATIVE_FP32_OFFSET = 98;
 
 [[nodiscard]] std::filesystem::path GetLosslessDllPath();
 
+#ifdef HAS_LSFG4
+struct LosslessModels {
+    bool classic{};
+    bool lsfg4{};
+    // Older builds require the native FP16 set even before looking up the shader cache.
+    bool native_fp16{};
+    bool fp16_only{};
+    // Without native FP32, non-FP16 GPUs may require the translated shader path.
+    bool needs_translation_without_fp16{};
+};
+
+/// Detect both model sets in the exact bytes the importer will save.
+[[nodiscard]] LosslessStatus ReadLosslessModels(const std::filesystem::path& path,
+                                                std::vector<u8>& image, LosslessModels& models);
+
+/// Read and validate the same bytes for the model importer and the Vulkan session.
+[[nodiscard]] LosslessStatus ReadLsfg4Model(const std::filesystem::path& path,
+                                           std::vector<u8>& image);
+#endif
+
 [[nodiscard]] std::filesystem::path GetShaderCachePath();
 
 [[nodiscard]] LosslessStatus ReadShaderResources(const std::filesystem::path& path,
@@ -58,7 +80,8 @@ constexpr u32 NATIVE_FP32_OFFSET = 98;
 
 [[nodiscard]] LosslessStatus BuildShaderCache();
 
-[[nodiscard]] LosslessStatus LoadShaderModules(ShaderVariant variant, ShaderModules& out_modules);
+/// Prefer the requested native precision and report the actual variant selected for this DLL.
+[[nodiscard]] LosslessStatus LoadShaderModules(ShaderVariant& variant, ShaderModules& out_modules);
 
 bool RemoveInstalledLosslessDll();
 

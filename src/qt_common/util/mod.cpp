@@ -5,6 +5,7 @@
 #include <system_error>
 #include <QCoreApplication>
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 #include "frontend_common/mod_manager.h"
 #include "compress.h"
 #include "mod.h"
@@ -109,9 +110,10 @@ static QStringList GetModFoldersImpl(const QString& root, const QString& fallbac
 
             // now make a temp directory...
             const auto mod_dir = fs::temp_directory_path() / "eden" / "mod" / name.toStdU16String();
-            const auto tmp = mod_dir / to_make;
+            const auto native_dir = Common::FS::NativePath(mod_dir, Common::FS::PathUsage::Tree);
+            const auto tmp = native_dir / to_make;
             std::error_code ec;
-            fs::remove_all(mod_dir, ec);
+            fs::remove_all(native_dir, ec);
             if (!fs::create_directories(tmp, ec)) {
                 LOG_ERROR(Frontend, "Failed to create temporary directory {}",
                           Common::FS::PathToUTF8String(tmp));
@@ -121,7 +123,9 @@ static QStringList GetModFoldersImpl(const QString& root, const QString& fallbac
             std_path = mod_dir;
 
             // ... and copy everything from the root to the temp dir
-            for (const auto& entry : fs::directory_iterator(fs::path{root.toStdU16String()})) {
+            const auto source = Common::FS::NativePath(fs::path{root.toStdU16String()},
+                                                       Common::FS::PathUsage::Tree);
+            for (const auto& entry : fs::directory_iterator(source)) {
                 const auto target = tmp / entry.path().filename();
 
                 fs::copy(entry.path(), target,

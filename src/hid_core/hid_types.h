@@ -269,6 +269,8 @@ enum class NpadStyleSet : u32 {
     Lagoon = 1U << 10,
     Lager = 1U << 11,
     JoyDual2 = 1U << 12,
+    JoyLeft2 = 1U << 13,
+    JoyRight2 = 1U << 14,
     SystemExt = 1U << 29,
     System = 1U << 30,
 
@@ -330,6 +332,22 @@ struct NpadStyleTag {
 
     constexpr bool SupportsJoyDual() const {
         return True(raw & NpadStyleSet::JoyDual) || RequestsJoyDual2();
+    }
+
+    constexpr bool RequestsJoyLeft2() const {
+        return raw != NpadStyleSet::All && True(raw & NpadStyleSet::JoyLeft2);
+    }
+
+    constexpr bool RequestsJoyRight2() const {
+        return raw != NpadStyleSet::All && True(raw & NpadStyleSet::JoyRight2);
+    }
+
+    constexpr bool SupportsJoyLeft() const {
+        return True(raw & NpadStyleSet::JoyLeft) || RequestsJoyLeft2();
+    }
+
+    constexpr bool SupportsJoyRight() const {
+        return True(raw & NpadStyleSet::JoyRight) || RequestsJoyRight2();
     }
 
     union {

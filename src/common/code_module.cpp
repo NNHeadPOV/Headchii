@@ -13,6 +13,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <psapi.h>
 #elif defined(__APPLE__)
 #include <dlfcn.h>
 #include <mach-o/loader.h>
@@ -143,12 +144,11 @@ std::optional<CodeModule> CodeModuleAt(u64 address) {
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCSTR>(address), &module) ||
-        GetModuleFileNameA(module, path, sizeof(path)) == 0) {
+        GetModuleBaseNameA(GetCurrentProcess(), module, path, sizeof(path) - 1) == 0) {
         return std::nullopt;
     }
-    const char* const slash = std::strrchr(path, '\\');
     const u64 base = reinterpret_cast<u64>(module);
-    return CodeModule{slash != nullptr ? slash + 1 : path, base, BuildId(base)};
+    return CodeModule{path, base, BuildId(base)};
 #elif defined(__APPLE__) || defined(__linux__)
     Dl_info info{};
     if (dladdr(reinterpret_cast<const void*>(address), &info) == 0 || info.dli_fname == nullptr) {

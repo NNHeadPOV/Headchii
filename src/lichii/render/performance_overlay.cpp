@@ -219,17 +219,27 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
     QStringList chips{
         label(ConfigurationShared::renderer_backend_texts_map,
               Settings::values.renderer_backend.GetValue()),
-        tr("%1×").arg(Settings::values.resolution_info.up_factor),
-        label(ConfigurationShared::scaling_filter_texts_map,
-              Settings::values.scaling_filter.GetValue()),
+        tr("Scale %1×").arg(Settings::values.resolution_info.up_factor),
     };
+    const auto filter = label(ConfigurationShared::scaling_filter_texts_map,
+                              Settings::values.scaling_filter.GetValue());
+    if (!filter.isEmpty()) {
+        chips << tr("Window %1", "Final window scaling filter").arg(filter);
+    }
+    // The game can use DLSS before the window filter. Only show successful evaluations.
+    if (!m_mainWindow->DlssStatusText().isEmpty()) {
+        chips << m_mainWindow->DlssStatusText();
+    }
     if (Settings::values.frame_gen.GetValue()) {
-        chips << label(ConfigurationShared::frame_gen_type_texts_map,
-                       Settings::values.frame_gen_type.GetValue());
+        chips << m_mainWindow->FrameGenStatusText();
     }
     chips.removeAll(QString{});
     if (m_shaders > 0) {
         chips << tr("%n shader(s) building", nullptr, m_shaders);
+    }
+    const QFontMetrics chip_metrics(Font(11, 600));
+    for (QString& chip : chips) {
+        chip = chip_metrics.elidedText(chip, Qt::ElideRight, CardWidth - 2 * Padding - 18);
     }
     if (chips != m_chips) {
         m_chips = chips;
@@ -307,7 +317,7 @@ void PerformanceOverlay::paintEvent(QPaintEvent*) {
     };
 
     text(QRect{Padding, Padding, 200, 36}, Number(m_fps), Font(34, 700), Color::Text());
-    text(QRect{Padding, Padding + 38, 200, 16}, tr("FPS · 1% low %1").arg(Number(m_low_fps)),
+    text(QRect{Padding, Padding + 38, 200, 16}, tr("Game FPS · 1% low %1").arg(Number(m_low_fps)),
          Font(12), Color::TextSecondary());
 
     painter.setPen(Qt::NoPen);

@@ -468,8 +468,11 @@ struct UsageRuntime : Runtime {
     void BindVertexBuffers(const VideoCommon::HostBindings<UsageBuffer>& bindings) {
         vertex_binds += static_cast<u32>(bindings.buffers.size());
     }
-    template <typename... Args>
-    void BindIndexBuffer(Args&&...) {}
+    using Regs = Tegra::Engines::Maxwell3D::Regs;
+    void BindIndexBuffer(Regs::PrimitiveTopology, Regs::IndexFormat, u32, u32, UsageBuffer&,
+                         u32, u32, u32 restart = ~0U) {
+        bound_restart = restart;
+    }
     using Runtime::CopyBuffer;
     void CopyBuffer(UsageBuffer& dst, Buffer* src, std::span<const VideoCommon::BufferCopy> copies,
                     bool) {
@@ -480,6 +483,7 @@ struct UsageRuntime : Runtime {
 
     u64 stamp{1};
     u32 vertex_binds{};
+    u32 bound_restart{~0U};
 };
 
 UsageBuffer::UsageBuffer(UsageRuntime& runtime_, VideoCommon::NullBufferParams params)
@@ -709,7 +713,8 @@ struct BufferCacheTestAccess {
     static void Delete(Cache& cache, BufferId id) {
         cache.DeleteBuffer(id);
     }
-    static void UpdateIndex(Cache& cache) {
+    template <typename C>
+    static void UpdateIndex(C& cache) {
         cache.UpdateIndexBuffer();
     }
     static BufferId InlineIndexBuffer(Cache& cache) {
@@ -4182,6 +4187,54 @@ TEST_CASE("A DMA clear leaves the device memory between its runs alone", "[buffe
         f.cache->ObtainCPUBuffer(0x30000, page_size, no_sync, no_operation);
     REQUIRE(std::ranges::all_of(std::span{kept->bytes}.subspan(kept_offset, page_size),
                                 [](u8 byte) { return byte == 0x42; }));
+}
+
+TEST_CASE("Index bindings follow the guest restart marker even when the buffer stays bound",
+          "[buffer_ports][restart]") {
+    using Regs = Tegra::Engines::Maxwell3D::Regs;
+    using Format = Regs::IndexFormat;
+    using Topology = Regs::PrimitiveTopology;
+    BasicFixture<UsageRuntime, UsageCache> f;
+    Tegra::Control::ChannelState state{0};
+    state.memory_manager = &*f.memory;
+    state.payload.emplace(f.system, *f.memory, state);
+    VideoCommon::BufferCacheChannelInfo channel{state};
+    Access::UseChannel(*f.cache, channel);
+    const auto id = Access::Add(*f.cache, 0x10000, 0x10000);
+    channel.index_buffer = {.device_addr = 0x10800, .size = 0x100, .buffer_id = id};
+    auto& draw = channel.maxwell3d.draw_manager.draw_state;
+    auto& restart = channel.maxwell3d.regs.primitive_restart;
+    for (auto format : {Format::UnsignedByte, Format::UnsignedShort, Format::UnsignedInt}) {
+        draw.index_buffer.format = format;
+        const u32 mask = ~0U >> (32 - 8 * draw.index_buffer.FormatSizeInBytes());
+        for (auto topology : {Topology::TriangleStrip, Topology::TriangleFan, Topology::LineStrip}) {
+            draw.topology = topology;
+            for (u32 marker : {8U, mask, 0U, 0x12340008U, ~0U}) {
+                CAPTURE(format, topology, marker);
+                restart = {.enabled = 1, .index = marker};
+                Access::DrawIndices(*f.cache);
+                CHECK(f.runtime.bound_restart == ((marker & mask) == mask ? ~0U : marker & mask));
+                restart.enabled = 0;
+                Access::DrawIndices(*f.cache);
+                CHECK(f.runtime.bound_restart == ~0U);
+            }
+        }
+    }
+    draw.topology = Topology::TriangleStrip;
+    draw.index_buffer.format = Format::UnsignedInt;
+    constexpr std::array<u32, 7> inline_indices{0, 1, 2, 8, 3, 4, ~0U};
+    draw.index_buffer.count = inline_indices.size();
+    auto& bytes = draw.inline_index_draw_indexes;
+    bytes.resize(sizeof(inline_indices));
+    std::memcpy(bytes.data(), inline_indices.data(), bytes.size());
+    channel.maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+    Access::UpdateIndex(*f.cache);
+    restart = {.enabled = 1, .index = 8};
+    Access::DrawIndices(*f.cache);
+    CHECK(f.runtime.bound_restart == 8);
+    const auto& uploaded = Access::Get(*f.cache, channel.index_buffer.buffer_id).bytes;
+    REQUIRE(uploaded.size() >= bytes.size());
+    CHECK(std::ranges::equal(bytes, std::span{uploaded}.first(bytes.size())));
 }
 
 TEST_CASE("Every posted draw marks the buffers it keeps from an earlier one as used",

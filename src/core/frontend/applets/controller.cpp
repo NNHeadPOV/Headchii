@@ -3,7 +3,6 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include "common/assert.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -14,6 +13,16 @@
 #include <array>
 
 namespace Core::Frontend {
+
+bool ControllerParameters::AllowsJoyLeft(HID::NpadStyleTag active) const {
+    return allow_left_joycon && active.SupportsJoyLeft() &&
+           (!require_left_joycon_2 || active.RequestsJoyLeft2());
+}
+
+bool ControllerParameters::AllowsJoyRight(HID::NpadStyleTag active) const {
+    return allow_right_joycon && active.SupportsJoyRight() &&
+           (!require_right_joycon_2 || active.RequestsJoyRight2());
+}
 
 ControllerApplet::~ControllerApplet() = default;
 
@@ -30,6 +39,9 @@ void DefaultControllerApplet::ReconfigureControllers(ReconfigureCallback callbac
     const std::size_t min_supported_players =
         parameters.enable_single_mode ? 1 : parameters.min_players;
     using Core::HID::NpadStyleIndex;
+    const auto active = hid_core.GetSupportedStyleTag();
+    const bool left = parameters.AllowsJoyLeft(active);
+    const bool right = parameters.AllowsJoyRight(active);
     const std::size_t max_supported_players = parameters.enable_single_mode ? 1 : parameters.max_players;
     std::size_t num_selected_players = 0;
     std::array<bool, HID::HIDCore::available_controllers> keep_connected{};
@@ -43,8 +55,8 @@ void DefaultControllerApplet::ReconfigureControllers(ReconfigureCallback callbac
         keep_connected[index] =
             (style == NpadStyleIndex::Fullkey && parameters.allow_pro_controller) ||
             (style == NpadStyleIndex::JoyconDual && parameters.AllowsJoyDual()) ||
-            (style == NpadStyleIndex::JoyconLeft && parameters.allow_left_joycon) ||
-            (style == NpadStyleIndex::JoyconRight && parameters.allow_right_joycon) ||
+            (style == NpadStyleIndex::JoyconLeft && left) ||
+            (style == NpadStyleIndex::JoyconRight && right) ||
             (style == NpadStyleIndex::Handheld && parameters.enable_single_mode && parameters.allow_handheld && !Settings::IsDockedMode()) ||
             (style == NpadStyleIndex::GameCube && parameters.allow_gamecube_controller);
         num_selected_players += keep_connected[index];
@@ -71,11 +83,11 @@ void DefaultControllerApplet::ReconfigureControllers(ReconfigureCallback callbac
         } else if (parameters.AllowsJoyDual()) {
             controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::JoyconDual);
             controller->Connect(true);
-        } else if (parameters.allow_left_joycon && parameters.allow_right_joycon) {
+        } else if (left || right) {
             // Assign left joycons to even player indices and right joycons to odd player indices.
             // We do this since Captain Toad Treasure Tracker expects a left joycon for Player 1 and
             // a right Joycon for Player 2 in 2 Player Assist mode.
-            if (index % 2 == 0) {
+            if (left && (!right || index % 2 == 0)) {
                 controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::JoyconLeft);
                 controller->Connect(true);
             } else {
@@ -88,7 +100,8 @@ void DefaultControllerApplet::ReconfigureControllers(ReconfigureCallback callbac
             controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Handheld);
             controller->Connect(true);
         } else {
-            ASSERT_MSG(false, "Unable to add a new controller based on the given parameters!");
+            callback(false);
+            return;
         }
     }
 

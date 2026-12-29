@@ -227,7 +227,7 @@ AboutDialog::AboutDialog(QWidget* parent) : Spotlight::Dialog(parent) {
         {tr("Report an Issue"), QStringLiteral("https://github.com/zortos293/Eglantine/issues"),
          u"bug"},
         {tr("Credits and License"),
-         QStringLiteral("https://github.com/zortos293/Eglantine#credits-and-license"), u"info"},
+         QStringLiteral("https://github.com/zortos293/lichii#credits-and-license"), u"info"},
     };
     for (const auto& [text, url, icon] : link_targets) {
         if (!look.active && links_layout->count() > 0) {

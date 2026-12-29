@@ -5989,6 +5989,13 @@ bool Image::ScaleUp(bool ignore) {
     }
 
     if (!scaled_image) {
+        // The scale helper draws color and depth only. Stencil alone that can't be scaled with a
+        // blit stays at its own size, and so do the targets it is bound with.
+        constexpr VkImageAspectFlags drawn = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+        if ((ImageAspectMask(info.format) & drawn) == 0 && NeedsScaleHelper()) {
+            scale_refused = true;
+            return false;
+        }
         const bool is_2d = info.type == ImageType::e2D;
         const u32 scaled_width = resolution.ScaleUp(info.size.width);
         const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
@@ -6022,10 +6029,8 @@ bool Image::ScaleUp(bool ignore) {
         aspect_mask = ImageAspectMask(info.format);
     }
     if (NeedsScaleHelper()) {
-        // The helper takes it in the general layout. BlitScale moves it there itself. The helper
-        // draws color and depth only: it turns stencil alone down, and there is nothing to record.
-        constexpr VkImageAspectFlags drawn = VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
-        if (!scaled_has_layout && (aspect_mask & drawn) != 0) {
+        // The helper takes it in the general layout. BlitScale moves it there itself.
+        if (!scaled_has_layout) {
             scheduler->RequestOutsideRenderPassOperationContext();
             scheduler->Record(
                 [image = *scaled_image, aspect = aspect_mask](vk::CommandBuffer cmdbuf) {
@@ -6104,12 +6109,23 @@ bool Image::BlitScaleHelper(bool scale_up) {
     const auto& resolution = runtime->resolution;
     const u32 scaled_width = resolution.ScaleUp(info.size.width);
     const u32 scaled_height = is_2d ? resolution.ScaleUp(info.size.height) : info.size.height;
-    std::unique_ptr<ImageView>& blit_view = scale_up ? scale_view : normal_view;
+    // A view takes the image current at its creation: sample the image being scaled from and
+    // render into the other one.
+    const auto view_of = [this](std::unique_ptr<ImageView>& view,
+                                vk::Image Image::*image) -> ImageView& {
+        if (!view) {
+            const auto current = std::exchange(current_image, image);
+            const auto view_info = ImageViewInfo(ImageViewType::e2D, info.format);
+            view = std::make_unique<ImageView>(*runtime, view_info, NULL_IMAGE_ID, *this);
+            current_image = current;
+        }
+        return *view;
+    };
+    ImageView& src_view = scale_up ? view_of(normal_view, &Image::original_image)
+                                   : view_of(scale_view, &Image::scaled_image);
+    ImageView& dst_view = scale_up ? view_of(scale_view, &Image::scaled_image)
+                                   : view_of(normal_view, &Image::original_image);
     std::optional<Framebuffer>& blit_framebuffer = scale_up ? scale_framebuffer : normal_framebuffer;
-    if (!blit_view) {
-        const auto view_info = ImageViewInfo(ImageViewType::e2D, info.format);
-        blit_view = std::make_unique<ImageView>(*runtime, view_info, NULL_IMAGE_ID, *this);
-    }
 
     const auto [samples_x, samples_y] = VideoCommon::SamplesLog2(info.num_samples);
     const u32 src_width = (scale_up ? info.size.width : scaled_width) >> samples_x;
@@ -6126,31 +6142,30 @@ bool Image::BlitScaleHelper(bool scale_up) {
     };
     const VkExtent2D extent{.width = dst_width, .height = dst_height};
 
-    auto* view_ptr = blit_view.get();
     if (aspect_mask == VK_IMAGE_ASPECT_COLOR_BIT) {
         if (!blit_framebuffer)
-            blit_framebuffer.emplace(*runtime, view_ptr, nullptr, extent, scale_up);
+            blit_framebuffer.emplace(*runtime, &dst_view, nullptr, extent, scale_up);
         if (info.num_samples > 1) {
-            runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, *blit_view,
+            runtime->blit_image_helper.BlitColorMSAA(&*blit_framebuffer, src_view,
                 dst_region, src_region);
         } else {
-            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, *blit_view,
+            runtime->blit_image_helper.BlitColor(&*blit_framebuffer, src_view,
                 dst_region, src_region, operation, BLIT_OPERATION);
         }
     } else if ((aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
         if (!blit_framebuffer)
-            blit_framebuffer.emplace(*runtime, nullptr, view_ptr, extent, scale_up);
+            blit_framebuffer.emplace(*runtime, nullptr, &dst_view, extent, scale_up);
         const bool has_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
         const bool can_blit_stencil =
             has_stencil && runtime->device.IsExtShaderStencilExportSupported();
         if (info.num_samples > 1) {
-            runtime->blit_image_helper.BlitDepthStencilMSAA(&*blit_framebuffer, *blit_view,
+            runtime->blit_image_helper.BlitDepthStencilMSAA(&*blit_framebuffer, src_view,
                 dst_region, src_region);
         } else if (can_blit_stencil) {
-            runtime->blit_image_helper.BlitDepthStencil(&*blit_framebuffer, *blit_view,
+            runtime->blit_image_helper.BlitDepthStencil(&*blit_framebuffer, src_view,
                 dst_region, src_region, operation, BLIT_OPERATION);
         } else {
-            runtime->blit_image_helper.BlitDepth(&*blit_framebuffer, *blit_view, dst_region,
+            runtime->blit_image_helper.BlitDepth(&*blit_framebuffer, src_view, dst_region,
                                                  src_region);
         }
     } else {

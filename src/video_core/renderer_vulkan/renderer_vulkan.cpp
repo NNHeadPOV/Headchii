@@ -347,8 +347,8 @@ RendererVulkan::~RendererVulkan() {
     nvn_context.reset();
 #endif
     scheduler.RegisterOnSubmit([] {});
-#ifdef HAS_FLYHIGH
-    frame_gen.DrainFlyHighSubmissions();
+#ifdef HAS_LSFG
+    frame_gen.DrainSubmissions();
 #endif
     void(device.GetLogical().WaitIdle());
 }
@@ -395,17 +395,15 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     const HdrPresent output = UpdateHdrPresent();
     frame->color_space = output.color_space;
 
+    // A resize must not change the transfer extent partway through a group of presents.
+    const auto layout = render_window.GetFramebufferLayout();
     scheduler.RequestOutsideRenderPassOperationContext();
-    blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,
-                              render_window.GetFramebufferLayout(),
-                              present_manager.SwapchainImageCount(), output_format.format, output);
+    blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers, layout,
+                               present_manager.SwapchainImageCount(), output_format.format, output);
 
 #ifdef HAS_LSFG
-    void(frame_gen.WantedGenerations(present_manager.MaxExtraFrames(),
-                                     present_manager.FreeFrames(),
-                                     present_manager.TakeBlockedTime()));
-
-    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers));
+    frame_gen.Process(device, frame, frame->image_format, GuestExtent(framebuffers),
+                      present_manager);
 
     const size_t generated_frames = frame_gen.GeneratedFrameCount();
     // Each generated frame keeps the screen for an equal share of the real frame interval. Sent
@@ -420,7 +418,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         generated->color_space = output.color_space;
         generated->present_spacing = spacing;
         generated->game_frame_presents = game_frame_presents;
-        blit_swapchain.PrepareFrame(device, generated, render_window.GetFramebufferLayout());
+        blit_swapchain.PrepareFrame(device, generated, layout);
         frame_gen.GenerateInto(device, generated, generation);
         scheduler.Flush(*generated->render_ready);
         present_manager.Present(generated);
@@ -434,7 +432,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 #ifdef EGLANTINE_STREAMLINE
     {
         const Streamline::FrameGenFrame ended = Streamline::FrameGenEndFrame();
-        const Common::Rectangle<u32>& screen = render_window.GetFramebufferLayout().screen;
+        const Common::Rectangle<u32>& screen = layout.screen;
         frame->frame_gen = Streamline::FrameGenSession();
         frame->frame_gen_frame = ended;
         frame->guest_rect = VkRect2D{

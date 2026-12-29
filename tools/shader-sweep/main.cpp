@@ -668,6 +668,7 @@ Shader::HostTranslateInfo OfflineHost() {
         field("support_float16", &H::support_float16);
         field("support_int64", &H::support_int64);
         field("needs_demote_reorder", &H::needs_demote_reorder);
+        field("needs_merge_leftover_removal", &H::needs_merge_leftover_removal);
         field("support_snorm_render_buffer", &H::support_snorm_render_buffer);
         field("support_viewport_index_layer", &H::support_viewport_index_layer);
         field("support_viewport_mask", &H::support_viewport_mask);

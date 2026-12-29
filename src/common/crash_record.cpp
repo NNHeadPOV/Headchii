@@ -14,6 +14,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <csignal>
 #include <fcntl.h>
@@ -32,6 +33,7 @@
 
 #include "common/common_types.h"
 #include "common/crash_record.h"
+#include "common/fs/host_path.h"
 #include "common/nx2_activity.h"
 
 namespace Common::CrashRecord {
@@ -47,7 +49,7 @@ using PathChar = char;
 constexpr std::string_view MainModule = "lichii";
 #endif
 
-std::array<PathChar, 1024> record_path{};
+std::array<PathChar, 32768> record_path{};
 std::atomic<bool> enabled{};
 std::atomic<const std::string*> context{};
 
@@ -153,7 +155,8 @@ Module ModuleAt(const void* address) {
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            static_cast<LPCSTR>(address), &handle)) {
         module.base = reinterpret_cast<std::uintptr_t>(handle);
-        GetModuleFileNameA(handle, module.path.data(), static_cast<DWORD>(module.path.size() - 1));
+        GetModuleBaseNameA(GetCurrentProcess(), handle, module.path.data(),
+                           static_cast<DWORD>(module.path.size() - 1));
     }
 #elif defined(HAS_BACKTRACE)
     Dl_info info{};
@@ -301,13 +304,13 @@ void InstallHandlers() {
 
 void Enable(const std::filesystem::path& directory) {
     std::error_code error;
-    std::filesystem::create_directories(directory, error);
+    std::filesystem::create_directories(FS::NativePath(directory), error);
 #ifdef _WIN32
     const auto process = GetCurrentProcessId();
 #else
     const auto process = getpid();
 #endif
-    const auto path = (directory / ("crash-" + std::to_string(process) + ".txt")).native();
+    const auto path = FS::NativePath(directory / ("crash-" + std::to_string(process) + ".txt")).native();
     if (enabled || path.size() >= record_path.size()) {
         return;
     }

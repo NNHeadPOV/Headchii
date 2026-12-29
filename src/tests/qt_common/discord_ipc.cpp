@@ -18,6 +18,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include "qt_common/discord/activity.h"
 #include "qt_common/discord/ipc/discord_ipc.h"
 #include "qt_common/discord/ipc/discord_socket.h"
 
@@ -493,6 +494,57 @@ private:
 #endif
 
 } // namespace
+
+TEST_CASE("Lichii Discord activity shows the game cover with a Lichii badge", "[discord_ipc]") {
+#ifdef _WIN32
+    const std::string path =
+        R"(\\.\pipe\lichii-discord-art-test-)" + std::to_string(GetCurrentProcessId());
+    FakeWinDiscordPeer peer(path);
+#else
+    TempDir tmp;
+    const auto path = (tmp.path / "discord-ipc-0").string();
+    FakeUnixDiscordPeer peer(path);
+#endif
+    DiscordRPC::Ipc::Client client(DiscordRPC::ApplicationId,
+                                   [path] { return std::vector<std::string>{path}; });
+    constexpr auto cover =
+        "https://raw.githubusercontent.com/mushymeow/eglantine-covers/main/0400C3F00006E000.png";
+    constexpr auto logo = "https://raw.githubusercontent.com/zortos293/Lichii/nx2/dist/lichii.png";
+    client.SetActivity(
+        DiscordRPC::GameActivity("Mario Kart World", "1.9.0", cover, 1700000000, "Lichii nightly"));
+    REQUIRE(peer.WaitForFrames(2));
+    client.SetActivity(
+        DiscordRPC::GameActivity("Other game", "", "", 1700000010, "Lichii build-1"));
+    REQUIRE(peer.WaitForFrames(3));
+    client.SetActivity(DiscordRPC::IdleActivity(1700000020, "Lichii build-1"));
+    REQUIRE(peer.WaitForFrames(4));
+
+    const auto frames = peer.Frames();
+    CHECK(nlohmann::json::parse(frames[0].body)["client_id"] == "1568962546197602435");
+    const auto game = nlohmann::json::parse(frames[1].body)["args"]["activity"];
+    CHECK(game["state"] == "Mario Kart World");
+    CHECK(game["details"] == "Version 1.9.0 | Lichii nightly");
+    CHECK(game["timestamps"]["start"] == 1700000000);
+    CHECK(game["assets"]["large_image"] == cover);
+    CHECK(game["assets"]["large_text"] == "Mario Kart World");
+    CHECK(game["assets"]["small_image"] == logo);
+    CHECK(game["assets"]["small_text"] == "Lichii nightly");
+
+    const auto next = nlohmann::json::parse(frames[2].body)["args"]["activity"];
+    const auto idle = nlohmann::json::parse(frames[3].body)["args"]["activity"];
+    CHECK(next["state"] == "Other game");
+    CHECK(next["details"] == "Currently in game | Lichii build-1");
+    CHECK(next["assets"]["large_text"] == "Lichii build-1");
+    CHECK_FALSE(idle.contains("state"));
+    CHECK(idle["details"] == "Currently not in game | Lichii build-1");
+    CHECK(idle["assets"]["large_text"] == "Lichii is an emulator for the Nintendo Switch");
+    for (const auto* activity : {&next, &idle}) {
+        const auto& assets = activity->at("assets");
+        CHECK(assets.at("large_image") == logo);
+        CHECK_FALSE(assets.contains("small_image"));
+        CHECK_FALSE(assets.contains("small_text"));
+    }
+}
 
 TEST_CASE("Discord IPC SanitizeField enforces UTF-8 boundaries and Discord length limits",
           "[discord_ipc]") {

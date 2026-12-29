@@ -233,7 +233,8 @@ public:
     Result Initialize(u64 aruid, u64 size, Kernel::KTransferMemory* transfer_memory, JcmsHand hand);
     void Finalize(u64 aruid);
     Result SetStarted(u64 aruid, u32 handle, bool started);
-    std::optional<Core::HID::NpadButton> Update(u64 aruid, bool pair_active, s32 width, s32 height);
+    std::optional<Core::HID::NpadButton> Update(u64 aruid, Core::HID::NpadStyleIndex type,
+                                                s32 width, s32 height);
 
 private:
     struct Session {
@@ -245,7 +246,7 @@ private:
         DesktopJcms desktop;
         JcmsHand hand;
         s64 last_sample_ns{};
-        bool pair_active{};
+        Core::HID::NpadStyleIndex type{Core::HID::NpadStyleIndex::None};
         bool active{};
         bool other_contact{};
         bool both_hands{};

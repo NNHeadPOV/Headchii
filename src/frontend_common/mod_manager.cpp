@@ -9,6 +9,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "mod_manager.h"
@@ -69,15 +70,17 @@ ModInstallResult InstallMod(const fs::path& path, const u64 program_id, std::str
         return Failed;
     }
 
-    const fs::path title_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) /
-                               fmt::format("{:016X}", program_id);
+    const auto source = Common::FS::NativePath(path, Common::FS::PathUsage::Tree);
+    const auto title_dir = Common::FS::NativePath(
+        Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir) / fmt::format("{:016X}", program_id),
+        Common::FS::PathUsage::Tree);
     const fs::path mod_dir = title_dir / Common::FS::ToU8String(name);
     fs::path staging;
     std::error_code ec;
 
     // Copying a folder into itself would go on until the disk is full or the path too long.
     for (fs::path dir = title_dir;; dir = dir.parent_path()) {
-        if (fs::equivalent(dir, path, ec)) {
+        if (fs::equivalent(dir, source, ec)) {
             LOG_ERROR(Frontend, "Mod install failed: {} holds the game's mod folder",
                       Common::FS::PathToUTF8String(path));
             return Failed;
@@ -95,7 +98,7 @@ ModInstallResult InstallMod(const fs::path& path, const u64 program_id, std::str
         std::random_device random;
         staging = title_dir / fmt::format(".lichii-mod-install-{:08x}{:08x}", random(), random());
         fs::create_directory(staging);
-        fs::copy(path, staging / "new", fs::copy_options::recursive);
+        fs::copy(source, staging / "new", fs::copy_options::recursive);
     } catch (const std::exception& e) {
         LOG_ERROR(Frontend, "Mod install failed with message {}", e.what());
         if (!staging.empty()) {

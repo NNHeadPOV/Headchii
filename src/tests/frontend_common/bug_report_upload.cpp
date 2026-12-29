@@ -27,6 +27,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include "common/fs/fs.h"
 #include "common/httplib.h"
 #include "frontend_common/bug_report_upload.h"
 #include "tests/common/temp_dir.h"
@@ -318,6 +319,28 @@ TEST_CASE("A report arrives whole, and its ZIP goes after that",
     REQUIRE(reports.size() == 1);
     REQUIRE(reports[0].id == "LR-7K3M-0001");
     REQUIRE(reports[0].game == "Lychee Kart");
+}
+
+TEST_CASE("A report uploads from a deep folder without changing its name",
+          "[frontend_common][report_upload][long-path]") {
+    namespace FS = Common::FS;
+    const Setup setup;
+    FakeServer server;
+    Updates updates;
+    const auto folder = setup.directory / std::string(140, 'a') / std::string(140, 'b');
+    REQUIRE(FS::CreateDirs(folder));
+    const auto zip = folder / setup.zip.filename();
+    REQUIRE(FS::RenameFile(setup.zip, zip));
+    auto options = setup.Options(server.Url());
+    options.directory = folder / "queue";
+    BugReports::Queue queue{options, updates.Listener()};
+    queue.Add(zip, setup.Summary());
+    const auto sent = updates.Wait(State::Sent);
+    REQUIRE(sent);
+    CHECK(sent->zip == zip);
+    CHECK(server.Received() == setup.content);
+    CHECK_FALSE(FS::Exists(zip));
+    CHECK(BugReports::SentReports(options.directory).size() == 1);
 }
 
 TEST_CASE("Failed parts are sent again", "[frontend_common][report_upload]") {

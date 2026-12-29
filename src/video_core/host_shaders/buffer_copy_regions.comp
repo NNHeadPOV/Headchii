@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#version 460 core
+#extension GL_EXT_shader_8bit_storage : require
+
+// Up to 7 regions of a buffer copy in one dispatch (vk_compute_buffer_copy.cpp). Work group row
+// y moves region y, one invocation per 32-bit word, or per byte for a region that is not 4-byte
+// aligned. The word and byte views are bindings of the same buffer ranges.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer SourceWords {
+    uint src_words[];
+};
+
+layout(std430, binding = 1) writeonly buffer DestinationWords {
+    uint dst_words[];
+};
+
+layout(std430, binding = 2) readonly buffer SourceBytes {
+    uint8_t src_bytes[];
+};
+
+layout(std430, binding = 3) writeonly buffer DestinationBytes {
+    uint8_t dst_bytes[];
+};
+
+// header.x: the regions in this dispatch. regions[i]: source index, destination index, count,
+// and 0 for words or 1 for bytes.
+layout(push_constant) uniform Regions {
+    uvec4 header;
+    uvec4 regions[7];
+};
+
+void main() {
+    const uint region_index = gl_WorkGroupID.y;
+    if (region_index >= header.x) {
+        return;
+    }
+    const uvec4 region = regions[region_index];
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= region.z) {
+        return;
+    }
+    if (region.w == 0) {
+        dst_words[region.y + index] = src_words[region.x + index];
+    } else {
+        dst_bytes[region.y + index] = src_bytes[region.x + index];
+    }
+}

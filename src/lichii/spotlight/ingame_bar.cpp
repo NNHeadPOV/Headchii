@@ -23,9 +23,14 @@ public:
         setFixedHeight(26);
     }
 
-    void SetText(QString value) {
+    QSize sizeHint() const override {
+        return {QFontMetrics(Font(12, 600)).horizontalAdvance(text) + 32, height()};
+    }
+
+    void SetText(QString value, const QString& tooltip) {
         text = std::move(value);
-        setFixedWidth(QFontMetrics(Font(12, 600)).horizontalAdvance(text) + 32);
+        setToolTip(tooltip.isEmpty() ? text : text + QLatin1Char('\n') + tooltip);
+        updateGeometry();
         update();
     }
 
@@ -38,7 +43,9 @@ protected:
         painter.drawEllipse(QRect{10, 9, 8, 8});
         painter.setFont(Font(12, 600));
         painter.setPen(Color::Text());
-        painter.drawText(QRect{24, 0, width() - 24, height()}, Qt::AlignVCenter, text);
+        const auto bounds = rect().adjusted(24, 0, 0, 0);
+        painter.drawText(bounds, Qt::AlignVCenter,
+                         painter.fontMetrics().elidedText(text, Qt::ElideMiddle, bounds.width()));
     }
 
 private:
@@ -184,8 +191,11 @@ InGameBar::InGameBar(QWidget* parent) : QStatusBar(parent), contents(new QWidget
     layout->addSpacing(4);
 }
 
-void InGameBar::SetConfiguration(const QString& renderer, const QString& mode) {
-    configuration->SetText(tr("%1 · %2").arg(renderer, mode));
+void InGameBar::SetConfiguration(const QString& renderer, const QString& mode, const QString& path,
+                                 const QString& tooltip) {
+    configuration->SetText(path.isEmpty() ? tr("%1 · %2").arg(renderer, mode)
+                                          : tr("%1 · %2 · %3").arg(renderer, mode, path),
+                           tooltip);
 }
 
 void InGameBar::SetStats(double fps, double generated, double frame_ms, bool at_target,

@@ -203,13 +203,38 @@ void DmaPusher::LogBadCommands(std::string_view what, size_t batch_offset) {
                                         Difference(copy_words.subspan(parse.word_offset),
                                                    parse.words)));
         }
-        constexpr size_t Before = 8;
-        constexpr size_t Shown = 16;
-        const size_t first = index - std::min(index, Before);
+        size_t shown = 16;
+        if (parse.source == "snapshot" && parse.method_count != 0 && entry != 0 &&
+            parse_count >= 2 && !resumed_list_read) {
+            const auto& previous = recent_parses[(parse_count - 2) % recent_parses.size()];
+            const auto& header = list.command_lists[entry - 1];
+            const size_t count = header.size;
+            constexpr size_t MaxPrevious = 4;
+            if (previous.source == "GPU copy" && previous.word_offset == 0 &&
+                previous.address == header.addr && previous.words.size() == count &&
+                count <= MaxPrevious && command_headers.size() == count) {
+                const std::span<const CommandHeader> ran{command_headers};
+                std::array<CommandHeader, MaxPrevious> current{};
+                memory_manager.ReadBlockUnsafe(previous.address, current.data(), ran.size_bytes());
+                lines.push_back(fmt::format(
+                    "  Previous GPU copy:{} (entry {:#x}, started with method {:#x} subchannel {}, "
+                    "{} words left)",
+                    Words(ran, 0, count), header.raw, previous.method, previous.subchannel,
+                    previous.method_count));
+                const size_t offset = list.submitted_offsets[entry - 1];
+                if (offset + count <= list.submitted_words.size()) {
+                    lines.push_back(fmt::format("  Previous snapshot:{}",
+                                                Words(list.submitted_words, offset, count)));
+                }
+                lines.push_back(fmt::format("  Previous memory now:{}", Words(current, 0, count)));
+                shown -= 3 * MaxPrevious / 2;
+            }
+        }
+        const size_t first = index - std::min(index, shown / 2);
         lines.push_back(fmt::format("  Ran from word {:#x}:{}", parse.word_offset + first,
-                                    Words(parse.words, first, Shown)));
+                                    Words(parse.words, first, shown)));
         lines.push_back(fmt::format("  Memory now:{}",
-                                    Words(in_memory, parse.word_offset + first, Shown)));
+                                    Words(in_memory, parse.word_offset + first, shown)));
     }
 
     for (size_t i = 0; i < std::min(acquire_count, recent_acquires.size()); ++i) {

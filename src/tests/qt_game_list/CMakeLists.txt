@@ -15,9 +15,11 @@ add_executable(qt_game_list_tests
     ../../lichii/spotlight/big_picture.cpp
     ../../lichii/spotlight/dialog.cpp
     ../../lichii/spotlight/file_picker.cpp
+    ../../lichii/spotlight/ingame_bar.cpp
     ../../lichii/spotlight/menu.cpp
     ../../lichii/spotlight/nextendo_live.cpp
     ../../lichii/spotlight/notice.cpp
+    ../../lichii/spotlight/shader_chip.cpp
     ../../lichii/spotlight/style.cpp
     ../../lichii/spotlight/theme.cpp
     ../../lichii/spotlight/widgets.cpp

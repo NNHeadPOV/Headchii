@@ -397,5 +397,9 @@ public:
     virtual bool HasDrawTransformFeedback() {
         return false;
     }
+
+    virtual bool NeedsRestartIndexRebase() const {
+        return false;
+    }
 };
 } // namespace VideoCore

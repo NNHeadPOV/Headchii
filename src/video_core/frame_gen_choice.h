@@ -1,14 +1,39 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Which frame generation runs this session when NVIDIA DLSS Frame Generation is the chosen type.
+// Frame generation selection and presentation constraints.
 
 #pragma once
+
+#include <cstddef>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
 
 namespace VideoCore {
+
+// LSFG 4.0 fixes its interpolation times when creating the session. Target-rate pacing may
+// alternate between zero and one midpoint without rebuilding the model on every frame.
+[[nodiscard]] constexpr u32 Lsfg4Multiplier(u32 manual, u32 target_rate) {
+    return target_rate == 0 ? manual : 2;
+}
+
+struct Lsfg4Outputs {
+    size_t first;
+    size_t count;
+};
+
+/// Present only equally spaced frames. A 4x session can supply a midpoint when short on
+/// buffers. Neither of the 3x samples would be at the right time for 2x.
+[[nodiscard]] constexpr Lsfg4Outputs SelectLsfg4Outputs(u32 multiplier, size_t available) {
+    if (multiplier < 2 || multiplier > 4 || available == 0) {
+        return {};
+    }
+    if (available >= multiplier - 1) {
+        return {0, multiplier - 1};
+    }
+    return multiplier == 4 ? Lsfg4Outputs{1, 1} : Lsfg4Outputs{};
+}
 
 /// The Legend of Zelda: Ocarina of Time. Its DLSS evaluation hands DLSS Frame Generation the
 /// depth, the motion vectors and the camera (vk_ocarina_camera_motion.cpp); no other game does yet.

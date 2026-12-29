@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -16,6 +18,7 @@
 #include "tests/core/system_test_context.h"
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/engines/sw_blitter/blitter.h"
+#include "video_core/engines/sw_blitter/converter.h"
 #include "video_core/gpu.h"
 #include "video_core/memory_manager.h"
 #include "video_core/renderer_null/null_rasterizer.h"
@@ -212,4 +215,60 @@ TEST_CASE("SoftwareBlit refuses a copy of 4 GiB", "[video_core][sw_blitter]") {
     config.src_x1 = std::numeric_limits<s32>::max();
     CHECK(!blit.Blit(src, dst, config));
     CHECK(f.ReadGpu(BlitFixture::DstBase, sentinel.size()) == sentinel);
+}
+
+TEST_CASE("SoftwareBlit converts packed colours through RGBA", "[video_core][sw_blitter][typed_blit]") {
+    using Format = Tegra::RenderTargetFormat;
+    Tegra::Engines::Blitter::ConverterFactory factory;
+    const auto rgba = factory.GetFormatConverter(Format::A8B8G8R8_UNORM);
+    const auto bgra = factory.GetFormatConverter(Format::A8R8G8B8_UNORM);
+    const auto rgb565 = factory.GetFormatConverter(Format::R5G6B5_UNORM);
+    const auto half = factory.GetFormatConverter(Format::R16G16B16A16_FLOAT);
+    std::array<f32, 4> pixel{};
+    std::array<u8, 4> bytes{};
+    std::array<u8, 2> packed{};
+    std::array<u8, 8> wide{};
+    rgba->ConvertTo(std::array<u8, 4>{255, 0, 0, 255}, pixel);
+    bgra->ConvertFrom(pixel, bytes);
+    CHECK(bytes == std::array<u8, 4>{0, 0, 255, 255});
+    rgb565->ConvertFrom(pixel, packed);
+    CHECK(std::bit_cast<u16>(packed) == 0xf800);
+    half->ConvertFrom(pixel, wide);
+    CHECK(std::bit_cast<std::array<u16, 4>>(wide) == std::array<u16, 4>{0x3c00, 0, 0, 0x3c00});
+
+    half->ConvertTo(std::bit_cast<decltype(wide)>(std::array<u16, 4>{0x3c00, 0x3800, 0x3400, 0}),
+                    pixel);
+    rgba->ConvertFrom(pixel, bytes);
+    CHECK(bytes == std::array<u8, 4>{255, 128, 64, 0});
+    half->ConvertFrom(std::array<f32, 4>{-0.0f, 0x1p-24f, 1.0f + 0x1p-11f, 1.0f + 3 * 0x1p-11f},
+                      wide);
+    CHECK(std::bit_cast<std::array<u16, 4>>(wide) ==
+          std::array<u16, 4>{0x8000, 1, 0x3c00, 0x3c02});
+    half->ConvertTo(wide, pixel);
+    CHECK(pixel == std::array<f32, 4>{-0.0f, 0x1p-24f, 1.0f, 1.0f + 0x1p-9f});
+    rgba->ConvertFrom(std::array<f32, 4>{-1, 2, 0.5f, std::numeric_limits<f32>::quiet_NaN()}, bytes);
+    CHECK(bytes == std::array<u8, 4>{0, 255, 128, 0});
+}
+
+TEST_CASE("SoftwareBlit preserves colour across A8 and X8 layouts", "[video_core][sw_blitter]") {
+    using Format = Tegra::RenderTargetFormat;
+    Tegra::Engines::Blitter::ConverterFactory factory;
+    const auto rgba = factory.GetFormatConverter(Format::A8B8G8R8_UNORM);
+    std::array<f32, 4> pixel{};
+    std::array<u8, 4> bytes{};
+    for (const auto format : {Format::X8B8G8R8_UNORM, Format::X8B8G8R8_SRGB,
+                              Format::X8R8G8B8_UNORM, Format::X8R8G8B8_SRGB}) {
+        const auto rgbx = factory.GetFormatConverter(format);
+        rgba->ConvertTo(std::array<u8, 4>{255, 255, 0, 0}, pixel);
+        rgbx->ConvertFrom(pixel, bytes);
+        if (format == Format::X8B8G8R8_UNORM || format == Format::X8B8G8R8_SRGB) {
+            CHECK(bytes == std::array<u8, 4>{255, 255, 0, 255});
+        } else {
+            CHECK(bytes == std::array<u8, 4>{0, 255, 255, 255});
+        }
+        bytes[3] = 0;
+        rgbx->ConvertTo(bytes, pixel);
+        rgba->ConvertFrom(pixel, bytes);
+        CHECK(bytes == std::array<u8, 4>{255, 255, 0, 255});
+    }
 }

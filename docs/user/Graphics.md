@@ -4,6 +4,77 @@ Graphical enhancements and visual quality improvments. This doesn't cover textur
 
 ## Visual Enhancements
 
+### LSFG 3.1 and 4.0
+
+In [builds with LSFG 4.0 enabled](../Build.md#optional-lsfg-40-backend), one `Lossless.dll`
+can supply both models. **If both are detected, just switch Type under Frame generation.**
+Each game keeps its own model selection.
+
+1. Update Lossless Scaling in Steam using the default branch. Stop emulation and select
+   **Vulkan** in Graphics. For **LSFG 4.0**, turn **HDR output** off.
+2. In **Graphics → Frame rate**, enable **Frame generation** and choose **LSFG 3.1**
+   (the original LSFG option) or **LSFG 4.0**.
+3. Click **Import from Steam** under **Lossless Scaling**. If Steam is on another PC or
+   detection fails, open Lossless Scaling in Steam, choose **Manage → Browse local files**,
+   then use **Browse…** in Lichii to select `Lossless.dll`. You don't need `lsfg-vk.dll`.
+4. Set **Target frame rate** to **0** and start with **Multiplier** at **2×**.
+
+Lichii checks the file for each model separately. If the panel says 3.1 requires FP16,
+your GPU and Vulkan driver must support shader float16 to use that file for 3.1.
+For 3.1 files that require shader translation, you need Vulkan 1.2 or both
+`VK_KHR_shader_float_controls` and `VK_KHR_spirv_1_4`. Detection checks file contents.
+It cannot confirm that a particular GPU can run the model.
+If a file contains only one supported model, select
+that model or import a compatible copy from Steam. Replacing a shared file can affect
+other games. The confirmation warns if you would lose a model.
+
+Use your own copy from Steam, including when you use **Browse…**. Lichii does not run
+the Windows DLL, but your GPU runs the shaders it supplies. Detecting a native 3.1
+shader set does not verify who published it.
+
+Importing immediately updates
+`lossless/Lossless.dll` in the user directory, even from per-game settings. When you confirm
+a replacement, Lichii saves the previous file beside it as `Lossless.dll.bak` or a numbered
+backup. To restore it, close Lichii and copy the backup back to `Lossless.dll`.
+
+If an import stays locked, check every computer sharing the user directory.
+Close all instances of Lichii before removing a leftover `lossless/Lossless.dll.lock`.
+
+The importer accepts up to 64 MiB for LSFG 4.0 and 128 MiB for LSFG 3.1. To use a larger
+compatible 3.1 file, close Lichii, back up the current DLL and copy the file manually to
+`lossless/Lossless.dll`. The panel cannot verify files over the limit.
+
+Before switching to an older build, back up your settings and keep a copy of the DLL
+that worked there. In the newer build, change **LSFG 4.0** to **Optical Flow** in both
+global settings and any per-game overrides before starting a game in the older build.
+An older build can interpret the 4.0 selection as **FlyHigh** and use it immediately.
+If the newer build won't open, start the older one **without launching a game**.
+Turn off frame generation globally and in any per-game overrides before playing.
+Restoring the DLL alone won't change the selected frame generator.
+
+Older builds and builds compiled without LSFG 4.0 require native
+FP16 shaders for LSFG 3.1. A newer build can also use a Steam DLL without those shaders.
+If 3.1 stops working after a downgrade, close Lichii and restore the compatible DLL
+from the backup above. Restoring settings alone will not restore the model.
+
+Older builds may save a different frame generator automatically on exit. When you
+upgrade again, restore your settings or select **LSFG 4.0** again.
+
+Frame generation smooths motion without making the game run faster or read input more often.
+Controls may feel slower. The performance overlay lists generated frames separately from game FPS.
+
+Choose a multiplier that fits your display. For a game running at 30 FPS, try 2× at 60 Hz,
+3× at 90 Hz or 4× at 120 Hz. If the game slows down, lower the multiplier. A fixed multiplier
+can make the game wait for the display even when the GPU has time to spare.
+
+With LSFG 4.0, Target Frame Rate mode
+adds at most one midpoint per game frame. If the game or display stalls, Lichii can skip
+intermediate frames. It never substitutes a one-third sample for a midpoint.
+
+If you selected LSFG 4.0 and the status bar shows **Optical Flow**, the built-in backend took over.
+Check the log for model or GPU errors and make sure HDR is off. If the presentation format
+also prevents Optical Flow, the status bar shows **Unavailable**.
+
 ### Native HDR output
 
 **HDR output is Off by default.** Set Graphics > HDR output to Auto to present the native HDR
@@ -31,7 +102,7 @@ the peak.
 While HDR is active, anti-aliasing, post-processing and FSR/SGSR/FSR 3 upscaling are off, and
 the window is scaled bilinearly. Upscalers that replace a game's own network (DLSS, FSR 3.1 in
 Ocarina of Time) run inside the game's frame and keep working. Frame generation (Lichii Optical
-Flow and LSFG) keeps working: it interpolates the HDR10 or scRGB frame as presented. It needs the
+Flow and the original LSFG) keeps working: it interpolates the HDR10 or scRGB frame as presented. It needs the
 GPU to write that format from a compute shader; where it can't, the status bar shows FG UNAVAILABLE
 and the log says why.
 

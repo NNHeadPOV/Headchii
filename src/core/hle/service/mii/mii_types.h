@@ -685,6 +685,7 @@ struct DatabaseSessionMetadata {
     u32 interface_version;
     u32 magic;
     u64 update_counter;
+    Common::UUID author_id{Common::UUID::MakeDefault()};
 
     bool IsInterfaceVersionSupported(u32 version) const {
         return version <= interface_version;

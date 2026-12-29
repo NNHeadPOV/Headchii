@@ -20,6 +20,7 @@
 
 #include "common/cityhash.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/thread.h"
@@ -48,8 +49,9 @@ constexpr std::string_view StagePacks = "Reading asset packs (MiB)";
 constexpr size_t MaxPendingJobs = 2048;
 
 fs::path TitleDir(u64 title_id) {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir) /
-           fmt::format("{:016x}", title_id);
+    const auto& root = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
+    return Common::FS::NativePath(root / fmt::format("{:016x}", title_id),
+                                  Common::FS::PathUsage::Tree);
 }
 
 struct ArchiveFile {
@@ -582,7 +584,10 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     steps.Advance("output preparation");
     report(StageReading, 0, 0);
 
-    const fs::path output_dir = options.output_dir.empty() ? TitleDir(title_id) : options.output_dir;
+    const auto output_dir =
+        options.output_dir.empty()
+            ? TitleDir(title_id)
+            : Common::FS::NativePath(options.output_dir, Common::FS::PathUsage::Tree);
     std::error_code ec;
     fs::create_directories(output_dir, ec);
     const fs::path compute_path = output_dir / "warm-compute.bin";

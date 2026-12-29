@@ -6773,7 +6773,7 @@ void TextureCache<P>::LookAtTargetsAgain() noexcept {
 
 template <class P>
 typename TextureCache<P>::MarkedRefusals TextureCache<P>::SpreadScaleRefusals() noexcept {
-    // Until a pass finds none left. It allocates nothing: memory has just run out.
+    // Until a pass finds none left. It allocates nothing: memory may have just run out.
     MarkedRefusals marked;
     for (bool found = true; found;) {
         found = false;

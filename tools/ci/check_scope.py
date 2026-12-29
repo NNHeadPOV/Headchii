@@ -22,6 +22,7 @@ READ = re.compile(
     r"docs/nx2/bug-report-privacy\.md$|\.github/workflows/build-check\.yml$"
     r"|vtx-hle/(?:CREDITS|README)\.md$"
     r"|tools/ci/(?:cmake_probe_cache\.py|prune-caches\.sh)$"
+    r"|externals/lsfg4-vk/"
 )
 ARM = re.compile(r"src/core/arm/|src/core/memory\.(?:cpp|h)$|src/tests/core/arm_cpu_guest")
 # CMake and Qt resource files too: test_check_scope.py checks that they don't read a path above.

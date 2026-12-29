@@ -191,6 +191,28 @@ std::vector<BacktraceEntry> GetAArch32Backtrace(Kernel::KProcess* process,
     return out;
 }
 
+std::string GetSuspendReasons(Kernel::ThreadState raw_state) {
+    constexpr std::array<std::pair<Kernel::ThreadState, std::string_view>, 6> SuspendNames{{
+        {Kernel::ThreadState::ProcessSuspended, "Process"},
+        {Kernel::ThreadState::ThreadSuspended, "Thread"},
+        {Kernel::ThreadState::DebugSuspended, "Debug"},
+        {Kernel::ThreadState::BacktraceSuspended, "Backtrace"},
+        {Kernel::ThreadState::InitSuspended, "Init"},
+        {Kernel::ThreadState::SystemSuspended, "System"},
+    }};
+    std::string reasons;
+    for (const auto& [flag, name] : SuspendNames) {
+        if (!True(raw_state & flag)) {
+            continue;
+        }
+        if (!reasons.empty()) {
+            reasons += ", ";
+        }
+        reasons += name;
+    }
+    return reasons;
+}
+
 } // namespace
 
 std::optional<std::string> GetThreadName(const Kernel::KThread* thread) {
@@ -222,18 +244,29 @@ std::string_view GetThreadWaitReason(const Kernel::KThread* thread) {
 }
 
 std::string GetThreadState(const Kernel::KThread* thread) {
-    switch (thread->GetState()) {
+    const Kernel::ThreadState raw_state = thread->GetRawState();
+    std::string state;
+    switch (raw_state & Kernel::ThreadState::Mask) {
     case Kernel::ThreadState::Initialized:
-        return "Initialized";
+        state = "Initialized";
+        break;
     case Kernel::ThreadState::Waiting:
-        return fmt::format("Waiting ({})", GetThreadWaitReason(thread));
+        state = fmt::format("Waiting ({})", GetThreadWaitReason(thread));
+        break;
     case Kernel::ThreadState::Runnable:
-        return "Runnable";
+        state = "Runnable";
+        break;
     case Kernel::ThreadState::Terminated:
-        return "Terminated";
+        state = "Terminated";
+        break;
     default:
-        return "Unknown";
+        state = "Unknown";
+        break;
     }
+    if (const std::string suspended = GetSuspendReasons(raw_state); !suspended.empty()) {
+        state += fmt::format(" (suspended: {})", suspended);
+    }
+    return state;
 }
 
 Kernel::KProcessAddress GetModuleEnd(const Kernel::KProcess* process,

@@ -26,6 +26,7 @@
 #include "video_core/query_cache/samples_query_resolve.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
+#include "video_core/renderer_vulkan/vk_compute_buffer_copy.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_query_copy.h"
@@ -782,7 +783,8 @@ public:
             .pNext = nullptr,
             .flags = 0,
             .size = QUERY_SIZE * BANK_SIZE,
-            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                     ComputeBufferCopy::BufferUsage(scheduler_.BufferCopy()),
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
@@ -1512,6 +1514,8 @@ struct QueryCacheRuntimeImpl {
     std::vector<std::pair<VkBuffer, VkDeviceSize>> buffers_to_upload_to;
     std::vector<size_t> redirect_cache;
     std::vector<std::vector<VkBufferCopy>> copies_setup;
+    /// A value copy by compute was recorded since the last pre-barrier of a sync (Barriers).
+    bool value_copies_recorded{};
 
     // Host conditional rendering data
     std::optional<ConditionalRenderingResolvePass> conditional_resolve_pass;
@@ -1557,7 +1561,10 @@ void QueryCacheRuntime::PauseHostConditionalRendering() {
     }
     if (impl->is_hcr_running) {
         impl->scheduler.Record(
-            [](vk::CommandBuffer cmdbuf) { cmdbuf.EndConditionalRenderingEXT(); });
+            [](vk::CommandBuffer cmdbuf) {
+                cmdbuf.EndConditionalRenderingEXT();
+                ComputeBufferCopy::NoteConditionalRendering(nullptr);
+            });
     }
     impl->is_hcr_running = false;
 }
@@ -1569,6 +1576,7 @@ void QueryCacheRuntime::ResumeHostConditionalRendering() {
     if (!impl->is_hcr_running) {
         impl->scheduler.Record([hcr_setup = impl->hcr_setup](vk::CommandBuffer cmdbuf) {
             cmdbuf.BeginConditionalRenderingEXT(hcr_setup);
+            ComputeBufferCopy::NoteConditionalRendering(&hcr_setup);
         });
     }
     impl->is_hcr_running = true;
@@ -1786,15 +1794,18 @@ void QueryCacheRuntime::Barriers(bool is_prebarrier) {
         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
     };
     impl->scheduler.RequestOutsideRenderPassOperationContext();
+    const ComputeBufferCopy* const copier = impl->scheduler.BufferCopy();
     if (is_prebarrier) {
-        impl->scheduler.Record([](vk::CommandBuffer cmdbuf) {
-            cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, READ_BARRIER);
+        impl->value_copies_recorded = false;
+        impl->scheduler.Record([copier](vk::CommandBuffer cmdbuf) {
+            ComputeBufferCopy::Barrier(cmdbuf, copier, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT, READ_BARRIER);
         });
     } else {
-        impl->scheduler.Record([](vk::CommandBuffer cmdbuf) {
-            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER_HOST, 0, WRITE_BARRIER);
+        impl->scheduler.Record([copier](vk::CommandBuffer cmdbuf) {
+            ComputeBufferCopy::Barrier(cmdbuf, copier, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER_HOST,
+                                       WRITE_BARRIER);
         });
     }
 }
@@ -1906,7 +1917,10 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
             u32 size;
         };
         constexpr size_t MaxInlineUpdates = 16;
-        bool use_update_buffer = values.size() <= MaxInlineUpdates;
+        // With the compute copier, the values go through staging and its copy, not
+        // vkCmdUpdateBuffer, which is a transfer write too.
+        bool use_update_buffer =
+            values.size() <= MaxInlineUpdates && impl->scheduler.BufferCopy() == nullptr;
         boost::container::small_vector<InlineUpdate, MaxInlineUpdates> updates;
         if (use_update_buffer) {
             for (size_t i = 0; i < values.size(); ++i) {
@@ -2017,13 +2031,35 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
 
     impl->scheduler.RequestOutsideRenderPassOperationContext();
     Scheduler::CountCopy(dst_groups.size());
+    const ComputeBufferCopy* const copier = impl->scheduler.BufferCopy();
+    // The value copies of one sync (one call per streamer) run in no order as dispatches: a
+    // call after the first waits for the earlier ones.
+    const bool after_value_copies = copier != nullptr && impl->value_copies_recorded;
+    impl->value_copies_recorded = copier != nullptr;
     impl->scheduler.RecordWithTwoArrays<DstCopyGroup, VkBufferCopy>(
         dst_groups, flat_copies,
-        [src_buffer](std::span<const DstCopyGroup> groups, std::span<const VkBufferCopy> copies) {
-            return [src_buffer, groups, copies](vk::CommandBuffer cmdbuf) {
+        [src_buffer, copier, after_value_copies](std::span<const DstCopyGroup> groups,
+                                                 std::span<const VkBufferCopy> copies) {
+            return [src_buffer, groups, copies, copier, after_value_copies](
+                       vk::CommandBuffer cmdbuf) {
+                if (after_value_copies) {
+                    static constexpr VkMemoryBarrier VALUE_COPY_BARRIER{
+                        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    };
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                                           VALUE_COPY_BARRIER);
+                }
                 for (const DstCopyGroup& g : groups) {
-                    cmdbuf.CopyBuffer(src_buffer, g.dst,
-                                      vk::Span<VkBufferCopy>(copies.data() + g.first, g.count));
+                    if (copier != nullptr) {
+                        copier->Copy(cmdbuf, src_buffer, g.dst, copies.subspan(g.first, g.count));
+                    } else {
+                        cmdbuf.CopyBuffer(src_buffer, g.dst,
+                                          vk::Span<VkBufferCopy>(copies.data() + g.first, g.count));
+                    }
                 }
             };
         });

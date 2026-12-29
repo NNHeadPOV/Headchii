@@ -161,6 +161,8 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdSetDepthTestEnableEXT);
     X(vkCmdSetDepthWriteEnableEXT);
     X(vkCmdSetPrimitiveRestartEnableEXT);
+    // Adapted from Eglantine src/video_core/vulkan_common/vulkan_wrapper.cpp at d8eb780f8a (kraibse).
+    X(vkCmdSetPrimitiveRestartIndexEXT);
     X(vkCmdSetRasterizerDiscardEnableEXT);
     X(vkCmdSetAlphaToCoverageEnableEXT);
     X(vkCmdSetAlphaToOneEnableEXT);

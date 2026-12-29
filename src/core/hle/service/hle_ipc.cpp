@@ -15,6 +15,7 @@
 #include "common/common_types.h"
 #include "common/logging.h"
 #include "common/scratch_buffer.h"
+#include "core/core.h"
 #include "core/guest_memory.h"
 #include "core/hle/kernel/k_auto_object.h"
 #include "core/hle/kernel/k_handle_table.h"
@@ -44,34 +45,17 @@ SessionRequestManager::SessionRequestManager(Kernel::KernelCore& kernel_,
 
 SessionRequestManager::~SessionRequestManager() = default;
 
-bool SessionRequestManager::HasSessionRequestHandler(const HLERequestContext& context) const {
-    if (IsDomain() && context.HasDomainMessageHeader()) {
-        const auto& message_header = context.GetDomainMessageHeader();
-        const auto object_id = message_header.object_id;
-
-        if (object_id > DomainHandlerCount()) {
-            LOG_CRITICAL(IPC, "object_id {} is too big!", object_id);
-            return false;
-        }
-        return !DomainHandler(object_id - 1).expired();
-    } else {
-        return session_handler != nullptr;
-    }
-}
-
 Result SessionRequestManager::CompleteSyncRequest(Kernel::KServerSession* server_session,
                                                   HLERequestContext& context) {
     Result result = ResultSuccess;
 
     // If the session has been converted to a domain, handle the domain request
-    if (this->HasSessionRequestHandler(context)) {
-        if (IsDomain() && context.HasDomainMessageHeader()) {
-            result = HandleDomainSyncRequest(server_session, context);
-            // If there is no domain header, the regular session handler is used
-        } else if (this->HasSessionHandler()) {
-            // If this manager has an associated HLE handler, forward the request to it.
-            result = this->SessionHandler().HandleSyncRequest(*server_session, context);
-        }
+    if (IsDomain() && context.HasDomainMessageHeader()) {
+        result = HandleDomainSyncRequest(server_session, context);
+        // If there is no domain header, the regular session handler is used
+    } else if (this->HasSessionHandler()) {
+        // If this manager has an associated HLE handler, forward the request to it.
+        result = this->SessionHandler().HandleSyncRequest(*server_session, context);
     } else {
         ASSERT_MSG(false, "Session handler is invalid, stubbing response!");
         IPC::ResponseBuilder rb(context, 2);
@@ -101,20 +85,16 @@ Result SessionRequestManager::HandleDomainSyncRequest(Kernel::KServerSession* se
     const u32 object_id{domain_message_header.object_id};
     switch (domain_message_header.command) {
     case IPC::DomainMessageHeader::CommandType::SendMessage:
-        if (object_id > this->DomainHandlerCount()) {
-            LOG_CRITICAL(IPC,
-                         "object_id {} is too big! This probably means a recent service call "
-                         "needed to return a new interface!",
-                         object_id);
-            ASSERT(false);
-            return ResultSuccess; // Ignore error if asserts are off
-        }
         if (auto strong_ptr = this->DomainHandler(object_id - 1).lock()) {
             return strong_ptr->HandleSyncRequest(*server_session, context);
-        } else {
-            ASSERT(false);
-            return ResultSuccess;
         }
+        // A session cloned from this one can close the object at any time
+        LOG_ERROR(IPC,
+                  "No object has id {}. A recent service call may have had to return a new "
+                  "interface",
+                  object_id);
+        this->RefuseDomainRequest(context, IPC::ResultTargetNotFound);
+        return ResultSuccess;
 
     case IPC::DomainMessageHeader::CommandType::CloseVirtualHandle: {
         LOG_DEBUG(IPC, "CloseVirtualHandle, object_id={:#08x}", object_id);
@@ -127,9 +107,21 @@ Result SessionRequestManager::HandleDomainSyncRequest(Kernel::KServerSession* se
     }
     }
 
-    LOG_CRITICAL(IPC, "Unknown domain command={}", domain_message_header.command.Value());
-    ASSERT(false);
+    LOG_ERROR(IPC, "Unknown domain command={}", domain_message_header.command.Value());
+    this->RefuseDomainRequest(context, IPC::ResultInvalidInHeader);
     return ResultSuccess;
+}
+
+void SessionRequestManager::RefuseDomainRequest(HLERequestContext& context, Result error) {
+    // It may have waited, and the object was closed before this retry
+    server_manager.CancelDeferredRequest(context);
+    // The reference closes the session on these errors. Here only the request fails.
+    IPC::ResponseBuilder rb{context, 2};
+    rb.Push(error);
+    // As in ServiceFrameworkBase::HandleSyncRequest: on shutdown, the memory may be going too
+    if (kernel.System().IsPoweredOn()) {
+        context.WriteToOutgoingCommandBuffer();
+    }
 }
 
 Result CreateSession(Kernel::KClientSession** out_client, Kernel::KernelCore& kernel,
@@ -176,13 +168,15 @@ u64 HLERequestContext::GetCallerProcessId() const {
     return thread->GetOwnerProcess()->GetProcessId();
 }
 
-void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
-    IPC::RequestParser rp(src_cmdbuf);
+Result HLERequestContext::ParseCommandBuffer(bool incoming) {
+    // Every count and size here comes from the guest
+    bool overrun = false;
+    IPC::RequestParser rp(cmd_buf, overrun);
     command_header = rp.PopRaw<IPC::CommandHeader>();
 
     if (command_header->IsCloseCommand()) {
         // Close does not populate the rest of the IPC header
-        return;
+        return ResultSuccess;
     }
 
     // If handle descriptor is present, add size of it
@@ -221,7 +215,9 @@ void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
         buffer_w_descriptors.push_back(rp.PopRaw<IPC::BufferDescriptorABW>());
     }
 
+    // The kernel refuses a message that doesn't fit in its buffer
     const auto buffer_c_offset = rp.GetCurrentOffset() + command_header->data_size;
+    R_UNLESS(IPC::IsInCommandBuffer(buffer_c_offset, 0), Kernel::ResultInvalidCombination);
 
     if (!command_header->IsTipc()) {
         // Padding to align to 16 bytes
@@ -242,6 +238,8 @@ void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
             }
         }
 
+        R_UNLESS(!overrun, Kernel::ResultInvalidCombination);
+
         data_payload_header = rp.PopRaw<IPC::DataPayloadHeader>();
 
         data_payload_offset = rp.GetCurrentOffset();
@@ -250,8 +248,9 @@ void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
             domain_message_header->command ==
                 IPC::DomainMessageHeader::CommandType::CloseVirtualHandle) {
             // CloseVirtualHandle command does not have SFC* or any data
-            return;
+            return ResultSuccess;
         }
+        R_UNLESS(!overrun, Kernel::ResultInvalidCombination);
 
         if (incoming) {
             ASSERT(data_payload_header->magic == Common::MakeMagic('S', 'F', 'C', 'I'));
@@ -287,24 +286,41 @@ void HLERequestContext::ParseCommandBuffer(u32_le* src_cmdbuf, bool incoming) {
 
     command = rp.Pop<u32_le>();
     rp.Skip(1, false); // The command is actually an u64, but we don't use the high part.
+    R_UNLESS(!overrun, Kernel::ResultInvalidCombination);
+    return ResultSuccess;
 }
 
 Result HLERequestContext::PopulateFromIncomingCommandBuffer(u32_le* src_cmdbuf) {
     client_handle_table = &thread->GetOwnerProcess()->GetHandleTable();
 
-    ParseCommandBuffer(src_cmdbuf, true);
-
-    if (command_header->IsCloseCommand()) {
-        // Close does not populate the rest of the IPC header
-        return ResultSuccess;
-    }
-
+    // Parse the copy: the guest can change its own at any time
     std::copy_n(src_cmdbuf, IPC::COMMAND_BUFFER_LENGTH, cmd_buf.begin());
+    const Result result = ParseCommandBuffer(true);
+    if (R_FAILED(result)) {
+        LOG_DEBUG(IPC, "Refused a request that doesn't fit in the command buffer");
+    }
+    return result;
+}
 
-    return ResultSuccess;
+void HLERequestContext::RefuseRequest() {
+    // Nothing of the handler's reply reaches the caller
+    for (auto* const object : outgoing_move_objects) {
+        if (object) {
+            object->Close(kernel);
+        }
+    }
+    outgoing_move_objects.clear();
+    outgoing_copy_objects.clear();
+    outgoing_domain_objects.clear();
+    IPC::ResponseBuilder rb{*this, 2};
+    rb.Push(IPC::ResultInvalidCmifRequest);
 }
 
 Result HLERequestContext::WriteToOutgoingCommandBuffer() {
+    if (request_overrun && !is_deferred) {
+        RefuseRequest();
+    }
+
     auto current_offset = handles_offset;
     auto& owner_process = *thread->GetOwnerProcess();
     auto& handle_table = owner_process.GetHandleTable();

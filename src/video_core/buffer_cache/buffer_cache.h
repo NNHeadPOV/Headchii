@@ -30,6 +30,7 @@
 #include "video_core/buffer_cache/compute_write_grid.h"
 #include "video_core/buffer_cache/multi_range_refresh.h"
 #include "video_core/buffer_cache/uniform_stream_reuse.h"
+#include "video_core/engines/primitive_restart.h"
 #include "video_core/gpu_split.h"
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -3171,8 +3172,11 @@ void BufferCache<P>::BindHostIndexBuffer() {
     const u32 offset = buffer.Offset(channel_state->index_buffer.device_addr);
     const u32 size = channel_state->index_buffer.size;
     const auto& draw_state = maxwell3d->draw_manager.draw_state;
+    const u32 restart = Tegra::Engines::CustomRestartIndex(
+        maxwell3d->regs.primitive_restart, draw_state.topology, draw_state.index_buffer.format);
     if constexpr (requires { runtime.BindHostUint8IndexBuffer(std::span<const u8>{}); }) {
         if (draw_state.index_buffer.format == Maxwell::IndexFormat::UnsignedByte &&
+            restart == ~0U &&
             draw_state.topology != Maxwell::PrimitiveTopology::Quads &&
             draw_state.topology != Maxwell::PrimitiveTopology::QuadStrip &&
             runtime.WidensUint8IndicesOnHost()) {
@@ -3220,7 +3224,9 @@ void BufferCache<P>::BindHostIndexBuffer() {
             buffer.MarkUsage(offset, size);
             index_usage_memo = {buffer_id, offset, size, buffer_deletions, stamp};
         }
-        runtime.BindIndexBuffer(draw_state.topology, draw_state.index_buffer.format, draw_state.index_buffer.first, draw_state.index_buffer.count, buffer, offset, size);
+        runtime.BindIndexBuffer(draw_state.topology, draw_state.index_buffer.format,
+                                draw_state.index_buffer.first, draw_state.index_buffer.count,
+                                buffer, offset, size, restart);
     }
 }
 

@@ -16,6 +16,7 @@
 
 #include "common/code_module.h"
 #include "common/cpu_features.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/memory_detect.h"
@@ -136,7 +137,7 @@ std::string BuildTag() {
 }
 
 std::vector<u8> ReadFile(const std::filesystem::path& path) {
-    std::ifstream file{path, std::ios::binary};
+    std::ifstream file{Common::FS::NativePath(path), std::ios::binary};
     return {std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
 }
 
@@ -201,7 +202,7 @@ json GameReport(System& system, u64 program_id, const TimedPart<json>::Early& ea
 }
 
 std::string ReadText(const std::filesystem::path& path) {
-    std::ifstream file{path, std::ios::binary};
+    std::ifstream file{Common::FS::NativePath(path), std::ios::binary};
     return {std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
 }
 
@@ -214,7 +215,9 @@ std::filesystem::path PreviousLogPath() {
 }
 
 std::filesystem::path CrashRecordDirectory() {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) / "crash-records";
+    return Common::FS::NativePath(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) /
+                                      "crash-records",
+                                  Common::FS::PathUsage::Tree);
 }
 
 /// The records' files, the newest first: their names are the crashes' times.
@@ -232,7 +235,7 @@ std::vector<std::filesystem::path> CrashRecords() {
 
 std::time_t FileTime(const std::filesystem::path& path) {
     std::error_code error;
-    const auto written = std::filesystem::last_write_time(path, error);
+    const auto written = std::filesystem::last_write_time(Common::FS::NativePath(path), error);
     if (error) {
         return 0;
     }
@@ -248,7 +251,7 @@ void KeepCrashRecord() {
     constexpr std::streamoff HeadBytes = 64 * 1024;
     constexpr std::streamoff TailBytes = 512 * 1024;
     try {
-        const auto path = PreviousLogPath();
+        const auto path = Common::FS::NativePath(PreviousLogPath());
         std::error_code error;
         const auto size = static_cast<std::streamoff>(std::filesystem::file_size(path, error));
         if (path.empty() || error) {
@@ -311,12 +314,13 @@ BugBundle::BugBundle(System& system_, Options options_)
     if (options.directory.empty()) {
         options.directory = DefaultDirectory();
     }
-    RemoveAbandonedWork(options.directory);
+    const auto directory = Common::FS::NativePath(options.directory, Common::FS::PathUsage::Tree);
+    RemoveAbandonedWork(directory);
     const std::time_t now = std::time(nullptr);
     const u64 program_id = system.GetApplicationProcessProgramID();
     file_name =
         fmt::format("lichii-bug-{}-{:016X}-{}.zip", BuildTag(), program_id, LocalStamp(now));
-    work = options.directory / fmt::format(".work-{}-{}", LocalStamp(now), captures.load() + 1);
+    work = directory / fmt::format(".work-{}-{}", LocalStamp(now), captures.load() + 1);
     const std::string platform{Common::g_build_release_platform};
     const auto program = Common::MainCodeModule();
     report = {
@@ -397,7 +401,7 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
     Common::Log::Flush();
     std::string head(64 * 1024, '\0');
     {
-        std::ifstream log{Common::Log::FilePath(), std::ios::binary};
+        std::ifstream log{Common::FS::NativePath(Common::Log::FilePath()), std::ios::binary};
         log.read(head.data(), static_cast<std::streamsize>(head.size()));
         head.resize(static_cast<size_t>(log.gcount()));
     }
@@ -533,10 +537,11 @@ void BugBundle::Capture(const std::atomic<bool>& stop) {
 }
 
 BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u64> size_limit) {
-    std::filesystem::create_directories(options.directory);
+    std::filesystem::create_directories(Common::FS::NativePath(options.directory));
     Result result{.path = options.directory / file_name};
     auto partial = result.path;
     partial += ".partial";
+    partial = Common::FS::NativePath(partial);
     SCOPE_EXIT {
         std::error_code error;
         std::filesystem::remove(partial, error);
@@ -683,7 +688,7 @@ BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u
     const auto log_path = Common::Log::FilePath();
     const auto old_log_path = PreviousLogPath();
     const auto add_log = [&](const char* name, const std::filesystem::path& path) {
-        if (path.empty() || !std::filesystem::exists(path)) {
+        if (path.empty() || !std::filesystem::exists(Common::FS::NativePath(path))) {
             return;
         }
         std::string note;
@@ -761,10 +766,11 @@ BugBundle::Result BugBundle::Write(std::string_view description, std::optional<u
     }
     zip.Add(ZipWriter::Prepare("bundle.json", Bytes(report.dump(2)), false));
     zip.Finish();
-    std::filesystem::rename(partial, result.path);
-    result.bytes = std::filesystem::file_size(result.path);
+    const auto destination = Common::FS::NativePath(result.path);
+    std::filesystem::rename(partial, destination);
+    result.bytes = std::filesystem::file_size(destination);
     result.manifest = report;
-    LOG_INFO(Debug, "Bug report written: {} ({:.1f} MiB){}", result.path.generic_string(),
+    LOG_INFO(Debug, "Bug report written: {} ({:.1f} MiB){}", Common::FS::PathToUTF8String(result.path),
              static_cast<double>(result.bytes) / MiB,
              result.frame_error.empty() ? "" : fmt::format(", no frame capture: {}", result.frame_error));
     return result;

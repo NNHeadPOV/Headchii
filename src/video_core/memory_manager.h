@@ -402,6 +402,8 @@ private:
 
     inline EntryType GetEntry(size_t position, bool is_big_page) const;
     inline void SetEntry(size_t position, EntryType entry, bool is_big_page);
+    /// Whether any small page of the big page that holds gpu_addr is mapped.
+    inline bool HasMappedSmallPages(GPUVAddr gpu_addr) const;
 
     Common::MultiLevelPageTable<u32> page_table;
     Common::RangeMap<GPUVAddr, PTEKind> kind_map;

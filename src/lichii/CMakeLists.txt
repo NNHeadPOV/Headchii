@@ -631,6 +631,15 @@ if (FLYHIGH_DIR)
         VERBATIM)
 endif()
 
+if (ENABLE_LSFG4)
+    target_sources(lichii PRIVATE
+        configuration/lsfg4_panel.cpp
+        configuration/lsfg4_panel.h
+        configuration/lsfg4_steam.cpp
+        configuration/lsfg4_steam.h
+    )
+endif()
+
 if (ENABLE_WEB_SERVICE)
     target_compile_definitions(lichii PRIVATE ENABLE_WEB_SERVICE)
 endif()

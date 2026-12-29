@@ -3,8 +3,12 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <tuple>
+#ifdef HAS_LSFG4
+#include <dxbc_module.h>
+#endif
 
 #include "video_core/frame_gen/lsfg_translate.h"
 
@@ -89,5 +93,29 @@ std::vector<u32> AdoptSpirvModule(std::span<const u8> blob) {
     RenumberBindingsInOrder(words);
     return words;
 }
+
+#ifdef HAS_LSFG4
+std::vector<u32> TranslateClassicModule(std::span<const u8> blob) {
+    try {
+        dxvk::DxbcReader reader(reinterpret_cast<const char*>(blob.data()), blob.size());
+        dxvk::DxbcModule shader(reader);
+        dxvk::DxbcModuleInfo info{};
+        info.spirvMinor = 4;
+        auto code = shader.compile(info, "CS");
+        if (shader.icbInfo().size != 0 || code.dwords() < SPIRV_HEADER_WORDS) {
+            return {};
+        }
+        // DXVK orders constant buffers, samplers, sampled images and storage images by
+        // register range. The existing LSFG descriptor layouts use that same order.
+        std::vector<u32> words(code.data(), code.data() + code.dwords());
+        RenumberBindingsInOrder(words);
+        return words;
+    } catch (const dxvk::DxvkError&) {
+        return {};
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+#endif
 
 } // namespace VideoCore::FrameGen

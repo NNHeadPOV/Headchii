@@ -9,5 +9,8 @@ layout(location = 0) in vec2 texcoord;
 layout(location = 0) out vec4 color;
 
 void main() {
-    color = texelFetch(tex, ivec2(texcoord), gl_SampleID);
+    // At the pixel centre: gl_SampleID lets the driver interpolate at each sample, which can land on
+    // the next texel when the scale is not a whole number.
+    const ivec2 coord = ivec2(interpolateAtOffset(texcoord, vec2(0.0)));
+    color = texelFetch(tex, coord, gl_SampleID);
 }

@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1910,6 +1911,77 @@ TEST_CASE("NVN guest binding queues preserve order, sizes and the direct SVC fal
     f.jit.SetRegister(1, 1);
     REQUIRE(f.jit.Run() == StockExit);
     CHECK(queued().count == 0);
+}
+
+TEST_CASE("NVN guest builder fields and image handles match their HLE handlers",
+          "[nvn][nvn-fields]") {
+    const auto* name = GENERATE(
+        "nvnBufferBuilderSetDefaults", "nvnBufferBuilderSetDevice", "nvnBufferBuilderSetStorage",
+        "nvnTextureBuilderSetDefaults", "nvnTextureBuilderSetDevice", "nvnTextureBuilderSetFlags",
+        "nvnTextureBuilderSetTarget", "nvnTextureBuilderSetWidth", "nvnTextureBuilderSetHeight",
+        "nvnTextureBuilderSetDepth", "nvnTextureBuilderSetLevels", "nvnTextureBuilderSetFormat",
+        "nvnTextureBuilderSetSamples", "nvnTextureBuilderSetSwizzle",
+        "nvnTextureBuilderSetDepthStencilMode", "nvnTextureBuilderSetStorage",
+        "nvnTextureViewSetDefaults", "nvnTextureViewSetLevels", "nvnTextureViewSetLayers",
+        "nvnTextureViewSetFormat", "nvnTextureViewSetSwizzle", "nvnTextureViewSetTarget",
+        "nvnDeviceGetImageHandle");
+    const bool census = GENERATE(false, true);
+    ScalarJit f{ScalarCommand::Viewport, census};
+    auto& fx = f.fx;
+    fx.bridge->SetFunctionNames(Core::NvnHle::FunctionNames());
+    Core::NvnHle::Hle::Registry registry{fx.bridge.get()};
+    Core::NvnHle::Hle::RegisterBufferFunctions(registry);
+    Core::NvnHle::Hle::RegisterTextureFunctions(registry);
+    Core::NvnHle::Hle::RegisterDeviceFunctions(registry);
+    const auto handler = registry.Find(name);
+    REQUIRE(handler);
+    fx.image = MakeSdkImage(BridgeFixture::DefaultSymbols());
+    fx.bridge->PrepareSdk({fx.image, SyntheticRegionOffset, LoadBase, "synthetic"});
+    fx.bridge->Activate(&fx.owner, RegionBase, TitleId);
+    fx.port.PutString(NamePointer, name);
+    fx.port.ctx.r[0] = NamePointer;
+    REQUIRE(fx.Call(FindSlot(*fx.bridge, "nvnBootstrapLoader")));
+    f.thunk = fx.port.ctx.r[0];
+    REQUIRE(f.thunk >= RegionBase);
+    const auto slot = static_cast<u32>((f.thunk - RegionBase) / Thunk::SlotBytes);
+    REQUIRE(slot < Thunk::ReturnSlot);
+    const u32 count = fx.bridge->SlotSpan(slot);
+    REQUIRE(count >= 1);
+    REQUIRE(slot + count <= Thunk::ReturnSlot);
+    if (census) {
+        CHECK(count == 1);
+        CHECK(fx.bridge->SlotCode(slot) == Thunk::SlotWords(slot));
+        return;
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const auto code = fx.bridge->SlotCode(slot + i);
+        const auto* mapped = fx.image.data() + SyntheticRegionOffset + Thunk::SlotOffset(slot + i);
+        REQUIRE(std::memcmp(mapped, code.data(), sizeof(code)) == 0);
+        f.guest_code.insert(f.guest_code.end(), code.begin(), code.end());
+    }
+    constexpr std::array<u64, 12> edges{0, 1, 2, 7, 8, 0xFF, 0x100, 0x10000, 0x7FFFFFFF,
+                                        0x80000000, 0xABCD123400000001, ~u64{0}};
+    std::mt19937_64 random{42};
+    for (size_t i = 0; i < edges.size() + 64; ++i) {
+        CAPTURE(name, i);
+        Context ctx{};
+        ctx.r[0] = ScalarBuffer + 0x400;
+        f.Start(1, f.thunk, ctx.r[0]);
+        for (size_t j = 1; j <= 4; ++j) {
+            ctx.r[j] = i < edges.size() ? edges[(i + j - 1) % edges.size()] : random();
+            f.jit.SetRegister(j, ctx.r[j]);
+        }
+        auto initial = f.memory.bytes;
+        std::generate_n(initial.begin() + 0x3F0, 128, [&] { return static_cast<u8>(random()); });
+        f.memory.bytes = initial;
+        Core::NvnHle::Hle::Runtime::Instance().Run(ctx, f.memory, f.recorder, handler);
+        const auto expected = f.memory.bytes;
+        f.memory.bytes = initial;
+        REQUIRE(f.jit.Run() == FinishExit);
+        CHECK(std::ranges::equal(f.memory.bytes, expected));
+        CHECK(f.jit.GetRegister(0) == ctx.r[0]);
+        CHECK(f.jit.GetRegister(30) == ScalarCaller + 4);
+    }
 }
 
 TEST_CASE("NVN packed state guest code matches its HLE setter", "[nvn][nvn-scalar]") {

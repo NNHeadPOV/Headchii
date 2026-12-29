@@ -37,7 +37,6 @@ private:
     void RequestCommunityCover(std::string title_id);
     void RequestFallbackCover();
     void PublishGameActivity();
-    void PublishIdleActivity();
 
     Core::System& system;
     Ipc::Client ipc;
@@ -50,7 +49,6 @@ private:
     std::string cover_url;
     u64 game_id{};
     s64 game_start{};
-    s64 idle_start{};
     bool idle_active{false};
     bool cover_requested{false};
 };

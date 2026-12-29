@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "video_core/renderer_vulkan/vk_compute_buffer_copy.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -67,8 +68,9 @@ public:
     /// ahead of the copies after them, which CanAdd makes needless, and ahead of all later work:
     /// graphics and compute through the barrier after a copy, transfers (in later submissions
     /// too) through the barrier before the next one. The barrier after the batch does both.
+    /// With copier, the copies are by compute (ComputeBufferCopy).
     static void Record(vk::CommandBuffer cmdbuf, std::span<const VkBufferCopy> batch_copies,
-                       std::span<const Group> batch_groups) {
+                       std::span<const Group> batch_groups, const ComputeBufferCopy* copier) {
         static constexpr VkMemoryBarrier READ_BARRIER{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .pNext = nullptr,
@@ -81,15 +83,20 @@ public:
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         };
-        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
-                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, READ_BARRIER);
+        ComputeBufferCopy::Barrier(cmdbuf, copier, vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, READ_BARRIER);
         for (const Group& group : batch_groups) {
-            cmdbuf.CopyBuffer(
-                group.src, group.dst,
-                vk::Span<VkBufferCopy>(batch_copies.data() + group.first, group.count));
+            if (copier != nullptr) {
+                copier->Copy(cmdbuf, group.src, group.dst,
+                             batch_copies.subspan(group.first, group.count));
+            } else {
+                cmdbuf.CopyBuffer(
+                    group.src, group.dst,
+                    vk::Span<VkBufferCopy>(batch_copies.data() + group.first, group.count));
+            }
         }
-        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, WRITE_BARRIER);
+        ComputeBufferCopy::Barrier(cmdbuf, copier, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, WRITE_BARRIER);
     }
 
     void Add(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> new_copies) {

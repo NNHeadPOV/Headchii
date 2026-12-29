@@ -14,8 +14,11 @@
 #include "shader_recompiler/backend/bindings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/environment.h"
+#include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "shader_recompiler/frontend/maxwell/decode.h"
+#include "shader_recompiler/frontend/maxwell/opcodes.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/object_pool.h"
@@ -77,7 +80,7 @@ public:
         return 0;
     }
     u32 SharedMemorySize() const override {
-        return 0;
+        return 256;
     }
     std::array<u32, 3> WorkgroupSize() const override {
         return {32, 1, 1};
@@ -122,4 +125,18 @@ TEST_CASE("Maxwell ATOM and RED increment and decrement 32-bit words",
     CHECK(TranslatesTo(AtomDec, IR::Opcode::StorageAtomicDec32));
     CHECK(TranslatesTo(RedInc, IR::Opcode::StorageAtomicInc32));
     CHECK(TranslatesTo(RedDec, IR::Opcode::StorageAtomicDec32));
+}
+
+TEST_CASE("Maxwell global operations with a status predicate are not shared CAS",
+          "[shader][maxwell][atomic]") {
+    using Shader::Maxwell::Decode;
+    using Shader::Maxwell::Opcode;
+    CHECK(Decode(0xeecc00000007ff00ULL) == Opcode::LDG_status);
+    CHECK(Decode(0xee60000000270100ULL) == Opcode::ATOM_status);
+    CHECK(Decode(0xee70000000270100ULL) == Opcode::ATOM_status);
+    for (const u64 word : {0xeecc00000007ff00ULL, 0xee60000000270100ULL, 0xee70000000270100ULL}) {
+        CHECK_THROWS_AS(TranslatesTo(word, IR::Opcode::SharedAtomicCompareExchange32),
+                        Shader::NotImplementedException);
+    }
+    CHECK(TranslatesTo(0xee40000000270100ULL, IR::Opcode::SharedAtomicCompareExchange32));
 }

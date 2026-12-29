@@ -170,6 +170,8 @@ private:
         size_t fastmem_attempts{};
         size_t fallback_attempts{};
         bool fail_fault_handler{}; ///< Windows: as if the fault handler's registration failed
+        bool fail_posix_backing_resize{};
+        size_t posix_backing_resize_attempts{};
     };
     static thread_local AllocationTestControl* allocation_test_control;
     /// Windows: the fault handler calls `pause` once it has accepted a fault, before it commits

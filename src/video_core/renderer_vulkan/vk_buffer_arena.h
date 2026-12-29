@@ -28,7 +28,11 @@ class Scheduler;
 class BufferArena {
 public:
     enum class Barrier : u8 { PreCopy, PostCopy, HostRead };
-    enum class CopyMode : u8 { Plain, Batched, UploadBuffer };
+    /// ListSlots: Nx2ListSlots::RecordCopies' copy with its barriers, by the scheduler's
+    /// ComputeBufferCopy when it has one. ValueSync: a query value copy by the scheduler's
+    /// ComputeBufferCopy (it must have one), between PreCopyBarrier's and PostCopyBarrier's
+    /// barriers with the compute stage.
+    enum class CopyMode : u8 { Plain, Batched, UploadBuffer, ListSlots, ValueSync };
 
     explicit BufferArena(const Device& device, Scheduler& scheduler);
     ~BufferArena();
@@ -47,6 +51,7 @@ public:
     void IndexTable(VkBuffer src, VkDeviceSize src_offset, VkBuffer dst, VkDeviceSize size);
     /// tracked: skipped while the same buffer is still bound in the command buffer.
     void BindIndex(VkBuffer buffer, VkDeviceSize offset, VkIndexType type, bool tracked);
+    void BindRestartIndex(VkBuffer buffer, VkDeviceSize offset, VkIndexType type, u32 marker);
     void BindVertex(u32 index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                     VkDeviceSize stride, bool extended);
     void BindVertices(u32 first, std::span<const VkBuffer> buffers, std::span<const u64> offsets,
@@ -205,6 +210,7 @@ private:
         Fill,
         IndexTable,
         BindIndex,
+        BindRestartIndex,
         BindVertex,
         BindVertices,
         BindTransformFeedback,
@@ -246,6 +252,12 @@ private:
         VkIndexType type;
         bool tracked;
     };
+    struct BindRestartIndexBody {
+        VkBuffer buffer;
+        VkDeviceSize offset;
+        VkIndexType type;
+        u32 marker;
+    };
     struct BindVertexBody {
         VkBuffer buffer;
         VkDeviceSize offset;
@@ -278,6 +290,7 @@ private:
     void Exec(const FillBody& body, std::span<const u8>);
     void Exec(const IndexTableBody& body, std::span<const u8>);
     void Exec(const BindIndexBody& body, std::span<const u8>);
+    void Exec(const BindRestartIndexBody& body, std::span<const u8>);
     void Exec(const BindVertexBody& body, std::span<const u8>);
     void Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings);
     void Exec(const BindFeedbackBody& body, std::span<const VertexBinding> bindings);

@@ -1124,7 +1124,10 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
         // Ensure that we can service the request.
         R_UNLESS(!m_parent->IsClientClosed(), ResultSessionClosed);
 
-        // Ensure we aren't already servicing a request.
+        // Ensure we aren't already servicing a request. Our own services never ask for one then:
+        // the thread that has the request waits on the session again itself.
+        ASSERT_MSG(out_context == nullptr || m_current_request == nullptr,
+                   "A service took a request while it had another of the session");
         R_UNLESS(m_current_request == nullptr, ResultNotFound);
 
         // Ensure we have a request to service.
@@ -1167,9 +1170,11 @@ Result KServerSession::ReceiveRequest(KernelCore& kernel, uintptr_t server_messa
         *out_context = std::make_shared<Service::HLERequestContext>(kernel, memory, this,
                                                                     client_thread, client_message);
         (*out_context)->SetSessionRequestManager(manager);
-        (*out_context)->PopulateFromIncomingCommandBuffer(cmd_buf);
+        result = (*out_context)->PopulateFromIncomingCommandBuffer(cmd_buf);
         // We succeeded.
-        R_SUCCEED();
+        R_SUCCEED_IF(R_SUCCEEDED(result));
+        // The client gets the result below, without the server seeing the request.
+        out_context->reset();
     } else {
         result = ReceiveMessage(kernel, recv_list_broken, server_message, server_buffer_size,
                                 server_message_paddr, *client_thread, client_message,

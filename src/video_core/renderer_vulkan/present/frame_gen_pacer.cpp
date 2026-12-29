@@ -21,6 +21,7 @@ constexpr f32 INTERVAL_SMOOTHING = 0.25f;
 constexpr f32 MINIMUM_BASE_RATE = 10.0f;
 constexpr f32 BURST_CADENCE_RATIO = 3.0f;
 constexpr f32 BURST_TARGET_RATIO = 2.0f;
+constexpr auto MAX_BURST_DURATION = std::chrono::milliseconds(100);
 constexpr f32 PROBE_THROUGHPUT_TOLERANCE = 0.95f;
 constexpr f32 PROBE_BASE_COLLAPSE_RATIO = 0.70f;
 constexpr f32 PROBE_MARGINAL_GAIN = 1.15f;
@@ -88,14 +89,13 @@ void FrameGenPacer::LogPlans(f32 interval_seconds, f32 blocked_seconds, size_t g
     plan_log = {};
 }
 
-FrameGenPlan FrameGenPacer::Plan(size_t capacity, Clock::duration blocked) {
+FrameGenPlan FrameGenPacer::Plan(size_t capacity, Clock::duration blocked, Clock::time_point now) {
     const size_t ceiling = std::min(capacity, Settings::FrameGenMaxGenerations());
     if (ceiling == 0) {
         Reset();
         return {};
     }
 
-    const Clock::time_point now = Clock::now();
     const size_t previous_generations = std::exchange(issued_generations, 0);
     if (!last_frame) {
         last_frame = now;
@@ -119,11 +119,19 @@ FrameGenPlan FrameGenPacer::Plan(size_t capacity, Clock::duration blocked) {
             burst_threshold = std::max(burst_threshold, target_rate * BURST_TARGET_RATIO);
         }
         if (1.0f / interval_seconds > burst_threshold) {
-            DeferEvaluations(interval);
-            output_credit = 0.0f;
-            return {};
+            // Rejected intervals never update the threshold. After a sustained rate change
+            // (e.g. 15 to 60 fps), give the new cadence a chance to replace the old one.
+            burst_duration += interval;
+            if (burst_duration < MAX_BURST_DURATION) {
+                DeferEvaluations(interval);
+                output_credit = 0.0f;
+                return {};
+            }
+            smoothed_interval = 0.0f;
+            planning_interval = 0.0f;
         }
     }
+    burst_duration = {};
 
     if (interval_seconds > 1.0f / MINIMUM_BASE_RATE) {
         Stabilize(now);
@@ -264,6 +272,7 @@ void FrameGenPacer::DeferEvaluations(Clock::duration amount) {
 }
 
 void FrameGenPacer::Stabilize(Clock::time_point now) {
+    burst_duration = {};
     stable_until = now + STABILIZATION_DURATION;
     probe_until.reset();
     deficit_since.reset();
@@ -273,6 +282,7 @@ void FrameGenPacer::Stabilize(Clock::time_point now) {
 }
 
 void FrameGenPacer::Reset() {
+    burst_duration = {};
     last_frame.reset();
     stable_until.reset();
     probe_until.reset();

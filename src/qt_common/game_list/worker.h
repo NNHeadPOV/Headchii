@@ -95,7 +95,9 @@ private:
     QStringList changed_paths;
     bool publish_snapshot;
     QHash<QString, GameListScanCache::Directory> watched_directories;
+    QHash<QString, QStringList> watched_directory_paths;
     QHash<QString, GameListScanCache::Stamp> watched_files;
+    QHash<QString, QStringList> watched_file_paths;
     QStringList loose_roots;
 
     GameListPatchCache patch_cache;

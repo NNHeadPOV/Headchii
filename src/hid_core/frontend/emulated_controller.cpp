@@ -1975,8 +1975,8 @@ bool EmulatedController::IsControllerSupported(bool use_temporary_value) const {
     case NpadStyleIndex::Fullkey:     return bool(supported_style_tag.fullkey);
     case NpadStyleIndex::Handheld:    return bool(supported_style_tag.handheld);
     case NpadStyleIndex::JoyconDual:  return supported_style_tag.SupportsJoyDual();
-    case NpadStyleIndex::JoyconLeft:  return bool(supported_style_tag.joycon_left);
-    case NpadStyleIndex::JoyconRight: return bool(supported_style_tag.joycon_right);
+    case NpadStyleIndex::JoyconLeft:  return supported_style_tag.SupportsJoyLeft();
+    case NpadStyleIndex::JoyconRight: return supported_style_tag.SupportsJoyRight();
     case NpadStyleIndex::GameCube:    return bool(supported_style_tag.gamecube);
     case NpadStyleIndex::Pokeball:    return bool(supported_style_tag.palma);
     case NpadStyleIndex::NES:         return bool(supported_style_tag.lark);

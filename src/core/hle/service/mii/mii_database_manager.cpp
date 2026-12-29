@@ -6,8 +6,10 @@
 #include "common/assert.h"
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/scope_exit.h"
 #include "common/string_util.h"
 
 #include "core/hle/service/mii/mii_database_manager.h"
@@ -43,6 +45,7 @@ Result DatabaseManager::MountSaveData() {
 
 Result DatabaseManager::Initialize(DatabaseSessionMetadata& metadata, bool& is_database_broken) {
     is_database_broken = false;
+    can_save = false;
     if (!is_save_data_mounted) {
         return ResultInvalidArgument;
     }
@@ -51,23 +54,25 @@ Result DatabaseManager::Initialize(DatabaseSessionMetadata& metadata, bool& is_d
     update_counter++;
     metadata.update_counter = update_counter;
 
-    const Common::FS::IOFile db_file{system_save_dir / DbFileName, Common::FS::FileAccessMode::Read,
-                                     Common::FS::FileType::BinaryFile};
-
-    if (!db_file.IsOpen()) {
+    const auto path = system_save_dir / DbFileName;
+    std::error_code error;
+    if (!std::filesystem::exists(Common::FS::NativePath(path), error)) {
+        if (error) {
+            return ResultUnknown;
+        }
+        can_save = true;
         return SaveDatabase();
     }
 
-    if (Common::FS::GetSize(system_save_dir / DbFileName) != sizeof(NintendoFigurineDatabase)) {
-        is_database_broken = true;
+    const Common::FS::IOFile db_file{path, Common::FS::FileAccessMode::Read,
+                                     Common::FS::FileType::BinaryFile};
+
+    if (!db_file.IsOpen()) {
+        return ResultUnknown;
     }
 
-    if (db_file.Read(database) != 1) {
+    if (db_file.GetSize() != sizeof(database) || db_file.Read(database) != 1) {
         is_database_broken = true;
-    }
-
-    if (is_database_broken) {
-        // Dragons happen here for simplicity just clean the database
         LOG_ERROR(Service_Mii, "Mii database is corrupted");
         database.CleanDatabase();
         return ResultUnknown;
@@ -76,11 +81,13 @@ Result DatabaseManager::Initialize(DatabaseSessionMetadata& metadata, bool& is_d
     const auto result = database.CheckIntegrity();
 
     if (result.IsError()) {
+        is_database_broken = true;
         LOG_ERROR(Service_Mii, "Mii database is corrupted {:#0x}", result.raw);
         database.CleanDatabase();
-        return ResultSuccess;
+        return result;
     }
 
+    can_save = true;
     LOG_INFO(Service_Mii, "Successfully loaded mii database. size={}",
              database.GetDatabaseLength());
     return ResultSuccess;
@@ -120,8 +127,12 @@ u32 DatabaseManager::GetCount(const DatabaseSessionMetadata& metadata) const {
 
 void DatabaseManager::Get(StoreData& out_store_data, std::size_t index,
                           const DatabaseSessionMetadata& metadata) const {
+    const auto copy_record = [&](const StoreData& record) {
+        out_store_data = record;
+        out_store_data.SetDeviceChecksum(metadata.author_id);
+    };
     if (metadata.magic == MiiMagic) {
-        out_store_data = database.Get(index);
+        copy_record(database.Get(index));
         return;
     }
 
@@ -136,14 +147,14 @@ void DatabaseManager::Get(StoreData& out_store_data, std::size_t index,
             continue;
         }
         if (virtual_index == index) {
-            out_store_data = store_data;
+            copy_record(store_data);
             return;
         }
         virtual_index++;
     }
 
     // This function doesn't fail. It returns the first mii instead
-    out_store_data = database.Get(0);
+    copy_record(database.Get(0));
 }
 
 Result DatabaseManager::FindIndex(s32& out_index, const Common::UUID& create_id,
@@ -280,7 +291,7 @@ Result DatabaseManager::Move(DatabaseSessionMetadata& metadata, u32 new_index,
 
 Result DatabaseManager::AddOrReplace(DatabaseSessionMetadata& metadata,
                                      const StoreData& store_data) {
-    if (store_data.IsValid() != ValidationResult::NoErrors) {
+    if (store_data.IsValid(metadata.author_id) != ValidationResult::NoErrors) {
         return ResultInvalidStoreData;
     }
     if (metadata.magic != MiiMagic && store_data.IsSpecial()) {
@@ -352,6 +363,7 @@ Result DatabaseManager::Append(DatabaseSessionMetadata& metadata, const CharInfo
     const Result result = store_data.Restore();
 
     if (result.IsSuccess() || result == ResultNotUpdated) {
+        store_data.SetDeviceChecksum(metadata.author_id);
         return AddOrReplace(metadata, store_data);
     }
 
@@ -377,41 +389,50 @@ Result DatabaseManager::DeleteFile() {
     return result ? ResultSuccess : ResultUnknown;
 }
 
-void DatabaseManager::Format(DatabaseSessionMetadata& metadata) {
-    database.CleanDatabase();
-    is_moddified = true;
-    update_counter++;
-    metadata.update_counter = update_counter;
+Result DatabaseManager::Format(DatabaseSessionMetadata& metadata) {
+    R_UNLESS(is_save_data_mounted, ResultUnknown);
+    if (!can_save) {
+        const auto backup = system_save_dir /
+                            ("MiiDatabase-" + Common::UUID::MakeRandom().RawString() + ".broken");
+        std::error_code error;
+        if (!std::filesystem::copy_file(Common::FS::NativePath(system_save_dir / DbFileName),
+                                        Common::FS::NativePath(backup), error)) {
+            LOG_ERROR(Service_Mii, "Failed to back up mii database: {}", error.message());
+            return ResultUnknown;
+        }
+    }
+
+    auto pending = *this;
+    pending.database.CleanDatabase();
+    pending.can_save = true;
+    R_TRY(pending.SaveDatabase());
+    *this = std::move(pending);
+    metadata.update_counter = ++update_counter;
+    return ResultSuccess;
 }
 
 Result DatabaseManager::SaveDatabase() {
-    // TODO: Replace unknown error codes with proper FS error codes when available
-
-    if (!Common::FS::Exists(system_save_dir / DbFileName)) {
-        if (!Common::FS::NewFile(system_save_dir / DbFileName)) {
-            LOG_ERROR(Service_Mii, "Failed to create mii database");
-            return ResultUnknown;
-        }
+    if (!can_save) {
+        return ResultUnknown;
     }
 
-    const auto file_size = Common::FS::GetSize(system_save_dir / DbFileName);
-    if (file_size != 0 && file_size != sizeof(NintendoFigurineDatabase)) {
-        if (!Common::FS::RemoveFile(system_save_dir / DbFileName)) {
-            LOG_ERROR(Service_Mii, "Failed to delete mii database");
-            return ResultUnknown;
-        }
-        if (!Common::FS::NewFile(system_save_dir / DbFileName)) {
-            LOG_ERROR(Service_Mii, "Failed to create mii database");
-            return ResultUnknown;
-        }
+    const auto staging = system_save_dir / (Common::UUID::MakeRandom().RawString() + ".tmp");
+    SCOPE_EXIT {
+        std::error_code cleanup_error;
+        std::filesystem::remove(Common::FS::NativePath(staging), cleanup_error);
+    };
+    Common::FS::IOFile output{staging, Common::FS::FileAccessMode::Write,
+                              Common::FS::FileType::BinaryFile};
+    if (!output.WriteObject(database) || !output.Commit() || !output.Close()) {
+        LOG_ERROR(Service_Mii, "Failed to write mii database");
+        return ResultUnknown;
     }
 
-    const Common::FS::IOFile db_file{system_save_dir / DbFileName,
-                                     Common::FS::FileAccessMode::ReadWrite,
-                                     Common::FS::FileType::BinaryFile};
-
-    if (db_file.Write(database) != 1) {
-        LOG_ERROR(Service_Mii, "Failed to save mii database");
+    std::error_code error;
+    std::filesystem::rename(Common::FS::NativePath(staging),
+                            Common::FS::NativePath(system_save_dir / DbFileName), error);
+    if (error) {
+        LOG_ERROR(Service_Mii, "Failed to replace mii database: {}", error.message());
         return ResultUnknown;
     }
 

@@ -171,7 +171,16 @@ NvResult nvhost_nvdec_common::MapBuffer(IoctlMapBuffer& params, std::span<MapBuf
                                         DeviceFD fd) {
     const size_t num_entries = (std::min)(params.num_entries, static_cast<u32>(entries.size()));
     for (size_t i = 0; i < num_entries; i++) {
-        DAddr pin_address = nvmap.PinHandle(entries[i].map_handle, true);
+        const DAddr pin_address = nvmap.PinHandle(entries[i].map_handle, true);
+        if (pin_address == 0) {
+            LOG_ERROR(Service_NVDRV, "Handle {} can't be mapped", entries[i].map_handle);
+            // The guest unmaps nothing of a request that failed.
+            while (i-- > 0) {
+                nvmap.UnpinHandle(entries[i].map_handle);
+                entries[i].map_address = 0;
+            }
+            return NvResult::BadValue;
+        }
         entries[i].map_address = static_cast<u32>(pin_address);
     }
 

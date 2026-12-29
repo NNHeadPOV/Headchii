@@ -64,6 +64,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/present_lanczos.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/present_spline1.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/present_mmpx.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/buffer_copy_regions.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/queries_prefix_scan_sum.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/queries_prefix_scan_sum_nosubgroups.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/resolve_conditional_render.comp
@@ -76,6 +77,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal_sharpen.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal_upscale.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_blit_depth_stencil.frag
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_draw_texture_alpha.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_block_linear_swizzle_2d.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_interleave.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_depth_stencil_pack.comp
@@ -95,6 +97,7 @@ set(SHADER_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp16.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_present_scaleforce_fp32.frag
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_quad_indexed.comp
+    ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_restart_index.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_turbo_mode.comp
     ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_uint8.comp
 

@@ -4,9 +4,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cctype>
+#include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/debugger.h"
 #include "core/hle/kernel/k_process.h"
+#include "core/hle/kernel/k_resource_limit.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/svc.h"
 #include "core/hle/kernel/svc_types.h"
@@ -105,6 +107,19 @@ void Break(Core::System& system, BreakReason reason, u64 info1, u64 info2) {
             reason, info1, info2);
 
         handle_debug_buffer(info1, info2);
+
+        auto& kernel = system.Kernel();
+        const auto& process = GetCurrentProcess(kernel);
+        if (const auto* limit = process.GetResourceLimit()) {
+            const auto& thread = GetCurrentThread(kernel);
+            constexpr auto physical = LimitableResource::PhysicalMemoryMax;
+            LOG_CRITICAL(Debug_Emulated,
+                         "Guest break: t{} {:?} physical {}/{} bytes (peak {}), system resource "
+                         "size {} bytes",
+                         thread.GetThreadId(), Core::GetThreadName(&thread).value_or(""),
+                         limit->GetCurrentValue(physical), limit->GetLimitValue(physical),
+                         limit->GetPeakValue(physical), process.GetTotalSystemResourceSize());
+        }
 
         system.CurrentPhysicalCore().LogBacktrace(system.Kernel());
     }

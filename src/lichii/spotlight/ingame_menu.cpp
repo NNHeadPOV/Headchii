@@ -1112,6 +1112,14 @@ InGameMenu::InGameMenu(const Actions& actions, QWidget* parent)
     row(tr("Console mode"), console_mode);
     connect(console_mode, &SegmentedControl::CurrentChanged, this,
             [this](int index) { emit DockedChanged(index == 0); });
+#ifdef LICHII_ENABLE_VTX_HLE
+    graphics_path = Label({}, Font(14, 600), Color::Text(), content);
+    graphics_path->setWordWrap(true);
+    QLabel* path_note;
+    row(tr("Graphics path"), graphics_path, &path_note);
+    path_note->setText(tr("Change before launch"));
+    path_note->setWordWrap(true);
+#endif
     volume = new VolumeControl(actions.controls.decrease_volume, actions.controls.increase_volume,
                                content);
     row(tr("Volume"), volume);
@@ -1238,6 +1246,13 @@ void InGameMenu::SetSummary(const InGameSummary& summary_) {
     preset_note->setText(summary.preset < 0 ? tr("%1 · Custom").arg(scope) : scope);
     const QSignalBlocker blocker(preset);
     preset->SetCurrentIndex(summary.preset);
+}
+
+void InGameMenu::SetGraphicsPath(const QString& name, const QString& tooltip) {
+    if (graphics_path) {
+        graphics_path->setText(name);
+        graphics_path->setToolTip(tooltip);
+    }
 }
 
 void InGameMenu::SetConsoleMode(bool docked) {

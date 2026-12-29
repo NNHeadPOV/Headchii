@@ -1634,3 +1634,60 @@ TEST_CASE("Render targets keep the guest's size when a scaled copy gets no memor
         h->runtime->FreeDeferredStagingBuffer(map);
     }
 }
+
+TEST_CASE("Render targets keep the guest's size with stencil that can't be scaled",
+          "[video_core][vulkan][texture_cache][rescaling]") {
+    using Access = VideoCommon::UploadMemoryTestAccess;
+    // Both have four samples: no blit can scale them, and the draw that scales color can't write
+    // stencil alone.
+    constexpr u32 Pixels = TargetSize / 2;
+    constexpr u32 ColorBytes = TargetSize * TargetSize * 4;
+    const TwiceTheSize scale{true};
+    const auto h = std::make_unique<Harness>();
+    const auto textures = std::make_unique<GuestTextures>(*h, std::vector<u8>(ColorBytes * 2));
+    auto& cache = *textures->cache;
+
+    auto& regs = Access::Regs(cache);
+    regs.anti_alias_samples_mode = Tegra::Texture::MsaaMode::Msaa2x2;
+    regs.rt_control.count.Assign(1);
+    regs.rt[0].address_low = static_cast<u32>(GuestTextures::GpuAddr);
+    regs.rt[0].width = regs.rt[0].height = TargetSize;
+    regs.rt[0].format = Tegra::RenderTargetFormat::A8B8G8R8_UNORM;
+    regs.rt[0].tile_mode.block_height.Assign(4);
+    regs.rt[0].depth.Assign(1);
+    regs.zeta.address_low = static_cast<u32>(GuestTextures::GpuAddr) + ColorBytes;
+    regs.zeta.format = Tegra::DepthFormat::S8_UINT;
+    regs.zeta.tile_mode.block_height.Assign(4);
+    regs.zeta_size.width = regs.zeta_size.height = TargetSize;
+    regs.zeta_size.depth.Assign(1);
+    regs.surface_clip.width.Assign(Pixels);
+    regs.surface_clip.height.Assign(Pixels);
+
+    const bool has_stencil = GENERATE(true, false);
+    CAPTURE(has_stencil);
+    regs.zeta_enable = has_stencil ? 1 : 0;
+    // Color alone is scaled from the second frame it is drawn in
+    for (u32 draw = 0; draw < 3; ++draw) {
+        CAPTURE(draw);
+        const bool scaled = !has_stencil && draw != 0;
+        const Vulkan::Framebuffer& framebuffer = Access::Draw(cache);
+        CHECK(framebuffer.RenderArea().width == (scaled ? Pixels * 2 : Pixels));
+        CHECK(framebuffer.RenderArea().height == (scaled ? Pixels * 2 : Pixels));
+        CHECK(framebuffer.IsRescaled() == scaled);
+        const auto images = Access::BoundImages(cache);
+        REQUIRE(images.size() == (has_stencil ? 2 : 1));
+        for (const Vulkan::Image* image : images) {
+            CHECK(image->info.num_samples == 4);
+            CHECK(image->IsRescaled() == scaled);
+            // Nor was a scaled copy made that isn't used
+            CHECK(image->HasScaled() == scaled);
+        }
+        if (has_stencil) {
+            CHECK(images[1]->info.format == VideoCore::Surface::PixelFormat::S8_UINT);
+            // Its own refusal, which the cache looks at before it asks for a scaled copy again
+            CHECK(images[1]->scale_refused);
+        }
+        h->scheduler->Finish();
+        cache.TickFrame();
+    }
+}

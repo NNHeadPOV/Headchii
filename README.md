@@ -105,3 +105,8 @@ Send each coin on its matching network. Coins sent on the wrong network can't be
 Lichii inherits the work of the Eglantine, Eden, yuzu and Sudachi projects and their contributors, including Eglantine's original developer Camille LaVey. Upstream attribution and third-party license obligations continue to apply.
 
 See [LICENSE.txt](LICENSE.txt) and the source files for applicable license terms.
+
+Windows and Linux builds with LSFG 4.0 use [LSFG4-VK by AreChen](externals/lsfg4-vk/README.md)
+under GPLv3 only. Its [third-party notices](externals/lsfg4-vk/NOTICE.md) cover the
+DXVK translator (zlib), [Khronos SPIR-V headers](externals/lsfg4-vk/third_party/dxbc/Khronos.txt)
+and PicoSHA2 (MIT). Lossless Scaling is sold separately.

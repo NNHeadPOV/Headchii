@@ -22,19 +22,28 @@ LsfgShaders::LsfgShaders(const Device& device) {
     device_supported = true;
 
     const bool fp16 = device.IsHostFloat16Supported();
-    const auto variant = fp16 ? VideoCore::FrameGen::ShaderVariant::NativeFp16
-                              : VideoCore::FrameGen::ShaderVariant::NativeFp32;
+    using VideoCore::FrameGen::ShaderVariant;
+    auto variant = fp16 ? ShaderVariant::NativeFp16 : ShaderVariant::NativeFp32;
     VideoCore::FrameGen::ShaderModules code;
     const auto status = VideoCore::FrameGen::LoadShaderModules(variant, code);
     if (status != VideoCore::FrameGen::LosslessStatus::Ok) {
         if (wanted) {
-            LOG_WARNING(Render_Vulkan, "LSFG unavailable: Lossless.dll status {} ({} shaders)",
-                        static_cast<u32>(status), fp16 ? "fp16" : "fp32");
+            LOG_WARNING(Render_Vulkan, "LSFG unavailable: Lossless.dll status {}",
+                        static_cast<u32>(status));
         }
         return;
     }
+    const bool translated = variant == ShaderVariant::ClassicDxbc;
+    if (translated && device.ApiVersion() < VK_API_VERSION_1_2 &&
+        (!device.IsKhrShaderFloatControlsSupported() ||
+         device.SupportedSpirvVersion() < 0x00010400U)) {
+        device_supported = false;
+        LOG_WARNING(Render_Vulkan, "LSFG 3.1 from Steam requires SPIR-V 1.4");
+        return;
+    }
+    const char* source = variant == ShaderVariant::NativeFp16 ? "fp16" : "fp32";
     LOG_INFO(Render_Vulkan, "LSFG shaders loaded: {} {} modules", code.size(),
-             fp16 ? "fp16" : "fp32");
+             translated ? "translated DXBC" : source);
 
     for (const auto& [id, words] : code) {
         modules.emplace(id, CreateWrappedShaderModule(device, words));

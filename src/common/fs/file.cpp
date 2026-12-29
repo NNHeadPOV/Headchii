@@ -268,10 +268,11 @@ void IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, File
     errno = 0;
 
 #ifdef _WIN32
+    const auto native = NativePath(path);
     if (flag != FileShareFlag::ShareNone) {
-        file = _wfsopen(path.c_str(), AccessModeToWStr(mode, type), ToWindowsFileShareFlag(flag));
+        file = _wfsopen(native.c_str(), AccessModeToWStr(mode, type), ToWindowsFileShareFlag(flag));
     } else {
-        _wfopen_s(&file, path.c_str(), AccessModeToWStr(mode, type));
+        _wfopen_s(&file, native.c_str(), AccessModeToWStr(mode, type));
     }
     if (file != nullptr && mode == FileAccessMode::Read && type == FileType::BinaryFile &&
         (flag == FileShareFlag::ShareReadOnly || flag == FileShareFlag::ShareReadWrite)) {
@@ -279,7 +280,7 @@ void IOFile::Open(const fs::path& path, FileAccessMode mode, FileType type, File
             flag == FileShareFlag::ShareReadWrite
                 ? (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 : (FILE_SHARE_READ | FILE_SHARE_DELETE);
-        const HANDLE ov = CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
+        const HANDLE ov = CreateFileW(native.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING,
                                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
                                           FILE_FLAG_RANDOM_ACCESS,
                                       nullptr);
@@ -575,7 +576,7 @@ u64 IOFile::GetSize() const {
 #else
     std::error_code ec;
 
-    const auto file_size = fs::file_size(file_path, ec);
+    const auto file_size = fs::file_size(NativePath(file_path), ec);
 
     if (ec) {
         LOG_ERROR(Common_Filesystem, "Failed to retrieve the file size of path={}, ec_message={}",

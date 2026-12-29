@@ -17,6 +17,12 @@ void EnsureBuiltinNewsLoaded();
 /// has begun. The next EnsureBuiltinNewsLoaded wants it again.
 void StopBuiltinNewsRefresh();
 
+/// Tests only: true once no refresh request or import is in flight; waits for an import.
+bool IsBuiltinNewsRefreshIdleForTest();
+
+/// Tests only: called when StopBuiltinNewsRefresh begins, before it waits for an import.
+void SetBuiltinNewsRefreshStopEnteredForTest(void (*entered)());
+
     std::vector<u8> BuildMsgpack(std::string_view title, std::string_view body,
                                  std::string_view topic_name,
                                  u64 published_at,

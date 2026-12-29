@@ -6,6 +6,7 @@
 #include <cstddef>
 
 #include "common/common_types.h"
+#include "common/game_ids.h"
 
 namespace Vulkan {
 
@@ -83,6 +84,16 @@ constexpr NativeDrawAction DecideNativePending(NativePendingMode mode, bool can_
         return NativeDrawAction::Skip;
     }
     return NativeDrawAction::WaitTimed;
+}
+
+/// Whether an unbuilt compute program must be waited for, even when its outputs hold earlier shader
+/// results. Kirby Air Riders empties an emitter before another effect uses it. Without that, the
+/// next effect gives the old blocks back with its own page count, and pages end up free twice.
+/// @param program_id  Title the program belongs to.
+/// @param shader_hash Hash of the compute program.
+constexpr bool DispatchMustRun(u64 program_id, u64 shader_hash) {
+    return program_id == Common::GameIds::KirbyAirRidersProgramId &&
+           shader_hash == 0x7d63fb0c018396d9ULL;
 }
 
 /// Waits for a pending pipeline at most what is left of this frame's wait budget, and takes the

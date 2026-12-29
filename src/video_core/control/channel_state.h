@@ -36,6 +36,9 @@ struct ChannelState {
 
     void Init(Core::System& system, u64 program_id);
 
+    /// Whether the channel's command streams are Switch 2's.
+    bool UsesAmpere() const;
+
     void BindRasterizer(VideoCore::RasterizerInterface* rasterizer);
 
     struct Payload {
@@ -60,6 +63,9 @@ struct ChannelState {
 
     s32 bind_id = -1;
     u64 program_id = 0;
+    /// The channel is a Switch 1 program's (a library applet over a Switch 2 application): Maxwell
+    /// classes, macros and tiling, whatever the application uses.
+    bool maxwell_process = false;
     bool initialized = false;
 };
 

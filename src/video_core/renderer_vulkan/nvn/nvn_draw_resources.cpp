@@ -12,6 +12,7 @@
 #include <fmt/format.h>
 
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/game_presets.h"
 #include "common/logging.h"
@@ -212,7 +213,8 @@ void DrawResources::OpenCache(u64 title_id, const std::array<u8, 32>& build_id) 
     options.driver_cache_file = Settings::values.use_vulkan_driver_pipeline_cache.GetValue();
     const char* const own_dir = std::getenv("EDEN_NX2_NVN_CACHE_DIR");
     const bool isolated_cache = own_dir != nullptr && *own_dir != '\0';
-    const auto shader_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
+    const auto shader_dir = Common::FS::NativePath(
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir), Common::FS::PathUsage::Tree);
     const auto title_dir = shader_dir / fmt::format("{:016x}", title_id) / "vtx-hle";
     if (title_id == Settings::MarioKartWorldProgramId && impl.device.IsNvidia() &&
         options.driver_cache_file && !shader_refresh) {
@@ -237,7 +239,8 @@ void DrawResources::OpenCache(u64 title_id, const std::array<u8, 32>& build_id) 
         if (Common::FS::CreateDirs(title_dir)) {
             options.directory = title_dir;
         } else {
-            LOG_ERROR(Render_Vulkan, "[nvn] pipeline cache: cannot create {}", title_dir.string());
+            LOG_ERROR(Render_Vulkan, "[nvn] pipeline cache: cannot create {}",
+                      Common::FS::PathToUTF8String(title_dir));
         }
     }
     auto cache = std::make_unique<PipelineCache>(impl.device, std::move(options));

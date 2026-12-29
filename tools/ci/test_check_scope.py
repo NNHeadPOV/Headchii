@@ -40,6 +40,10 @@ class CheckScopeTest(unittest.TestCase):
         self.assertEqual(needed("vtx-hle/CREDITS.md"), {"build"})
         self.assertEqual(needed("vtx-hle/README.md"), {"build"})
 
+    def test_lsfg4_notices_ship_with_the_program(self) -> None:
+        for notice in ("NOTICE.md", "README.md", "third_party/dxbc/LICENSE.md"):
+            self.assertEqual(needed("externals/lsfg4-vk/" + notice), {"build"})
+
     def test_what_the_build_jobs_run_builds(self) -> None:
         for file in (".github/workflows/build-check.yml", "tools/ci/cmake_probe_cache.py",
                      "tools/ci/prune-caches.sh"):

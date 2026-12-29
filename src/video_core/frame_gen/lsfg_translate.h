@@ -14,4 +14,8 @@ namespace VideoCore::FrameGen {
 
 [[nodiscard]] std::vector<u32> AdoptSpirvModule(std::span<const u8> blob);
 
+#ifdef HAS_LSFG4
+[[nodiscard]] std::vector<u32> TranslateClassicModule(std::span<const u8> blob);
+#endif
+
 } // namespace VideoCore::FrameGen

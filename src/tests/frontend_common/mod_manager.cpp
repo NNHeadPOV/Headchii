@@ -12,6 +12,8 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/common_types.h"
+#include "common/fs/file.h"
+#include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "frontend_common/mod_manager.h"
 
@@ -84,6 +86,17 @@ private:
 };
 
 } // Anonymous namespace
+
+TEST_CASE("Installing a mod copies deep RomFS folders", "[mod_manager][long-path]") {
+    namespace FS = Common::FS;
+    ModTestDirs dirs;
+    const auto asset = fs::path{"romfs"} / std::string(120, 'a') / std::string(120, 'b') / "x";
+    REQUIRE(FS::CreateParentDirs(dirs.source / asset));
+    REQUIRE(FS::WriteStringToFile(dirs.source / asset, FS::FileType::BinaryFile, "data") == 4);
+    REQUIRE(FrontendCommon::InstallMod(dirs.source, ProgramId) == FrontendCommon::Success);
+    CHECK(FS::ReadStringFromFile(dirs.installed / asset, FS::FileType::BinaryFile) == "data");
+    CHECK(FS::RemoveDirRecursively(dirs.root));
+}
 
 TEST_CASE("A mod is copied into the game's mod folder", "[mod_manager]") {
     ModTestDirs dirs;

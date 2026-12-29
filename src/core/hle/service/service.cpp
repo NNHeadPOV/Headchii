@@ -38,7 +38,10 @@ namespace Service {
 /// on what's passed in) the port name, and all the cmd_buf arguments.
 [[maybe_unused]] static std::string MakeFunctionString(std::string_view name, std::string_view port_name, const u32* cmd_buf) {
     // Number of params == bits 0-5 + bits 6-11
-    int num_params = (cmd_buf[0] & 0x3F) + ((cmd_buf[0] >> 6) & 0x3F);
+    // The header can ask for more than the buffer has.
+    const int num_params =
+        std::min(static_cast<int>((cmd_buf[0] & 0x3F) + ((cmd_buf[0] >> 6) & 0x3F)),
+                 static_cast<int>(IPC::COMMAND_BUFFER_LENGTH) - 1);
     std::string function_string = fmt::format("fn '{}': port={}", name, port_name);
     for (int i = 1; i <= num_params; ++i)
         function_string += fmt::format(", cmd_buf[{}]={:#x}", i, cmd_buf[i]);
@@ -125,6 +128,16 @@ void ServiceFrameworkBase::StubReplyEvent(HLERequestContext& ctx) {
     rb.Push(ResultSuccess);
     PushStubZeroes(rb);
     rb.PushCopyObjects(ctx, stub_event->GetReadableEvent());
+}
+
+void ServiceFrameworkBase::ReportMistypedObject(const HLERequestContext& ctx) const {
+    static std::mutex mutex;
+    static std::set<std::pair<std::string, u32>> logged;
+    std::scoped_lock lk{mutex};
+    if (logged.emplace(service_name, ctx.GetCommand()).second) {
+        LOG_WARNING(Service, "{}::{} not run: argument object of another type", service_name,
+                    ctx.GetCommand());
+    }
 }
 
 void ServiceFrameworkBase::StubReplyInterface(HLERequestContext& ctx) {
@@ -342,6 +355,11 @@ Result ServiceFrameworkBase::HandleSyncRequest(Kernel::KServerSession& session,
 
         UNIMPLEMENTED_MSG("command_type={}", ctx.GetCommandType());
         break;
+    }
+
+    if (ctx.IsOverrun()) {
+        LOG_ERROR(IPC, "Command {} of {} is too short for its arguments", ctx.GetCommand(),
+                  service_name);
     }
 
     // If emulation was shutdown, we are closing service threads, do not write the response back to

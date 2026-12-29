@@ -11,6 +11,7 @@
 #include <winioctl.h>
 #endif
 
+#include "common/fs/host_path.h"
 #include "common/fs/symlink.h"
 
 namespace fs = std::filesystem;
@@ -79,6 +80,7 @@ bool CreateSymlink(fs::path from, fs::path to) {
     to.make_preferred();
 
     std::error_code ec;
+    to = NativePath(to);
     fs::create_directory_symlink(from, to, ec);
 #ifdef _WIN32
     if (ec) {
@@ -92,7 +94,7 @@ bool CreateSymlink(fs::path from, fs::path to) {
 bool IsSymlink(const fs::path& path) {
 #ifdef _WIN32
     WIN32_FIND_DATAW data{};
-    const HANDLE handle = FindFirstFileW(path.c_str(), &data);
+    const HANDLE handle = FindFirstFileW(NativePath(path).c_str(), &data);
     if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }

@@ -108,6 +108,9 @@
 #include "configuration/flyhigh_panel.h"
 #endif
 #include "configuration/configure_input.h"
+#ifdef HAS_LSFG4
+#include "configuration/lsfg4_panel.h"
+#endif
 #include "configuration/configure_network.h"
 #include "configuration/configure_per_game.h"
 #include "configuration/configure_profile_manager.h"
@@ -257,6 +260,7 @@ static void KeepOnScreen(QWidget* window) {
 #endif
 
 // Core //
+#include "core/debugger/nx2_report_parts.h"
 #include "core/frontend/applets/general.h"
 #include "core/frontend/applets/mii_edit.h"
 #include "core/frontend/applets/software_keyboard.h"
@@ -1701,6 +1705,19 @@ void MainWindow::InitializeWidgets() {
         },
         all);
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    graphics_path_action = quick_controls->addAction(QString{}, this, [this] {
+        if (boot_in_progress || vtx_hle_active.has_value() || PcTrial::SettingsLocked()) {
+            return;
+        }
+        auto& path = Settings::values.graphics_path;
+        path.SetValue(path.GetValue() == Settings::GraphicsPath::Hle
+                          ? Settings::GraphicsPath::Emulated
+                          : Settings::GraphicsPath::Hle);
+        OnSaveConfig();
+        UpdateAPIText();
+    });
+#endif
     auto* accuracy = make_submenu(quick_controls, tr("GPU accuracy"), u"gauge");
     gpu_accuracy_action = accuracy->menuAction();
     add_choices(
@@ -1773,6 +1790,11 @@ void MainWindow::InitializeWidgets() {
     frame_gen->addSeparator();
     QAction* flyhigh_settings = nullptr;
     for (const auto& [type, text] : ConfigurationShared::frame_gen_type_texts_map) {
+#ifndef HAS_LSFG4
+        if (type == Settings::FrameGenType::Lsfg4) {
+            continue;
+        }
+#endif
 #ifndef EGLANTINE_STREAMLINE
         if (type == Settings::FrameGenType::NvidiaDlssG) {
             continue;
@@ -1818,6 +1840,21 @@ void MainWindow::InitializeWidgets() {
         }
 #endif
     }
+
+#ifdef HAS_LSFG4
+    auto* model = frame_gen->addAction(tr("Lossless Scaling models…"), this, [this] {
+        if (!emulation_running && !PcTrial::SettingsLocked()) {
+            Lsfg4Panel::OpenDialog(this);
+        }
+    });
+    connect(frame_gen, &QMenu::aboutToShow, model, [this, model] {
+        const auto type = Settings::values.frame_gen_type.GetValue();
+        model->setVisible(
+            Settings::values.frame_gen.GetValue() &&
+            (type == Settings::FrameGenType::Lsfg || type == Settings::FrameGenType::Lsfg4));
+        model->setEnabled(!emulation_running && !PcTrial::SettingsLocked());
+    });
+#endif
 
     QMenu* effects = nullptr;
 #ifdef HAS_RESHADE
@@ -2025,6 +2062,9 @@ void MainWindow::InitializeWidgets() {
             PcTrial::LockSettingsMenu(*menu);
             graphics_menu->addMenu(menu);
         }
+    }
+    if (graphics_path_action) {
+        graphics_menu->insertAction(accuracy->menuAction(), graphics_path_action);
     }
     connect(graphics_menu, &QMenu::aboutToShow, this, &MainWindow::UpdateStatusButtons);
     running_title_bar->AddMenu(tr("Graphics"), graphics_menu);
@@ -3235,8 +3275,14 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
             break;
         case Core::SystemResultStatus::ErrorGetLoader:
             LOG_CRITICAL(Frontend, "Failed to obtain loader for {}!", filename.toStdString());
-            QMessageBox::critical(this, tr("Error while loading ROM!"),
-                                  tr("The ROM format is not supported."));
+            if (!QFileInfo{filename}.isReadable()) {
+                QMessageBox::critical(this, tr("Cannot read game"),
+                                      tr("Check that the file or folder exists and that you have "
+                                         "permission to read it.\n\n%1").arg(filename));
+            } else {
+                QMessageBox::critical(this, tr("Error while loading ROM!"),
+                                      tr("The ROM format is not supported."));
+            }
             break;
         case Core::SystemResultStatus::ErrorVideoCore:
             reason = "video_core";
@@ -3480,6 +3526,14 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     if (boot_in_progress || close_pending || mod_store_open) {
         return;
     }
+    if (!filename.isEmpty() &&
+        !Common::FS::ValidatePath(std::filesystem::path{filename.toStdU16String()})) {
+        QMessageBox::warning(this, tr("Game path too long"),
+                             tr("Shorten the game's file or folder name, or move it closer to "
+                                "the root of the drive.\n\n%1")
+                                 .arg(filename));
+        return;
+    }
     // The game reads the users itself and would start over with a temporary one. Reading them here
     // lets a launch go ahead as soon as the file can be read again.
     if (!QtCommon::system->IsPoweredOn()) {
@@ -3678,6 +3732,7 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     }
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
 
+    vtx_hle_active = Core::Nx2Debug::VtxHleActive(QtCommon::system->Renderer());
     if (const auto reason = ConfigurationShared::NvnFallbackMessage(); !reason.isEmpty()) {
         Spotlight::StartupPrompt::Notify(this, Spotlight::StartupPrompt::Tone::Warning,
                                          tr("Using Emulated GPU instead"), reason);
@@ -4204,6 +4259,7 @@ void MainWindow::OnEmulationStopped() {
     game_list->setEnabled(true);
 
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
+    vtx_hle_active.reset();
     QtCommon::system->HIDCore().ReloadInputDevices();
     UpdateStatusButtons();
     LOG_INFO(Frontend, "Emulation cleanup completed");
@@ -8739,6 +8795,8 @@ void MainWindow::UpdateStatusBar() {
         fullscreen_shader_active = enabled && left > 0;
     }
 
+    // The performance overlay reads both status strings from this sample.
+    UpdateFrameGenButton();
     emit statsUpdated(results, shader_notify);
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
@@ -8779,7 +8837,6 @@ void MainWindow::UpdateStatusBar() {
                                                     : QString{});
     ingame_bar->SetStats(results.average_game_fps, frame_gen_fps, results.frametime * 1000.0,
                          at_target, session_status_text);
-    UpdateFrameGenButton();
     UpdateInGameGraphicsSummary();
 }
 
@@ -8887,8 +8944,17 @@ void MainWindow::UpdateAPIText() {
     const auto renderer_status_text = ConfigurationShared::TranslateMapText(
         translator, ConfigurationShared::renderer_backend_texts_map.find(api)->second);
     renderer_status_action->setText(tr("Renderer: %1").arg(renderer_status_text));
+    ConfigurationShared::GraphicsPathStatus path;
+    if (graphics_path_action) {
+        path = ConfigurationShared::GetGraphicsPathStatus(vtx_hle_active);
+        graphics_path_action->setText(tr("Graphics path: %1").arg(path.name));
+        graphics_path_action->setToolTip(path.tooltip);
+        graphics_path_action->setEnabled(!vtx_hle_active.has_value() && !PcTrial::SettingsLocked());
+        ingame_menu->SetGraphicsPath(path.name, path.tooltip);
+    }
     ingame_bar->SetConfiguration(renderer_status_text,
-                                 Settings::IsDockedMode() ? tr("Docked") : tr("Handheld"));
+                                 Settings::IsDockedMode() ? tr("Docked") : tr("Handheld"),
+                                 path.name, path.tooltip);
 }
 
 void MainWindow::UpdateFilterText() {
@@ -8933,22 +8999,35 @@ void MainWindow::UpdateFrameGenButton() {
     const bool flyhigh_fallback = selected_type == Settings::FrameGenType::FlyHigh &&
                                   emulation_running &&
                                   frame_gen_state == VideoCore::FrameGenState::MissingFlyHigh;
-    const Settings::FrameGenType shown_type =
-        dlssg_fallback || flyhigh_fallback ? Settings::FrameGenType::OpticalFlow : selected_type;
+    const bool lsfg4_fallback = selected_type == Settings::FrameGenType::Lsfg4 &&
+                                emulation_running &&
+                                frame_gen_state == VideoCore::FrameGenState::Lsfg4Fallback;
+    const Settings::FrameGenType shown_type = dlssg_fallback || flyhigh_fallback || lsfg4_fallback
+                                                  ? Settings::FrameGenType::OpticalFlow
+                                                  : selected_type;
     const QString& type_text =
         ConfigurationShared::frame_gen_type_texts_map.find(shown_type)->second;
     const QString type = shown_type == Settings::FrameGenType::NvidiaDlssG
                              ? QStringLiteral("DLSS-G")
                              : ConfigurationShared::TranslateMapText(translator, type_text).toUpper();
-    const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
-    const QString mode = target_rate == 0
-                             ? tr("%1 ×%2").arg(type).arg(Settings::FrameGenMultiplier())
-                             : tr("%1 Auto").arg(type);
-    const QString target = target_rate == 0
-                               ? QString()
-                               : tr(" It adds up to %1 frames per game frame to reach %2 FPS.")
-                                     .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1)
-                                     .arg(target_rate);
+    u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
+    u32 multiplier = Settings::FrameGenMultiplier();
+#ifdef EGLANTINE_STREAMLINE
+    if (emulation_running && frame_gen_state == VideoCore::FrameGenState::NvidiaFrameGen) {
+        // DLSS-G has its own hardware limit and doesn't use the target-rate pacer.
+        multiplier = Vulkan::Streamline::FrameGenGenerated() + 1;
+        target_rate = 0;
+    }
+#endif
+    const QString mode =
+        target_rate == 0 ? tr("%1 ×%2").arg(type).arg(multiplier) : tr("%1 Auto").arg(type);
+    const QString target =
+        target_rate == 0 ? QString()
+        : shown_type == Settings::FrameGenType::Lsfg4
+            ? tr(" LSFG 4.0 adds up to one frame per game frame to reach %1 FPS.").arg(target_rate)
+            : tr(" It adds up to %1 frames per game frame to reach %2 FPS.")
+                  .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1)
+                  .arg(target_rate);
 
     if (!emulation_running) {
         frame_gen_status_text = mode;
@@ -8970,20 +9049,26 @@ void MainWindow::UpdateFrameGenButton() {
         unavailable = tr("This build was compiled without frame generation.");
         break;
     case VideoCore::FrameGenState::UnsupportedGpu:
-        unavailable = tr("This GPU lacks Vulkan features LSFG needs (Vulkan memory model and null "
-                         "descriptors). Lichii Optical Flow Frame Generation may still work.");
+        unavailable = tr("This GPU lacks a Vulkan feature required by LSFG. "
+                         "Try Lichii Optical Flow Frame Generation.");
         break;
     case VideoCore::FrameGenState::UnsupportedSurface:
         unavailable = tr("This GPU can't write to the window's swapchain format from a shader, so "
                          "generated frames can't be presented.");
         break;
     case VideoCore::FrameGenState::MissingLosslessDll:
+#ifdef HAS_LSFG4
+        unavailable = tr("Check LSFG 3.1 in Graphics → Frame rate. Import Lossless.dll from "
+                         "your Steam copy of Lossless Scaling.");
+#else
         unavailable = tr("LSFG needs Lossless.dll from Lossless Scaling in the \"lossless\" folder "
                          "of the user directory. It is missing or could not be loaded.");
+#endif
         break;
     case VideoCore::FrameGenState::NvidiaFrameGen:
         break;
     case VideoCore::FrameGenState::MissingFlyHigh:
+    case VideoCore::FrameGenState::Lsfg4Fallback:
         break;
     }
 
@@ -8996,8 +9081,10 @@ void MainWindow::UpdateFrameGenButton() {
     }
 
     const QString fallback =
-        dlssg_fallback ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
-                            "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        dlssg_fallback   ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
+                                "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        : lsfg4_fallback ? tr(" LSFG 4.0 is unavailable. Check Lossless Scaling in Graphics, "
+                              "SDR output and the log. Lichii Optical Flow is running instead.")
         : flyhigh_fallback
             ? tr(" FlyHigh can't run yet (its model is not downloaded, or the log says why), so "
                  "Lichii Optical Flow runs instead. Use the gear next to FlyHigh to open its "

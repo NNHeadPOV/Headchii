@@ -8,6 +8,7 @@
 #include <fmt/format.h>
 #include <zlib.h>
 
+#include "common/fs/host_path.h"
 #include "core/debugger/nx2_zip.h"
 
 namespace Core::Nx2Debug {
@@ -55,7 +56,8 @@ u64 ZipWriter::Entry::ZipBytes() const noexcept {
     return LOCAL_HEADER + CENTRAL_HEADER + 2 * name.size() + data.size();
 }
 
-ZipWriter::ZipWriter(const std::filesystem::path& path) : file{path, std::ios::binary | std::ios::trunc} {
+ZipWriter::ZipWriter(const std::filesystem::path& path)
+    : file{Common::FS::NativePath(path), std::ios::binary | std::ios::trunc} {
     if (!file) {
         throw std::runtime_error{fmt::format("cannot create {}", path.generic_string())};
     }

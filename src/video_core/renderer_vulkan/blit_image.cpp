@@ -12,6 +12,7 @@
 #include "common/div_ceil.h"
 #include "common/settings.h"
 #include "video_core/host_shaders/blit_color_float_frag_spv.h"
+#include "video_core/host_shaders/vulkan_draw_texture_alpha_frag_spv.h"
 #include "video_core/host_shaders/blit_color_srgb_to_linear_frag_spv.h"
 #include "video_core/host_shaders/blit_color_msaa_frag_spv.h"
 #include "video_core/host_shaders/blit_depth_frag_spv.h"
@@ -44,6 +45,7 @@
 #include "video_core/host_shaders/vulkan_color_clear_vert_spv.h"
 #include "video_core/host_shaders/vulkan_depthstencil_clear_frag_spv.h"
 #include "video_core/renderer_vulkan/blit_image.h"
+#include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -104,6 +106,11 @@ void ReserveOneMore(Vector& vector) {
 struct PushConstants {
     std::array<float, 2> tex_scale;
     std::array<float, 2> tex_offset;
+};
+
+struct AlphaTest {
+    VkCompareOp compare;
+    f32 reference;
 };
 
 // The vertex stage's PushConstants first, then those of temporal_upscale.frag.
@@ -507,7 +514,8 @@ void UpdateTwoTexturesDescriptorSet(const Device& device, VkDescriptorSet descri
     device.GetLogical().UpdateDescriptorSets(write_descriptor_sets, nullptr);
 }
 
-void BindBlitState(vk::CommandBuffer cmdbuf, const Region2D& dst_region) {
+void BindBlitState(vk::CommandBuffer cmdbuf, const Region2D& dst_region,
+                   const VkRect2D* clip = nullptr) {
     const VkOffset2D offset{
         .x = (std::min)(dst_region.start.x, dst_region.end.x),
         .y = (std::min)(dst_region.start.y, dst_region.end.y),
@@ -524,18 +532,18 @@ void BindBlitState(vk::CommandBuffer cmdbuf, const Region2D& dst_region) {
         .minDepth = 0.0f,
         .maxDepth = 1.0f,
     };
-    // TODO: Support scissored blits
     const VkRect2D scissor{
         .offset = offset,
         .extent = extent,
     };
     cmdbuf.SetViewport(0, viewport);
-    cmdbuf.SetScissor(0, scissor);
+    cmdbuf.SetScissor(0, clip ? *clip : scissor);
 }
 
 void BindBlitState(vk::CommandBuffer cmdbuf, VkPipelineLayout layout, const Region2D& dst_region,
-                   const Region2D& src_region, const Extent3D& src_size = {1, 1, 1}) {
-    BindBlitState(cmdbuf, dst_region);
+                   const Region2D& src_region, const Extent3D& src_size = {1, 1, 1},
+                   const VkRect2D* clip = nullptr) {
+    BindBlitState(cmdbuf, dst_region, clip);
     const float scale_x = static_cast<float>(src_region.end.x - src_region.start.x) /
                           static_cast<float>(src_size.width);
     const float scale_y = static_cast<float>(src_region.end.y - src_region.start.y) /
@@ -814,16 +822,42 @@ void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, const ImageV
              src_image_view.Handle(Shader::TextureType::Color2D), VK_NULL_HANDLE, false);
 }
 
+// Adapted from Eden src/video_core/renderer_vulkan/blit_image.cpp at 1848b23121 (PavelBARABANOV).
+bool DrawTextureState::Clip(const Region2D& dst, const VkRect2D& bounds) {
+    const s64 left = (std::min)(dst.start.x, dst.end.x);
+    const s64 top = (std::min)(dst.start.y, dst.end.y);
+    const s64 right = (std::max)(dst.start.x, dst.end.x);
+    const s64 bottom = (std::max)(dst.start.y, dst.end.y);
+    const s64 x0 = (std::max)(left, s64{bounds.offset.x});
+    const s64 y0 = (std::max)(top, s64{bounds.offset.y});
+    const s64 x1 = (std::min)(right, s64{bounds.offset.x} + bounds.extent.width);
+    const s64 y1 = (std::min)(bottom, s64{bounds.offset.y} + bounds.extent.height);
+    scissor.reset();
+    if (x1 <= x0 || y1 <= y0) {
+        return false;
+    }
+    if (x0 != left || y0 != top || x1 != right || y1 != bottom) {
+        scissor = VkRect2D{{static_cast<s32>(x0), static_cast<s32>(y0)},
+                           {static_cast<u32>(x1 - x0), static_cast<u32>(y1 - y0)}};
+    }
+    return true;
+}
+
 void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, VkImageView src_image_view,
                                 VkImage src_image, VkSampler src_sampler,
                                 const Region2D& dst_region, const Region2D& src_region,
-                                const Extent3D& src_size) {
+                                const Extent3D& src_size, const DrawTextureState& state) {
     const BlitImagePipelineKey key{
         .renderpass = dst_framebuffer->RenderPass(),
         .operation = Tegra::Engines::Fermi2D::Operation::SrcCopy,
+        .blend_attachment = state.blend_attachment,
+        .alpha_test = state.alpha_compare != VK_COMPARE_OP_ALWAYS,
+        .num_slots = NumColorSlots(dst_framebuffer),
+        .samples = dst_framebuffer->Samples(),
     };
-    const VkPipelineLayout layout = *one_texture_pipeline_layout;
     const VkPipeline pipeline = FindOrEmplaceColorPipeline(key);
+    const VkPipelineLayout layout =
+        key.alpha_test ? *draw_texture_alpha_layout : *one_texture_pipeline_layout;
     // Read the framebuffer now: the texture cache's framebuffer slots can move before the
     // worker records this.
     const VkRenderPass render_pass = dst_framebuffer->RenderPass();
@@ -832,7 +866,7 @@ void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, VkImageView 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([this, render_pass, framebuffer, render_area, src_image_view, src_image,
                       src_sampler, dst_region, src_region, src_size, pipeline,
-                      layout](vk::CommandBuffer cmdbuf) {
+                      layout, state](vk::CommandBuffer cmdbuf) {
         TransitionImageLayout(cmdbuf, src_image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         BeginRenderPass(cmdbuf, render_pass, framebuffer, render_area);
         const VkDescriptorSet descriptor_set = one_texture_descriptor_allocator.Commit();
@@ -842,7 +876,16 @@ void BlitImageHelper::BlitColor(const Framebuffer* dst_framebuffer, VkImageView 
         cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, descriptor_set,
                                   nullptr);
-        BindBlitState(cmdbuf, layout, dst_region, src_region, src_size);
+        BindBlitState(cmdbuf, layout, dst_region, src_region, src_size,
+                      state.scissor ? &*state.scissor : nullptr);
+        if (state.blend_attachment & ~0xfU) {
+            cmdbuf.SetBlendConstants(state.blend_constants.data());
+        }
+        if (state.alpha_compare != VK_COMPARE_OP_ALWAYS) {
+            const AlphaTest alpha{state.alpha_compare, state.alpha_reference};
+            cmdbuf.PushConstants(layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PushConstants),
+                                 sizeof(alpha), &alpha);
+        }
         cmdbuf.Draw(3, 1, 0, 0);
         cmdbuf.EndRenderPass();
     });
@@ -1482,28 +1525,43 @@ VkPipeline BlitImageHelper::FindOrEmplaceColorPipeline(const BlitImagePipelineKe
 
     const bool srgb_to_linear =
         key.operation == Tegra::Engines::Fermi2D::Operation::SrcCopySrgbToLinear;
-    const std::array stages = MakeStages(
-        *full_screen_vert, srgb_to_linear ? *blit_color_srgb_to_linear_frag : *blit_color_to_color_frag);
-    const VkPipelineColorBlendAttachmentState blend_attachment{
-        .blendEnable = VK_FALSE,
-        .srcColorBlendFactor = VK_BLEND_FACTOR_ZERO,
-        .dstColorBlendFactor = VK_BLEND_FACTOR_ZERO,
-        .colorBlendOp = VK_BLEND_OP_ADD,
-        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
-        .dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO,
-        .alphaBlendOp = VK_BLEND_OP_ADD,
-        .colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
-    };
-    // TODO: programmable blending
+    if (key.alpha_test && !draw_texture_alpha_layout) {
+        constexpr std::array ranges{
+            PUSH_CONSTANT_RANGE<VK_SHADER_STAGE_VERTEX_BIT, sizeof(PushConstants)>,
+            VkPushConstantRange{VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(PushConstants), sizeof(AlphaTest)},
+        };
+        draw_texture_alpha_frag = BuildShader(device, VULKAN_DRAW_TEXTURE_ALPHA_FRAG_SPV);
+        draw_texture_alpha_layout = device.GetLogical().CreatePipelineLayout(
+            PipelineLayoutCreateInfo(one_texture_set_layout.address(), ranges));
+    }
+    const auto fragment = key.alpha_test ? *draw_texture_alpha_frag
+                          : srgb_to_linear ? *blit_color_srgb_to_linear_frag
+                                           : *blit_color_to_color_frag;
+    const std::array stages = MakeStages(*full_screen_vert, fragment);
+    // Adapted from Eglantine src/video_core/renderer_vulkan/blit_image.cpp at 556ca226d8 (kraibse).
+    const FixedPipelineState::BlendingAttachment blend{.raw = key.blend_attachment};
+    std::array<VkPipelineColorBlendAttachmentState, VideoCommon::NUM_RT> attachments{};
+    auto& color = attachments[0];
+    color.colorWriteMask = blend.raw & 0xf;
+    if (blend.enable) {
+        color.blendEnable = VK_TRUE;
+        color.srcColorBlendFactor = MaxwellToVK::BlendFactor(blend.SourceRGBFactor());
+        color.dstColorBlendFactor = MaxwellToVK::BlendFactor(blend.DestRGBFactor());
+        color.colorBlendOp = MaxwellToVK::BlendEquation(blend.EquationRGB());
+        color.srcAlphaBlendFactor = MaxwellToVK::BlendFactor(blend.SourceAlphaFactor());
+        color.dstAlphaBlendFactor = MaxwellToVK::BlendFactor(blend.DestAlphaFactor());
+        color.alphaBlendOp = MaxwellToVK::BlendEquation(blend.EquationAlpha());
+    }
+    auto multisample = PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    multisample.rasterizationSamples = key.samples;
     const VkPipelineColorBlendStateCreateInfo color_blend_create_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .pNext = nullptr,
         .flags = 0,
         .logicOpEnable = VK_FALSE,
         .logicOp = VK_LOGIC_OP_CLEAR,
-        .attachmentCount = 1,
-        .pAttachments = &blend_attachment,
+        .attachmentCount = key.num_slots,
+        .pAttachments = attachments.data(),
         .blendConstants = {0.0f, 0.0f, 0.0f, 0.0f},
     };
     const VkPipelineInputAssemblyStateCreateInfo input_assembly_ci = GetPipelineInputAssemblyStateCreateInfo(device);
@@ -1521,11 +1579,11 @@ VkPipeline BlitImageHelper::FindOrEmplaceColorPipeline(const BlitImagePipelineKe
         .pTessellationState = nullptr,
         .pViewportState = &PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         .pRasterizationState = &PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-        .pMultisampleState = &PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .pMultisampleState = &multisample,
         .pDepthStencilState = nullptr,
         .pColorBlendState = &color_blend_create_info,
         .pDynamicState = &PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        .layout = *one_texture_pipeline_layout,
+        .layout = key.alpha_test ? *draw_texture_alpha_layout : *one_texture_pipeline_layout,
         .renderPass = key.renderpass,
         .subpass = 0,
         .basePipelineHandle = VK_NULL_HANDLE,

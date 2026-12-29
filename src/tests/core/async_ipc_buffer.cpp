@@ -267,21 +267,25 @@ TEST_CASE("The buffer of an asynchronous request is locked until the request end
     const auto manager = std::make_shared<Service::SessionRequestManager>(kernel, services);
     SECTION("a service") {
         auto& server = caller.Server();
-        REQUIRE(server.ReceiveRequestHLE(kernel, &context, manager).IsSuccess());
-        CHECK(caller.Locked());
-        SECTION("replies") {
-            CHECK(server.SendReplyHLE(kernel).IsSuccess());
-        }
-        SECTION("closes the session with its reply") {
-            CHECK(server.SendReplyHLE(kernel, true) == ResultSessionClosed);
-        }
-        SECTION("replies after the client closed") {
-            REQUIRE(caller.Close(caller.client));
+        // It may refuse a message that is too long, which ends the request
+        const Result received = server.ReceiveRequestHLE(kernel, &context, manager);
+        CHECK((received.IsSuccess() || (too_long && received == ResultNotFound)));
+        if (received.IsSuccess()) {
             CHECK(caller.Locked());
-            CHECK(server.SendReplyHLE(kernel) == ResultSessionClosed);
-        }
-        SECTION("goes away without a reply") {
-            REQUIRE(caller.Close(caller.server));
+            SECTION("replies") {
+                CHECK(server.SendReplyHLE(kernel).IsSuccess());
+            }
+            SECTION("closes the session with its reply") {
+                CHECK(server.SendReplyHLE(kernel, true) == ResultSessionClosed);
+            }
+            SECTION("replies after the client closed") {
+                REQUIRE(caller.Close(caller.client));
+                CHECK(caller.Locked());
+                CHECK(server.SendReplyHLE(kernel) == ResultSessionClosed);
+            }
+            SECTION("goes away without a reply") {
+                REQUIRE(caller.Close(caller.server));
+            }
         }
         context.reset();
     }

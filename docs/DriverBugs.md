@@ -20,6 +20,7 @@ See also: [Dolphin emulator](https://github.com/dolphin-emu/dolphin/blob/cdbea88
 | NVIDIA | All | Proprietary | ? | Shader stencil export not supported. |
 | NVIDIA | All | Proprietary | ? | Doesn't properly support conditional barriers. |
 | NVIDIA | All | Proprietary | ? | GPUs pre-turing doesn't properly work with push descriptors. |
+| NVIDIA | All | Proprietary | 617.42 | An `OpPhi` can return the operand that its condition rules out (seen in compute on an RTX 5070 Ti). See `merge_leftover_pass.cpp`. |
 | NVIDIA | All | All | ? | Calling `vkCmdClearAttachments` with a partial rect, or specifying a render area in a render pass with the load op set to clear can cause the GPU to lock up, or raise a bounds violation. This only occurs on MSAA framebuffers, and it seems when there are multiple clears in a single command buffer. Worked around by back to the slow path (drawing quads) when MSAA is enabled. |
 | Intel | All | Proprietary | <27.20.100.0 | Intel Windows versions before 27.20.100.0 has broken `VK_EXT_vertex_input_dynamic_state`. |
 | Intel | All | Proprietary | ? | Intel proprietary drivers do not support MSAA->MSAA image blits. |

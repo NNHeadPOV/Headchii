@@ -34,9 +34,9 @@ NvResult nvmap::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
     case 0x1:
         switch (command.cmd) {
         case 0x1:
-            return WrapFixed(this, &nvmap::IocCreate, input, output);
+            return WrapFixed(this, &nvmap::IocCreate, input, output, fd);
         case 0x3:
-            return WrapFixed(this, &nvmap::IocFromId, input, output);
+            return WrapFixed(this, &nvmap::IocFromId, input, output, fd);
         case 0x4:
             return WrapFixed(this, &nvmap::IocAlloc, input, output, fd);
         case 0x5:
@@ -79,7 +79,7 @@ void nvmap::OnClose(DeviceFD fd) {
     }
 }
 
-NvResult nvmap::IocCreate(IocCreateParams& params) {
+NvResult nvmap::IocCreate(IocCreateParams& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called, size={:#08x}", params.size);
 
     std::shared_ptr<NvCore::NvMap::Handle> handle_description{};
@@ -90,6 +90,11 @@ NvResult nvmap::IocCreate(IocCreateParams& params) {
         return result;
     }
     handle_description->orig_size = params.size; // Orig size is the unaligned size
+    {
+        // Another session closing looks through every handle's references.
+        std::scoped_lock lock{handle_description->mutex};
+        handle_description->session_dupes[sessions[fd].id] = handle_description->dupes;
+    }
     params.handle = handle_description->id;
     LOG_DEBUG(Service_NVDRV, "handle: {}, size: {:#x}", handle_description->id, params.size);
 
@@ -125,21 +130,19 @@ NvResult nvmap::IocAlloc(IocAllocParams& params, DeviceFD fd) {
         return NvResult::InsufficientMemory;
     }
 
+    const auto& session = *container.GetSession(sessions[fd]);
     const auto result = handle_description->Alloc(params.flags, params.align, params.kind,
-                                                  params.address, sessions[fd]);
+                                                  params.address, session);
     if (result != NvResult::Success) {
         LOG_CRITICAL(Service_NVDRV, "Object failed to allocate, handle={:08X}", params.handle);
         return result;
     }
     bool is_out_io{};
-    auto process = container.GetSession(sessions[fd])->process;
-    const auto lock_result = process->GetPageTable().LockForMapDeviceAddressSpace(
+    const auto lock_result = session.process->GetPageTable().LockForMapDeviceAddressSpace(
         &is_out_io, handle_description->address, handle_description->size,
         Kernel::KMemoryPermission::None, true, false);
     ASSERT(lock_result.IsSuccess());
-    if (lock_result.IsSuccess()) {
-        handle_description->device_share_owner.SetObject(process);
-    }
+    handle_description->device_shared = lock_result.IsSuccess();
     return result;
 }
 
@@ -163,13 +166,13 @@ NvResult nvmap::IocGetId(IocGetIdParams& params) {
     return NvResult::Success;
 }
 
-NvResult nvmap::IocFromId(IocFromIdParams& params) {
+NvResult nvmap::IocFromId(IocFromIdParams& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called, id:{}", params.id);
 
     // Handles and IDs are always the same value in nvmap however IDs can be used globally given the
     // right permissions.
-    // Since we don't plan on ever supporting multiprocess we can skip implementing handle refs and
-    // so this function just does simple validation and passes through the handle id.
+    // This does simple validation, passes through the handle id and counts the reference for the
+    // session that imports it.
     if (!params.id) {
         LOG_CRITICAL(Service_NVDRV, "Zero Id is invalid!");
         return NvResult::BadValue;
@@ -181,7 +184,7 @@ NvResult nvmap::IocFromId(IocFromIdParams& params) {
         return NvResult::BadValue;
     }
 
-    auto result = handle_description->Duplicate(false);
+    auto result = handle_description->Duplicate(false, sessions[fd]);
     if (result != NvResult::Success) {
         LOG_CRITICAL(Service_NVDRV, "Could not duplicate handle!");
         return result;
@@ -235,7 +238,7 @@ NvResult nvmap::IocParam(IocParamParams& params) {
     return NvResult::Success;
 }
 
-NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD) {
+NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD fd) {
     LOG_DEBUG(Service_NVDRV, "called");
 
     if (!params.handle) {
@@ -243,7 +246,7 @@ NvResult nvmap::IocFree(IocFreeParams& params, DeviceFD) {
         return NvResult::Success;
     }
 
-    if (auto freeInfo{file.FreeHandle(params.handle, false)}) {
+    if (auto freeInfo{file.FreeHandle(params.handle, false, sessions[fd])}) {
         params.address = freeInfo->address;
         params.size = static_cast<u32>(freeInfo->size);
         params.flags.raw = 0;

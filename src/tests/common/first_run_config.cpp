@@ -18,6 +18,8 @@
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
+#include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/recommended_settings.h"
@@ -545,6 +547,31 @@ TEST_CASE("A config save replaces the file and ignores a leftover temporary file
           std::string::npos);
     CHECK(ReadText(directory.path / "qt-config.ini.tmp") == "left by a save that was killed");
     CHECK(SaveTemporaries(directory.path) == 0);
+}
+
+TEST_CASE("A deep config symlink can point back to a parent directory", "[config][long-path]") {
+    namespace FS = Common::FS;
+    ConfigDirectory directory;
+    directory.Write("target.ini", SharpeningConfig);
+    const auto folder = directory.path / std::string(140, 'a') / std::string(140, 'b');
+    REQUIRE(FS::CreateDirs(folder));
+    const auto link = folder / "qt-config.ini";
+    std::error_code error;
+    std::filesystem::create_symlink(std::filesystem::path{".."} / ".." / "target.ini",
+                                    FS::NativePath(link), error);
+#ifdef _WIN32
+    constexpr int PrivilegeNotHeld = 1314;
+    if (error.value() == PrivilegeNotHeld) {
+        SKIP("Creating symlinks requires Windows developer mode or the symlink privilege");
+    }
+#endif
+    REQUIRE_FALSE(error);
+    FileConfig config{std::optional{FS::PathToUTF8String(link)}};
+    directory.Write("target.ini", "");
+    config.SaveValues();
+    CHECK(std::filesystem::is_symlink(FS::NativePath(link)));
+    CHECK(ReadText(directory.path / "target.ini").find("fsr_sharpening_slider=83") !=
+          std::string::npos);
 }
 
 #ifndef _WIN32

@@ -157,7 +157,8 @@ struct ImageBase {
     std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
-    /// Its scaled copy got no memory: the image stays at its own size and never asks again.
+    /// Its scaled copy got no memory, or the host can't scale it: the image stays at its own size
+    /// and never asks again.
     bool scale_refused = false;
     /// That happened to an image it reaches through aliases. It stays until the end of the frame
     /// in which that one, or one between them, is deleted.

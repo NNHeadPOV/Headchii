@@ -32,7 +32,12 @@ std::atomic<int> answers{};
 std::atomic<bool> hold_request{};
 std::atomic<bool> hold_import{};
 std::atomic<bool> importing{};
+std::atomic<bool> stop_entered{};
 bool isolated{};
+
+void OnStopEntered() {
+    stop_entered = true;
+}
 
 void WaitFor(const auto& condition) {
     const auto deadline = std::chrono::steady_clock::now() + 10s;
@@ -92,6 +97,7 @@ TEST_CASE("The news refresh leaves nothing running in the news after its session
     SCOPE_EXIT {
         hold_request = false;
         hold_import = false;
+        SetBuiltinNewsRefreshStopEnteredForTest(nullptr);
         StopBuiltinNewsRefresh();
         Tests::RestoreEdenPath(Common::FS::EdenPath::CacheDir, cache);
     };
@@ -121,7 +127,7 @@ TEST_CASE("The news refresh leaves nothing running in the news after its session
     EnsureBuiltinNewsLoaded();
     hold_request = false;
     WaitFor([] { return answers == 1; });
-    std::this_thread::sleep_for(50ms);
+    WaitFor([] { return IsBuiltinNewsRefreshIdleForTest(); });
     CHECK_FALSE(importing);
     CHECK(storage.ListAll().empty());
     CHECK(std::filesystem::is_empty(directory.Path()));
@@ -131,15 +137,21 @@ TEST_CASE("The news refresh leaves nothing running in the news after its session
     hold_import = true;
     EnsureBuiltinNewsLoaded();
     WaitFor([] { return importing.load(); });
+    stop_entered = false;
+    SetBuiltinNewsRefreshStopEnteredForTest(OnStopEntered);
     std::atomic<bool> stopped{};
     std::jthread stop{[&] {
         StopBuiltinNewsRefresh();
         stopped = true;
     }};
-    std::this_thread::sleep_for(50ms);
+    SCOPE_EXIT {
+        hold_import = false;
+    };
+    WaitFor([&] { return stop_entered.load(); });
     CHECK_FALSE(stopped);
     hold_import = false;
     stop.join();
+    SetBuiltinNewsRefreshStopEnteredForTest(nullptr);
     CHECK(storage.ListAll().size() == 3);
 
     // Done once is enough for a run of the program.

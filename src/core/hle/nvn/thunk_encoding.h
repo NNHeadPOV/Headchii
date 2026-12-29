@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <span>
 
 #include "common/common_types.h"
@@ -23,6 +24,24 @@ inline constexpr u32 SvcBase = 0x8000;
 
 inline constexpr u32 BrX16 = 0xD61F0200;
 inline constexpr u32 Brk0 = 0xD4200000;
+
+template <typename T, size_t Offset, u32 Source = 1>
+inline constexpr u32 StoreField = [] {
+    static_assert(std::has_single_bit(sizeof(T)) && sizeof(T) <= 8 && Source < 32);
+    static_assert(Offset % sizeof(T) == 0 && Offset / sizeof(T) < 4096);
+    constexpr u32 scale = std::countr_zero(sizeof(T));
+    return 0x39000000u | (scale << 30) | (static_cast<u32>(Offset / sizeof(T)) << 10) | Source;
+}();
+
+[[nodiscard]] consteval auto LeafWords(auto... instructions) {
+    constexpr size_t words = SlotBytes / sizeof(u32);
+    std::array<u32, (sizeof...(instructions) / words + 1) * words> code{};
+    code.fill(Brk0);
+    size_t i = 0;
+    ((code[i++] = instructions), ...);
+    code[i] = 0xD65F03C0;
+    return code;
+}
 
 [[nodiscard]] constexpr u32 EncodeSvc(u32 imm16) {
     return 0xD4000001u | ((imm16 & 0xFFFFu) << 5);

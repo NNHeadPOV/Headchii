@@ -10,13 +10,13 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/file_sys/program_metadata.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/service/nvdrv/devices/nx2_stub_device.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
+#include "tests/core/switch2_metadata.h"
 #include "tests/core/system_test_context.h"
 #include "tests/video_core/null_rasterizer.h"
 #include "video_core/gpu.h"
@@ -118,8 +118,7 @@ TEST_CASE("A Switch 2 memory release nobody ran unmaps before the renderer is de
     constexpr u64 mapped_size = 0x4000;
     auto* const process = Kernel::KProcess::Create(kernel);
     REQUIRE(process);
-    REQUIRE(process->LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), 0x1000, {}, 0)
-                .IsSuccess());
+    REQUIRE(process->LoadFromMetadata(kernel, Switch2Metadata(), 0x1000, {}, 0).IsSuccess());
     Kernel::KProcess::Register(kernel, process);
     Kernel::KProcessAddress heap_start{};
     REQUIRE(process->GetPageTable().SetMaxHeapSize(heap_size).IsSuccess());

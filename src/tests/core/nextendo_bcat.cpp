@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include "common/fs/file_lock.h"
 #include "core/debugger/nx2_zip.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/bcat/backend/nextendo.h"
@@ -212,8 +213,12 @@ TEST_CASE("Nextendo BCAT installs, keeps and replaces a title's cache", "[core][
     REQUIRE(ReadText(target / "vsdata" / "VSSetting_0.byaml") == "new");
     REQUIRE_FALSE(fs::exists(target / "vsdata" / "VSSetting_1.byaml"));
     REQUIRE_FALSE(fs::exists(target / "coopdata"));
-    REQUIRE(std::distance(fs::directory_iterator{target.parent_path()},
-                          fs::directory_iterator{}) == 1);
+    // The install lock file stays next to the cache it guards.
+    auto lock = target;
+    lock += ".nextendo-install.lock";
+    REQUIRE(fs::exists(lock));
+    REQUIRE(std::distance(fs::directory_iterator{target.parent_path()}, fs::directory_iterator{}) ==
+            2);
 }
 
 TEST_CASE("Nextendo BCAT reinstalls over a hash marker it can't read", "[core][bcat]") {
@@ -234,6 +239,38 @@ TEST_CASE("Nextendo BCAT reinstalls over a hash marker it can't read", "[core][b
     }
     REQUIRE(Update(Splatoon2, target, Serve(schedule)) == Outcome::Installed);
     REQUIRE(Update(Splatoon2, target, Serve(schedule)) == Outcome::Unchanged);
+}
+
+TEST_CASE("Nextendo BCAT installs when the lock file can't be opened", "[core][bcat]") {
+    const TempDir temp;
+    const auto target = temp.Target();
+    auto lock = target;
+    lock += ".nextendo-install.lock";
+    // A folder in the lock file's place can't be opened as a file.
+    fs::create_directories(lock);
+    REQUIRE(Update(Splatoon2, target, Serve(Ok(Schedule))) == Outcome::Installed);
+}
+
+TEST_CASE("Nextendo BCAT ends the install lock wait at the deadline", "[core][bcat]") {
+    const TempDir temp;
+    const auto target = temp.Target();
+    auto lock = target;
+    lock += ".nextendo-install.lock";
+    // Another process takes the lock just before the fetch returns.
+    std::optional<Common::FS::FileLock> holder;
+    const Fetch fetch = [&](u64) -> std::optional<Response> {
+        holder.emplace(lock);
+        return Ok(Schedule);
+    };
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(Update(Splatoon2, target, fetch, start + std::chrono::milliseconds{200}) ==
+            Outcome::Failed);
+    REQUIRE(holder->Held());
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{3});
+
+    // No time is left, but a free lock is still taken.
+    holder.reset();
+    REQUIRE(Update(Splatoon2, target, Serve(Ok(Schedule)), start) == Outcome::Installed);
 }
 
 TEST_CASE("Nextendo BCAT installs Violet's event for Scarlet", "[core][bcat]") {
@@ -266,6 +303,17 @@ TEST_CASE("Nextendo BCAT restores a cache an interrupted install moved away", "[
     }
     SECTION("after the services created an empty folder, with Nextendo off") {
         fs::create_directories(target);
+        RecoverInterrupted(target);
+    }
+    SECTION("after another process let go of the install lock") {
+        auto lock = target;
+        lock += ".nextendo-install.lock";
+        {
+            const Common::FS::FileLock holder{lock};
+            REQUIRE(holder.Held());
+            RecoverInterrupted(target);
+            REQUIRE(fs::exists(backup));
+        }
         RecoverInterrupted(target);
     }
     REQUIRE(ReadText(target / "vsdata" / "VSSetting_0.byaml") == "old");

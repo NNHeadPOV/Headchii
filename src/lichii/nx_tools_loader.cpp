@@ -9,6 +9,8 @@
 
 #include <nxformat.h>
 
+#include "common/fs/host_path.h"
+#include "common/fs/path_util.h"
 #include "lichii/nx_tools.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -31,14 +33,7 @@ struct Api {
 Api api{};
 
 std::string LoadApi() {
-    std::wstring path(MAX_PATH, L'\0');
-    DWORD length;
-    while ((length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()))) ==
-           path.size()) {
-        path.resize(path.size() * 2);
-    }
-    path.resize(length);
-    path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"nxformat.dll";
+    const auto path = Common::FS::NativePath(Common::FS::GetExeDirectory() / "nxformat.dll");
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         return "nxformat.dll is missing.";
     }

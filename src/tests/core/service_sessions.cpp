@@ -61,6 +61,9 @@ public:
             {1, D<&Parent::Fail>, "Fail"},
             {2, &Parent::OpenWithEvent, "OpenWithEvent"},
             {3, D<&Parent::OpenTwo>, "OpenTwo"},
+            {4, &Parent::OpenPastTheEnd, "OpenPastTheEnd"},
+            {5, &Parent::OpenRawPastTheEnd, "OpenRawPastTheEnd"},
+            {6, &Parent::OpenTwoPastTheEnd, "OpenTwoPastTheEnd"},
         };
         RegisterHandlers(functions);
     }
@@ -85,6 +88,28 @@ private:
         *out = std::make_shared<Child>(system);
         *out_second = std::make_shared<Child>(system);
         R_SUCCEED();
+    }
+    static void ReadPastTheEnd(Service::HLERequestContext& ctx) {
+        IPC::RequestParser rp{ctx};
+        rp.Skip(IPC::COMMAND_BUFFER_LENGTH, false);
+        CHECK(rp.Pop<u32>() == 0);
+    }
+    void OpenPastTheEnd(Service::HLERequestContext& ctx) {
+        ReadPastTheEnd(ctx);
+        IPC::ResponseBuilder rb{ctx, 2, 0, 1};
+        rb.Push(ResultSuccess);
+        rb.PushIpcInterface(ctx, std::make_shared<Child>(system));
+    }
+    void OpenRawPastTheEnd(Service::HLERequestContext& ctx) {
+        ReadPastTheEnd(ctx);
+        Service::ReturnRawSession(system, ctx, std::make_shared<Child>(system));
+    }
+    void OpenTwoPastTheEnd(Service::HLERequestContext& ctx) {
+        ReadPastTheEnd(ctx);
+        IPC::ResponseBuilder rb{ctx, 2, 0, 2};
+        rb.Push(ResultSuccess);
+        rb.PushIpcInterface(ctx, std::make_shared<Child>(system));
+        rb.PushIpcInterface(ctx, std::make_shared<Child>(system));
     }
 };
 
@@ -333,6 +358,53 @@ TEST_CASE("A failed service command leaves no session behind", "[core][service][
     const Reply opened = client.CallCmif(parent, 0);
     CHECK(opened.result == ResultSuccess);
     CHECK(client.Close(opened.handle));
+    CHECK(client.SessionsReturn());
+}
+
+TEST_CASE("A refused request gives back the session that its command opened",
+          "[core][service][sessions]") {
+    Client client;
+    Parent parent{client.context.system};
+    auto& kernel = client.kernel;
+    auto& handles = client.context.process->GetHandleTable();
+    const u32 command = GENERATE(4u, 5u, 6u);
+    CAPTURE(command);
+    const auto check = [&] {
+        const size_t handles_before = handles.GetCount();
+        const Reply reply = client.CallCmif(parent, command);
+        CHECK(reply.result == IPC::ResultInvalidCmifRequest);
+        CHECK(reply.handle == 0);
+        CHECK(handles.GetCount() == handles_before);
+    };
+
+    SECTION("with sessions left") {
+        check();
+    }
+    SECTION("with no room for a handle") {
+        Service::KernelHelpers::ServiceContext service_context{client.context.system, "test"};
+        Kernel::KEvent* const event = service_context.CreateEvent("test:event");
+        std::vector<Kernel::Handle> added;
+        while (handles.GetCount() < handles.GetTableSize()) {
+            REQUIRE(
+                handles.Add(kernel, &added.emplace_back(), &event->GetReadableEvent()).IsSuccess());
+        }
+        check();
+        for (const Kernel::Handle handle : added) {
+            CHECK(client.Close(handle));
+        }
+        service_context.CloseEvent(event);
+    }
+    SECTION("with one session left or none") {
+        // The reply is still the one for the request. With one left, a command that opens two gets
+        // only the first.
+        auto& limit = *kernel.GetSystemResourceLimit();
+        const s64 left = GENERATE(0, 1);
+        CAPTURE(left);
+        const s64 taken = limit.GetFreeValue(Kernel::LimitableResource::SessionCountMax) - left;
+        REQUIRE(limit.Reserve(kernel, Kernel::LimitableResource::SessionCountMax, taken));
+        check();
+        limit.Release(kernel, Kernel::LimitableResource::SessionCountMax, taken);
+    }
     CHECK(client.SessionsReturn());
 }
 

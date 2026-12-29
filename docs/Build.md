@@ -37,6 +37,14 @@ Android has a completely different build process than other platforms. See its [
 
 If the configure phase fails, see the `Troubleshooting` section below. Usually, as long as you followed the dependencies guide, the defaults *should* successfully configure and build.
 
+### Optional LSFG 4.0 backend
+
+On Windows or Linux, configure with `-DENABLE_LSFG=ON -DENABLE_LSFG4=ON`.
+This builds the reviewed [LSFG4-VK source](../externals/lsfg4-vk/README.md) in the repository.
+Official Windows and Linux packages include it. Local builds leave it off by default. Building and testing the
+frame-selection logic does not require a model. For playback, see the
+[graphics guide](user/Graphics.md#lsfg-31-and-40).
+
 ### Option A: Qt Creator
 
 This is the recommended GUI method for Linux, macOS, and Windows.

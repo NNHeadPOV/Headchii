@@ -119,6 +119,19 @@ private:
     ComputePassDescriptorQueue& descriptor_queue;
 };
 
+class RestartIndexPass final : public ComputePass {
+public:
+    RestartIndexPass(const Device& device, Scheduler& scheduler, DescriptorPool& descriptor_pool,
+                     StagingBufferPool& staging_pool, ComputePassDescriptorQueue& queue);
+    std::pair<VkBuffer, VkDeviceSize> Assemble(VkBuffer source, u32 offset, u32 size,
+                                               u32 width, u32 marker);
+
+private:
+    Scheduler& scheduler;
+    StagingBufferPool& staging_pool;
+    ComputePassDescriptorQueue& descriptor_queue;
+};
+
 class Uint8Pass final : public ComputePass {
 public:
     explicit Uint8Pass(const Device& device_, Scheduler& scheduler_,

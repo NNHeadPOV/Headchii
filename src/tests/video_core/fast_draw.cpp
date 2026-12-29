@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <bit>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -8,15 +9,18 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/device_memory.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/engines/maxwell_dma.h"
 #include "video_core/gpu_split.h"
+#include "video_core/macro.h"
 #include "video_core/memory_manager.h"
 #include "video_core/nx2_fast_draw.h"
 #include "video_core/rasterizer_interface.h"
+#include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 
 namespace {
 
@@ -44,6 +48,7 @@ public:
     u32 conditions = 0;
 
     void Draw(bool, u32) override { draws.push_back(FastDraw::Serial()); }
+    bool NeedsRestartIndexRebase() const override { return true; }
     void DrawTexture() override {}
     void Clear(u32) override {}
     void DispatchCompute() override {}
@@ -136,6 +141,44 @@ struct FastDrawFixture {
 };
 
 } // namespace
+
+TEST_CASE("Maxwell alpha comparisons keep exact Switch 1 High thresholds",
+          "[video_core][vulkan][alpha_reference]") {
+    using Op = Maxwell3D::Regs::ComparisonOp;
+    FastDrawFixture f;
+    const auto accuracy = Settings::values.current_gpu_accuracy;
+    const bool switch2 = Settings::CurrentProgramIsSwitch2();
+    SCOPE_EXIT {
+        Settings::values.current_gpu_accuracy = accuracy;
+        Settings::SetCurrentProgramIsSwitch2(switch2);
+    };
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::High;
+    Settings::SetCurrentProgramIsSwitch2(false);
+    Vulkan::FixedPipelineState state{};
+    Vulkan::DynamicFeatures features{};
+    auto& regs = f.maxwell3d.regs;
+    const auto reference = [&](Op op) {
+        regs.alpha_test_func = op;
+        state.Refresh(f.maxwell3d, features);
+        return state.alpha_test_ref;
+    };
+    regs.alpha_test_ref = 0.5f;
+    regs.alpha_test_enabled = 0;
+    CHECK(reference(Op::Equal_GL) == 0);
+    regs.alpha_test_enabled = 1;
+    CHECK(reference(Op::Always_GL) == 0);
+    CHECK(reference(Op::Never_D3D) == 0);
+    CHECK(reference(Op::Equal_GL) == 0x3f000000);
+    regs.alpha_test_ref = std::bit_cast<f32>(0x3f000001u);
+    CHECK(reference(Op::Less_D3D) == 0x3f000001);
+
+    constexpr u32 rounded = std::bit_cast<u32>(128.0f / 255.0f);
+    Settings::SetCurrentProgramIsSwitch2(true);
+    CHECK(reference(Op::Equal_GL) == rounded);
+    Settings::SetCurrentProgramIsSwitch2(false);
+    Settings::values.current_gpu_accuracy = Settings::GpuAccuracy::Low;
+    CHECK(reference(Op::Equal_GL) == rounded);
+}
 
 TEST_CASE("Fast draw keeps the serial across draws that change only draw parameters",
           "[fast_draw]") {
@@ -759,4 +802,49 @@ TEST_CASE("Fast draw keeps unread, front-only DMA and enabled dynamic state regi
     CHECK(light(rast_en));
     CHECK(light(blend_en));
     CHECK(light(MAXWELL3D_REG_INDEX(blend_per_target[0].color_op)));
+}
+
+TEST_CASE("Indexed macro restart fallback follows the effective topology", "[video_core][restart]") {
+    using Regs = Maxwell3D::Regs;
+    using Topology = Regs::PrimitiveTopology;
+    using Override = Regs::PrimitiveTopologyOverride;
+    using Control = Regs::PrimitiveTopologyControl;
+    FastDrawFixture f;
+    auto& regs = f.maxwell3d.regs;
+    regs.index_buffer.format = Regs::IndexFormat::UnsignedInt;
+    Tegra::MacroEngine engine{true};
+    Tegra::Macro::Opcode method{};
+    method.operation.Assign(Tegra::Macro::Operation::AddImmediate);
+    method.result_operation.Assign(Tegra::Macro::ResultOperation::MoveAndSetMethod);
+    method.immediate.Assign(MAXWELL3D_REG_INDEX(primitive_restart.index));
+    method.is_exit.Assign(1);
+    Tegra::Macro::Opcode send{};
+    send.operation.Assign(Tegra::Macro::Operation::AddImmediate);
+    send.result_operation.Assign(Tegra::Macro::ResultOperation::MoveAndSend);
+    send.immediate.Assign(9);
+    for (const bool multi : {false, true}) {
+        CAPTURE(multi);
+        auto& program = engine.macro_cache[0].program;
+        if (multi) {
+            program.emplace<Tegra::HLE_MultiDrawIndexedIndirectCount>();
+        } else {
+            program.emplace<Tegra::HLE_DrawIndexedIndirect>(false);
+        }
+        engine.uploaded_macro_code[0] = {0, 0, 0, 0, 0, method.raw, send.raw};
+        const auto interpreted = [&](Topology topology, Override override_topology) {
+            regs.primitive_restart = {.enabled = 1, .index = 8};
+            regs.topology_override = override_topology;
+            std::array<u32, 6> args{};
+            args[multi ? 2 : 0] = static_cast<u32>(topology);
+            engine.Execute(f.system, f.maxwell3d, 0, args);
+            return regs.primitive_restart.index == 9;
+        };
+        regs.primitive_topology_control = Control::UseSeparateState;
+        CHECK(interpreted(Topology::Triangles, Override::LineStrip));
+        CHECK(interpreted(Topology::Triangles, Override::LegacyTriangleFan));
+        CHECK_FALSE(interpreted(Topology::TriangleStrip, Override::Triangles));
+        CHECK(interpreted(Topology::TriangleStrip, Override::None));
+        regs.primitive_topology_control = Control::UseInBeginMethods;
+        CHECK_FALSE(interpreted(Topology::Triangles, Override::LineStrip));
+    }
 }

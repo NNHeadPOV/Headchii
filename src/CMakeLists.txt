@@ -5,6 +5,7 @@
 
 # Enable modules to include each other's files
 include_directories(.)
+include(CheckCompilerFlag)
 
 # Extra compiler options scoped strictly to Lichii's own targets (including dynarmic) so CI can
 # apply ThinLTO, PGO, and embedded debug symbols to src/ without compiling bundled third-party
@@ -236,7 +237,14 @@ else()
     if (ARCHITECTURE_x86_64)
         add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mcx16>)
         if (LINUX OR FREEBSD)
-            add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-mtls-dialect=gnu2>)
+            check_compiler_flag(C "-mtls-dialect=gnu2" LICHII_HAVE_MTLS_DIALECT_GNU2_C)
+            check_compiler_flag(CXX "-mtls-dialect=gnu2" LICHII_HAVE_MTLS_DIALECT_GNU2_CXX)
+            if (LICHII_HAVE_MTLS_DIALECT_GNU2_C)
+                add_compile_options($<$<COMPILE_LANGUAGE:C>:-mtls-dialect=gnu2>)
+            endif()
+            if (LICHII_HAVE_MTLS_DIALECT_GNU2_CXX)
+                add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mtls-dialect=gnu2>)
+            endif()
         endif()
     endif()
 
@@ -370,6 +378,28 @@ function(lichii_add_version_info target description file_name)
     configure_file(${PROJECT_SOURCE_DIR}/dist/version_info.rc.in ${rc} @ONLY)
     target_sources(${target} PRIVATE ${rc})
 endfunction()
+
+if (ENABLE_LSFG4)
+    get_target_property(lsfg4_source lsfg4 SOURCE_DIR)
+    get_target_property(lsfg4_notices lsfg4 LICHII_NOTICES)
+    set(lsfg4_bin "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    get_property(multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if (multi_config)
+        string(APPEND lsfg4_bin "/$<CONFIG>")
+    endif()
+    add_custom_target(lsfg4_notices)
+    foreach(notice IN LISTS lsfg4_notices)
+        get_filename_component(subdir "${notice}" DIRECTORY)
+        set(dest "licenses/lsfg4-vk/${subdir}")
+        add_custom_command(TARGET lsfg4_notices POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${lsfg4_bin}/${dest}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${lsfg4_source}/${notice}" "${lsfg4_bin}/${dest}"
+            VERBATIM)
+        install(FILES "${lsfg4_source}/${notice}" DESTINATION "share/${dest}")
+    endforeach()
+    add_dependencies(lsfg4 lsfg4_notices)
+endif()
 
 if (LICHII_CMD)
     add_subdirectory(lichii_cmd)

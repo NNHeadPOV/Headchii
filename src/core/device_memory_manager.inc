@@ -870,6 +870,7 @@ void DeviceMemoryManager<Traits>::WriteBlockUnsafe(DAddr address, const void* sr
 
 template <typename Traits>
 Asid DeviceMemoryManager<Traits>::RegisterProcess(Memory::Memory* memory_device_inter) {
+    std::scoped_lock lk{register_guard};
     size_t new_id{};
     if (!id_pool.empty()) {
         new_id = id_pool.front();
@@ -885,6 +886,7 @@ Asid DeviceMemoryManager<Traits>::RegisterProcess(Memory::Memory* memory_device_
 
 template <typename Traits>
 void DeviceMemoryManager<Traits>::UnregisterProcess(Asid asid) {
+    std::scoped_lock lk{register_guard};
     registered_processes[asid.id] = nullptr;
     id_pool.push_front(asid.id);
     live_process_count.fetch_sub(1, std::memory_order_release);

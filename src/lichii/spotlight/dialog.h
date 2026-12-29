@@ -85,6 +85,8 @@ inline constexpr char WindowCornerRadiusProperty[] = "windowCornerRadius";
 /// fullscreen. Its corners stay square.
 inline constexpr char BorderlessFullscreenProperty[] = "lichiiBorderlessFullscreen";
 
+inline constexpr char ScrollableBodyProperty[] = "spotlightScrollableBody";
+
 /// Rounds the corners of a top-level window that draws its own frame while it is neither maximized
 /// nor full screen, for platforms whose window manager leaves it square: Radius::Tile, or 8 px as
 /// Windows 11 draws them on Windows 10, square there while snapped too. Calling it again does

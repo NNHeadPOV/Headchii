@@ -48,6 +48,7 @@ add_library(video_core STATIC
     engines/sw_blitter/blitter.h
     engines/sw_blitter/converter.cpp
     engines/sw_blitter/converter.h
+    engines/topology_override.h
     engines/const_buffer_info.h
     engines/draw_manager.cpp
     engines/engine_interface.h
@@ -61,6 +62,7 @@ add_library(video_core STATIC
     engines/kepler_memory.h
     engines/maxwell_3d.cpp
     engines/maxwell_3d.h
+    engines/primitive_restart.h
     engines/maxwell_dma.cpp
     engines/maxwell_dma.h
     engines/puller.cpp
@@ -160,6 +162,7 @@ add_library(video_core STATIC
     nx2_lend_stats.h
     nx2_owed_words.h
     nx2_profile.h
+    nx2_render_progress.h
     nx2_render_view.cpp
     nx2_render_view.h
     nx2_stutter_trace.cpp
@@ -254,6 +257,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_texel_buffer_range.h
     renderer_vulkan/vk_command_pool.cpp
     renderer_vulkan/vk_command_pool.h
+    renderer_vulkan/vk_compute_buffer_copy.cpp
+    renderer_vulkan/vk_compute_buffer_copy.h
     renderer_vulkan/vk_compute_pass.cpp
     renderer_vulkan/vk_compute_pass.h
     renderer_vulkan/vk_fsr3_upscaler.cpp
@@ -495,6 +500,23 @@ if (ENABLE_LSFG)
         renderer_vulkan/present/lsfg_shaders.h
     )
     target_compile_definitions(video_core PUBLIC HAS_LSFG)
+endif()
+
+if (ENABLE_LSFG4)
+    target_sources(video_core PRIVATE
+        renderer_vulkan/present/lsfg4_frame_gen.cpp
+        renderer_vulkan/present/lsfg4_frame_gen.h
+    )
+    target_link_libraries(video_core PRIVATE LSFG4::Vulkan)
+    if (MINGW AND (ARCHITECTURE_x86 OR ARCHITECTURE_x86_64))
+        # The DXBC headers reject AVX on MinGW due to stack alignment. Classic uses them too.
+        target_compile_options(lsfg4 PRIVATE -mno-avx)
+        set_property(SOURCE frame_gen/lsfg_translate.cpp APPEND PROPERTY COMPILE_OPTIONS -mno-avx)
+    endif()
+    if (LICHII_ENABLE_VTX_HLE)
+        target_compile_definitions(lsfg4 PRIVATE LICHII_ENABLE_VTX_HLE=1)
+    endif()
+    target_compile_definitions(video_core PUBLIC HAS_LSFG4)
 endif()
 
 if (ENABLE_RESHADE)

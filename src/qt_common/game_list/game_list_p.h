@@ -25,6 +25,7 @@
 #include <QString>
 
 #include "common/common_types.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/string_util.h"
 #include "frontend_common/play_time_manager.h"
@@ -386,6 +387,12 @@ public:
             const QString path = QString::fromStdString(directory.path);
             icon_name = folder_exists ? "folder" : "bad_folder";
             setData(path, Qt::DisplayRole);
+            if (!folder_exists) {
+                setToolTip(Common::FS::ValidatePath(std::filesystem::path{path.toStdU16String()})
+                               ? QObject::tr("Cannot read this folder. Check its location and permissions.")
+                               : QObject::tr("Path too long. Shorten a folder name or move the folder "
+                                             "closer to the root of the drive."));
+            }
             break;
         }
         default:

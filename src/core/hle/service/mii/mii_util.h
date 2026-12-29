@@ -61,11 +61,6 @@ public:
         return Common::UUID::MakeRandomRFC4122V4();
     }
 
-    static Common::UUID GetDeviceId() {
-        // This should be nn::settings::detail::GetMiiAuthorId()
-        return Common::UUID::MakeDefault();
-    }
-
     template <typename T>
     static T GetRandomValue(T min, T max) {
         std::uniform_int_distribution<u64> distribution{u64(min), u64(max)};

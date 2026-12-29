@@ -156,7 +156,7 @@ public:
     void WriteTree(const VirtualDir& dir, const fs::path& dest, const VirtualDir& base = nullptr) {
         std::error_code ec;
         if (base == nullptr) {
-            fs::create_directories(dest, ec);
+            fs::create_directories(Common::FS::NativePath(dest), ec);
         }
         for (const auto& file : dir->GetFiles()) {
             CheckedName(file->GetName());
@@ -176,7 +176,7 @@ public:
 
     void WriteFile(const VirtualFile& file, const fs::path& dest) {
         std::error_code ec;
-        fs::create_directories(dest.parent_path(), ec);
+        fs::create_directories(Common::FS::NativePath(dest.parent_path()), ec);
         Common::FS::IOFile out{dest, Common::FS::FileAccessMode::Write};
         if (!out.IsOpen()) {
             throw DumpError(ExtractResult::IoError, "cannot create " + ToUtf8(dest));
@@ -473,9 +473,10 @@ std::optional<GameSource> ReadGameSource(const ContentProvider& provider,
     return source;
 }
 
-ExtractResult WriteDump(const GameSource& source, const fs::path& out_dir,
+ExtractResult WriteDump(const GameSource& source, const fs::path& output,
                         const std::function<void(const PackProgress&)>& progress,
                         const std::atomic_bool* cancel, std::string* error_out) {
+    const auto out_dir = Common::FS::NativePath(output, Common::FS::PathUsage::Tree);
     std::error_code ec;
     if (fs::exists(out_dir, ec)) {
         if (error_out) {
@@ -549,9 +550,10 @@ u64 ConvertSpaceNeeded(const GameSource& source) {
     return bytes;
 }
 
-PackResult ConvertToNup(const GameSource& source, const fs::path& archive, PackOptions options,
+PackResult ConvertToNup(const GameSource& source, const fs::path& output, PackOptions options,
                         const std::function<void(ConvertStep, const PackProgress&)>& progress,
                         const std::atomic_bool* cancel, std::string* error_out) {
+    const auto archive = Common::FS::NativePath(output, Common::FS::PathUsage::Tree);
     const auto fail = [&](PackResult result, std::string message) {
         if (error_out) {
             *error_out = std::move(message);

@@ -9,6 +9,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "common/fs/file.h"
+#include "common/fs/fs.h"
 #include "core/debugger/nx2_zip.h"
 #include "tests/common/temp_dir.h"
 
@@ -21,6 +23,21 @@ std::vector<u8> Bytes(std::string_view text) {
 }
 
 } // Anonymous namespace
+
+TEST_CASE("Write a bug report ZIP in a deep profile", "[core][nx2_zip][long-path]") {
+    namespace FS = Common::FS;
+    const Tests::TempDir directory{"lichii-zip"};
+    const auto root = directory / std::string(130, 'x') / std::string(130, 'y');
+    REQUIRE(FS::CreateDirs(root));
+    const auto path = root / "report.zip";
+    {
+        ZipWriter zip{path};
+        zip.Add(ZipWriter::Prepare("bundle.json", Bytes("{}"), false));
+        zip.Finish();
+    }
+    CHECK(FS::ReadStringFromFile(path, FS::FileType::BinaryFile).starts_with("PK\x03\x04"));
+    CHECK(FS::RemoveDirRecursively(root));
+}
 
 TEST_CASE("Bug bundle zip sizes match what is written", "[core][nx2_zip]") {
     const Tests::TempDir directory{"lichii-nx2-zip-test"};

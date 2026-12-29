@@ -250,6 +250,7 @@ jobs:
             -DLICHII_TESTS=ON \
             -DDYNARMIC_TESTS=ON \
             -DENABLE_QT=ON \
+            -DENABLE_LSFG4=ON \
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_CMD=ON \
             -DLICHII_ROOM=OFF \
@@ -290,6 +291,7 @@ jobs:
           cmake --build build --parallel "$(nproc)"
           echo "PR_OBJECTS_BUILT=true" >> "$GITHUB_ENV"
           test -x build/bin/renhdrum_tests
+          test -x build/bin/lsfg4_tests
           ccache --show-stats
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
           python3 tools/moc-cache/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"
@@ -737,6 +739,7 @@ jobs:
             -DLICHII_TESTS=ON \
             -DDYNARMIC_TESTS=ON \
             -DENABLE_QT=ON \
+            -DENABLE_LSFG4=ON \
             -DENABLE_QT_TRANSLATION=ON \
             -DLICHII_CMD=ON \
             -DLICHII_ROOM=OFF \
@@ -774,6 +777,7 @@ jobs:
           cmake --build build --parallel
           echo "PR_OBJECTS_BUILT=true" >> "$GITHUB_ENV"
           test -f build/bin/renhdrum_tests.exe
+          test -f build/bin/lsfg4_tests.exe
           ccache --show-stats -v
           ccache --evict-older-than "$(( $(date +%s) - start + 60 ))s"
           python tools/moc-cache/moc_cache.py --evict-older-than "$(( $(date +%s) - start + 60 ))s"

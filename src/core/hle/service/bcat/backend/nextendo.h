@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -45,7 +46,8 @@ using Contents = std::map<std::string, std::vector<u8>>;
 Contents ReadPackage(std::span<const u8> zip, u64 title_id);
 
 // Puts back the cache an install moved aside when it was cut off between its two renames, unless
-// target already holds directories. Runs whether or not Nextendo is on.
+// target already holds directories. Runs whether or not Nextendo is on. Does nothing while another
+// process holds the install lock.
 void RecoverInterrupted(const std::filesystem::path& target);
 
 // Writes contents as the cache folder target with the package hash, in a folder beside it that
@@ -72,7 +74,10 @@ enum class Outcome {
 
 // The update check before boot: installs the package into target when its SHA-256 differs from
 // the installed one or target holds no directories. Only a valid 200 package changes target.
-Outcome Update(u64 title_id, const std::filesystem::path& target, const Fetch& fetch);
+// The wait for another process's install ends at deadline.
+Outcome Update(u64 title_id, const std::filesystem::path& target, const Fetch& fetch,
+               std::chrono::steady_clock::time_point deadline =
+                   std::chrono::steady_clock::time_point::max());
 
 // <nand>/system/save/bcat/<TITLE ID>, the folder the bcat services read for title_id.
 std::filesystem::path CacheDirectory(u64 title_id);

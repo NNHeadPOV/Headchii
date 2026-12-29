@@ -104,6 +104,7 @@ struct VmaBudget;
     FEATURE(EXT, IndexTypeUint8, INDEX_TYPE_UINT8, index_type_uint8)                               \
     FEATURE(EXT, LineRasterization, LINE_RASTERIZATION, line_rasterization)                        \
     FEATURE(EXT, MeshShader, MESH_SHADER, mesh_shader)                                             \
+    FEATURE(EXT, PrimitiveRestartIndex, PRIMITIVE_RESTART_INDEX, primitive_restart_index)          \
     FEATURE(EXT, PrimitiveTopologyListRestart, PRIMITIVE_TOPOLOGY_LIST_RESTART,                    \
             primitive_topology_list_restart)                                                       \
     FEATURE(EXT, ProvokingVertex, PROVOKING_VERTEX, provoking_vertex)                              \
@@ -250,7 +251,8 @@ struct VmaBudget;
 // These features are not required but can be helpful for drivers that can use it.
 #define FOR_EACH_VK_OPTIONAL_FEATURE(FEATURE_NAME)                                                 \
     FEATURE_NAME(bit16_storage, uniformAndStorageBuffer16BitAccess)                                \
-    FEATURE_NAME(bit8_storage, uniformAndStorageBuffer8BitAccess)
+    FEATURE_NAME(bit8_storage, uniformAndStorageBuffer8BitAccess)                                  \
+    FEATURE_NAME(primitive_restart_index, primitiveRestartIndex)
 
 namespace VideoCommon {
 struct FramebufferTestAccess;
@@ -1032,6 +1034,12 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the device supports VK_KHR_image_format_list.
     bool IsKhrImageFormatListSupported() const {
         return extensions.image_format_list || instance_version >= VK_API_VERSION_1_2;
+    }
+
+    // Adapted from Eglantine src/video_core/vulkan_common/vulkan_device.h at d8eb780f8a (kraibse).
+    bool IsExtPrimitiveRestartIndexSupported() const {
+        return features.primitive_restart_index.primitiveRestartIndex &&
+               dld.vkCmdSetPrimitiveRestartIndexEXT != nullptr;
     }
 
     /// Returns true if the device supports VK_EXT_primitive_topology_list_restart.

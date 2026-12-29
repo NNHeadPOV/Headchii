@@ -17,13 +17,8 @@ bool NintendoFigurineDatabase::IsFull() const {
     return database_length >= MaxDatabaseLength;
 }
 
-StoreData NintendoFigurineDatabase::Get(std::size_t index) const {
-    StoreData store_data = miis.at(index);
-
-    // This hack is to make external database dumps compatible
-    store_data.SetDeviceChecksum();
-
-    return store_data;
+const StoreData& NintendoFigurineDatabase::Get(std::size_t index) const {
+    return miis.at(index);
 }
 
 u32 NintendoFigurineDatabase::GetCount(const DatabaseSessionMetadata& metadata) const {
@@ -130,7 +125,7 @@ Result NintendoFigurineDatabase::CheckIntegrity() {
         return ResultInvalidDatabaseChecksum;
     }
 
-    if (database_length >= MaxDatabaseLength) {
+    if (database_length > MaxDatabaseLength) {
         return ResultInvalidDatabaseLength;
     }
 

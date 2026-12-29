@@ -14,6 +14,10 @@ namespace Shader::Maxwell {
     throw NotImplementedException("Instruction {} is not implemented", opcode);
 }
 
+void TranslatorVisitor::ATOM_status(u64) {
+    ThrowNotImplemented(Opcode::ATOM_status);
+}
+
 void TranslatorVisitor::B2R(u64) {
     ThrowNotImplemented(Opcode::B2R);
 }
@@ -120,6 +124,10 @@ void TranslatorVisitor::KIL(u64) {
 
 void TranslatorVisitor::LD(u64) {
     ThrowNotImplemented(Opcode::LD);
+}
+
+void TranslatorVisitor::LDG_status(u64) {
+    ThrowNotImplemented(Opcode::LDG_status);
 }
 
 void TranslatorVisitor::LEPC(u64) {

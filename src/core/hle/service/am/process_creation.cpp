@@ -40,8 +40,9 @@ namespace {
 }
 
 [[nodiscard]] inline std::unique_ptr<Process> CreateProcessImpl(std::unique_ptr<Loader::AppLoader>& out_loader, Loader::ResultStatus& out_load_result, Core::System& system, FileSys::VirtualFile file, u64 program_id, u64 program_index) {
-    // Get the appropriate loader to parse this NCA.
-    out_loader = Loader::GetLoader(system, file, program_id, program_index);
+    if (!out_loader) {
+        out_loader = Loader::GetLoader(system, file, program_id, program_index);
+    }
     // Ensure we have a loader which can parse the NCA.
     if (out_loader) {
         // Try to load the process.

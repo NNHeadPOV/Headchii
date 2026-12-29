@@ -118,7 +118,7 @@ Parts are added in this order while they fit; those before the screenshot are sm
 | `refused_shaders.json` | While a game runs: the shaders Lichii could not translate since it started, schema below. Their draws and dispatches are skipped. It holds no shader code. |
 | `events.txt` | What happened since Lichii started: boots, failed loads, pauses, changed settings and sleep, with times in UTC. |
 | `threads-host.txt` | Every named thread (Windows) or every thread (Linux, macOS) of Lichii, looked at three times 0.5 s apart: CPU use and each different call stack. Frames are `module+0xoffset`; resolve them with `tools/nx2/symbolize.py` and the build, platform and build ID in `bundle.json` (see [symbols.md](symbols.md)). A list of the modules with their build IDs follows the stacks. On Linux, frames are return addresses found on the stack, so a few can be left over from earlier calls. |
-| `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder, kernel objects) and its call stack. See [What a guest thread waits for](#what-a-guest-thread-waits-for). |
+| `threads-guest.txt` | Every guest thread: priority, core, state, what it waits for (condition variable or arbiter key, lock and its holder, kernel objects) and its call stack. A suspended thread adds `(suspended: <reason>)`, such as `Debug` after a guest exception or `Process`, `Thread` and `System` for emulation and applet suspension. See [What a guest thread waits for](#what-a-guest-thread-waits-for). |
 | `stalls.txt` | Nightlies and test builds only: what every thread did during the last stalls. See [Stalls](#stalls). |
 | `crashes/<time>.txt` | Earlier sessions that ended in a crash or a lost GPU, at most five: build, game, crash lines and the last 48 KiB of the log. Lichii makes them at its next start and keeps them in `<log dir>/crash-records/`. |
 | `screenshot.png` | The presented frame, at most 1080 lines. |
@@ -147,6 +147,7 @@ t88 prio 44 core 0: Waiting (Synchronization) "MainThread"
 - Lichii names the thread that ends the wait only where the kernel knows it: a thread waited on to exit, or the holder of a lock (`lock 0x... held by t91`). Any thread or service can signal an event, so an event has none.
 - Threads that wait on the same condition variable or arbiter show the same `key`.
 - `Waiting (IPC)` waits for a service's reply or, in a thread that serves a light session, for the next request. The report doesn't say which service or session; the call stack often does.
+- A suspended thread shows its base state followed by `(suspended: <reason>)`, for example `Runnable (suspended: Debug)` after a guest exception suspended it for debugging. The scheduler holds the thread out of its queues until it is resumed. Multiple reasons are listed in the order `Process, Thread, Debug, Backtrace, Init, System`.
 
 The objects are read when the report is made. Nothing is recorded while the game runs. Like the rest of the thread list, this needs the scheduler lock, so a game that is stuck with that lock held has no `threads-guest.txt`, and `bundle.json` lists it under `incomplete`.
 

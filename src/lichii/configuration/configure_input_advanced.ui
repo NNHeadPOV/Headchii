@@ -2564,7 +2564,7 @@
                     <item>
                       <widget class="QCheckBox" name="joycon2_mouse_left">
                         <property name="toolTip">
-                          <string>Restart the game after changing hands. Hold middle-click to place and move the other Joy-Con 2 while the first stays down.</string>
+                          <string>A single Joy-Con 2 always uses its own side. For a pair, restart the game after changing hands. Hold middle-click to place and move the other Joy-Con 2 while the first stays down.</string>
                         </property>
                         <property name="text">
                           <string>Use left Joy-Con 2 for mouse mode</string>

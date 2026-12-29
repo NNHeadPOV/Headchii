@@ -157,6 +157,8 @@ private:
 
     void ProcessBindMethod(DmaPusher& dma_pusher, const MethodCall& method_call);
     void ProcessFenceActionMethod(DmaPusher& dma_pusher);
+    /// Passes the acquire if it is met, else suspends the channel on it (pending_acquire).
+    void AcquireOrSuspend(DmaPusher& dma_pusher, GPUVAddr address, u32 value, u32 operation);
     void ProcessSemaphoreAcquire(DmaPusher& dma_pusher, u32 methods_pending);
     void ProcessSemaphoreRelease(DmaPusher& dma_pusher);
     void ProcessSemaphoreTriggerMethod(DmaPusher& dma_pusher);

@@ -26,6 +26,7 @@
 #include "common/settings.h"
 #include "common/container_hash.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/engines/primitive_restart.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/gpu_split.h"
@@ -1738,8 +1739,27 @@ void MacroEngine::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u
         }
         return;
     }
-    const auto execute_variant = [&system, &maxwell3d, &parameters,
+    const auto execute_variant = [this, &system, &maxwell3d, &parameters,
                                   method](AnyCachedMacro& cached) {
+        const auto& regs = maxwell3d.regs;
+        if (regs.primitive_restart.enabled && regs.primitive_restart.index != ~0U &&
+            regs.index_buffer.format == Maxwell3D::Regs::IndexFormat::UnsignedInt &&
+            (std::holds_alternative<HLE_DrawIndexedIndirect>(cached) ||
+             std::holds_alternative<HLE_MultiDrawIndexedIndirectCount>(cached)) &&
+            maxwell3d.Rasterizer().NeedsRestartIndexRebase()) [[unlikely]] {
+            maxwell3d.RefreshParameters();
+            const size_t topology_word = std::holds_alternative<HLE_DrawIndexedIndirect>(cached) ? 0 : 2;
+            if (parameters.size() > topology_word) {
+                const auto topology = Engines::EffectiveTopology(
+                    regs, static_cast<Maxwell3D::Regs::PrimitiveTopology>(parameters[topology_word]));
+                if (Engines::CustomRestartIndex(regs.primitive_restart, topology,
+                                               regs.index_buffer.format) != ~0U) {
+                    MacroInterpreterImpl{uploaded_macro_code.at(method)}.Execute(
+                        system, maxwell3d, parameters, method);
+                    return;
+                }
+            }
+        }
         if (std::holds_alternative<MacroInterpreterImpl>(cached) ||
             std::holds_alternative<std::unique_ptr<DynamicCachedMacro>>(cached) ||
             Settings::values.disable_macro_hle) {

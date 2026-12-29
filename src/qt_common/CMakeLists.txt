@@ -86,6 +86,7 @@ endif()
 
 if (USE_DISCORD_PRESENCE)
     target_sources(qt_common PRIVATE
+        discord/activity.h
         discord/discord_impl.cpp
         discord/discord_impl.h
         discord/ipc/discord_ipc.cpp

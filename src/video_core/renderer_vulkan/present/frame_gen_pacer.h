@@ -28,8 +28,9 @@ class FrameGenPacer {
 public:
     /// blocked: of the time since the last call, how long the renderer waited for the present
     /// thread to free a frame.
-    [[nodiscard]] FrameGenPlan Plan(size_t capacity,
-                                    std::chrono::steady_clock::duration blocked = {});
+    [[nodiscard]] FrameGenPlan Plan(
+        size_t capacity, std::chrono::steady_clock::duration blocked = {},
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
     void Reset();
 
@@ -68,6 +69,7 @@ private:
     size_t probe_previous_limit{};
     size_t limit{};
     u32 probe_failures{};
+    Clock::duration burst_duration{};
 };
 
 } // namespace Vulkan

@@ -177,15 +177,14 @@ Result StoreData::Restore() {
     return ResultNotUpdated;
 }
 
-ValidationResult StoreData::IsValid() const {
+ValidationResult StoreData::IsValid(const Common::UUID& author_id) const {
     if (core_data.IsValid() != ValidationResult::NoErrors) {
         return core_data.IsValid();
     }
     if (data_crc != MiiUtil::CalculateCrc16(&core_data, sizeof(CoreData) + sizeof(Common::UUID))) {
         return ValidationResult::InvalidChecksum;
     }
-    const auto device_id = MiiUtil::GetDeviceId();
-    if (device_crc != MiiUtil::CalculateDeviceCrc16(device_id, sizeof(StoreData))) {
+    if (device_crc != MiiUtil::CalculateDeviceCrc16(author_id, sizeof(StoreData))) {
         return ValidationResult::InvalidChecksum;
     }
     return ValidationResult::NoErrors;
@@ -403,16 +402,15 @@ void StoreData::SetInvalidName() {
 
 void StoreData::SetChecksum() {
     SetDataChecksum();
-    SetDeviceChecksum();
+    SetDeviceChecksum(Common::UUID::MakeDefault());
 }
 
 void StoreData::SetDataChecksum() {
     data_crc = MiiUtil::CalculateCrc16(&core_data, sizeof(CoreData) + sizeof(Common::UUID));
 }
 
-void StoreData::SetDeviceChecksum() {
-    const auto device_id = MiiUtil::GetDeviceId();
-    device_crc = MiiUtil::CalculateDeviceCrc16(device_id, sizeof(StoreData));
+void StoreData::SetDeviceChecksum(const Common::UUID& author_id) {
+    device_crc = MiiUtil::CalculateDeviceCrc16(author_id, sizeof(StoreData));
 }
 
 Common::UUID StoreData::GetCreateId() const {

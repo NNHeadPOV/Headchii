@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <set>
 #include <thread>
@@ -21,6 +23,7 @@
 #include "core/file_sys/program_metadata.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
+#include "core/hle/kernel/k_event.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/service/nvdrv/core/container.h"
@@ -82,6 +85,55 @@ TEST_CASE("nvdrv file descriptors name one device each", "[core][nvdrv][nvdrv_fd
         module.GetContainer().CloseSession(session);
     };
     const auto& host1x = system.Host1x();
+
+    SECTION("a woken waiter can reuse its registered slot before Signal returns") {
+        auto& points = module.GetContainer().GetSyncpointManager();
+        const u32 id = points.AllocateSyncpoint(false);
+        SCOPE_EXIT { points.FreeSyncpoint(id); };
+        points.IncrementSyncpointMaxExt(id, 3);
+        const DeviceFD ctrl = module.Open("/dev/nvhost-ctrl", session);
+        SCOPE_EXIT { module.Close(ctrl); };
+        std::array<u8, 4> slot{};
+        REQUIRE(module.Ioctl1(ctrl, {.raw = 0xc004001f}, slot, slot) == NvResult::Success);
+        Kernel::KEvent* event{};
+        REQUIRE(module.QueryEvent(ctrl, 0, event) == NvResult::Success);
+        const auto wait = [&](u32 value) {
+            auto args = std::bit_cast<std::array<u8, 16>>(std::array<u32, 4>{id, value, 1000, 0});
+            return module.Ioctl1(ctrl, {.raw = 0xc010001e}, args, args);
+        };
+        std::barrier awake{2};
+        std::future<NvResult> rearm;
+        bool returned_during_signal = false;
+        int signals = 0;
+        event->SetSignalCallback([&] {
+            event->Clear(kernel);
+            if (++signals == 1) {
+                rearm = std::async(std::launch::async, [&] {
+                    awake.arrive_and_wait();
+                    return wait(2);
+                });
+                awake.arrive_and_wait();
+                returned_during_signal =
+                    rearm.wait_for(std::chrono::milliseconds{100}) == std::future_status::ready;
+            }
+        });
+        SCOPE_EXIT { event->SetSignalCallback({}); };
+        auto& host = system.Host1x().GetSyncpointManager();
+        REQUIRE(wait(1) == NvResult::Timeout);
+        CHECK(wait(2) == NvResult::BadParameter);
+        host.IncrementHost(id);
+        REQUIRE(rearm.valid());
+        CHECK_FALSE(returned_during_signal);
+        REQUIRE(rearm.get() == NvResult::Timeout);
+        CHECK(wait(3) == NvResult::BadParameter);
+        host.IncrementHost(id);
+        CHECK(signals == 2);
+        CHECK(wait(2) == NvResult::Success);
+        REQUIRE(wait(3) == NvResult::Timeout);
+        REQUIRE(module.Ioctl1(ctrl, {.raw = 0xc004001c}, slot, slot) == NvResult::Success);
+        host.IncrementHost(id);
+        CHECK(signals == 2);
+    }
 
     SECTION("a closed one names nothing, whatever is opened later") {
         // The second is a device only Switch 2 drivers use, which is opened on a path of its own.

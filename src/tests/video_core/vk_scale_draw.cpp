@@ -20,6 +20,7 @@
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
+#include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
@@ -142,29 +143,42 @@ private:
     Vulkan::vk::DeviceDispatch& dispatch;
 };
 
-/// A test device. Without S8_UINT it is made again on a driver that seems to have no such format.
+/// What the driver seems to do with S8_UINT.
+enum class S8Uint {
+    AsIs,
+    NoBlits,
+    Unsupported,
+};
+
+/// A test device, made again if the driver has to seem to support less of S8_UINT.
 struct TestDevice : VideoCore::Tests::VulkanTestDevice {
-    explicit TestDevice(bool has_s8_uint) {
-        if (has_s8_uint) {
+    explicit TestDevice(S8Uint s8_uint_) {
+        if (s8_uint_ == S8Uint::AsIs) {
             return;
         }
+        s8_uint = s8_uint_;
         get_format_properties = dld.vkGetPhysicalDeviceFormatProperties;
         dld.vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice physical, VkFormat format,
                                                      VkFormatProperties* properties) {
             get_format_properties(physical, format, properties);
             if (format == VK_FORMAT_S8_UINT) {
-                *properties = {};
+                if (s8_uint == S8Uint::Unsupported) {
+                    *properties = {};
+                }
+                properties->optimalTilingFeatures &=
+                    ~(VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT);
             }
         };
         const VkPhysicalDevice physical = device->GetPhysical();
         device.emplace(**instance, Vulkan::vk::PhysicalDevice(physical, dld), VK_NULL_HANDLE, dld);
     }
 
+    static inline S8Uint s8_uint;
     static inline PFN_vkGetPhysicalDeviceFormatProperties get_format_properties;
 };
 
 struct Harness {
-    explicit Harness(bool has_s8_uint = true) : test{has_s8_uint} {}
+    explicit Harness(S8Uint s8_uint = S8Uint::AsIs) : test{s8_uint} {}
 
     TestDevice test;
     DeviceWatch watch{*test.device};
@@ -281,7 +295,7 @@ TEST_CASE("A multisampled image whose upload fails gives its scratch image back"
 TEST_CASE("Stencil alone in a format with depth gets its layout with both aspects",
           "[video_core][vulkan][scale_draw]") {
     const bool upload = GENERATE(true, false);
-    Harness h{false};
+    Harness h{S8Uint::Unsupported};
     if (Vulkan::MaxwellToVK::SurfaceFormat(*h.test.device, Vulkan::FormatType::Optimal, false,
                                            PixelFormat::S8_UINT)
             .format == VK_FORMAT_S8_UINT) {
@@ -324,11 +338,27 @@ TEST_CASE("A new scaled image that is drawn gets its layout first",
     CHECK(std::ranges::count(layouts, VK_IMAGE_LAYOUT_UNDEFINED) == 1);
 }
 
-TEST_CASE("Nothing is recorded for the scaled image of stencil alone, which is not scaled",
+TEST_CASE("Stencil alone that can't be scaled with a blit is refused a scaled image",
           "[video_core][vulkan][scale_draw]") {
+    const auto [samples, s8_uint] =
+        GENERATE(std::pair{4U, S8Uint::AsIs}, std::pair{4U, S8Uint::Unsupported},
+                 std::pair{1U, S8Uint::NoBlits});
+    CAPTURE(samples, s8_uint);
     const ScopedResolution resolution{Settings::ResolutionSetup::Res2X};
-    Harness h;
-    Vulkan::Image image(h.runtime, MultisampledInfo(PixelFormat::S8_UINT), 0x10000000, 0);
+    Harness h{s8_uint};
+    VideoCommon::ImageInfo info = MultisampledInfo(PixelFormat::S8_UINT);
+    info.num_samples = samples;
+    const VkFormat format =
+        Vulkan::MaxwellToVK::SurfaceFormat(*h.test.device, Vulkan::FormatType::Optimal, false,
+                                           PixelFormat::S8_UINT)
+            .format;
+    if (s8_uint == S8Uint::Unsupported && format == VK_FORMAT_S8_UINT) {
+        SKIP("No format with depth and stencil can take the place of S8_UINT");
+    }
+    if (s8_uint == S8Uint::NoBlits && format != VK_FORMAT_S8_UINT) {
+        SKIP("The driver has no S8_UINT");
+    }
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
     REQUIRE_FALSE(image.OutOfMemory());
     h.runtime.TransitionImageLayout(image);
     const VkImage original = image.Handle();
@@ -336,11 +366,145 @@ TEST_CASE("Nothing is recorded for the scaled image of stencil alone, which is n
     REQUIRE_FALSE(h.watch.OldLayouts(original).empty());
     const size_t images = h.watch.BarrierImages();
     REQUIRE_FALSE(image.ScaleUp());
-    // The scaled image was made: it is the draw into it that was turned down
-    REQUIRE(image.HasScaled());
+    // The texture cache keeps the targets bound with it at their own size, and doesn't ask again
+    CHECK(image.scale_refused);
+    CHECK_FALSE(image.HasScaled());
+    CHECK_FALSE(image.IsRescaled());
     CHECK(image.Handle() == original);
     h.Finish();
     CHECK(h.watch.BarrierImages() == images);
+}
+
+TEST_CASE("Stencil alone is scaled where a blit can do it", "[video_core][vulkan][scale_draw]") {
+    const ScopedResolution resolution{Settings::ResolutionSetup::Res2X};
+    Harness h;
+    const VkFormat format =
+        Vulkan::MaxwellToVK::SurfaceFormat(*h.test.device, Vulkan::FormatType::Optimal, false,
+                                           PixelFormat::S8_UINT)
+            .format;
+    if (!h.test.device->IsFormatSupported(
+            format, VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT,
+            Vulkan::FormatType::Optimal)) {
+        SKIP("The driver can't blit the format");
+    }
+    VideoCommon::ImageInfo info = MultisampledInfo(PixelFormat::S8_UINT);
+    info.num_samples = 1;
+    Vulkan::Image image(h.runtime, info, 0x10000000, 0);
+    REQUIRE_FALSE(image.OutOfMemory());
+    h.runtime.TransitionImageLayout(image);
+    const VkImage original = image.Handle();
+    CHECK(image.ScaleUp());
+    CHECK_FALSE(image.scale_refused);
+    CHECK(image.IsRescaled());
+    CHECK(image.Handle() != original);
+    h.Finish();
+}
+
+TEST_CASE("DrawTexture clips flipped ends and rejects reversed scissors",
+          "[video_core][vulkan][scale_draw][draw_texture_bounds]") {
+    using Regs = Tegra::Engines::Maxwell3D::Regs;
+    Regs regs{};
+    Vulkan::DrawTextureState state;
+    SECTION("disabled scissor still clips either negative end") {
+        const bool flip_x = GENERATE(false, true);
+        const Vulkan::Region2D dst{{32, 32}, {flip_x ? -4 : 8, flip_x ? 8 : -4}};
+        REQUIRE(Vulkan::ClipDrawTexture(state, dst, regs, false));
+        REQUIRE(state.scissor);
+        CHECK(state.scissor->offset.x == (flip_x ? 0 : 8));
+        CHECK(state.scissor->offset.y == (flip_x ? 8 : 0));
+        CHECK(state.scissor->extent.width == (flip_x ? 32 : 24));
+        CHECK(state.scissor->extent.height == (flip_x ? 24 : 32));
+    }
+    SECTION("a reversed guest axis gives an empty intersection") {
+        const bool reverse_x = GENERATE(false, true);
+        const ScopedResolution resolution{Settings::ResolutionSetup::Res1_2X};
+        const bool rescaled = GENERATE(false, true);
+        regs.window_origin.mode.Assign(Regs::WindowOrigin::Mode::UpperLeft);
+        auto& scissor = regs.scissor_test[0];
+        scissor.enable = 1;
+        scissor.min_x.Assign(32);
+        scissor.min_y.Assign(32);
+        scissor.max_x.Assign(reverse_x ? 16 : 48);
+        scissor.max_y.Assign(reverse_x ? 48 : 16);
+        CHECK_FALSE(Vulkan::ClipDrawTexture(state, {{0, 0}, {64, 64}}, regs, rescaled));
+    }
+}
+
+TEST_CASE("DrawTexture scales an edge outside the target without moving it inside",
+          "[video_core][vulkan][scale_draw][draw_texture_bounds]") {
+    SECTION("scaling up") {
+        const ScopedResolution resolution{Settings::ResolutionSetup::Res2X};
+        CHECK(Vulkan::ScaleDrawTextureEdge(-16, false) == -16);
+        CHECK(Vulkan::ScaleDrawTextureEdge(-16, true) == -32);
+        CHECK(Vulkan::ScaleDrawTextureEdge(0, true) == 0);
+        CHECK(Vulkan::ScaleDrawTextureEdge(8, true) == 16);
+
+        const Tegra::Engines::Maxwell3D::Regs regs{};
+        const Vulkan::Region2D dst{
+            {Vulkan::ScaleDrawTextureEdge(-16, true), Vulkan::ScaleDrawTextureEdge(0, true)},
+            {Vulkan::ScaleDrawTextureEdge(8, true), Vulkan::ScaleDrawTextureEdge(8, true)}};
+        Vulkan::DrawTextureState state;
+        REQUIRE(Vulkan::ClipDrawTexture(state, dst, regs, true));
+        REQUIRE(state.scissor);
+        CHECK(state.scissor->offset.x == 0);
+        CHECK(state.scissor->extent.width == 16);
+    }
+    SECTION("scaling down") {
+        const ScopedResolution resolution{Settings::ResolutionSetup::Res1_2X};
+        CHECK(Vulkan::ScaleDrawTextureEdge(-16, true) == -8);
+        CHECK(Vulkan::ScaleDrawTextureEdge(-1, true) == -1);
+        CHECK(Vulkan::ScaleDrawTextureEdge(1, true) == 1);
+    }
+}
+
+TEST_CASE("DrawTexture takes the mask and blending of the target it writes",
+          "[video_core][vulkan][scale_draw][draw_texture_target]") {
+    using Regs = Tegra::Engines::Maxwell3D::Regs;
+    Regs regs{};
+    const u32 mapped = GENERATE(0u, 1u);
+    regs.rt_control.count.Assign(2);
+    regs.rt_control.target0.Assign(mapped);
+    regs.color_mask[0].raw = 0x1111;
+    regs.color_mask[1].raw = 0x0001;
+    regs.blend.enable[0] = 1;
+    regs.blend.enable[1] = 0;
+    regs.blend.color_op = Regs::Blend::Equation::Add_D3D;
+    regs.blend.alpha_op = Regs::Blend::Equation::Add_D3D;
+    regs.blend.color_source = Regs::Blend::Factor::One_D3D;
+    regs.blend.alpha_source = Regs::Blend::Factor::One_D3D;
+    regs.blend.color_dest = Regs::Blend::Factor::One_D3D;
+    regs.blend.alpha_dest = Regs::Blend::Factor::One_D3D;
+    regs.blend_color.r = 0.25f;
+
+    Vulkan::DrawTextureState state;
+    Vulkan::SetDrawTextureBlend(state, regs, false);
+    Vulkan::FixedPipelineState::BlendingAttachment written;
+    written.Refresh(regs, 0);
+    CHECK(state.blend_attachment == written.raw);
+    CHECK((state.blend_attachment & 0xf) == 0xf);
+    CHECK(state.blend_constants[0] == 0.25f);
+}
+
+TEST_CASE("DrawTexture clips the scissor without changing its sampling rectangle",
+          "[video_core][vulkan][scale_draw][draw_texture]") {
+    Vulkan::DrawTextureState state;
+    const VideoCommon::Region2D dst{{24, 24}, {40, 40}};
+    REQUIRE(state.Clip(dst, {{29, 28}, {7, 8}}));
+    REQUIRE(state.scissor);
+    CHECK(state.scissor->offset.x == 29);
+    CHECK(state.scissor->offset.y == 28);
+    CHECK(state.scissor->extent.width == 7);
+    CHECK(state.scissor->extent.height == 8);
+    REQUIRE(state.Clip(dst, {{0, 0}, {64, 64}}));
+    CHECK_FALSE(state.scissor);
+    CHECK_FALSE(state.Clip(dst, {{0, 0}, {24, 40}}));
+    CHECK_FALSE(state.Clip(dst, {{25, 25}, {1, 0}}));
+    REQUIRE(state.Clip({{32, 32}, {-4, -8}}, {{0, 4}, {64, 64}}));
+    REQUIRE(state.scissor);
+    CHECK(state.scissor->offset.x == 0);
+    CHECK(state.scissor->offset.y == 4);
+    CHECK(state.scissor->extent.width == 32);
+    CHECK(state.scissor->extent.height == 28);
 }
 
 TEST_CASE("Images are scaled into framebuffers of their size", "[video_core][vulkan][scale_draw]") {

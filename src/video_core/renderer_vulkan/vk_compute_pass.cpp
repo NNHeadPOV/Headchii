@@ -30,6 +30,7 @@
 #include "video_core/host_shaders/vulkan_depth_stencil_pack_comp_spv.h"
 #include "video_core/host_shaders/vulkan_depth_stencil_reinterpret_comp_spv.h"
 #include "video_core/host_shaders/vulkan_quad_indexed_comp_spv.h"
+#include "video_core/host_shaders/vulkan_restart_index_comp_spv.h"
 #include "video_core/host_shaders/vulkan_uint8_comp_spv.h"
 #include "video_core/host_shaders/vulkan_vertex_repack_comp_spv.h"
 #include "video_core/host_shaders/vulkan_block_linear_swizzle_2d_comp_spv.h"
@@ -551,6 +552,57 @@ void DepthStencilInterleavePass::Convert(VkBuffer buffer, VkDeviceSize guest_off
             cmdbuf.Dispatch(groups, 1, 1);
         });
     }
+}
+
+RestartIndexPass::RestartIndexPass(const Device& device_, Scheduler& scheduler_,
+                                   DescriptorPool& descriptor_pool, StagingBufferPool& staging_pool_,
+                                   ComputePassDescriptorQueue& queue)
+    : ComputePass(device_, scheduler_, descriptor_pool, INPUT_OUTPUT_DESCRIPTOR_SET_BINDINGS,
+                  INPUT_OUTPUT_DESCRIPTOR_UPDATE_TEMPLATE, INPUT_OUTPUT_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<sizeof(u32) * 4>, VULKAN_RESTART_INDEX_COMP_SPV),
+      scheduler{scheduler_}, staging_pool{staging_pool_}, descriptor_queue{queue} {}
+
+std::pair<VkBuffer, VkDeviceSize> RestartIndexPass::Assemble(VkBuffer source, u32 offset, u32 size,
+                                                            u32 width, u32 marker) {
+    const u32 count = size / width;
+    const auto output_size = count * sizeof(u32);
+    if (!source || !count || count > (1U << 24) || offset % width != 0) {
+        return {};
+    }
+    const auto alignment = (std::max)(VkDeviceSize{4}, device.GetStorageBufferAlignment());
+    const VkDeviceSize base = Common::AlignDown(VkDeviceSize{offset}, alignment);
+    const u32 bias = static_cast<u32>(offset - base);
+    const auto staging = staging_pool.Request(output_size, MemoryUsage::DeviceLocal);
+    descriptor_queue.Acquire(scheduler, 2);
+    descriptor_queue.AddBuffer(source, base, Common::AlignUp(bias + count * width, 4U));
+    descriptor_queue.AddBuffer(staging.buffer, staging.offset, output_size);
+    const void* data = descriptor_queue.UpdateData();
+    scheduler.RequestOutsideRenderPassOperationContext();
+    const auto groups = (std::min)(Common::DivCeil(count, 128U), device.GetMaxComputeWorkGroupCount()[0]);
+    scheduler.Record([this, data, bias, width, marker, count, groups](vk::CommandBuffer cmdbuf) {
+        const VkMemoryBarrier before{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, before);
+        const auto set = descriptor_allocator.Commit();
+        device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, data);
+        cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+        cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+        const std::array<u32, 4> constants{bias, width, marker, count};
+        cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
+        cmdbuf.Dispatch(groups, 1, 1);
+        const VkMemoryBarrier after{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_INDEX_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, after);
+    });
+    return {staging.buffer, staging.offset};
 }
 
 Uint8Pass::Uint8Pass(const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool,

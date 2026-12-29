@@ -43,6 +43,14 @@ public:
         return control.backing_size;
     }
 
+    void FailPosixBackingResize() {
+        control.fail_posix_backing_resize = true;
+    }
+
+    size_t PosixBackingResizeAttempts() const {
+        return control.posix_backing_resize_attempts;
+    }
+
     size_t FastmemAttempts() const {
         return control.fastmem_attempts;
     }

@@ -649,6 +649,7 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
       guest_descriptor_queue{&guest_descriptor_queue_}, arena{device_, scheduler_},
       quad_index_pass(device, scheduler, descriptor_pool, staging_pool,
                       compute_pass_descriptor_queue),
+      restart_descriptors{descriptor_pool}, restart_queue{compute_pass_descriptor_queue},
       multi_range_buffers(device_) {
     const VkDriverIdKHR driver_id = device.GetDriverID();
     const bool enable_vertex_repack = VertexRepackEnabled();
@@ -1423,16 +1424,32 @@ bool BufferCacheRuntime::BindMultiRangeTextureBuffer(u64 key, u32 offset, u32 si
 }
 
 void BufferCacheRuntime::BindIndexBuffer(PrimitiveTopology topology, IndexFormat index_format,
-                                         u32 base_vertex, u32 num_indices, VkBuffer buffer,
-                                         u32 offset, [[maybe_unused]] u32 size) {
+                                         u32 first, u32 num_indices, VkBuffer buffer,
+                                         u32 offset, u32 size, u32 restart) {
     VkIndexType vk_index_type = MaxwellToVK::IndexFormat(index_format);
     VkDeviceSize vk_offset = offset;
     VkBuffer vk_buffer = buffer;
-    if (topology == PrimitiveTopology::Quads || topology == PrimitiveTopology::QuadStrip) {
+    if (restart != ~0U && buffer != VK_NULL_HANDLE) [[unlikely]] {
+        if (device.IsExtPrimitiveRestartIndexSupported() &&
+            (index_format != IndexFormat::UnsignedByte || device.IsExtIndexTypeUint8Supported())) {
+            arena.BindRestartIndex(buffer, offset, vk_index_type, restart);
+            return;
+        }
+        const BufferArena::ImmediateScope immediate{arena};
+        if (!restart_pass) {
+            restart_pass = std::make_unique<RestartIndexPass>(
+                device, scheduler, restart_descriptors, staging_pool, restart_queue);
+        }
+        vk_index_type = VK_INDEX_TYPE_UINT32;
+        const u32 width = 1U << static_cast<u32>(index_format);
+        const u32 skip = (std::min)(first, size / width) * width;
+        std::tie(vk_buffer, vk_offset) =
+            restart_pass->Assemble(buffer, offset + skip, size - skip, width, restart);
+    } else if (topology == PrimitiveTopology::Quads || topology == PrimitiveTopology::QuadStrip) {
         vk_index_type = VK_INDEX_TYPE_UINT32;
         const BufferArena::ImmediateScope immediate{arena};
         std::tie(vk_buffer, vk_offset) =
-            quad_index_pass.Assemble(index_format, num_indices, base_vertex, buffer, offset,
+            quad_index_pass.Assemble(index_format, num_indices, first, buffer, offset,
                                      topology == PrimitiveTopology::QuadStrip);
     } else if (vk_index_type == VK_INDEX_TYPE_UINT8_EXT && !device.IsExtIndexTypeUint8Supported()) {
         vk_index_type = VK_INDEX_TYPE_UINT16;

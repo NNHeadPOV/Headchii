@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <climits>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -17,6 +18,7 @@
 #include "common/fs/fs_android.h"
 #endif
 #include "common/fs/fs_paths.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 
@@ -43,16 +45,6 @@
 #include <CoreFoundation/CFURL.h>    // Used in GetBundleDirectory()
 #ifdef availability
 #undef availability
-#endif
-#endif
-
-#ifndef MAX_PATH
-#ifdef _WIN32
-// This is the maximum number of UTF-16 code units permissible in Windows file paths
-#define MAX_PATH 260
-#else
-// This is the maximum number of UTF-8 code units permissible in all other OSes' file paths
-#define MAX_PATH 1024
 #endif
 #endif
 
@@ -223,13 +215,20 @@ bool ValidatePath(const fs::path& path) {
     }
 
 #ifdef _WIN32
-    if (path.u16string().size() >= MAX_PATH) {
+    const bool too_long = path.native().size() > 255 && NativePath(path).native().size() >= 32767;
+#elif defined(PATH_MAX)
+    const bool too_long = path.native().size() >= PATH_MAX;
+#else
+    const bool too_long = false;
+#endif
+    if (too_long) {
         LOG_ERROR(Common_Filesystem, "Input path is too long, path={}", PathToUTF8String(path));
         return false;
     }
-#else
-    if (path.u8string().size() >= MAX_PATH) {
-        LOG_ERROR(Common_Filesystem, "Input path is too long, path={}", PathToUTF8String(path));
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    if (path.native().size() > 255 &&
+        std::ranges::any_of(path, [](const fs::path& part) { return part.native().size() > 255; })) {
+        LOG_ERROR(Common_Filesystem, "File or folder name is too long, path={}", PathToUTF8String(path));
         return false;
     }
 #endif
@@ -333,14 +332,20 @@ void CreateEdenPaths() {
 #ifdef _WIN32
 
 fs::path GetExeDirectory() {
-    wchar_t exe_path[MAX_PATH];
-
-    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) {
-        LOG_ERROR(Common_Filesystem,
-                  "Failed to get the path to the executable of the current process");
+    std::wstring exe_path(MAX_PATH, L'\0');
+    for (;;) {
+        const auto length = GetModuleFileNameW(nullptr, exe_path.data(),
+                                               static_cast<DWORD>(exe_path.size()));
+        if (!length) {
+            LOG_ERROR(Common_Filesystem, "Failed to get the path to the executable");
+            return {};
+        }
+        if (length < exe_path.size()) {
+            exe_path.resize(length);
+            return fs::path{exe_path}.parent_path();
+        }
+        exe_path.resize(exe_path.size() * 2);
     }
-
-    return fs::path{exe_path}.parent_path();
 }
 
 fs::path GetAppDataRoamingDirectory() {

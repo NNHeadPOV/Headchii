@@ -32,6 +32,7 @@
 #include <array>
 
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/theme.h"
@@ -1255,7 +1256,7 @@ void ArchiveConvertDialog::UpdateSpace() {
     const u64 available = Common::FS::GetFreeSpaceSize(archive.parent_path());
     std::error_code ec;
     QString problem;
-    if (std::filesystem::exists(archive, ec)) {
+    if (std::filesystem::exists(Common::FS::NativePath(archive), ec)) {
         problem = tr("A file with this name already exists.");
     } else if (format == Format::Nup && available < needed) {
         problem = tr("Not enough free space on this drive.");
@@ -2152,7 +2153,7 @@ NupExtractDialog::NupExtractDialog(const std::filesystem::path& archive_,
     SetHeader(QStringLiteral("folder-open"),
               tr("Unpacks the archive into loose files. The .nup stays as it is."));
     std::error_code ec;
-    needed = std::filesystem::file_size(archive, ec);
+    needed = std::filesystem::file_size(Common::FS::NativePath(archive), ec);
     if (ec) {
         needed = 0;
     }
@@ -2233,7 +2234,7 @@ void NupExtractDialog::UpdateSpace() {
     const u64 available = Common::FS::GetFreeSpaceSize(target.parent_path());
     std::error_code ec;
     QString problem;
-    if (std::filesystem::exists(target, ec)) {
+    if (std::filesystem::exists(Common::FS::NativePath(target), ec)) {
         problem = tr("This folder already exists.");
     } else if (available < needed) {
         problem = tr("Not enough free space on this drive.");

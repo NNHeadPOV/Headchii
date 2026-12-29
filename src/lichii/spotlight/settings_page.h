@@ -160,6 +160,7 @@ public:
     /// Adds a hand-built widget, such as a list or a card grid, to the section that lists `key`.
     bool AddAdvancedWidget(int category, const QString& key, QWidget* widget,
                            const QString& search_text);
+    void SetAdvancedWidgetVisible(int category, QWidget* widget, bool visible);
     /// Adds a widget with its own surfaces at the end of a tab. The search finds it by its
     /// "searchText" property.
     void AddToTab(int category, const QString& tab, QWidget* widget);

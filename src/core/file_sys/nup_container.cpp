@@ -47,8 +47,8 @@
 #include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
-#include "core/file_sys/patch_manager.h"
 #include "core/file_sys/program_metadata.h"
+#include "core/file_sys/update_switch.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 
 namespace FileSys {
@@ -856,6 +856,7 @@ NupContainer::NupContainer(VirtualFile file_, std::size_t memory_cache_cap,
     cache->spill_dir = spill_dir_.empty()
                            ? Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "nup"
                            : std::move(spill_dir_);
+    cache->spill_dir = Common::FS::NativePath(cache->spill_dir, Common::FS::PathUsage::Tree);
     static std::once_flag sweep;
     std::call_once(sweep, [dir = cache->spill_dir] { RemoveSpillsOfEndedRuns(dir); });
     if (file == nullptr) {
@@ -987,6 +988,8 @@ bool NupContainer::Parse() {
     }
 
     files.resize(header.file_count);
+    u64 mismatched = 0;
+    std::size_t first_mismatched = 0;
     for (u64 i = 0; i < header.file_count; ++i) {
         FileRecord record{};
         std::memcpy(&record, base + pos, sizeof(record));
@@ -1009,6 +1012,19 @@ bool NupContainer::Parse() {
         files[i].extent_offset = record.extent_offset;
         files[i].extent_size = record.extent_size;
         files[i].codec = record.codec;
+        // A raw file is stored as is, so its extent should be exactly its size (the writer aligns
+        // where an extent starts, not its length). The extent lies in the file and OpenFile reads
+        // it whole, so the game can still run; VerifyIntegrity refuses it.
+        if (record.codec == CodecRaw && record.size != record.extent_size && mismatched++ == 0) {
+            first_mismatched = i;
+        }
+    }
+    if (mismatched != 0) {
+        const FileNode& first = files[first_mismatched];
+        LOG_WARNING(Loader,
+                    "NUP: {} uncompressed files record a size other than their stored length, the "
+                    "first {} ({} bytes, {} stored). Using the stored length.",
+                    mismatched, first.name, first.size, first.extent_size);
     }
 
     children.resize(children_bytes / sizeof(u32));

@@ -33,6 +33,7 @@
 #include "common/fs/file_lock.h"
 #include "common/settings.h"
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/game_presets.h"
 #include "common/host_memory.h"
@@ -59,6 +60,7 @@
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_refused_shaders.h"
+#include "video_core/nx2_render_progress.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/oot_network.h"
 #include "video_core/pipeline_cache_files.h"
@@ -958,6 +960,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         // The arrays are indexed per invocation, which needs nonuniform indexing to be defined.
         .support_handle_table_arrays = device.IsSampledImageArrayNonUniformIndexingSupported(),
         .needs_lrz_disable = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
+        .needs_merge_leftover_removal = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
         .needs_typeless_read_formats = !formatless_reads,
         .support_storage_image_extended_formats = device.IsStorageImageExtendedFormatsSupported(),
         .index_storage_buffer_array = profile.select_global_memory_buffer &&
@@ -1440,7 +1443,7 @@ ComputePipelineLookupKey PipelineCache::DispatchLookupKey(
 ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentComputePipeline");
 
-    const ShaderInfo* const shader{ComputeShader()};
+    const auto shader{ComputeShader()};
     if (!shader) {
         return nullptr;
     }
@@ -1465,6 +1468,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
                 it = FindComputePipeline(compute_cache, lookup);
             }
         } else {
+            const VideoCommon::Nx2PipelineHold hold;
             std::optional<std::chrono::steady_clock::duration> waited;
             if (auto prebuilt = scheduled_compute_prebuild->Take(key, &waited)) {
                 if (waited) {
@@ -1480,7 +1484,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
     }
     const bool is_new{it == compute_cache.end()};
     if (is_new) {
-        auto created{CreateComputePipeline(key, shader)};
+        auto created{CreateComputePipeline(key, shader.get())};
         const auto stored_key =
             created.pipeline ? TranslatedComputeKey(lookup, created.depends_on_local_memory_layout)
                              : lookup;
@@ -1521,7 +1525,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
         // apart from the rebuilds PublishComputeRebuild counts.
         const u32 rebuilds = entry->rebuilds;
         const u32 retries = entry->handle_bank_retries + 1;
-        replace(CreateComputePipeline(key, shader));
+        replace(CreateComputePipeline(key, shader.get()));
         entry->rebuilds = rebuilds;
         entry->handle_bank_retries = retries;
     } else if (!entry->null_pointer_slots.empty() && entry->rebuilds < MaxComputeRebuilds &&
@@ -1529,7 +1533,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
         // The translation dropped accesses through a pointer that was null back then. Which slots
         // the game fills depends on the area, so the new one keeps binding every pointer this one
         // binds, null now or not: a null pointer binds nothing.
-        auto rebuilt{CreateComputePipeline(key, shader, entry->mapped_pointers)};
+        auto rebuilt{CreateComputePipeline(key, shader.get(), entry->mapped_pointers)};
         // The current translation keeps running until the new one's driver compile is done.
         if (rebuilt.pipeline && entry->pipeline && !rebuilt.pipeline->IsBuilt()) {
             entry->pending_rebuild =
@@ -1587,7 +1591,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
 
 ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::UnlentComputePipeline");
-    const ShaderInfo* const shader{KnownComputeShader()};
+    const auto shader{KnownComputeShader()};
     if (!shader) {
         return nullptr;
     }
@@ -1605,7 +1609,7 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
     if (!entry.pipeline || entry.pending_rebuild ||
         (!entry.null_pointer_slots.empty() && entry.rebuilds < MaxComputeRebuilds &&
          StaleNullPointerSlot(entry)) ||
-        !KnownComputeShaderChecks(shader)) {
+        !KnownComputeShaderChecks(shader.get())) {
         return nullptr;
     }
     native_key = shader->lowered_native ? shader->lowered_native->native_program_key : 0;
@@ -1652,7 +1656,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     namespace StutterTrace = VideoCommon::StutterTrace;
     const auto load_begin = std::chrono::steady_clock::now();
     StutterTrace::BootMarker("shader_load_begin");
-    const auto shader_dir{Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir)};
+    const auto shader_dir = Common::FS::NativePath(
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir), Common::FS::PathUsage::Tree);
     const auto base_dir{shader_dir / fmt::format("{:016x}", title_id)};
     if (!Common::FS::CreateDir(shader_dir) || !Common::FS::CreateDir(base_dir)) {
         LOG_ERROR(Common_Filesystem, "Failed to create pipeline cache directories");
@@ -3256,6 +3261,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     }
     ReportNewPipelineKey(graphics_key);
     if (scheduled_prebuild && !skip_mesh) {
+        const VideoCommon::Nx2PipelineHold hold;
         std::optional<std::chrono::steady_clock::duration> waited;
         built = scheduled_prebuild->Take(graphics_key, &waited);
         if (waited) {
@@ -3349,7 +3355,7 @@ VideoCommon::DepthFeedback PipelineCache::CurrentDepthFeedback() const noexcept 
     if (graphics_key.unique_hashes[vertex_index] == 0) {
         return VideoCommon::DepthFeedback::None;
     }
-    const VideoCommon::ShaderInfo* const info = shader_infos[vertex_index];
+    const auto& info = shader_infos[vertex_index];
     if (!info || !info->lowered_native) {
         return VideoCommon::DepthFeedback::None;
     }
@@ -3664,7 +3670,8 @@ GraphicsPipeline* PipelineCache::BuiltPipeline(GraphicsPipeline* pipeline) noexc
 }
 
 bool PipelineCache::SkipUnbuiltDispatch(ComputePipeline& pipeline, bool outputs_hold_gpu_data) {
-    if (!use_asynchronous_shaders) {
+    if (!use_asynchronous_shaders ||
+        DispatchMustRun(Settings::GetCurrentProgramID(), pipeline.ShaderHash())) {
         return false;
     }
     const NativePendingMode mode = NativeMode();
@@ -5052,6 +5059,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     const VideoCommon::EvictedPointerSlots::Slots* keep_pointers, bool evicted) {
     const VideoCommon::Nx2Profile::Scope profile_scope{
         VideoCommon::Nx2Profile::Zone::GraphicsPipelineMiss};
+    const VideoCommon::Nx2PipelineHold hold;
     const auto begin = std::chrono::steady_clock::now();
     const RuntimeBuild kind = evicted ? RuntimeBuild::Evicted
                               : disk_pipelines.contains(graphics_key.Hash())
@@ -5106,6 +5114,7 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipe
                                                                std::span<const u64> keep_pointers) {
     const VideoCommon::Nx2Profile::Scope profile_scope{
         VideoCommon::Nx2Profile::Zone::ComputePipelineMiss};
+    const VideoCommon::Nx2PipelineHold hold;
     const auto begin = std::chrono::steady_clock::now();
     const auto report = MakeRuntimePipelineReportGuard([&] {
         ReportRuntimePipeline(RuntimeBuild::Compute, std::chrono::steady_clock::now() - begin,

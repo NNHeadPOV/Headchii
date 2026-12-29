@@ -212,14 +212,19 @@ bool Config::WriteToIni() const {
     // write: a process that ends during the save keeps the old config. A config behind a symlink
     // is written at the link's target, and a config that exists but can't be written is kept.
     std::error_code error;
-    std::filesystem::path target{FS::ToU8String(config_loc)};
-    for (int links = 0; links < 40 && std::filesystem::is_symlink(target, error); ++links) {
-        const std::filesystem::path link = std::filesystem::read_symlink(target, error);
+    std::filesystem::path location{FS::ToU8String(config_loc)};
+    for (int links = 0; links < 40; ++links) {
+        const auto path = FS::NativePath(location);
+        if (!std::filesystem::is_symlink(path, error)) {
+            break;
+        }
+        const auto link = std::filesystem::read_symlink(path, error);
         if (error) {
             break;
         }
-        target = link.is_absolute() ? link : target.parent_path() / link;
+        location = link.is_absolute() ? link : location.parent_path() / link;
     }
+    const auto target = FS::NativePath(location);
 #ifdef _WIN32
     const bool writable = _waccess(target.c_str(), 2) == 0;
 #else
@@ -239,6 +244,7 @@ bool Config::WriteToIni() const {
         temporary = target;
 #ifdef _WIN32
         temporary += fmt::format(".tmp.{}.{}", _getpid(), save_serial++);
+        temporary = FS::NativePath(temporary);
         fp = _wfopen(temporary.c_str(), L"wbx");
 #else
         temporary += fmt::format(".tmp.{}.{}", getpid(), save_serial++);
@@ -328,7 +334,7 @@ void Config::SetUpIni() {
     // Only WriteToIni creates files, under the same lock as subsequent saves.
     // In particular, a new input profile need not reserve its name on disk.
     std::error_code error;
-    const std::filesystem::path path{FS::ToU8String(config_loc)};
+    const auto path = FS::NativePath(FS::ToU8String(config_loc));
     const auto entry = std::filesystem::symlink_status(path, error);
     // A missing link target can be created on save, but the link itself
     // identifies an existing profile. Only seed a genuinely absent entry.

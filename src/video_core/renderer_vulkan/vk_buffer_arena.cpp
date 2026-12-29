@@ -214,6 +214,11 @@ void BufferArena::BindIndex(VkBuffer buffer, VkDeviceSize offset, VkIndexType ty
     Submit(Op::BindIndex, BindIndexBody{buffer, offset, type, tracked});
 }
 
+void BufferArena::BindRestartIndex(VkBuffer buffer, VkDeviceSize offset, VkIndexType type,
+                                  u32 marker) {
+    Submit(Op::BindRestartIndex, BindRestartIndexBody{buffer, offset, type, marker});
+}
+
 void BufferArena::BindVertex(u32 index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                              VkDeviceSize stride, bool extended) {
     Submit(Op::BindVertex, BindVertexBody{buffer, offset, size, stride, index, extended});
@@ -406,6 +411,8 @@ void BufferArena::BindDrawBuffersAgain(const VideoCommon::CommandArena& commands
     commands.ForEach([this](u16 kind, const u8* record) {
         if (static_cast<Op>(kind) == Op::BindIndex) {
             Exec(VideoCommon::CommandArena::Body<BindIndexBody>(record), {});
+        } else if (static_cast<Op>(kind) == Op::BindRestartIndex) {
+            Exec(VideoCommon::CommandArena::Body<BindRestartIndexBody>(record), {});
         }
     });
     RebindVerticesIfNewCommandBuffer(ensure_vertex_mask);
@@ -491,6 +498,9 @@ void BufferArena::PlayRecords(const VideoCommon::CommandArena& commands,
         case Op::BindIndex:
             Exec(Arena::Body<BindIndexBody>(record), {});
             break;
+        case Op::BindRestartIndex:
+            Exec(Arena::Body<BindRestartIndexBody>(record), {});
+            break;
         case Op::BindVertex:
             Exec(Arena::Body<BindVertexBody>(record), {});
             break;
@@ -558,6 +568,42 @@ void BufferArena::Exec(const CopyBody& body, std::span<const VkBufferCopy> span)
             [src = body.src, dst = body.dst, copies = std::move(copies)](
                 vk::CommandBuffer upload_cmdbuf) {
                 upload_cmdbuf.CopyBuffer(src, dst, copies);
+            });
+        return;
+    }
+    if (body.mode == CopyMode::ValueSync) {
+        scheduler.RecordWithArray<VkBufferCopy>(
+            span, [src = body.src, dst = body.dst,
+                   copier = scheduler.BufferCopy()](std::span<const VkBufferCopy> copies) {
+                return [src, dst, copies, copier](vk::CommandBuffer cmdbuf) {
+                    ComputeBufferCopy::Barrier(cmdbuf, copier,
+                                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT, COPY_READ_BARRIER);
+                    copier->Copy(cmdbuf, src, dst, copies);
+                    ComputeBufferCopy::Barrier(cmdbuf, copier, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER_HOST,
+                                               POST_COPY_BARRIER);
+                };
+            });
+        return;
+    }
+    if (body.mode == CopyMode::ListSlots) {
+        scheduler.RecordWithArray<VkBufferCopy>(
+            span, [src = body.src, dst = body.dst,
+                   copier = scheduler.BufferCopy()](std::span<const VkBufferCopy> copies) {
+                return [src, dst, copies, copier](vk::CommandBuffer cmdbuf) {
+                    ComputeBufferCopy::Barrier(cmdbuf, copier,
+                                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                               VK_PIPELINE_STAGE_TRANSFER_BIT, COPY_READ_BARRIER);
+                    if (copier != nullptr) {
+                        copier->Copy(cmdbuf, src, dst, copies);
+                    } else {
+                        cmdbuf.CopyBuffer(src, dst, copies);
+                    }
+                    ComputeBufferCopy::Barrier(cmdbuf, copier, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                                               COPY_WRITE_BARRIER);
+                };
             });
         return;
     }
@@ -661,6 +707,14 @@ void BufferArena::Exec(const IndexTableBody& body, std::span<const u8>) {
         cmdbuf.CopyBuffer(src, dst, copy);
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                                0, write_barrier);
+    });
+}
+
+void BufferArena::Exec(const BindRestartIndexBody& body, std::span<const u8>) {
+    bound_index_valid = false;
+    scheduler.Record([body](vk::CommandBuffer cmdbuf) {
+        cmdbuf.BindIndexBuffer(body.buffer, body.offset, body.type);
+        cmdbuf.SetPrimitiveRestartIndexEXT(body.marker);
     });
 }
 

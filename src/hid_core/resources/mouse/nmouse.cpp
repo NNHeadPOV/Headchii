@@ -123,6 +123,7 @@ struct Nmouse::Session {
     Kernel::KScopedAutoObject<Kernel::KTransferMemory> transfer;
     NmouseWire::Pointer pointer;
     std::array<NmouseWire::DeviceLifo, 2> lifos{};
+    const bool prefer_left;
     bool use_left;
     s64 last_update_ns{};
     u64 optical_cursor{};
@@ -132,7 +133,7 @@ struct Nmouse::Session {
     bool logged_buttons{};
 
     Session(Kernel::KernelCore& kernel, Kernel::KTransferMemory& memory, bool left)
-        : transfer{kernel, &memory}, use_left{left} {}
+        : transfer{kernel, &memory}, prefer_left{left}, use_left{left} {}
 
     bool Write(std::size_t offset, const void* data, std::size_t size) {
         return transfer->GetOwner()->GetMemory().WriteBlock(transfer->GetSourceAddress() + offset,
@@ -229,28 +230,45 @@ Result Nmouse::SetPosition(u64 aruid, u64 handle, s32 x, s32 y) {
     R_SUCCEED();
 }
 
-std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active) {
+std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, Core::HID::NpadStyleIndex type) {
     using Core::HID::NpadButton;
+    using Core::HID::NpadStyleIndex;
     std::scoped_lock lock{mutex};
     const auto it = sessions.find(aruid);
     if (it == sessions.end()) {
         return std::nullopt;
     }
     auto& session = *it->second;
+    const bool connected = type != NpadStyleIndex::None;
+    const bool pair_active = type == NpadStyleIndex::JoyconDual;
+    const bool use_left =
+        type == NpadStyleIndex::JoyconLeft || ((pair_active || !connected) && session.prefer_left);
+    const bool hand_changed = use_left != session.use_left;
+    if (hand_changed) {
+        const u32 type_set = use_left ? 2u : 4u;
+        if (!session.Write(NmouseWire::InfoOffset, &type_set, sizeof(type_set))) {
+            sessions.erase(it);
+            return std::nullopt;
+        }
+        session.use_left = use_left;
+        session.optical_cursor = 0;
+        session.pointer.ResetHostPosition();
+    }
     const auto now_ns = hid_core.kernel.System().CoreTiming().GetGlobalTimeNs().count();
     const bool host_active = hid_core.IsNmouseHostActive();
     const std::size_t hand = session.use_left ? 0 : 1;
-    const bool active = pair_active && host_active;
+    const bool active = connected && host_active;
     if (active) {
         Common::JoyCon2LinkOptical::Request(hand);
     }
     const auto optical = active ? Common::JoyCon2LinkOptical::Read(hand, session.optical_cursor)
                                 : std::nullopt;
-    const bool enabled = pair_active && host_active && (!optical || optical->on_surface);
+    const bool enabled = active && (!optical || optical->on_surface);
     const auto* devices = hid_core.GetEmulatedDevices();
     const auto buttons = devices->GetMouseButtons();
     const bool right_click =
-        buttons.right != 0 && GetJcmsBothHandsButton() != JcmsBothHandsButton::MouseRight;
+        buttons.right != 0 &&
+        (!pair_active || GetJcmsBothHandsButton() != JcmsBothHandsButton::MouseRight);
     const auto mouse_pad_buttons =
         NmouseWire::GetNpadButtons(buttons.left != 0, right_click, session.use_left);
     const auto physical_buttons =
@@ -260,7 +278,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
     const bool secondary =
         True(pad_buttons & NmouseWire::GetNpadButtons(false, true, session.use_left));
     const auto pointer_buttons = (primary ? 1u : 0u) | (secondary ? 2u : 0u);
-    if (now_ns - session.last_update_ns >= 8'000'000 ||
+    if (hand_changed || now_ns - session.last_update_ns >= 8'000'000 ||
         enabled != (session.pointer.last.attributes != 0) ||
         (enabled && pointer_buttons != session.pointer.last.buttons)) {
         const auto previous = session.pointer.last;
@@ -310,7 +328,7 @@ std::optional<Core::HID::NpadButton> Nmouse::Update(u64 aruid, bool pair_active)
             session.logged_buttons = true;
         }
     }
-    if (!pair_active) {
+    if (!connected) {
         return std::nullopt;
     }
     if (!enabled) {

@@ -3,12 +3,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -410,6 +414,65 @@ TEST_CASE("BSD Switch 2 NoSf eventfds and NoMem messages", "[sockets][ipc]") {
         REQUIRE(received.ret() == 1);
         CHECK(received.raw(2) == 4);
         CHECK(std::memcmp(memory + 0x1000, "ping", 4) == 0);
+    }
+
+    SECTION("a message for a full stream does not wait") {
+        // A peer that doesn't read until the send has waited for 10 seconds.
+        Network::Socket listener;
+        REQUIRE(listener.Initialize(Network::Domain::INET, Network::Type::STREAM,
+                                    Network::Protocol::TCP) == Network::Errno::SUCCESS);
+        REQUIRE(listener.Bind({Network::Domain::INET, {127, 0, 0, 1}, 0}) ==
+                Network::Errno::SUCCESS);
+        REQUIRE(listener.Listen(1) == Network::Errno::SUCCESS);
+        const u16 port = listener.GetSockName().first.portno;
+        const Reply socket = call(2, std::array{2u, 1u, 6u}, {}, {});
+        REQUIRE(socket.ret() >= 0);
+        const u32 fd = static_cast<u32>(socket.ret());
+        SCOPE_EXIT {
+            call(26, std::array{fd}, {}, {});
+        };
+        const std::array<u8, 16> address{
+            16, 2, static_cast<u8>(port >> 8), static_cast<u8>(port), 127, 0, 0, 1};
+        std::copy(address.begin(), address.end(), memory);
+        REQUIRE(call(14, std::array{fd}, std::array{Buffer{Base, 16}}, {}).ret() == 0);
+        const auto accepted = listener.Accept();
+        REQUIRE(accepted.second == Network::Errno::SUCCESS);
+        std::atomic_bool waited = false;
+        std::jthread reader{[&](std::stop_token stop) {
+            std::vector<u8> data(0x10000);
+            const auto start = std::chrono::steady_clock::now();
+            while (!stop.stop_requested()) {
+                if (std::chrono::steady_clock::now() - start >= std::chrono::seconds{10}) {
+                    waited = true;
+                    accepted.first.socket->Recv(Network::FLAG_MSG_DONTWAIT, data);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                }
+            }
+        }};
+
+        // The socket blocks, but the message asks not to.
+        constexpr s32 DontWait = 0x80;
+        constexpr u32 Again = 11;
+        NoMemRequest send = MakeNoMemRequest(static_cast<s32>(fd), 6, DontWait);
+        send.messages[0].name_length = 0;
+        send.messages[0].vector_count = 1;
+        send.messages[0].control_length = 0;
+        send.messages[0].flags = 0;
+        std::memcpy(memory, &send, sizeof(send));
+        std::array<Buffer, 8> in{};
+        in[0] = {Base, sizeof(send)};
+        in[1] = {Base + 0x1000, 0x4000};
+        Reply sent{};
+        for (int i = 0; i < 10'000; ++i) {
+            sent = call(42, {}, in, {});
+            if (sent.ret() != 1) {
+                break;
+            }
+        }
+        CHECK(sent.ret() == -1);
+        CHECK(sent.bsd_errno() == Again);
+        CHECK_FALSE(waited);
     }
 
     // gRPC's wakeup fd: an availability check with EventFd(0, 0) and Close, then

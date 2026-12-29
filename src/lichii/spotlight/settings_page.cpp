@@ -2436,6 +2436,7 @@ SettingsPage::SettingsPage(QWidget* parent, bool per_game_) : QWidget(parent), p
     SetSearchAliases(QStringLiteral("skip_cpu_inner_invalidation"),
                      {QStringLiteral("skip CPU inner validation hacks extras")});
     SetSearchAliases(QStringLiteral("async_presentation"), {QStringLiteral("async presentation")});
+    SetSearchAliases(QStringLiteral("graphics_path"), {QStringLiteral("NVN VTX-HLE")});
     SetSearchAliases(QStringLiteral("resolution_setup"),
                      {QStringLiteral("render scale 1x 2x 720p 1080p 1440p 2160p 4k")});
     SetSearchAliases(
@@ -2979,6 +2980,18 @@ void SettingsPage::SetBadge(int category, const QString& tab, int count) {
     }
 }
 
+void SettingsPage::SetAdvancedWidgetVisible(int category, QWidget* widget, bool visible) {
+    widget->setProperty("sourceVisible", visible);
+    if (building) {
+        return;
+    }
+    if (search->text().trimmed().isEmpty()) {
+        RefreshCategory(category);
+    } else {
+        UpdateSearch();
+    }
+}
+
 void SettingsPage::AddAdvancedNote(int category, const QString& key, const QString& text,
                                    const QAbstractButton* toggle) {
     auto* note = Note(text);
@@ -2986,12 +2999,7 @@ void SettingsPage::AddAdvancedNote(int category, const QString& key, const QStri
     note->setProperty("sourceVisible", toggle == nullptr || toggle->isChecked());
     if (AddAdvancedWidget(category, key, note, text) && toggle != nullptr) {
         connect(toggle, &QAbstractButton::toggled, note, [this, category, note](bool checked) {
-            note->setProperty("sourceVisible", checked);
-            if (search->text().trimmed().isEmpty()) {
-                RefreshCategory(category);
-            } else {
-                UpdateSearch();
-            }
+            SetAdvancedWidgetVisible(category, note, checked);
         });
     }
 }
@@ -4159,7 +4167,13 @@ QString SettingsPage::ClosedSettingLabel(const QComboBox* source, u32 setting_id
     } else if (setting_id == Settings::values.frame_gen_type.Id()) {
         switch (static_cast<Settings::FrameGenType>(value)) {
         case Settings::FrameGenType::Lsfg:
+#ifdef HAS_LSFG4
+            return tr("LSFG 3.1");
+#else
             return tr("LSFG");
+#endif
+        case Settings::FrameGenType::Lsfg4:
+            return tr("LSFG 4.0");
         case Settings::FrameGenType::OpticalFlow:
             return tr("Optical Flow");
         case Settings::FrameGenType::NvidiaDlssG:

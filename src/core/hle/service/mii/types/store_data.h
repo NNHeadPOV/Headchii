@@ -20,7 +20,7 @@ public:
     void BuildWithCoreData(const CoreData& in_core_data);
     Result Restore();
 
-    ValidationResult IsValid() const;
+    ValidationResult IsValid(const Common::UUID& author_id) const;
 
     bool IsSpecial() const;
 
@@ -77,7 +77,7 @@ public:
     void SetInvalidName();
     void SetChecksum();
     void SetDataChecksum();
-    void SetDeviceChecksum();
+    void SetDeviceChecksum(const Common::UUID& author_id);
 
     Common::UUID GetCreateId() const;
     FontRegion GetFontRegion() const;

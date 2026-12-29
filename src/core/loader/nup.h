@@ -25,7 +25,8 @@ namespace Loader {
 /// layered over the base; add-on content packages are served as installed add-ons.
 class AppLoader_NUP final : public AppLoader {
 public:
-    explicit AppLoader_NUP(FileSys::VirtualFile file_);
+    explicit AppLoader_NUP(FileSys::VirtualFile file_,
+                           std::optional<std::size_t> launch_index = std::nullopt);
     ~AppLoader_NUP() override;
 
     /**
@@ -53,6 +54,7 @@ public:
         std::unordered_map<u64, FileSys::VirtualFile>& out_files) override;
     bool IsRomFSUpdatable() const override;
     ResultStatus ReadProgramId(u64& out_program_id) override;
+    std::optional<u64> ReadSwitch2ProgramId(u64 program_id) const override;
     ResultStatus ReadProgramIds(std::vector<u64>& out_program_ids) override;
     ResultStatus ReadIcon(std::vector<u8>& buffer) override;
     ResultStatus ReadTitle(std::string& title) override;
@@ -85,7 +87,8 @@ private:
     std::optional<std::size_t> boot_update_package;
     std::string_view embedded_program_path;
     u64 base_title_id{};
-    u64 upgrade_program_id{};
+    std::optional<u64> switch2_program_id;
+    bool jamboree_launcher{};
     std::string display_title;
     std::string display_publisher;
     std::string display_version;

@@ -102,6 +102,10 @@ endif()
 # Vulkan stuff
 AddDependentPackages(vulkan-headers vulkan-utility-libraries)
 
+if (ENABLE_LSFG4)
+    add_subdirectory(lsfg4-vk)
+endif()
+
 # frozen
 AddJsonPackage(frozen)
 

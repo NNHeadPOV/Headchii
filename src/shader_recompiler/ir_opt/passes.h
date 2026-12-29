@@ -53,6 +53,8 @@ void LimitSharedStageSampledTextureArrays(std::span<IR::Program* const> programs
                                           u32 auxiliary_resources);
 void LayerPass(IR::Program& program, const HostTranslateInfo& host_info);
 void VendorWorkaroundPass(IR::Program& program);
+/// Workaround for a driver that returns the wrong operand of a merge (NVIDIA)
+void MergeLeftoverPass(IR::Program& program);
 void VerificationPass(const IR::Program& program);
 void WarpSharedOrderPass(IR::Program& program);
 bool HasBrokenPattern(const IR::Program& program);

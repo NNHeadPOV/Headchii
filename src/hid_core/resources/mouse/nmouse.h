@@ -113,7 +113,7 @@ public:
     void SetRange(u64 aruid, s32 width, s32 height);
     std::pair<s32, s32> GetRange(u64 aruid);
     Result SetPosition(u64 aruid, u64 handle, s32 x, s32 y);
-    std::optional<Core::HID::NpadButton> Update(u64 aruid, bool pair_active);
+    std::optional<Core::HID::NpadButton> Update(u64 aruid, Core::HID::NpadStyleIndex type);
 
 private:
     struct Session;

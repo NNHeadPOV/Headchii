@@ -73,6 +73,9 @@ public:
     /// @brief Handles a synchronization request for the service.
     Result HandleSyncRequest(Kernel::KServerSession& session, HLERequestContext& context) override;
 
+    /// Logs, once per command, that the guest passed an object of another type.
+    void ReportMistypedObject(const HLERequestContext& ctx) const;
+
 protected:
     /// Member-function pointer type of SyncRequest handlers.
     template <typename Self>
@@ -153,6 +156,20 @@ protected:
  */
 template <typename Self>
 class ServiceFramework : public ServiceFrameworkBase {
+public:
+    /// An address that no other service class has.
+    [[nodiscard]] static const void* TypeTag() noexcept {
+        return &type_tag;
+    }
+
+    [[nodiscard]] const void* GetTypeTag() const noexcept final {
+        return &type_tag;
+    }
+
+private:
+    /// Only its address counts. Not const: a linker may merge equal constants.
+    static inline char type_tag{};
+
 protected:
     /// Contains information about a request type which is handled by the service.
     template <typename T>

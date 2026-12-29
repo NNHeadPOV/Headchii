@@ -42,6 +42,12 @@ add_executable(qt_settings_tests
     ../../../dist/qt_themes/lichii/spotlight.qrc
 )
 target_include_directories(qt_settings_tests PRIVATE ../..)
+if(ENABLE_LSFG4)
+    target_sources(qt_settings_tests PRIVATE
+        ../../lichii/configuration/lsfg4_panel.cpp
+        ../../lichii/configuration/lsfg4_steam.cpp
+    )
+endif()
 target_link_libraries(qt_settings_tests PRIVATE
     common core qt_common frontend_common input_common video_core Qt6::Widgets Qt6::Concurrent Qt6::Test
     SDL3::SDL3 ${PLATFORM_LIBRARIES}

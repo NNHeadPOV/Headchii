@@ -11,6 +11,7 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QVBoxLayout>
 #include "common/settings.h"
@@ -22,6 +23,7 @@
 #include "lichii/spotlight/settings_page.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "qt_common/config/shared_translation.h"
 
 namespace Spotlight {
 namespace {
@@ -416,6 +418,33 @@ void AddSpeed(QVBoxLayout* rows, QWidget* system) {
                          {}, {}, Bind(source, check, speed, global));
 }
 
+void AddGraphicsPath(QVBoxLayout* rows, QWidget* graphics) {
+    auto& path = Settings::values.graphics_path;
+    auto* source = SettingsPage::Editor(graphics, path);
+    if (!source) {
+        return;
+    }
+    auto* combo = source->combobox;
+    QStringList options;
+    for (int i = 0; i < combo->count(); ++i) {
+        options.append(combo->itemText(i));
+    }
+    auto* buttons = new SegmentedControl(options, SegmentedControl::Kind::Accent, 38);
+    buttons->SetCurrentIndex(combo->currentIndex());
+    QObject::connect(combo, &QComboBox::currentIndexChanged, buttons, [buttons](int index) {
+        const QSignalBlocker blocker(buttons);
+        buttons->SetCurrentIndex(index);
+    });
+    QObject::connect(buttons, &SegmentedControl::CurrentChanged, combo,
+                     [combo](int index) { SettingsPage::SetComboIndex(combo, index); });
+    const int global = combo->findData(static_cast<u32>(path.GetValue(true)));
+    SettingsPage::AddRow(
+        rows, SettingsPage::tr("Graphics path"),
+        SettingsPage::tr("NVN is experimental. Changes apply at the next Switch 2 game launch."),
+        {}, {}, Bind(source, combo, buttons, combo->itemText(global)),
+        ConfigurationShared::GraphicsPathDescription());
+}
+
 void AddSwitch(QVBoxLayout* rows, QWidget* page, const Settings::SwitchableSetting<bool>& setting,
                const QString& title, const QString& hint) {
     auto* source = SettingsPage::Editor(page, setting);
@@ -448,11 +477,12 @@ void AddQuickSettings(SettingsPage* page, int category, QWidget* graphics, QWidg
     AddDisplayRows(page, category, graphics, resolution_locked, picture);
     AddSpeed(picture, system);
     AddSwitch(picture, graphics, Settings::values.frame_gen, SettingsPage::tr("Frame generation"),
-              SettingsPage::tr("Adds frames between rendered frames"));
+              SettingsPage::tr("Smoother motion, but controls may feel slower"));
 
     auto* advanced = SettingsPage::SectionLink(SettingsPage::tr("Advanced graphics"));
     QObject::connect(advanced, &QAbstractButton::clicked, page, std::move(open_advanced_graphics));
     auto* tweaks = page->AddSection(category, SettingsPage::tr("Graphics"), false, advanced);
+    AddGraphicsPath(tweaks, graphics);
     AddSwitch(tweaks, extensions, Settings::values.use_asynchronous_shaders,
               SettingsPage::tr("Async shader compilation"),
               SettingsPage::tr("Less stutter, but objects may briefly disappear."));

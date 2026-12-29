@@ -24,18 +24,12 @@
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/patch_manager.h"
 #include "core/loader/loader.h"
+#include "qt_common/discord/activity.h"
 #include "qt_common/util/game.h"
 
 namespace DiscordRPC {
 
 namespace {
-
-// Inherited Eden Discord Application ID until a dedicated Lichii Discord Application ID is set.
-constexpr char APPLICATION_ID[] = "1397286652128264252";
-
-constexpr char DEFAULT_DISCORD_TEXT[] = "Lichii is an emulator for the Nintendo Switch";
-constexpr char DEFAULT_DISCORD_IMAGE[] =
-    "https://raw.githubusercontent.com/zortos293/Lichii/nx2/dist/lichii.png";
 
 s64 CurrentUnixSeconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -79,7 +73,7 @@ bool RequestSucceeded(const QNetworkReply& reply) {
 
 } // namespace
 
-DiscordImpl::DiscordImpl(Core::System& system_) : system{system_}, ipc{APPLICATION_ID} {}
+DiscordImpl::DiscordImpl(Core::System& system_) : system{system_}, ipc{ApplicationId} {}
 
 DiscordImpl::~DiscordImpl() {
     Pause();
@@ -125,7 +119,7 @@ void DiscordImpl::RequestCover() {
             const auto name = QString::fromUtf8(reply->readAll()).trimmed();
             if (!name.isEmpty()) {
                 cover_title = name.toStdString();
-                if (custom_title.empty()) {
+                if (custom_title.empty() && game_title != cover_title) {
                     game_title = cover_title;
                     PublishGameActivity();
                 }
@@ -200,32 +194,8 @@ void DiscordImpl::RequestFallbackCover() {
 }
 
 void DiscordImpl::PublishGameActivity() {
-    const std::string emulator = EmulatorVersionText();
-    Ipc::Activity activity;
-    activity.state = game_title;
-    activity.details = game_version.empty()
-                           ? fmt::format("Currently in game | {}", emulator)
-                           : fmt::format("Version {} | {}", game_version, emulator);
-    activity.large_image = cover_url.empty() ? DEFAULT_DISCORD_IMAGE : cover_url;
-    activity.large_text = game_title;
-    activity.small_image = DEFAULT_DISCORD_IMAGE;
-    activity.small_text = emulator;
-    activity.start_timestamp = game_start;
-    activity.status_display_type = Ipc::StatusDisplayType::State;
-    ipc.SetActivity(activity);
-}
-
-void DiscordImpl::PublishIdleActivity() {
-    const std::string emulator = EmulatorVersionText();
-    Ipc::Activity activity;
-    activity.details = fmt::format("Currently not in game | {}", emulator);
-    activity.large_image = DEFAULT_DISCORD_IMAGE;
-    activity.large_text = DEFAULT_DISCORD_TEXT;
-    activity.small_image = DEFAULT_DISCORD_IMAGE;
-    activity.small_text = emulator;
-    activity.start_timestamp = idle_start;
-    activity.status_display_type = Ipc::StatusDisplayType::Name;
-    ipc.SetActivity(activity);
+    ipc.SetActivity(
+        GameActivity(game_title, game_version, cover_url, game_start, EmulatorVersionText()));
 }
 
 void DiscordImpl::Update(s64 session_start) {
@@ -240,9 +210,8 @@ void DiscordImpl::Update(s64 session_start) {
         cover_url.clear();
         cover_requested = false;
         if (!idle_active) {
-            idle_start = CurrentUnixSeconds();
             idle_active = true;
-            PublishIdleActivity();
+            ipc.SetActivity(IdleActivity(CurrentUnixSeconds(), EmulatorVersionText()));
         }
         return;
     }

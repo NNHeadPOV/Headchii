@@ -12,12 +12,39 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include "common/fs/file.h"
+#include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/scope_exit.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fsa/fs_i_filesystem.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "tests/common/temp_dir.h"
+
+TEST_CASE("Save files under a deep profile survive commit and reopen", "[vfs][long-path]") {
+    namespace FS = Common::FS;
+    const Tests::TempDir temp{"lichii-deep-save"};
+    const auto profile = temp / std::string(125, 'p') / std::string(125, 's') / "save";
+    REQUIRE(FS::CreateDirs(profile));
+    {
+        FileSys::RealVfsFilesystem real;
+        const auto root = real.OpenDirectory(FS::PathToUTF8String(profile),
+                                             FileSys::OpenMode::ReadWrite);
+        FileSys::Fsa::IFileSystem save{root, true};
+        const auto file = root->CreateFile("game.sav");
+        REQUIRE(file);
+        REQUIRE(file->WriteByte(0x42));
+        REQUIRE(save.Commit() == ResultSuccess);
+    }
+    {
+        FileSys::RealVfsFilesystem fresh;
+        const auto root = fresh.OpenDirectory(FS::PathToUTF8String(profile), FileSys::OpenMode::Read);
+        const auto files = root->GetFiles();
+        REQUIRE(files.size() == 1);
+        CHECK(files[0]->ReadAllBytes() == std::vector<u8>{0x42});
+        CHECK(files[0] == root->GetFile("game.sav"));
+    }
+    CHECK(FS::RemoveDirRecursively(temp.Path()));
+}
 
 TEST_CASE("Closing and committing a save keeps its bytes unchanged", "[core][vfs]") {
     const Tests::TempDir temp{"lichii-save-close"};

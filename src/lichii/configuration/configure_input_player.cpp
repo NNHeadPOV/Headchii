@@ -1837,12 +1837,14 @@ void ConfigureInputPlayer::SetConnectableControllers() {
         add_item(Core::HID::NpadStyleIndex::JoyconDual, tr("Dual Joycons"));
     }
 
-    if (npad_style_set.joycon_left == 1) {
-        add_item(Core::HID::NpadStyleIndex::JoyconLeft, tr("Left Joycon"));
+    if (npad_style_set.SupportsJoyLeft()) {
+        add_item(Core::HID::NpadStyleIndex::JoyconLeft,
+                 npad_style_set.RequestsJoyLeft2() ? tr("Left Joy-Con 2") : tr("Left Joycon"));
     }
 
-    if (npad_style_set.joycon_right == 1) {
-        add_item(Core::HID::NpadStyleIndex::JoyconRight, tr("Right Joycon"));
+    if (npad_style_set.SupportsJoyRight()) {
+        add_item(Core::HID::NpadStyleIndex::JoyconRight,
+                 npad_style_set.RequestsJoyRight2() ? tr("Right Joy-Con 2") : tr("Right Joycon"));
     }
 
     if (player_index == 0 && npad_style_set.handheld == 1) {

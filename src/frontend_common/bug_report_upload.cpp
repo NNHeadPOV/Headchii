@@ -21,6 +21,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/httplib.h"
 #include "common/logging.h"
@@ -30,6 +31,8 @@
 #include "frontend_common/bug_report_upload.h"
 
 namespace BugReports {
+
+namespace FS = Common::FS;
 
 namespace {
 
@@ -69,7 +72,7 @@ std::string Hex(std::span<const unsigned char> bytes) {
 
 /// SHA-256 of `size` bytes from `offset`, or nothing when the file has fewer.
 std::optional<std::string> HashFile(const std::filesystem::path& path, u64 offset, u64 size) {
-    std::ifstream file{path, std::ios::binary};
+    std::ifstream file{FS::NativePath(path), std::ios::binary};
     file.seekg(static_cast<std::streamoff>(offset));
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context{EVP_MD_CTX_new(),
                                                                           &EVP_MD_CTX_free};
@@ -340,7 +343,8 @@ std::vector<Entry> LoadEntries(const std::filesystem::path& directory) {
     std::vector<Entry> entries;
     std::error_code error;
     std::scoped_lock lock{record_files};
-    for (const auto& item : std::filesystem::directory_iterator{directory, error}) {
+    const auto records = FS::NativePath(directory, FS::PathUsage::Tree);
+    for (const auto& item : std::filesystem::directory_iterator{records, error}) {
         if (item.path().extension() == ".json") {
             if (auto entry = Entry::Load(item.path())) {
                 entries.push_back(std::move(*entry));
@@ -633,7 +637,7 @@ public:
     Worker(Options options_, Listener listener_)
         : options{std::move(options_)}, listener{std::move(listener_)} {
         std::error_code error;
-        std::filesystem::create_directories(options.directory, error);
+        std::filesystem::create_directories(FS::NativePath(options.directory), error);
         for (Entry& entry : LoadEntries(options.directory)) {
             if (entry.sent != 0) {
                 continue;
@@ -649,13 +653,13 @@ public:
 
     void Add(const std::filesystem::path& zip, json summary) {
         auto entry = std::make_shared<Entry>();
-        entry->record = options.directory / zip.stem();
+        entry->record = FS::NativePath(options.directory / zip.stem(), FS::PathUsage::Tree);
         entry->record += ".json";
         entry->zip = zip;
         entry->key = NewKey();
         entry->queued = UnixSeconds(SystemClock::now());
         std::error_code error;
-        entry->bytes = std::filesystem::file_size(zip, error);
+        entry->bytes = std::filesystem::file_size(FS::NativePath(zip), error);
         auto hash = error ? std::nullopt : HashFile(zip, 0, entry->bytes);
         if (!hash) {
             throw std::runtime_error{"the report's ZIP can't be read"};
@@ -700,7 +704,7 @@ public:
         entry->key = NewKey();
         // A part of its own for the name. The key stays secret.
         entry->zip = options.directory / ("auto-" + NewKey().substr(0, 16));
-        entry->record = entry->zip;
+        entry->record = FS::NativePath(entry->zip, FS::PathUsage::Tree);
         entry->record += ".json";
         entry->queued = UnixSeconds(SystemClock::now());
         if (!entry->Save()) {
@@ -953,7 +957,7 @@ private:
         LOG_INFO(Frontend, "Bug report {} sent, {} bytes", entry->id, entry->bytes);
         std::error_code error;
         if (saved) {
-            std::filesystem::remove(entry->zip, error);
+            std::filesystem::remove(FS::NativePath(entry->zip), error);
         }
         {
             std::scoped_lock lock{mutex};
@@ -1051,7 +1055,7 @@ private:
         const u64 offset = index * upload.part_bytes;
         const u64 size = PartSize(entry, upload, index);
         const auto hash = HashFile(entry.zip, offset, size);
-        std::ifstream file{entry.zip, std::ios::binary};
+        std::ifstream file{FS::NativePath(entry.zip), std::ios::binary};
         if (!hash || !file) {
             unreadable = true;
             return {};
@@ -1168,7 +1172,7 @@ private:
             return;
         }
         std::error_code error;
-        if (std::filesystem::file_size(entry->zip, error) != entry->bytes || error) {
+        if (std::filesystem::file_size(FS::NativePath(entry->zip), error) != entry->bytes || error) {
             // Another Lichii that runs on the same data may have sent it.
             const auto now = [&] {
                 std::scoped_lock lock{record_files};

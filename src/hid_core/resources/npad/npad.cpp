@@ -221,7 +221,9 @@ void NPad::InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core:
     }
 
     // Reset memory values
-    shared_memory->style_tag.raw = Core::HID::NpadStyleSet::None;
+    Core::HID::NpadStyleSet supported_styles{};
+    npad_resource.GetSupportedNpadStyleSet(supported_styles, aruid);
+    shared_memory->style_tag.raw = controller.GetJoyStyleSet(controller_type, {supported_styles});
     shared_memory->device_type.raw = 0;
     shared_memory->system_properties.raw = 0;
     shared_memory->joycon_color.attribute = ColorAttribute::NoController;
@@ -277,9 +279,6 @@ void NPad::InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core:
     case Core::HID::NpadStyleIndex::JoyconDual: {
         shared_memory->fullkey_color.attribute = ColorAttribute::Ok;
         shared_memory->joycon_color.attribute = ColorAttribute::Ok;
-        Core::HID::NpadStyleSet supported_styles{};
-        npad_resource.GetSupportedNpadStyleSet(supported_styles, aruid);
-        shared_memory->style_tag.raw = controller.GetJoyDualStyleSet(supported_styles);
         if (controller.is_dual_left_connected) {
             shared_memory->joycon_color.left = body_colors.left;
             shared_memory->battery_level_left = battery_level.left.battery_level;
@@ -329,7 +328,6 @@ void NPad::InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core:
         shared_memory->joycon_color.attribute = ColorAttribute::Ok;
         shared_memory->joycon_color.left = body_colors.left;
         shared_memory->battery_level_left = battery_level.left.battery_level;
-        shared_memory->style_tag.joycon_left.Assign(1);
         shared_memory->device_type.joycon_left.Assign(1);
         shared_memory->system_properties.is_horizontal.Assign(1);
         shared_memory->system_properties.use_minus.Assign(1);
@@ -345,7 +343,6 @@ void NPad::InitNewlyAddedController(Kernel::KernelCore& kernel, u64 aruid, Core:
         shared_memory->joycon_color.attribute = ColorAttribute::Ok;
         shared_memory->joycon_color.right = body_colors.right;
         shared_memory->battery_level_right = battery_level.right.battery_level;
-        shared_memory->style_tag.joycon_right.Assign(1);
         shared_memory->device_type.joycon_right.Assign(1);
         shared_memory->system_properties.is_horizontal.Assign(1);
         shared_memory->system_properties.use_plus.Assign(1);
@@ -533,34 +530,35 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
             continue;
         }
 
-        using Core::HID::NpadButton;
-        NpadButton mouse_buttons = NpadButton::None;
-        if (!step_status) {
-            // The present path keeps the timer's mouse buttons: the samplers keep their own
-            // schedule, and a sampler can release kernel objects while the lock is held.
-            mouse_buttons = timer_mouse_buttons[aruid_index];
-        } else if (nmouse || jcms) {
+        using Core::HID::NpadStyleSet;
+        auto& mouse = timer_mouse_samples[aruid_index];
+        // The present path keeps the timer's mouse buttons: the samplers keep their own
+        // schedule, and a sampler can release kernel objects while the lock is held.
+        if (step_status) {
+            mouse = {.generation = p1_connection_generation.load()};
             const auto& p1 = controller_data[aruid_index][0];
-            const auto& p1_state = data->shared_memory_format->npad.npad_entry[0].internal_state;
-            const bool pair_active =
-                data->flag.enable_pad_input && p1.is_active && p1.device->IsConnected() &&
-                True(p1_state.style_tag.raw & Core::HID::NpadStyleSet::JoyDual2);
+            if (data->flag.enable_pad_input && p1.is_active && p1.is_connected &&
+                p1.device->IsConnected()) {
+                constexpr auto mouse_styles = NpadStyleSet::JoyDual2 | NpadStyleSet::JoyLeft2 |
+                                              NpadStyleSet::JoyRight2;
+                const auto type = p1.device->GetNpadStyleIndex();
+                if (True(p1.GetJoyStyleSet(type, {supported_styles}) & mouse_styles)) {
+                    mouse.type = type;
+                }
+            }
             if (nmouse) {
-                if (const auto buttons = nmouse->Update(aruid, pair_active)) {
+                if (const auto buttons = nmouse->Update(aruid, mouse.type)) {
                     guest_mouse_active = true;
-                    mouse_buttons |= *buttons;
+                    mouse.buttons |= *buttons;
                 }
             }
             if (jcms) {
                 const auto [width, height] = nmouse ? nmouse->GetRange(aruid) : std::pair<s32, s32>{};
-                if (const auto buttons = jcms->Update(aruid, pair_active, width, height)) {
+                if (const auto buttons = jcms->Update(aruid, mouse.type, width, height)) {
                     guest_mouse_active = true;
-                    mouse_buttons |= *buttons;
+                    mouse.buttons |= *buttons;
                 }
             }
-        }
-        if (step_status) {
-            timer_mouse_buttons[aruid_index] = mouse_buttons;
         }
         for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
             auto& controller = controller_data[aruid_index][i];
@@ -595,8 +593,9 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
             auto& pad_state = controller.npad_pad_state;
             auto& libnx_state = controller.npad_libnx_state;
             auto& trigger_state = controller.npad_trigger_state;
-            if (i == 0 && controller_type == Core::HID::NpadStyleIndex::JoyconDual) {
-                pad_state.npad_buttons.raw |= mouse_buttons;
+            if (i == 0 && controller_type == mouse.type &&
+                mouse.generation == p1_connection_generation.load()) {
+                pad_state.npad_buttons.raw |= mouse.buttons;
             }
 
             // LibNX exclusively uses this section, so we always update it since LibNX doesn't
@@ -652,13 +651,6 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
                 pad_state.sampling_number =
                     npad->joy_dual_lifo.ReadCurrentEntry().state.sampling_number + 1;
                 npad->joy_dual_lifo.WriteNextEntry(pad_state);
-                const auto style = controller.GetJoyDualStyleSet(supported_styles);
-                // A style change signals a kernel event: the timer makes it (see step_status).
-                if (step_status && controller.is_connected && npad->style_tag.raw != style) {
-                    npad->style_tag.raw = style;
-                    npad_resource.SignalStyleSetUpdateEvent(kernel, aruid,
-                                                            controller.device->GetNpadIdType());
-                }
                 break;
             }
             case Core::HID::NpadStyleIndex::JoyconLeft:
@@ -705,6 +697,15 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, bool step_status) {
                 break;
             }
 
+            // A style change signals a kernel event: the timer makes it (see step_status).
+            if (step_status && controller.is_connected) {
+                const auto style = controller.GetJoyStyleSet(controller_type, {supported_styles});
+                if (style != NpadStyleSet::None && npad->style_tag.raw != style) {
+                    npad->style_tag.raw = style;
+                    npad_resource.SignalStyleSetUpdateEvent(kernel, aruid,
+                                                            controller.device->GetNpadIdType());
+                }
+            }
             libnx_state.npad_buttons.raw = pad_state.npad_buttons.raw;
             libnx_state.l_stick = pad_state.l_stick;
             libnx_state.r_stick = pad_state.r_stick;
@@ -933,6 +934,9 @@ Result NPad::DisconnectNpad(Kernel::KernelCore& kernel, u64 aruid, Core::HID::Np
     controller.is_dual_left_connected = true;
     controller.is_dual_right_connected = true;
     controller.is_connected = false;
+    if (npad_id == Core::HID::NpadIdType::Player1) {
+        ++p1_connection_generation;
+    }
     controller.device->Disconnect();
     npad_resource.SignalStyleSetUpdateEvent(kernel, aruid, npad_id);
     WriteEmptyEntry(shared_memory);

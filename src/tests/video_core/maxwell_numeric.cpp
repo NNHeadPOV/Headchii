@@ -81,8 +81,7 @@ struct NumericProgram {
         const u64 insn = u64{format} << 8 | u64{source_format} << 10 | u64{2} << 20 |
                          u64{rounding} << 39 |
                          u64{is_signed} << (to_float ? 13 : 12) |
-                         u64{negate} << (to_float ? 45 : 49) |
-                         u64{absolute} << (to_float ? 49 : 45);
+                         u64{negate} << 45 | u64{absolute} << 49;
         if (to_float) {
             visitor.I2F_reg(insn);
         } else {
@@ -710,6 +709,18 @@ TEST_CASE("Maxwell F2I byte destinations saturate and extend", "[shader][maxwell
             }
         }
     }
+}
+
+TEST_CASE("Maxwell F2I uses bit 45 for negation and bit 49 for absolute value",
+          "[shader][maxwell][numeric]") {
+    const u32 positive = std::bit_cast<u32>(5.5f);
+    const u32 negative = std::bit_cast<u32>(-5.5f);
+    NumericProgram negate{false, 2, 3, true, 2, true, false};
+    NumericProgram absolute{false, 2, 3, true, 2, false, true};
+    CHECK(u32(negate.Run(positive)) == u32(-5));
+    CHECK(u32(negate.Run(negative)) == 5);
+    CHECK(u32(absolute.Run(positive)) == 5);
+    CHECK(u32(absolute.Run(negative)) == 5);
 }
 
 TEST_CASE("Maxwell byte conversions emit with native and lowered float64",

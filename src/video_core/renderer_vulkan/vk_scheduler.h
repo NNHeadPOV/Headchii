@@ -28,6 +28,7 @@
 #include "common/polyfill_thread.h"
 #include "video_core/gpu_split.h"
 #include "video_core/renderer_vulkan/vk_buffer_arena.h"
+#include "video_core/renderer_vulkan/vk_compute_buffer_copy.h"
 #include "video_core/renderer_vulkan/fragment_barrier_state.h"
 #include "video_core/renderer_vulkan/frame_pacer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
@@ -283,6 +284,22 @@ public:
 
     /// Returns true when the descriptor buffer chunk has to be bound into the command buffer.
     bool UpdateDescriptorBufferChunk(u32 descriptor_chunk);
+
+    /// A dispatch that binds in its own command binds its descriptor buffer chunk there. With
+    /// the compute copier every dispatch does, so the next user binds its chunk again. Returns
+    /// true (the dispatch binds).
+    bool BindDeferredDescriptorBufferChunk() {
+        if (buffer_copy) {
+            JoinRecorders();
+            state.descriptor_buffer_bound = false;
+        }
+        return true;
+    }
+
+    /// The compute copier of the query value, list slot and upload batch copies, or null.
+    [[nodiscard]] const ComputeBufferCopy* BufferCopy() const noexcept {
+        return buffer_copy.get();
+    }
 
     /// Marks that the active render pass has enabled transform feedback.
     void NoteTransformFeedback() noexcept {
@@ -938,6 +955,8 @@ private:
     std::condition_variable empty_cv;
     bool worker_waiting{}; ///< The worker is waiting for work (guarded by queue_mutex)
     u32 empty_waiters{};   ///< Threads waiting for work_queue.empty() (guarded by queue_mutex)
+    /// Ahead of the worker thread, which ends before it goes.
+    std::unique_ptr<ComputeBufferCopy> buffer_copy;
     std::jthread worker_thread;
 
     FramePacer frame_pacer;

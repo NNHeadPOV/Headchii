@@ -76,6 +76,7 @@ add_library(
     fs/fs_types.h
     fs/fs_util.cpp
     fs/fs_util.h
+    fs/host_path.h
     fs/path_util.cpp
     fs/path_util.h
     fs/profile_migration.cpp

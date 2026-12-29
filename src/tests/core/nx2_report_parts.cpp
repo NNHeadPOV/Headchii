@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,6 +23,7 @@
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
+#include "core/arm/debug.h"
 #include "core/core.h"
 #include "core/debugger/nx2_bug_bundle.h"
 #include "core/debugger/nx2_report_parts.h"
@@ -568,6 +570,72 @@ TEST_CASE("A guest thread that waits for a reply is reported as such", "[core][n
         Core::Nx2Debug::GuestThreadsReport(context.system, [](std::string) {});
     session.load()->GetServerSession().Close(kernel);
     CHECK(client.Lines(report).find("Waiting (IPC)") != std::string::npos);
+}
+
+TEST_CASE("A suspended guest thread is reported as suspended", "[core][nx2_report]") {
+    SysmixTests::Context context;
+    Kernel::KernelCore& kernel = context.system.Kernel();
+
+    std::atomic<bool> release{};
+    const ReportedThread runnable{kernel, [&release] {
+        while (!release.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(1ms);
+        }
+    }};
+    SCOPE_EXIT {
+        for (const Kernel::SuspendType type :
+             {Kernel::SuspendType::Process, Kernel::SuspendType::Thread,
+              Kernel::SuspendType::Debug, Kernel::SuspendType::Backtrace,
+              Kernel::SuspendType::Init, Kernel::SuspendType::System}) {
+            runnable.Thread()->Resume(kernel, type);
+        }
+        release = true;
+    };
+    REQUIRE(Core::GetThreadState(runnable.Thread()) == "Runnable");
+    const std::pair<Kernel::SuspendType, std::string_view> types[] = {
+        {Kernel::SuspendType::Process, "Process"},
+        {Kernel::SuspendType::Thread, "Thread"},
+        {Kernel::SuspendType::Debug, "Debug"},
+        {Kernel::SuspendType::Backtrace, "Backtrace"},
+        {Kernel::SuspendType::Init, "Init"},
+        {Kernel::SuspendType::System, "System"},
+    };
+    for (const auto& [type, name] : types) {
+        runnable.Thread()->RequestSuspend(kernel, type);
+        CHECK(Core::GetThreadState(runnable.Thread()) ==
+              fmt::format("Runnable (suspended: {})", name));
+        runnable.Thread()->Resume(kernel, type);
+        CHECK(Core::GetThreadState(runnable.Thread()) == "Runnable");
+    }
+    runnable.Thread()->RequestSuspend(kernel, Kernel::SuspendType::Debug);
+    runnable.Thread()->RequestSuspend(kernel, Kernel::SuspendType::System);
+    CHECK(Core::GetThreadState(runnable.Thread()) == "Runnable (suspended: Debug, System)");
+
+    Service::KernelHelpers::ServiceContext service{context.system, "report-test"};
+    Kernel::KEvent* const event = service.CreateEvent("report-test:Suspended");
+    SCOPE_EXIT {
+        service.CloseEvent(event);
+    };
+    const ReportedThread waiting{kernel, [&kernel, event] {
+        Kernel::KSynchronizationObject* object = &event->GetReadableEvent();
+        s32 index = -1;
+        Kernel::KSynchronizationObject::Wait(kernel, &index, &object, 1, -1);
+    }};
+    SCOPE_EXIT {
+        waiting.Thread()->Resume(kernel, Kernel::SuspendType::Process);
+        event->Signal(kernel);
+    };
+    waiting.AwaitWait();
+    waiting.Thread()->RequestSuspend(kernel, Kernel::SuspendType::Process);
+    CHECK(Core::GetThreadState(waiting.Thread()) ==
+          "Waiting (Synchronization) (suspended: Process)");
+
+    const std::string report =
+        Core::Nx2Debug::GuestThreadsReport(context.system, [](std::string) {});
+    INFO(report);
+    CHECK(runnable.Lines(report).find("Runnable (suspended: Debug, System)") != std::string::npos);
+    CHECK(waiting.Lines(report).find("Waiting (Synchronization) (suspended: Process)") !=
+          std::string::npos);
 }
 
 TEST_CASE("Threads are looked at once in a stall and at most every 30 s", "[core][nx2_report]") {

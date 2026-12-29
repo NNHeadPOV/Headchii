@@ -3,7 +3,9 @@
 
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <vector>
 
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/nvdrv/core/container.h"
@@ -66,6 +68,11 @@ SessionId Container::OpenSession(Kernel::KProcess* process) {
         impl->sessions.emplace_back(SessionId{new_id}, process, asid);
     }
     auto& session = impl->sessions[new_id];
+    session.registration = std::shared_ptr<const Core::Asid>(new Core::Asid{asid},
+                                                             [&smmu](const Core::Asid* registered) {
+                                                                 smmu.UnregisterProcess(*registered);
+                                                                 delete registered;
+                                                             });
     session.is_active = true;
     session.ref_count = 1;
     // Optimization
@@ -120,6 +127,8 @@ SessionId Container::OpenSession(Kernel::KProcess* process) {
 }
 
 void Container::CloseSession(SessionId session_id) {
+    // Destroyed after the session is closed and unlocked: the last handle can end its process.
+    std::vector<std::shared_ptr<NvMap::Handle>> released;
     std::scoped_lock lk(impl->session_guard);
     auto& session = impl->sessions[session_id.id];
     if (--session.ref_count > 0) {
@@ -127,15 +136,15 @@ void Container::CloseSession(SessionId session_id) {
     }
     // First: a mapping the listeners still handle needs the mapper and the process.
     Devices::Nx2GpuMemoryRegistry::Get().CloseProcess(session.asid.id);
-    impl->file.UnmapAllHandles(session_id);
-    auto& smmu = impl->host1x.MemoryManager();
+    released = impl->file.UnmapAllHandles(session_id);
     if (session.has_preallocated_area) {
-        // Frees the region now, or once GPU-thread work still holding the mapper is done with it.
+        // Frees the region now, or once GPU-thread work and pinned handles still holding the mapper
+        // are done with it.
         session.mapper.reset();
         session.has_preallocated_area = false;
     }
     session.is_active = false;
-    smmu.UnregisterProcess(impl->sessions[session_id.id].asid);
+    session.registration.reset();
     impl->id_pool.emplace_front(session_id.id);
 }
 

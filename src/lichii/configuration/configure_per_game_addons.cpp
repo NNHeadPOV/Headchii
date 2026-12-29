@@ -30,6 +30,7 @@
 #include "configuration/addon/mod_select_dialog.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/update_switch.h"
 #include "core/loader/loader.h"
 #include "core/loader/nup.h"
 #include "frontend_common/mod_manager.h"

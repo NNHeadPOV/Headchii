@@ -15,6 +15,7 @@
 #include "core/core_timing.h"
 #include "core/hle/nvn/hle_call.h"
 #include "core/hle/nvn/hle_runtime.h"
+#include "core/hle/nvn/thunk_encoding.h"
 #include "video_core/nvn/timestamp_mode.h"
 
 namespace Core::NvnHle::Hle {
@@ -149,6 +150,8 @@ void nvnDeviceGetInteger(Call& c) {
 u64 SignExtend(s32 id) {
     return static_cast<u64>(static_cast<s64>(id));
 }
+
+constexpr auto ImageHandleCode = Thunk::LeafWords(0x93407C20u);
 
 void nvnDeviceGetImageHandle(Call& c) {
     static_cast<void>(c.args.NextPointer());
@@ -410,7 +413,7 @@ void RegisterDeviceFunctions(Registry& registry) {
     NVN_HLE(registry, nvnDeviceSetIntermediateShaderCache);
     registry.Add<&nvnDeviceGetTextureHandle>("nvnDeviceGetTextureHandle", &TryTextureHandle);
     NVN_HLE(registry, nvnDeviceGetTexelFetchHandle);
-    NVN_HLE(registry, nvnDeviceGetImageHandle);
+    registry.AddGuest<&nvnDeviceGetImageHandle, ImageHandleCode>("nvnDeviceGetImageHandle");
     NVN_HLE(registry, nvnDeviceInstallDebugCallback);
     NVN_HLE(registry, nvnDeviceGenerateDebugDomainId);
     NVN_HLE(registry, nvnDeviceSetWindowOriginMode);

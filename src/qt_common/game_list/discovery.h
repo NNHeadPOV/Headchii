@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/fs/host_path.h"
+
 namespace GameListDiscovery {
 
 struct Result {
@@ -39,7 +41,7 @@ DirectoryEntries ReadDirectory(const std::filesystem::path& path, Stopped stoppe
     namespace fs = std::filesystem;
     DirectoryEntries result;
     std::error_code ec;
-    fs::directory_iterator it{path, ec};
+    fs::directory_iterator it{Common::FS::NativePath(path), ec};
     if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) {
         return result;
     }
@@ -48,9 +50,9 @@ DirectoryEntries ReadDirectory(const std::filesystem::path& path, Stopped stoppe
         const auto& entry = *it;
         std::error_code entry_ec;
         if (entry.is_directory(entry_ec) && !entry.is_symlink(entry_ec)) {
-            result.directories.push_back(entry.path());
+            result.directories.push_back(path / entry.path().filename());
         } else if (entry.is_regular_file(entry_ec)) {
-            result.files.push_back(entry.path());
+            result.files.push_back(path / entry.path().filename());
         }
         result.error |= bool(entry_ec);
     }

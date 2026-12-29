@@ -24,13 +24,15 @@ GraphicBuffer::GraphicBuffer(Service::Nvidia::NvCore::NvMap& nvmap,
     : NvGraphicBuffer(GetBuffer(buffer)), m_nvmap(std::addressof(nvmap)) {
     if (this->BufferId() > 0) {
         m_nvmap->DuplicateHandle(this->BufferId(), true);
-        m_nvmap->PinHandle(this->BufferId(), false);
+        m_pinned = m_nvmap->PinHandle(this->BufferId(), false) != 0;
     }
 }
 
 GraphicBuffer::~GraphicBuffer() {
     if (m_nvmap != nullptr && this->BufferId() > 0) {
-        m_nvmap->UnpinHandle(this->BufferId());
+        if (m_pinned) {
+            m_nvmap->UnpinHandle(this->BufferId());
+        }
         m_nvmap->FreeHandle(this->BufferId(), true);
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <filesystem>
@@ -12,7 +13,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include "common/common_types.h"
 #include "common/fs/file.h"
+#include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
 
 namespace {
 // U+2019 is in Windows-1252, so reading its UTF-8 bytes in the ANSI code page gives mojibake
@@ -31,6 +34,74 @@ struct NonAsciiDir {
     }
 };
 } // namespace
+
+TEST_CASE("Host file operations across path length boundaries", "[fs][long-path]") {
+    namespace FS = Common::FS;
+    const NonAsciiDir dir;
+    constexpr size_t lengths[]{
+        259, 260, 261, 512,
+#ifdef __linux__
+        1023, 1024, 1100,
+#endif
+    };
+    const size_t extra = std::max(lengths[0], dir.root.native().size() + 11) - lengths[0];
+    for (const size_t boundary : lengths) {
+        const size_t length = boundary + extra;
+        CAPTURE(length);
+        auto parent = dir.root;
+        while (parent.native().size() + 200 < length) {
+            parent /= std::string(150, 'a');
+        }
+        REQUIRE(parent.native().size() + 10 < length);
+        parent /= std::string(length - parent.native().size() - 10, 'b');
+        const auto file = parent / "game.nup";
+        REQUIRE(file.native().size() == length);
+        REQUIRE(FS::CreateDirs(parent));
+        REQUIRE(FS::ValidatePath(file));
+        REQUIRE(FS::NewFile(file, 12));
+        CHECK(FS::GetSize(file) == 12);
+        CHECK(FS::IsFile(file));
+        CHECK(FS::WriteStringToFile(file, FS::FileType::BinaryFile, "data") == 4);
+        CHECK(FS::ReadStringFromFile(parent / "." / ".." / parent.filename() / "game.nup",
+                                     FS::FileType::BinaryFile) == "data");
+        {
+            auto opened = FS::FileOpen(file, FS::FileAccessMode::Read, FS::FileType::BinaryFile,
+                                       FS::FileShareFlag::ShareReadOnly);
+            REQUIRE(opened);
+            CHECK(opened->GetPath() == file);
+            std::array<u8, 2> bytes{};
+            CHECK(opened->ReadAt(1, bytes) == bytes.size());
+            CHECK(bytes == std::array<u8, 2>{'a', 't'});
+        }
+        bool listed = false;
+        FS::IterateDirEntries(parent, [&](const auto& entry) {
+            listed |= entry.path().filename() == file.filename();
+            return true;
+        });
+        CHECK(listed);
+        const auto renamed = parent / "copy.nup";
+        REQUIRE(FS::RenameFile(file, renamed));
+        REQUIRE(FS::RemoveFile(renamed));
+        REQUIRE(FS::RemoveDir(parent));
+    }
+    CHECK(FS::RemoveDirRecursively(dir.root));
+}
+
+#ifdef _WIN32
+TEST_CASE("Windows host paths resolve before adding the extended prefix", "[fs][long-path]") {
+    namespace FS = Common::FS;
+    const std::wstring folder(240, L'x');
+    CHECK(FS::NativePath(L"C:/games/short.nup").native() == L"C:/games/short.nup");
+    CHECK(FS::NativePath(L"//server/share/games/../" + folder + L"/game.nup").native() ==
+          LR"(\\?\UNC\server\share\)" + folder + L"\\game.nup");
+    const auto relative = std::filesystem::path{folder} / L"another" / L"game.nup";
+    const auto absolute = FS::NativePath(relative);
+    CHECK(absolute.native() == LR"(\\?\)" + std::filesystem::absolute(relative).native());
+    CHECK(FS::NativePath(absolute) == absolute);
+    CHECK(FS::ValidatePath(std::filesystem::path{L"C:/"} / std::wstring(255, L'a')));
+    CHECK_FALSE(FS::ValidatePath(std::filesystem::path{L"C:/"} / std::wstring(256, L'a')));
+}
+#endif
 
 TEST_CASE("IOFile treats std::string paths as UTF-8", "[fs]") {
     using Common::FS::FileAccessMode;

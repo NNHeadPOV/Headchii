@@ -49,8 +49,11 @@ Core::Frontend::ControllerParameters ConvertToFrontendParameters(
         .allow_handheld = npad_style_set.handheld == 1,
         .allow_dual_joycons = npad_style_set.joycon_dual == 1,
         .allow_joycon_2_pair = npad_style_set.RequestsJoyDual2(),
-        .allow_left_joycon = npad_style_set.joycon_left == 1,
-        .allow_right_joycon = npad_style_set.joycon_right == 1,
+        .allow_left_joycon = npad_style_set.SupportsJoyLeft(),
+        .allow_right_joycon = npad_style_set.SupportsJoyRight(),
+        .require_left_joycon_2 = npad_style_set.RequestsJoyLeft2() && !npad_style_set.joycon_left,
+        .require_right_joycon_2 =
+            npad_style_set.RequestsJoyRight2() && !npad_style_set.joycon_right,
     };
 }
 
@@ -63,8 +66,6 @@ Controller::~Controller() = default;
 
 void Controller::Initialize() {
     FrontendApplet::Initialize();
-
-    LOG_INFO(Service_HID, "Initializing Controller Applet.");
 
     LOG_DEBUG(Service_HID,
               "Initializing Applet with common_args: arg_version={}, lib_version={}, "
@@ -122,18 +123,24 @@ void Controller::Initialize() {
         }
     }
 
+    if (controller_private_arg.mode != ControllerSupportMode::ShowControllerSupport) {
+        LOG_INFO(Service_HID, "Initializing Controller Applet: mode={}", controller_private_arg.mode);
+    }
+
     switch (controller_private_arg.mode) {
     case ControllerSupportMode::ShowControllerSupport: {
         const std::shared_ptr<IStorage> user_arg_storage = PopInData();
         ASSERT(user_arg_storage != nullptr);
 
         const auto& user_arg = user_arg_storage->GetData();
+        const auto* header = &controller_user_arg_new.header;
         switch (controller_applet_version) {
         case ControllerAppletVersion::Version3:
         case ControllerAppletVersion::Version4:
         case ControllerAppletVersion::Version5:
             ASSERT(user_arg.size() == sizeof(ControllerSupportArgOld));
             ReadArgument(controller_user_arg_old, user_arg);
+            header = &controller_user_arg_old.header;
             break;
         case ControllerAppletVersion::Version7:
         case ControllerAppletVersion::Version8:
@@ -148,6 +155,14 @@ void Controller::Initialize() {
             ReadArgument(controller_user_arg_new, user_arg);
             break;
         }
+        LOG_INFO(Service_HID,
+                 "Initializing Controller Applet: version={}, requested_styles={:#010x}, "
+                 "joy_hold_type={}, players={}-{}, single_mode={}, permit_joy_dual={}, "
+                 "take_over_connection={}, user_size={:#x}",
+                 common_args.library_version, static_cast<u32>(controller_private_arg.style_set),
+                 controller_private_arg.joy_hold_type, header->player_count_min,
+                 header->player_count_max, header->enable_single_mode, header->enable_permit_joy_dual,
+                 header->enable_take_over_connection, user_arg.size());
         break;
     }
     case ControllerSupportMode::ShowControllerStrapGuide:

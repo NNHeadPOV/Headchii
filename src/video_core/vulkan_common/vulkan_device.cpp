@@ -29,6 +29,7 @@
 #include "common/assert.h"
 #include "common/crash_record.h"
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/literals.h"
 #include "common/logging.h"
@@ -460,7 +461,7 @@ std::filesystem::path StaticPipelineCacheFilename() {
     if (!Common::FS::CreateDir(shader_dir)) {
         return {};
     }
-    return shader_dir / "vulkan_static_pipelines.bin";
+    return Common::FS::NativePath(shader_dir / "vulkan_static_pipelines.bin");
 }
 
 // What a heap's allocations use. The driver also counts the space in VMA's blocks no allocation

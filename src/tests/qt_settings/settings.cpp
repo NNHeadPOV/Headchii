@@ -7,7 +7,9 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
+#include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QFontDatabase>
 #include <QGlyphRun>
 #include <QHBoxLayout>
@@ -15,6 +17,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLockFile>
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
@@ -26,6 +29,7 @@
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextDocument>
+#include <QThreadPool>
 #include <QTimer>
 #include <QToolTip>
 #include <QVBoxLayout>
@@ -57,12 +61,19 @@
 #include "lichii/configuration/configure_touch_from_button.h"
 #include "lichii/configuration/input_profiles.h"
 #include "lichii/configuration/shared_widget.h"
+#ifdef HAS_LSFG4
+#include "lichii/configuration/lsfg4_panel.h"
+#include "lichii/configuration/lsfg4_steam.h"
+#include "video_core/frame_gen/lossless_dll.h"
+#endif
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/fullscreen_hint.h"
 #include "lichii/spotlight/quick_settings.h"
 #include "lichii/spotlight/settings_page.h"
+#include "lichii/spotlight/widgets.h"
 #include "network/network.h"
 #include "qt_common/config/qt_config.h"
+#include "qt_common/config/shared_translation.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/game_list_p.h"
 #include "tests/qt_text_contrast.h"
@@ -358,6 +369,601 @@ private slots:
         QVERIFY(toggle->shortcut.keyseq.empty());
         QVERIFY(toggle->shortcut.controller_keyseq.empty());
     }
+
+    void FrameGeneratorProfileRoundTrip() {
+        using Type = Settings::FrameGenType;
+        auto& setting = Settings::values.frame_gen_type;
+        const auto original = setting.GetValue(true);
+        const bool global = setting.UsingGlobal();
+        const bool configuring = Settings::IsConfiguringGlobal();
+        Settings::SetConfiguringGlobal(true);
+        setting.SetGlobal(true);
+        SCOPE_EXIT {
+            setting.SetValue(original);
+            setting.SetGlobal(global);
+            Settings::SetConfiguringGlobal(configuring);
+        };
+        setting.SetValue(Type::Lsfg4);
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        auto* widget = builder.BuildWidget(&setting, apply);
+        QVERIFY(widget && widget->combobox);
+        auto* combo = widget->combobox;
+        const int legacy = combo->findData(static_cast<u32>(Type::Lsfg));
+        QVERIFY(legacy >= 0);
+        const int lsfg4 = combo->findData(static_cast<u32>(Type::Lsfg4));
+#ifdef HAS_LSFG4
+        QVERIFY(lsfg4 >= 0);
+        QCOMPARE(combo->currentIndex(), lsfg4);
+#else
+        QCOMPARE(lsfg4, -1);
+        QCOMPARE(combo->currentData().toUInt(), static_cast<u32>(setting.GetDefault()));
+#endif
+        QCOMPARE(apply.size(), 1U);
+        apply.front()(false);
+        QCOMPARE(setting.GetValue(), Type::Lsfg4);
+        combo->setCurrentIndex(legacy);
+        combo->activated(legacy);
+        apply.front()(false);
+        QCOMPARE(setting.GetValue(), Type::Lsfg);
+    }
+
+#ifdef HAS_LSFG4
+    void Lsfg4SteamLibraries() {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString path = QDir(temp.path()).canonicalPath();
+        QVERIFY(!path.isEmpty());
+        const QDir base(path);
+        const QString client = base.filePath(QStringLiteral("Steam"));
+        const QString modern = base.filePath(QStringLiteral("游戏 Library"));
+        const QString legacy = base.filePath(QStringLiteral("Legacy"));
+        const QString ignored = base.filePath(QStringLiteral("Ignored"));
+        const QString folder = QStringLiteral("/steamapps/common/Lossless Scaling");
+        const QString model = folder + QStringLiteral("/Lossless.dll");
+        for (const QString& root : {client, modern, legacy, ignored}) {
+            QVERIFY(QDir().mkpath(root + folder));
+            QFile dll(root + model);
+            QVERIFY(dll.open(QIODevice::WriteOnly));
+        }
+
+        const auto escape = [](const QString& root) {
+            QString native = QDir::toNativeSeparators(root);
+            return native.replace(QStringLiteral("\\"), QStringLiteral("\\\\"));
+        };
+        const QByteArray data = QStringLiteral(R"vdf("LibraryFolders"
+        {
+            "0" { "path" "%1" "apps" { "123" "%3" } }
+            "1" "%2"
+            "2" { "path" "%1" }
+            // "3" "%3"
+            "4" { "path" "%3/../Ignored" }
+        })vdf")
+                                    .arg(escape(modern), escape(legacy), escape(ignored))
+                                    .toUtf8();
+        QFile vdf(client + QStringLiteral("/steamapps/libraryfolders.vdf"));
+        QVERIFY(vdf.open(QIODevice::WriteOnly));
+        QCOMPARE(vdf.write(data), data.size());
+        vdf.close();
+
+        const QStringList expected{client + model, modern + model, legacy + model};
+        QCOMPARE(Lsfg4::FindSteamModels({client, client}), expected);
+    }
+
+    void Lsfg4ModelFiles() {
+        using namespace VideoCore::FrameGen;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QFile file(temp.filePath(QStringLiteral("Lossless.dll")));
+        const auto path = QFileInfo(file).filesystemFilePath();
+        std::vector<u8> bytes;
+        LosslessModels models{true, true, true, true, true};
+        QCOMPARE(ReadLosslessModels(path, bytes, models), LosslessStatus::NotInstalled);
+        QVERIFY(!models.needs_translation_without_fp16);
+        QVERIFY(!models.classic && !models.lsfg4 && !models.native_fp16 && !models.fp16_only);
+        QCOMPARE(ReadLsfg4Model(path, bytes), LosslessStatus::NotInstalled);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("MZ not a model"), 14);
+        file.close();
+        QCOMPARE(ReadLsfg4Model(path, bytes), LosslessStatus::MissingShaders);
+        QCOMPARE(ReadLosslessModels(path, bytes, models), LosslessStatus::MissingShaders);
+        QVERIFY(!models.needs_translation_without_fp16);
+        QVERIFY(!models.classic && !models.lsfg4 && !models.native_fp16 && !models.fp16_only);
+        QVERIFY(file.resize(129 * 1024 * 1024));
+        QCOMPARE(ReadLsfg4Model(path, bytes), LosslessStatus::FileTooLarge);
+        QCOMPARE(ReadLosslessModels(path, bytes, models), LosslessStatus::FileTooLarge);
+    }
+
+    void Lsfg4DialogStatus_data() {
+        QTest::addColumn<bool>("big_picture");
+        QTest::newRow("desktop") << false;
+        QTest::newRow("controller") << true;
+    }
+
+    void Lsfg4DialogStatus() {
+        QFETCH(bool, big_picture);
+        using namespace Common::FS;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto original = GetEdenPath(EdenPath::LosslessDir);
+        const bool old_big_picture = Spotlight::IsBigPictureActive();
+        SCOPE_EXIT {
+            SetEdenPath(EdenPath::LosslessDir, original);
+            Spotlight::SetBigPictureActive(old_big_picture);
+        };
+        SetEdenPath(EdenPath::LosslessDir, QDir(temp.path()).filesystemPath());
+        Spotlight::SetBigPictureActive(big_picture);
+        const auto path = QFileInfo(VideoCore::FrameGen::GetLosslessDllPath()).filePath();
+        QLockFile other_import(path + QStringLiteral(".lock"));
+        QVERIFY(other_import.tryLock());
+        QWidget parent;
+        QTimer::singleShot(0, &parent, [&] {
+            auto* dialog = parent.findChild<QDialog*>();
+            QVERIFY(dialog);
+            SCOPE_EXIT {
+                dialog->reject();
+            };
+            auto* notice = dialog->findChild<QWidget*>(QStringLiteral("graphicsPanelNotice"));
+            QVERIFY(notice && notice->isVisible());
+            for (auto* label : notice->findChildren<QLabel*>()) {
+                if (label->wordWrap()) {
+                    label->setText(
+                        QStringLiteral("An import failed. Please try again. ").repeated(12));
+                    const int needed = label->heightForWidth(label->width());
+                    QTRY_VERIFY_WITH_TIMEOUT(label->height() >= needed, 250);
+                    dialog->setMaximumHeight(350);
+                    auto* scroll = dialog->findChild<QScrollArea*>();
+                    QVERIFY(scroll);
+                    QTRY_VERIFY(scroll->verticalScrollBar()->maximum() > 0);
+                    QTRY_VERIFY(label->height() >= label->heightForWidth(label->width()));
+                    auto* close = FindButton(*dialog, QStringLiteral("Close"));
+                    QVERIFY(close && close->isVisible() && !scroll->isAncestorOf(close));
+                    const auto center = close->mapTo(dialog, close->rect().center());
+                    QVERIFY(dialog->rect().contains(center));
+                    return;
+                }
+            }
+            QFAIL("Missing status text");
+        });
+        Lsfg4Panel::OpenDialog(&parent);
+    }
+
+    void Lsfg4Import_data() {
+        QTest::addColumn<bool>("per_game");
+        QTest::newRow("global") << false;
+        QTest::newRow("per-game") << true;
+    }
+
+    // Opt in locally with a licensed Steam installation. Never write to the real user directory.
+    void Lsfg4Import() {
+        QFETCH(bool, per_game);
+        if (!qEnvironmentVariableIsSet("LICHII_TEST_LSFG4_STEAM")) {
+            QSKIP("Requires a local Steam copy of Lossless Scaling with both models");
+        }
+        using namespace Common::FS;
+        using namespace VideoCore::FrameGen;
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const auto original = GetEdenPath(EdenPath::LosslessDir);
+        // Keep the files used by Browse outside the watched model directory.
+        QDir root(temp.filePath(QStringLiteral("user")));
+        QVERIFY(root.mkpath(QStringLiteral("lossless")));
+        const auto dir = QDir(root.filePath(QStringLiteral("lossless"))).filesystemPath();
+        const bool native_disabled = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        const bool global = Settings::IsConfiguringGlobal();
+        SCOPE_EXIT {
+            SetEdenPath(EdenPath::LosslessDir, original);
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, native_disabled);
+            Settings::SetConfiguringGlobal(global);
+        };
+        SetEdenPath(EdenPath::LosslessDir, dir);
+        QCOMPARE(GetLosslessDllPath().parent_path(), dir);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        Settings::SetConfiguringGlobal(!per_game);
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        auto* enabled = builder.BuildWidget(&Settings::values.frame_gen, apply);
+        auto* type = builder.BuildWidget(&Settings::values.frame_gen_type, apply);
+        auto* hdr = builder.BuildWidget(&Settings::values.hdr_mode, apply);
+        QVERIFY(enabled && enabled->checkbox && type && type->combobox && hdr && hdr->combobox);
+        enabled->checkbox->setChecked(true);
+        const auto initial =
+            per_game ? Settings::FrameGenType::Lsfg : Settings::FrameGenType::Lsfg4;
+        type->combobox->setCurrentIndex(type->combobox->findData(static_cast<u32>(initial)));
+        hdr->combobox->setCurrentIndex(
+            hdr->combobox->findData(static_cast<u32>(Settings::HdrMode::Off)));
+        Spotlight::SettingsPage page(nullptr, per_game);
+        const int category =
+            page.AddCategory(QStringLiteral("Graphics"), {}, QStringLiteral("gear"), Qt::magenta);
+        page.SetAdvancedSections(category,
+                                 {{ QStringLiteral("Frame generation"),
+                                    {},
+                                    {QStringLiteral("lsfg4_model")},
+                                    QStringLiteral("Graphics") }});
+        page.SetAdvancedBuilder(
+            category, [&] { Lsfg4Panel::AddToSettings(&page, category, &source, false); });
+        page.resize(1000, 700);
+        page.show();
+        page.SetCategory(category);
+        auto* steam = FindButton(page, QStringLiteral("Import from Steam"));
+        auto* browse = FindButton(page, QStringLiteral("Browse…"));
+        QVERIFY(steam && browse);
+        QTRY_VERIFY(steam->isEnabled());
+        const QString destination = QFileInfo(GetLosslessDllPath()).filePath();
+        QVERIFY(!QFile::exists(destination));
+        const auto message = [&](const QString& text) {
+            return std::ranges::any_of(page.findChildren<QLabel*>(), [&](const auto* label) {
+                return label->isVisible() && label->text().contains(text);
+            });
+        };
+        QVERIFY(message(QStringLiteral("Import once to use either model")));
+        QCOMPARE(message(QStringLiteral("SPIR-V 1.4")), per_game);
+        QLockFile other_import(destination + QStringLiteral(".lock"));
+        QVERIFY(other_import.tryLock(0));
+        steam->click();
+        QVERIFY(!QFile::exists(destination));
+        QVERIFY(message(QStringLiteral("Another import is in progress")));
+        QVERIFY(message(QStringLiteral("Lossless.dll.lock")));
+        QVERIFY(message(QStringLiteral("any computer")));
+        QVERIFY(!steam->isEnabled() && !browse->isEnabled());
+        other_import.unlock();
+        QTRY_VERIFY(steam->isEnabled() && browse->isEnabled());
+        QVERIFY(message(QStringLiteral("Import once to use either model")));
+        steam->click();
+        QTRY_VERIFY(browse->isEnabled());
+        QVERIFY(!steam->isEnabled());
+        std::vector<u8> bytes;
+        QCOMPARE(ReadLsfg4Model(GetLosslessDllPath(), bytes), LosslessStatus::Ok);
+        QVERIFY(message(QStringLiteral("LSFG 3.1 and 4.0 detected")));
+        QCOMPARE(message(QStringLiteral("SPIR-V 1.4")), per_game);
+        LosslessModels models;
+        std::vector<u8> inspected;
+        QCOMPARE(ReadLosslessModels(GetLosslessDllPath(), inspected, models), LosslessStatus::Ok);
+        QVERIFY(models.classic && models.lsfg4 && inspected == bytes);
+        QCOMPARE(GetInstalledLosslessStatus(), LosslessStatus::Ok);
+        ShaderModules modules;
+        auto variant = ShaderVariant::NativeFp16;
+        QCOMPARE(LoadShaderModules(variant, modules), LosslessStatus::Ok);
+        QCOMPARE(variant, ShaderVariant::ClassicDxbc);
+        QVERIFY(!models.native_fp16 && !models.fp16_only);
+        QVERIFY(models.needs_translation_without_fp16);
+        QCOMPARE(modules.size(), 25U);
+        ShaderModules cached;
+        variant = ShaderVariant::NativeFp32;
+        QCOMPARE(LoadShaderModules(variant, cached), LosslessStatus::Ok);
+        QCOMPARE(variant, ShaderVariant::ClassicDxbc);
+        QVERIFY(modules == cached);
+        const QString copy = temp.filePath(QStringLiteral("Manual copy.dll"));
+        QVERIFY(QFile::rename(destination, copy));
+        QTRY_VERIFY(steam->isEnabled());
+        // Extra data outside the resources must not apply the 4.0 limit to classic shaders.
+        QFile large(temp.filePath(QStringLiteral("Large.dll")));
+        QVERIFY(QFile::copy(copy, large.fileName()));
+        QVERIFY(large.resize(65 * 1024 * 1024));
+        const auto large_path = QFileInfo(large).filesystemFilePath();
+        QCOMPARE(ReadLsfg4Model(large_path, inspected), LosslessStatus::FileTooLarge);
+        QCOMPARE(ReadLosslessModels(large_path, inspected, models), LosslessStatus::Ok);
+        QVERIFY(models.classic && !models.lsfg4);
+        const auto choose = [&](const QString& file, std::function<void()> on_confirm = {}) {
+            QTimer::singleShot(0, &page, [file, on_confirm, &page] {
+                auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+                QVERIFY(dialog);
+                dialog->selectFile(file);
+                static_cast<QDialog*>(dialog)->accept();
+                if (on_confirm) {
+                    QTimer::singleShot(0, &page, on_confirm);
+                }
+            });
+            browse->click();
+        };
+        QFile bad(temp.filePath(QStringLiteral("Wrong.dll")));
+        QVERIFY(bad.open(QIODevice::WriteOnly));
+        bad.write("bad");
+        bad.close();
+        choose(bad.fileName());
+        QVERIFY(!QFile::exists(destination));
+        QVERIFY(message(QStringLiteral("no supported LSFG model")));
+        choose(copy);
+        QTRY_VERIFY(browse->isEnabled());
+        std::vector<u8> imported;
+        QCOMPARE(ReadLsfg4Model(GetLosslessDllPath(), imported), LosslessStatus::Ok);
+        QVERIFY(imported == bytes);
+        choose(bad.fileName());
+        QCOMPARE(ReadLsfg4Model(GetLosslessDllPath(), imported), LosslessStatus::Ok);
+        QVERIFY(imported == bytes);
+        choose(copy);
+        QTRY_VERIFY(browse->isEnabled());
+        const auto backup = destination + QStringLiteral(".bak");
+        QVERIFY(!QFile::exists(backup));
+        // Another instance can replace the DLL after the scan has already finished.
+        // Leave the panel open without changing any settings.
+        QVERIFY(QFile::remove(destination));
+        QTRY_VERIFY_WITH_TIMEOUT(steam->isEnabled(), 3000);
+        QVERIFY(message(QStringLiteral("Found LSFG 3.1 and 4.0")));
+        if (per_game) {
+            // A directory at the target forces a backup failure after taking the import lock.
+            QVERIFY(QDir().mkdir(destination));
+            QTimer::singleShot(0, &page, [] {
+                QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Return);
+            });
+            steam->click();
+            QVERIFY(message(QStringLiteral("Could not back up")));
+            QVERIFY(other_import.tryLock(0));
+            QTRY_VERIFY(message(QStringLiteral("Another import is in progress")));
+            other_import.unlock();
+            QTRY_VERIFY(steam->isEnabled());
+            QVERIFY(message(QStringLiteral("Could not back up")));
+            QVERIFY(QDir().rmdir(destination));
+        } else {
+            // Recreate the folder while the panel stays open, then replace the DLL again.
+            QVERIFY(root.rename(QStringLiteral("lossless"), QStringLiteral("previous")));
+            QVERIFY(root.mkdir(QStringLiteral("lossless")));
+            QVERIFY(QFile::copy(copy, destination));
+            QTRY_VERIFY(message(QStringLiteral("LSFG 3.1 and 4.0 detected")));
+            QVERIFY(QFile::remove(destination));
+            QTRY_VERIFY(steam->isEnabled());
+        }
+        QVERIFY(other_import.tryLock(0));
+        steam->click();
+        QVERIFY(!message(QStringLiteral("Could not back up")));
+        QVERIFY(QFile::copy(copy, destination));
+        QTest::qWait(600); // Keep the lock across a retry, even with a valid model on disk.
+        QVERIFY(message(QStringLiteral("Another import is in progress")));
+        QVERIFY(!steam->isEnabled() && !browse->isEnabled());
+        other_import.unlock();
+        QTRY_VERIFY(browse->isEnabled());
+        QVERIFY(!steam->isEnabled());
+        QVERIFY(message(QStringLiteral("LSFG 3.1 and 4.0 detected")));
+        QVERIFY(!QFile::exists(backup));
+        QVERIFY(QFile::remove(destination));
+        // Finish the scan of the empty folder without processing its queued GUI callback.
+        // A competing import commits and releases its lock before that callback runs.
+        enabled->checkbox->setChecked(false);
+        enabled->checkbox->setChecked(true);
+        QVERIFY(message(QStringLiteral("Checking the installed model")));
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        QVERIFY(other_import.tryLock(0));
+        QVERIFY(QFile::copy(copy, destination));
+        other_import.unlock();
+        QTRY_VERIFY(browse->isEnabled());
+        QVERIFY(!steam->isEnabled());
+        QVERIFY(message(QStringLiteral("LSFG 3.1 and 4.0 detected")));
+        QVERIFY(QFile::remove(destination));
+        QVERIFY(QFile::copy(bad.fileName(), destination));
+        enabled->checkbox->setChecked(false);
+        enabled->checkbox->setChecked(true);
+        QTRY_VERIFY(steam->isEnabled());
+        bool locked_during_confirmation = false;
+        bool warned_unknown = false;
+        bool warned_translation = false;
+        QTimer::singleShot(0, &page, [&] {
+            locked_during_confirmation = !other_import.tryLock(0) &&
+                                         other_import.error() == QLockFile::LockFailedError;
+            auto* dialog = QApplication::activeModalWidget();
+            QVERIFY(dialog);
+            warned_unknown = std::ranges::any_of(dialog->findChildren<QLabel*>(), [](auto* label) {
+                return label->text().contains(QStringLiteral("could not verify"));
+            });
+            warned_translation =
+                std::ranges::any_of(dialog->findChildren<QLabel*>(), [](auto* label) {
+                    return label->text().contains(QStringLiteral("SPIR-V 1.4"));
+                });
+            QTest::keyClick(dialog, Qt::Key_Escape);
+        });
+        steam->click();
+        QVERIFY(locked_during_confirmation);
+        QVERIFY(warned_unknown);
+        QVERIFY(warned_translation);
+        QCOMPARE(QFileInfo(destination).size(), 3);
+        QVERIFY(!QFile::exists(backup));
+        QVERIFY(other_import.tryLock(0));
+        steam->click();
+        QVERIFY(message(QStringLiteral("Another import is in progress")));
+        QCOMPARE(QFileInfo(destination).size(), 3);
+        QVERIFY(!QFile::exists(backup));
+        other_import.unlock();
+        QTRY_VERIFY(steam->isEnabled());
+        QTimer::singleShot(
+            0, &page, [] { QTest::keyClick(QApplication::activeModalWidget(), Qt::Key_Return); });
+        steam->click();
+        QTRY_VERIFY(browse->isEnabled());
+        QCOMPARE(QFileInfo(backup).size(), 3);
+        QCOMPARE(ReadLsfg4Model(GetLosslessDllPath(), imported), LosslessStatus::Ok);
+        QVERIFY(imported == bytes);
+        type->combobox->setCurrentIndex(
+            type->combobox->findData(static_cast<u32>(Settings::FrameGenType::Lsfg4)));
+        QTRY_VERIFY(browse->isEnabled());
+        hdr->combobox->setCurrentIndex(
+            hdr->combobox->findData(static_cast<u32>(Settings::HdrMode::On)));
+        QVERIFY(message(QStringLiteral("Turn HDR off")));
+        enabled->checkbox->setChecked(false);
+        QVERIFY(!browse->isVisible());
+        enabled->checkbox->setChecked(true);
+        QTRY_VERIFY(browse->isEnabled() && browse->isVisible());
+        // Switching models starts a scan synchronously. Take the lock before the event
+        // loop can deliver the watcher's completion, even if the worker already finished.
+        type->combobox->setCurrentIndex(
+            type->combobox->findData(static_cast<u32>(Settings::FrameGenType::Lsfg)));
+        QVERIFY(message(QStringLiteral("Checking the installed model")));
+        QVERIFY(other_import.tryLock(0));
+        QTRY_VERIFY(message(QStringLiteral("Another import is in progress")));
+        QVERIFY(!steam->isEnabled() && !browse->isEnabled());
+        other_import.unlock();
+        QTRY_VERIFY(browse->isVisible() && browse->isEnabled());
+        QVERIFY(!steam->isEnabled());
+        QVERIFY(!message(QStringLiteral("Turn HDR off")));
+        QVERIFY(message(QStringLiteral("LSFG 3.1 and 4.0 detected")));
+        // Damage one model in a disposable copy. The other must remain detectable, and
+        // choosing the wrong file must never overwrite the shared installation.
+        ShaderResources resources;
+        QCOMPARE(ReadShaderResources(GetLosslessDllPath(), resources), LosslessStatus::Ok);
+        const u32 damaged_id = per_game ? 401 : PerformanceShader::MIPMAPS;
+        QVERIFY(resources.contains(damaged_id));
+        const auto resource = std::ranges::search(imported, resources.at(damaged_id));
+        QVERIFY(!resource.empty());
+        *resource.begin() ^= 1;
+        QFile partial(temp.filePath(QStringLiteral("Partial.dll")));
+        QVERIFY(partial.open(QIODevice::WriteOnly));
+        const auto size = static_cast<qint64>(imported.size());
+        QCOMPARE(partial.write(reinterpret_cast<const char*>(imported.data()), size), size);
+        partial.close();
+        QCOMPARE(ReadLosslessModels(QFileInfo(partial).filesystemFilePath(), inspected, models),
+                 LosslessStatus::Ok);
+        QCOMPARE(models.classic, per_game);
+        QCOMPARE(models.lsfg4, !per_game);
+        if (per_game) {
+            choose(partial.fileName(), [] {
+                auto* dialog = QApplication::activeModalWidget();
+                QVERIFY(dialog);
+                const bool warned =
+                    std::ranges::any_of(dialog->findChildren<QLabel*>(), [](const auto* label) {
+                        return label->text().contains(QStringLiteral("removes LSFG 4.0"));
+                    });
+                QTest::keyClick(dialog, Qt::Key_Escape);
+                QVERIFY(warned);
+            });
+        } else {
+            choose(partial.fileName());
+            QVERIFY(message(QStringLiteral("only supports LSFG 4.0")));
+        }
+        QCOMPARE(ReadLsfg4Model(GetLosslessDllPath(), imported), LosslessStatus::Ok);
+        QVERIFY(imported == bytes);
+        QVERIFY(!QFile::exists(backup + QStringLiteral(".1")));
+        type->combobox->setCurrentIndex(
+            type->combobox->findData(static_cast<u32>(Settings::FrameGenType::OpticalFlow)));
+        QVERIFY(!browse->isVisible());
+    }
+#endif
+
+#ifdef LICHII_ENABLE_VTX_HLE
+    void GraphicsPathRows_data() {
+        QTest::addColumn<bool>("per_game");
+        QTest::newRow("global") << false;
+        QTest::newRow("per game") << true;
+    }
+
+    void GraphicsPathRows() {
+        QFETCH(bool, per_game);
+        using Settings::GraphicsPath;
+        using Spotlight::SettingsPage;
+        auto& path = Settings::values.graphics_path;
+        const auto original = path.GetValue(true);
+        SCOPE_EXIT {
+            path.SetGlobal(true);
+            path.SetValue(original);
+            Settings::SetConfiguringGlobal(true);
+        };
+        path.SetGlobal(true);
+        path.SetValue(GraphicsPath::Emulated);
+        Settings::SetConfiguringGlobal(!per_game);
+        QWidget source;
+        ConfigurationShared::Builder builder(&source, true);
+        std::vector<std::function<void(bool)>> apply;
+        auto* editor = builder.BuildWidget(&path, apply);
+        QVERIFY(editor && editor->combobox);
+        (new QVBoxLayout(&source))->addWidget(editor);
+        SettingsPage page(nullptr, per_game);
+        const int quick = page.AddQuickCategory();
+        const int graphics = page.AddCategory(QStringLiteral("Graphics"), {}, {}, {});
+        Spotlight::AddQuickSettings(&page, quick, &source, &source, &source, false, [] {}, [] {});
+        page.SetAdvancedSections(graphics, {{{}, {}, {QStringLiteral("graphics_path")},
+                                             QStringLiteral("Picture")}});
+        page.AddPage(graphics, &source, QStringLiteral("Picture"));
+        page.SetCategory(quick);
+        page.show();
+        auto* buttons = page.CurrentPanel()->findChild<Spotlight::SegmentedControl*>();
+        QVERIFY(buttons);
+        const int nvn = editor->combobox->findData(static_cast<u32>(GraphicsPath::Hle));
+        const int gpu = editor->combobox->findData(static_cast<u32>(GraphicsPath::Emulated));
+        QCOMPARE(buttons->CurrentIndex(), gpu);
+        buttons->SetCurrentIndex(nvn);
+        page.SetCategory(graphics);
+        auto* combo = page.CurrentPanel()->findChild<QComboBox*>();
+        QVERIFY(combo && combo != editor->combobox);
+        QCOMPARE(combo->currentIndex(), nvn);
+        SettingsPage::SetComboIndex(combo, gpu);
+        QCOMPARE(buttons->CurrentIndex(), gpu);
+        QCOMPARE(path.GetValue(), GraphicsPath::Emulated);
+        SettingsPage::SetComboIndex(combo, nvn);
+        QCOMPARE(buttons->CurrentIndex(), nvn);
+        QCOMPARE(path.GetValue(), GraphicsPath::Emulated);
+        auto* search = page.findChild<QLineEdit*>();
+        QVERIFY(search);
+        search->setText(QStringLiteral("nvn"));
+        QVERIFY(combo->isVisible());
+        QVERIFY(!buttons->isVisible());
+        search->clear();
+        for (const auto& save : apply) {
+            save(false);
+        }
+        QCOMPARE(path.GetValue(), GraphicsPath::Hle);
+        if (per_game) {
+            QCOMPARE(path.GetValue(true), GraphicsPath::Emulated);
+            page.SetCategory(quick);
+            auto* reset =
+                page.CurrentPanel()->findChild<QAbstractButton*>(QStringLiteral("overrideReset"));
+            QVERIFY(reset);
+            reset->click();
+            QCOMPARE(combo->currentIndex(), gpu);
+            QCOMPARE(buttons->CurrentIndex(), gpu);
+            for (const auto& save : apply) {
+                save(false);
+            }
+            QVERIFY(path.UsingGlobal());
+        }
+    }
+
+    void GraphicsPathStatus() {
+        using ConfigurationShared::GetGraphicsPathStatus;
+        using Settings::GraphicsPath;
+        auto& path = Settings::values.graphics_path;
+        const auto original = path.GetValue(true);
+        const bool switch2 = Settings::CurrentProgramIsSwitch2();
+        const auto fallback = Settings::GetNvnFallbackReason();
+        const auto environment = qgetenv("EDEN_NX2_NVN_HLE");
+        SCOPE_EXIT {
+            path.SetGlobal(true);
+            path.SetValue(original);
+            Settings::SetCurrentProgramIsSwitch2(switch2);
+            Settings::SetNvnFallbackReason(fallback);
+            if (environment.isNull()) {
+                qunsetenv("EDEN_NX2_NVN_HLE");
+            } else {
+                qputenv("EDEN_NX2_NVN_HLE", environment);
+            }
+        };
+        qunsetenv("EDEN_NX2_NVN_HLE");
+        Settings::SetNvnFallbackReason({});
+        Settings::SetCurrentProgramIsSwitch2(true);
+        path.SetGlobal(true);
+        path.SetValue(GraphicsPath::Emulated);
+        QCOMPARE(GetGraphicsPathStatus(std::nullopt).name, QStringLiteral("Emulated GPU"));
+        QCOMPARE(GetGraphicsPathStatus(false).name, QStringLiteral("Emulated GPU"));
+        qputenv("EDEN_NX2_NVN_HLE", "1");
+        const auto forced = GetGraphicsPathStatus(true);
+        QCOMPARE(forced.name, QStringLiteral("NVN"));
+        QVERIFY(forced.tooltip.contains(QStringLiteral("EDEN_NX2_NVN_HLE=1")));
+        qunsetenv("EDEN_NX2_NVN_HLE");
+        path.SetGlobal(false);
+        path.SetValue(GraphicsPath::Hle);
+        QCOMPARE(GetGraphicsPathStatus(std::nullopt).name, QStringLiteral("Emulated GPU"));
+        QCOMPARE(GetGraphicsPathStatus(true).name, QStringLiteral("NVN"));
+        Settings::SetCurrentProgramIsSwitch2(false);
+        const auto unsupported = GetGraphicsPathStatus(false);
+        QCOMPARE(unsupported.name, QStringLiteral("Emulated GPU"));
+        QVERIFY(unsupported.tooltip.contains(QStringLiteral("Switch 2")));
+        Settings::SetCurrentProgramIsSwitch2(true);
+        Settings::SetNvnFallbackReason("This game has no supported NVN graphics entry point.");
+        QVERIFY(GetGraphicsPathStatus(false).tooltip.contains(QStringLiteral("entry point")));
+        qputenv("EDEN_NX2_NVN_HLE", "0");
+        QVERIFY(GetGraphicsPathStatus(false).tooltip.contains(QStringLiteral("EDEN_NX2_NVN_HLE=0")));
+        path.SetGlobal(true);
+        path.SetValue(GraphicsPath::Hle);
+        QCOMPARE(GetGraphicsPathStatus(std::nullopt).name, QStringLiteral("NVN"));
+    }
+#endif
 
     void PresetsAndInheritance() {
         Settings::SetConfiguringGlobal(false);

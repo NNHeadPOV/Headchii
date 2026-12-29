@@ -18,6 +18,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -183,6 +184,7 @@ struct Refresh {
     bool wanted{};
     bool running{};
     bool done{};
+    std::atomic<void (*)()> stop_entered_for_test{};
 };
 
 Refresh& GetRefresh() {
@@ -349,8 +351,21 @@ void EnsureBuiltinNewsLoaded() {
 
 void StopBuiltinNewsRefresh() {
     auto& refresh = GetRefresh();
+    if (const auto entered = refresh.stop_entered_for_test.load(std::memory_order_acquire)) {
+        entered();
+    }
     std::scoped_lock lock{refresh.mutex};
     refresh.wanted = false;
+}
+
+bool IsBuiltinNewsRefreshIdleForTest() {
+    auto& refresh = GetRefresh();
+    std::scoped_lock lock{refresh.mutex};
+    return !refresh.running;
+}
+
+void SetBuiltinNewsRefreshStopEnteredForTest(void (*entered)()) {
+    GetRefresh().stop_entered_for_test.store(entered, std::memory_order_release);
 }
 
 } // namespace Service::News

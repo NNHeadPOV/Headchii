@@ -260,11 +260,11 @@ struct FileBackend final : public Backend {
         // truncated.
         const auto rotate = [](const std::filesystem::path& path) {
             std::error_code ec;
-            if (!std::filesystem::exists(path, ec))
+            if (!std::filesystem::exists(FS::NativePath(path), ec))
                 return !ec;
             auto old_path = path;
             old_path += ".old.txt";
-            std::filesystem::rename(path, old_path, ec);
+            std::filesystem::rename(FS::NativePath(path), FS::NativePath(old_path), ec);
             return !ec;
         };
 #ifdef _WIN32
