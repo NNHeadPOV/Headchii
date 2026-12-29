@@ -352,7 +352,8 @@ std::optional<bool> Exists(const fs::path& path) {
 // or can't be told absent.
 std::optional<Files> ReadFiles(const Location& location, bool local_reset = false,
                                const std::string* saved = nullptr,
-                               std::set<std::string>* protected_edits = nullptr) {
+                               std::set<std::string>* protected_edits = nullptr,
+                               bool reject_links = false) {
     Files files;
     std::error_code ec;
     for (const char* name : {GlobalFile, SwitchesFile}) {
@@ -364,7 +365,7 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
         if (path.empty()) {
             continue;
         }
-        if (local_reset) {
+        if (local_reset || reject_links) {
             const auto status = fs::symlink_status(path, ec);
             if (!ec && fs::exists(status) && !fs::is_regular_file(status)) {
                 if (!protected_edits) {
@@ -390,7 +391,7 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
     }
     for (const char* dir : FileDirs) {
         const auto folder = location.root / dir;
-        if (local_reset && fs::is_symlink(fs::symlink_status(folder, ec))) {
+        if ((local_reset || reject_links) && fs::is_symlink(fs::symlink_status(folder, ec))) {
             if (!protected_edits) {
                 return std::nullopt;
             }
@@ -426,7 +427,7 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
                 protected_edits->insert(relative);
                 continue;
             }
-            if (ec || (local_reset && fs::is_symlink(status))) {
+            if (ec || ((local_reset || reject_links) && fs::is_symlink(status))) {
                 LOG_ERROR(Config, "Cannot snapshot linked or unreadable {}", relative);
                 return std::nullopt;
             }
@@ -459,9 +460,17 @@ bool MatchDestinations(const Location& live, const Files& current, Files& files,
             return false;
         }
         const std::string* destination = &name;
-        const bool protected_path =
-            protected_edits && (protected_edits->contains(name) ||
-                                protected_edits->contains(name.substr(0, name.find('/'))));
+        // A later edit can be a directory or a link under another spelling.
+        // Inspect the entry itself before any equivalence check follows it.
+        bool protected_path = false;
+        if (protected_edits) {
+            std::error_code ec;
+            protected_path = protected_edits->contains(name.substr(0, name.find('/'))) ||
+                             !fs::is_regular_file(fs::symlink_status(path, ec));
+            if (ec && ec != std::errc::no_such_file_or_directory) {
+                return false;
+            }
+        }
         if (!current.contains(name) && !protected_path) {
             const auto exists = Exists(path);
             if (!exists) {
@@ -501,7 +510,8 @@ bool WriteFiles(const Location& location, const Files& files, bool* sync_failed 
     for (const auto& [name, contents] : files) {
         const auto path = location.PathOf(name);
         // Staging is empty. Never collapse two distinct names on the backup volume.
-        if (path.empty() || !WriteFile(path, contents, false, sync_failed)) {
+        if (path.empty() || Exists(path) != false ||
+            !WriteFile(path, contents, true, sync_failed)) {
             LOG_ERROR(Config, "Could not write {}", name);
             return false;
         }
@@ -1487,7 +1497,15 @@ bool RecoverLocked() {
         if (!target->contains(name) && !current->contains(name) &&
             !protected_edits.contains(name) &&
             !protected_edits.contains(name.substr(0, name.find('/')))) {
-            changed.emplace(name, std::string{});
+            // A later entry, including a dangling link, may use a different case.
+            std::error_code ec;
+            const auto entry = fs::symlink_status(live.PathOf(name), ec);
+            if (ec && ec != std::errc::no_such_file_or_directory) {
+                return false;
+            }
+            if (entry.type() == fs::file_type::not_found) {
+                changed.emplace(name, std::string{});
+            }
         }
     }
     if (!Reverse(live, *before, changed)) {
@@ -1725,7 +1743,9 @@ bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_fail
         return false;
     }
     const auto live = Live();
-    const auto before = ReadFiles(live);
+    // Recovery treats linked folders as later edits. Do not start an import
+    // through one and then lose the ability to reverse its writes.
+    const auto before = ReadFiles(live, false, nullptr, nullptr, true);
     auto files = plan.files;
     if (!before || !MatchDestinations(live, *before, files) ||
         !KeepCopyOf(ImportCopy, *before, true, nullptr, &files)) {
@@ -1775,7 +1795,7 @@ bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_fail
 }
 
 bool HasBackup() {
-    return ActiveCopy().has_value();
+    return CopyKind(Backup().root / PendingImport) == ImportCopy || ActiveCopy().has_value();
 }
 
 bool RestoreBackup() {
@@ -1788,8 +1808,16 @@ RestoreResult RestoreWithDetails() {
 }
 
 RestoreResult RestoreWithDetails(const TransferLock& lock) {
-    if (!lock.Exclusive() || !RecoverLocked()) {
+    if (!lock.Exclusive()) {
         return RestoreResult::Failed;
+    }
+    // A direct retry after a failed rollback must not also spend the older Undo.
+    const bool retry_import = !MarkerAbsent(Backup().root / PendingImport / CopyMarker);
+    if (!RecoverLocked()) {
+        return RestoreResult::Failed;
+    }
+    if (retry_import) {
+        return RestoreResult::Restored;
     }
     const auto copy = ActiveCopy();
     if (!copy) {
@@ -1800,7 +1828,7 @@ RestoreResult RestoreWithDetails(const TransferLock& lock) {
     const Location backup{copy->root, copy->switches ? copy->root / SwitchesFile : fs::path{}};
     const Location live{ConfigDir(), copy->switches ? SwitchesPath() : fs::path{}};
     auto files = ReadFiles(backup, !copy->switches);
-    const auto current = ReadFiles(live, !copy->switches);
+    const auto current = ReadFiles(live, !copy->switches, nullptr, nullptr, true);
     if (!files || !current || !MatchDestinations(live, *current, *files)) {
         return RestoreResult::Failed;
     }

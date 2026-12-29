@@ -899,6 +899,52 @@ TEST_CASE("Undo keeps restored games and profiles with differently cased live na
     CHECK(install.Has("input/pad.ini") == alias);
 }
 
+TEST_CASE("A later directory under the live spelling cannot block Undo recovery",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    install.Write("custom/Game.ini", Two);
+    REQUIRE(ST::KeepCopy());
+    REQUIRE(fs::remove(install.Config() / "custom/Game.ini"));
+    install.Write("custom/game.ini", Three);
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "sync-restored") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
+    }
+    REQUIRE(fs::remove(install.Config() / "custom/Game.ini"));
+    install.Write("custom/game.ini/later", One);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("custom/game.ini/later") == One);
+    CHECK(ST::HasBackup());
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+}
+
+TEST_CASE("An import cannot start through a linked game settings folder", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    REQUIRE(ST::KeepCopy());
+    install.Write("other/Game.ini", One);
+    std::error_code ec;
+    fs::create_directory_symlink(install.Config() / "other", install.Config() / "custom", ec);
+#ifdef _WIN32
+    if (ec.value() == ERROR_PRIVILEGE_NOT_HELD || ec == std::errc::permission_denied) {
+        SKIP("Creating a symbolic link requires permission");
+    }
+#endif
+    REQUIRE_FALSE(ec);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/Game.ini", Two}, {"qt-config.ini", Two}};
+    CHECK_FALSE(ST::Apply(plan));
+    CHECK(install.Read("other/Game.ini") == One);
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK(install.Read("settings_undo_backup/copy_complete") == "reset");
+}
+
 TEST_CASE("An import must not collapse distinct names into one destination",
           "[settings_transfer]") {
     const Install install;
@@ -968,7 +1014,13 @@ TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings
     CHECK(fs::exists(Previous(install) / Marker));
     CHECK(install.Read("settings_undo_backup/qt-config.ini") == Two);
     fs::remove_all(install.Config() / "custom/A.ini.import.tmp");
-    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    REQUIRE(ST::HasBackup());
+    SECTION("Startup retries rollback") {
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    }
+    SECTION("Undo in the same session retries only the failed rollback") {
+        REQUIRE(ST::RestoreBackup());
+    }
     CHECK(install.Read("custom/A.ini") == One);
     CHECK(install.Read("qt-config.ini") == Two);
     REQUIRE(ST::RestoreBackup());
