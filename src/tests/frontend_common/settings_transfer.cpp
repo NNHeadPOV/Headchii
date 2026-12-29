@@ -790,6 +790,159 @@ TEST_CASE("Import reverses only writes which succeeded before a failure", "[sett
     CHECK_FALSE(ST::HasBackup());
 }
 
+TEST_CASE("An interrupted import leaves the preceding reset available for Undo",
+          "[settings_transfer]") {
+    const Install install;
+    const std::string saved = "[Audio]\nvolume=37\n";
+    const std::string defaults = "[Audio]\nvolume=100\n";
+    install.Write("qt-config.ini", saved);
+    install.Write("custom/Before.ini", Three);
+    {
+        const ST::TransferLock lock;
+        REQUIRE(ST::PrepareReset(lock, &saved, [] { return false; }) == ST::ResetResult::Ready);
+    }
+    install.Write("qt-config.ini", defaults);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/New.ini", One}, {"qt-config.ini", Two}};
+    int stop_at = 1;
+    SECTION("Before the first live write") {}
+    SECTION("Before the second live write") {
+        stop_at = 2;
+    }
+    SECTION("After all writes but before commit") {
+        stop_at = 3;
+    }
+    {
+        int step_count = 0;
+        const StepCheck check{[&](std::string_view step) {
+            if ((step == "import-file" || step == "commit-import") && ++step_count == stop_at) {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::Apply(plan), Ended);
+    }
+    CHECK_FALSE(ST::TransferLock{ST::TransferLock::Purpose::Save});
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK_FALSE(install.Has("custom/New.ini"));
+    CHECK(install.Read("qt-config.ini") == defaults);
+    REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::Restored);
+    CHECK(install.Read("qt-config.ini") == saved);
+    CHECK(install.Read("custom/Before.ini") == Three);
+    CHECK_FALSE(ST::HasBackup());
+}
+
+TEST_CASE("Import rollback uses the destination's spelling of a game override",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    install.Write("custom/Game.ini", Two);
+    REQUIRE(ST::KeepCopy());
+    ST::ImportPlan plan;
+    plan.files = {{"custom/game.ini", Three}, {"input/Pad.ini", One}};
+    const bool alias = install.Has("custom/game.ini");
+    int writes = 0;
+    bool failed = true;
+    {
+        const StepCheck check{[&](std::string_view step) {
+            if (step == "import-file" && ++writes == 2) {
+                CHECK(install.Read("custom/Game.ini") == (alias ? Three : Two));
+                CHECK(install.Read("custom/game.ini") == Three);
+                return false;
+            }
+            return true;
+        }};
+        REQUIRE_FALSE(ST::Apply(plan, &failed));
+    }
+    CHECK(writes == 2);
+    CHECK_FALSE(failed);
+    CHECK(install.Read("custom/Game.ini") == Two);
+    CHECK(install.Has("custom/game.ini") == alias);
+    CHECK_FALSE(install.Has("input/Pad.ini"));
+    REQUIRE(ST::HasBackup());
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("custom/Game.ini") == Two);
+}
+
+TEST_CASE("Undo keeps restored games and profiles with differently cased live names",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    install.Write("custom/Game.ini", Two);
+    install.Write("input/Pad.ini", Three);
+    const bool alias = install.Has("custom/game.ini");
+    REQUIRE(ST::KeepCopy());
+    REQUIRE(fs::remove(install.Config() / "custom/Game.ini"));
+    REQUIRE(fs::remove(install.Config() / "input/Pad.ini"));
+    install.Write("custom/game.ini", One);
+    install.Write("input/pad.ini", One);
+    SECTION("Undo completes") {}
+    SECTION("An interrupted Undo restores the live spellings before retry") {
+        {
+            const StepCheck check{[](std::string_view step) {
+                if (step == "sync-restored") {
+                    throw Ended{};
+                }
+                return true;
+            }};
+            REQUIRE_THROWS_AS(ST::RestoreBackup(), Ended);
+        }
+        REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+        CHECK(install.Read("custom/game.ini") == One);
+        CHECK(install.Read("input/pad.ini") == One);
+    }
+    REQUIRE(ST::RestoreWithDetails() == ST::RestoreResult::Restored);
+    CHECK(install.Read("custom/Game.ini") == Two);
+    CHECK(install.Read("input/Pad.ini") == Three);
+    CHECK(install.Has("custom/game.ini") == alias);
+    CHECK(install.Has("input/pad.ini") == alias);
+}
+
+TEST_CASE("An import must not collapse distinct names into one destination",
+          "[settings_transfer]") {
+    const Install install;
+    install.Write("custom/Game.ini", One);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/Game.ini", Two}, {"custom/game.ini", Three}};
+    if (install.Has("custom/game.ini")) {
+        CHECK_FALSE(ST::Apply(plan));
+        CHECK(install.Read("custom/Game.ini") == One);
+        CHECK_FALSE(ST::HasBackup());
+    } else {
+        REQUIRE(ST::Apply(plan));
+        CHECK(install.Read("custom/Game.ini") == Two);
+        CHECK(install.Read("custom/game.ini") == Three);
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("custom/Game.ini") == One);
+        CHECK_FALSE(install.Has("custom/game.ini"));
+    }
+}
+
+TEST_CASE("Recovery only reverses the interrupted import's own changes", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    install.Write("custom/Game.ini", One);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/Game.ini", Two}, {"nx2_switches.txt", Two}, {"qt-config.ini", Two}};
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "commit-import") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::Apply(plan), Ended);
+    }
+    install.Write("custom/Game.ini", Three);
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK(install.Read("custom/Game.ini") == Three);
+    CHECK(install.Read("settings_undo_backup.cancelled.0/custom/Game.ini") == One);
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK_FALSE(fs::exists(install.Switches()));
+    CHECK_FALSE(ST::HasBackup());
+}
+
 TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings_transfer]") {
     const Install install;
     install.Write("qt-config.ini", One);
@@ -815,9 +968,12 @@ TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings
     CHECK(fs::exists(Previous(install) / Marker));
     CHECK(install.Read("settings_undo_backup/qt-config.ini") == Two);
     fs::remove_all(install.Config() / "custom/A.ini.import.tmp");
-    REQUIRE(ST::RestoreBackup());
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
     CHECK(install.Read("custom/A.ini") == One);
     CHECK(install.Read("qt-config.ini") == Two);
+    REQUIRE(ST::RestoreBackup());
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK_FALSE(install.Has("custom/A.ini"));
     CHECK_FALSE(ST::HasBackup());
 }
 

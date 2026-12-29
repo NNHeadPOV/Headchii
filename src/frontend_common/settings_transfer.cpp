@@ -76,6 +76,7 @@ constexpr char CopyMarker[] = "copy_complete";
 constexpr char ImportCopy[] = "import";
 constexpr char ResetCopy[] = "reset";
 constexpr char PendingReset[] = "reset_in_progress";
+constexpr char PendingImport[] = "import_in_progress";
 constexpr std::array FileDirs{"custom", "input"};
 
 #ifdef _WIN32
@@ -447,10 +448,60 @@ std::optional<Files> ReadFiles(const Location& location, bool local_reset = fals
     return files;
 }
 
+// Resolve before replacing any files, while both spellings still refer to the same entry.
+// A case-sensitive directory may legitimately contain both Game.ini and game.ini.
+bool MatchDestinations(const Location& live, const Files& current, Files& files,
+                       const std::set<std::string>* protected_edits = nullptr) {
+    Files matched;
+    for (auto& [name, text] : files) {
+        const auto path = live.PathOf(name);
+        if (path.empty()) {
+            return false;
+        }
+        const std::string* destination = &name;
+        const bool protected_path =
+            protected_edits && (protected_edits->contains(name) ||
+                                protected_edits->contains(name.substr(0, name.find('/'))));
+        if (!current.contains(name) && !protected_path) {
+            const auto exists = Exists(path);
+            if (!exists) {
+                return false;
+            }
+            if (*exists) {
+                destination = nullptr;
+                for (const auto& [other, unused] : current) {
+                    const auto candidate = live.PathOf(other);
+                    if (candidate.parent_path() != path.parent_path()) {
+                        continue;
+                    }
+                    std::error_code ec;
+                    if (fs::equivalent(path, candidate, ec)) {
+                        if (destination) {
+                            return false;
+                        }
+                        destination = &other;
+                    } else if (ec) {
+                        return false;
+                    }
+                }
+                if (!destination) {
+                    return false;
+                }
+            }
+        }
+        if (!matched.emplace(*destination, std::move(text)).second) {
+            return false;
+        }
+    }
+    files = std::move(matched);
+    return true;
+}
+
 bool WriteFiles(const Location& location, const Files& files, bool* sync_failed = nullptr) {
     for (const auto& [name, contents] : files) {
         const auto path = location.PathOf(name);
-        if (path.empty() || !WriteFile(path, contents, true, sync_failed)) {
+        // Staging is empty. Never collapse two distinct names on the backup volume.
+        if (path.empty() || !WriteFile(path, contents, false, sync_failed)) {
             LOG_ERROR(Config, "Could not write {}", name);
             return false;
         }
@@ -1008,7 +1059,8 @@ struct KeptCopy {
 std::optional<KeptCopy> ActiveCopy() {
     auto root = Backup().root;
     auto kind = CopyKind(root);
-    if (!MarkerAbsent(root / PendingReset) || (!kind && Absent(root))) {
+    if (!MarkerAbsent(root / PendingReset) || !MarkerAbsent(root / PendingImport / CopyMarker) ||
+        (!kind && Absent(root))) {
         root = BackupRoot(".prev");
         kind = CopyKind(root);
     }
@@ -1170,8 +1222,22 @@ bool Publish(const fs::path& staging, bool keep_previous) {
     return true;
 }
 
+// Keep the intended bytes beside the before-image so recovery can distinguish
+// a partial import from unrelated files or later edits after a process exit.
+bool StageImport(const fs::path& root, const Files& files) {
+    const auto folder = root / PendingImport;
+    const Location target{folder, folder / SwitchesFile};
+    std::error_code ec;
+    if (!fs::create_directory(folder, ec)) {
+        return false;
+    }
+    MakePrivate(folder, true);
+    return WriteFiles(target, files) && SyncFiles(target, files) &&
+           WriteFile(folder / CopyMarker, ImportCopy) && SyncDirectory(folder);
+}
+
 bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = false,
-                bool* publication_failed = nullptr) {
+                bool* publication_failed = nullptr, const Files* importing = nullptr) {
     static std::atomic<unsigned> serial{};
     for (int attempt = 0; attempt < 128; ++attempt) {
         auto root = BackupRoot(".tmp.");
@@ -1186,6 +1252,7 @@ bool KeepCopyOf(const char* kind, const Files& current, bool keep_previous = fal
         MakePrivate(root, true);
         const Location staging{root, root / SwitchesFile};
         if (Allowed("write-files") && WriteFiles(staging, current, publication_failed) &&
+            (!importing || StageImport(root, *importing)) &&
             (!keep_previous || std::string_view{kind} != ResetCopy ||
              WriteFile(root / PendingReset, ResetCopy, true, publication_failed))) {
             if (Allowed("sync-snapshot") && SyncFiles(staging, current) && Allowed("mark") &&
@@ -1257,7 +1324,7 @@ bool CancelCopy(std::string_view step, bool preserve) {
             MoveFolder("move-back", BackupRoot(".prev"), Backup().root);
         }
         if (preserve) {
-            LOG_WARNING(Config, "Kept later edits. The cancelled reset copy is in {}",
+            LOG_WARNING(Config, "Kept later edits. The cancelled settings copy is in {}",
                         Common::FS::PathToUTF8String(cancelled));
         } else {
             std::error_code ec;
@@ -1270,8 +1337,8 @@ bool CancelCopy(std::string_view step, bool preserve) {
 
 // A failed append can leave a visible truncation whose sync failed. Confirm
 // the marker itself before reversing live changes and discarding the journal.
-bool ConfirmResetMarker(const fs::path& path) {
-    if (ReadMarker(path) != ResetCopy) {
+bool ConfirmMarker(const fs::path& path, std::string_view kind) {
+    if (ReadMarker(path) != kind) {
         return false;
     }
 #ifndef _WIN32
@@ -1292,7 +1359,7 @@ bool RecoverReset() {
         return true;
     }
     const auto before = ReadFiles({root, {}}, true);
-    if (!before || CopyKind(root) != ResetCopy || !ConfirmResetMarker(root / PendingReset) ||
+    if (!before || CopyKind(root) != ResetCopy || !ConfirmMarker(root / PendingReset, ResetCopy) ||
         !before->contains(GlobalFile)) {
         return false;
     }
@@ -1338,11 +1405,43 @@ bool RecoverReset() {
     return SyncFiles(Live(), restored) && CancelCopy("cancel-reset", preserve);
 }
 
+bool RecoverImport() {
+    const auto backup = Backup();
+    const auto journal = backup.root / PendingImport;
+    if (MarkerAbsent(journal / CopyMarker)) {
+        return true;
+    }
+    if (CopyKind(backup.root) != ImportCopy || !ConfirmMarker(journal / CopyMarker, ImportCopy)) {
+        return false;
+    }
+    const auto before = ReadFiles(backup);
+    const auto target = ReadFiles({journal, journal / SwitchesFile});
+    const auto live = Live();
+    std::set<std::string> protected_edits;
+    const auto current = ReadFiles(live, true, nullptr, &protected_edits);
+    if (!before || !target || !current) {
+        return false;
+    }
+    Files changed;
+    bool preserve = !protected_edits.empty();
+    for (const auto& [name, text] : *target) {
+        const auto old = before->find(name);
+        const auto now = current->find(name);
+        if (now != current->end() && now->second == text) {
+            changed.emplace(name, std::string{});
+        } else if (now == current->end() ? old != before->end()
+                                         : old == before->end() || old->second != now->second) {
+            preserve = true;
+        }
+    }
+    return Reverse(live, *before, changed) && CancelCopy("cancel-import", preserve);
+}
+
 // Use the same check during startup and under a shared save lock. A new save,
 // even one byte-identical to an Undo target, must not join an interrupted Undo.
 bool RecoveryPending() {
     const auto root = Backup().root;
-    if (!MarkerAbsent(root / PendingReset)) {
+    if (!MarkerAbsent(root / PendingReset) || !MarkerAbsent(root / PendingImport / CopyMarker)) {
         return true;
     }
     const auto active = Absent(root) ? BackupRoot(".prev") : root;
@@ -1352,7 +1451,7 @@ bool RecoveryPending() {
 // An interrupted reset Undo retains its before-image inside that exact recovery point.
 // Only reverse files that still look like our own changes. Leave later edits alone.
 bool RecoverLocked() {
-    if (!RecoverReset()) {
+    if (!RecoverReset() || !RecoverImport()) {
         return false;
     }
     const auto copy = ActiveCopy();
@@ -1367,13 +1466,14 @@ bool RecoverLocked() {
     }
     const Location live{ConfigDir(), {}};
     const auto before = ReadFiles({journal, {}}, true);
-    const auto target = ReadFiles({copy->root, {}}, true);
+    auto target = ReadFiles({copy->root, {}}, true);
     // A link, directory or other non-file replacing a setting is a later edit.
     // Never follow it or recreate the previous file over it.
     std::set<std::string> protected_edits;
     const auto current = ReadFiles(live, true, nullptr, &protected_edits);
-    if (!before || !target || !current || !ConfirmResetMarker(copy->root / CopyMarker) ||
-        !ConfirmResetMarker(journal / CopyMarker)) {
+    if (!before || !target || !current || !ConfirmMarker(copy->root / CopyMarker, ResetCopy) ||
+        !ConfirmMarker(journal / CopyMarker, ResetCopy) ||
+        !MatchDestinations(live, *current, *target, &protected_edits)) {
         return false;
     }
     Files changed;
@@ -1626,10 +1726,9 @@ bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_fail
     }
     const auto live = Live();
     const auto before = ReadFiles(live);
-    // Keep the prior Undo point beside the import snapshot until all writes succeed.
-    // After incomplete reversal, Undo targets the pre-import snapshot. The
-    // earlier copy remains in .prev until this snapshot is restored or replaced.
-    if (!before || !KeepCopyOf(ImportCopy, *before, true)) {
+    auto files = plan.files;
+    if (!before || !MatchDestinations(live, *before, files) ||
+        !KeepCopyOf(ImportCopy, *before, true, nullptr, &files)) {
         return false;
     }
     Files written;
@@ -1642,19 +1741,34 @@ bool Apply(const TransferLock& lock, const ImportPlan& plan, bool* rollback_fail
         }
         return false;
     };
-    for (const auto& [name, contents] : plan.files) {
+    for (const auto& [name, contents] : files) {
         const auto path = live.PathOf(name);
         if (path.empty() || !Allowed("import-file") ||
-            !WriteFile(path, contents, true, nullptr, &new_parents)) {
+            !WriteFile(path, contents, before->contains(name), nullptr, &new_parents)) {
             LOG_ERROR(Config, "Could not import {}", name);
             return abort_import();
         }
         written.emplace(name, std::string{});
     }
-    if (!SyncFiles(live, written, new_parents)) {
+    if (!SyncFiles(live, written, new_parents) || !Allowed("commit-import")) {
         return abort_import();
     }
-    RetirePrevious();
+    const auto journal = Backup().root / PendingImport;
+    const auto result = RetireMarker(journal / CopyMarker);
+    if (result == Retirement::Active) {
+        return abort_import();
+    }
+    if (result == Retirement::ActiveUnconfirmed) {
+        if (rollback_failed) {
+            *rollback_failed = true;
+        }
+        return false;
+    }
+    if (result == Retirement::Spent) {
+        std::error_code ec;
+        fs::remove_all(journal, ec);
+        RetirePrevious();
+    }
     LOG_INFO(Config, "Imported {} settings files; the previous ones are in {}", plan.files.size(),
              Common::FS::PathToUTF8String(Backup().root));
     return true;
@@ -1685,9 +1799,9 @@ RestoreResult RestoreWithDetails(const TransferLock& lock) {
     // neither writes nor removes it.
     const Location backup{copy->root, copy->switches ? copy->root / SwitchesFile : fs::path{}};
     const Location live{ConfigDir(), copy->switches ? SwitchesPath() : fs::path{}};
-    const auto files = ReadFiles(backup, !copy->switches);
+    auto files = ReadFiles(backup, !copy->switches);
     const auto current = ReadFiles(live, !copy->switches);
-    if (!files || !current) {
+    if (!files || !current || !MatchDestinations(live, *current, *files)) {
         return RestoreResult::Failed;
     }
     if (!Allowed("put-back")) {
@@ -1721,7 +1835,7 @@ RestoreResult RestoreWithDetails(const TransferLock& lock) {
     };
     for (const auto& [name, text] : *files) {
         if (!Allowed("restore-file") ||
-            !WriteFile(live.PathOf(name), text, true, nullptr, &new_parents)) {
+            !WriteFile(live.PathOf(name), text, current->contains(name), nullptr, &new_parents)) {
             LOG_ERROR(Config, "Could not restore {}", name);
             return rollback(RestoreResult::Failed);
         }
