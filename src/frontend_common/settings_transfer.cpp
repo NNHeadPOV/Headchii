@@ -53,6 +53,7 @@
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/scm_rev.h"
@@ -96,7 +97,9 @@ fs::path U8Path(std::string_view utf8) {
 }
 
 fs::path ConfigDir() {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir);
+    // Even a short root may contain a long journal or temporary filename.
+    return Common::FS::NativePath(Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir),
+                                  Common::FS::PathUsage::Tree);
 }
 
 std::string Slashes(std::string path) {
@@ -288,7 +291,7 @@ struct Location {
     fs::path switches;
 
     fs::path PathOf(const std::string& name) const {
-        return name == SwitchesFile ? switches : root / U8Path(name);
+        return name == SwitchesFile ? switches : root / U8Path(name).make_preferred();
     }
 };
 
@@ -324,7 +327,9 @@ fs::path SwitchesPath() {
 #else
     const auto base = Common::FS::GetDataDirectory("XDG_CONFIG_HOME");
 #endif
-    return base.is_absolute() ? base / EDEN_DIR / SwitchesFile : fs::path{};
+    return base.is_absolute()
+               ? Common::FS::NativePath(base / EDEN_DIR / SwitchesFile, Common::FS::PathUsage::Tree)
+               : fs::path{};
 }
 
 Location Live() {
@@ -990,7 +995,8 @@ ImportPlan Plan(const Bundle& bundle) {
             plan.switches = true;
         } else if (name.starts_with("custom/")) {
             ++plan.games;
-            plan.games_replaced += fs::exists(config_dir / U8Path(name), ec) ? 1 : 0;
+            plan.games_replaced +=
+                fs::exists(config_dir / U8Path(name).make_preferred(), ec) ? 1 : 0;
         } else {
             ++plan.input_profiles;
         }

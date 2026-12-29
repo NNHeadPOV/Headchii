@@ -18,6 +18,7 @@
 #endif
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "frontend_common/settings_transfer.h"
 #include "tests/common/restore_eden_path.h"
@@ -789,6 +790,36 @@ TEST_CASE("Import reverses only writes which succeeded before a failure", "[sett
     CHECK_FALSE(install.Has("custom/A.ini"));
     CHECK_FALSE(ST::HasBackup());
 }
+
+#ifdef _WIN32
+TEST_CASE("A deep configuration folder supports locks, recovery and Undo", "[settings_transfer]") {
+    const Install install;
+    const auto deep = install.Config() / std::string(140, 'a') / std::string(140, 'b');
+    const auto native = Common::FS::NativePath(deep);
+    REQUIRE(fs::create_directories(native));
+    Common::FS::SetEdenPath(EdenPath::ConfigDir, deep);
+    REQUIRE(Common::FS::GetEdenPath(EdenPath::ConfigDir) == deep);
+    std::ofstream{native / "qt-config.ini", std::ios::binary} << One;
+    REQUIRE(ST::KeepCopy());
+    ST::ImportPlan plan;
+    plan.files = {{"custom/Game.ini", Two}, {"qt-config.ini", Two}};
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "commit-import") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::Apply(plan), Ended);
+    }
+    REQUIRE(ST::RecoverInterruptedUndo() == ST::RecoveryResult::Ready);
+    CHECK_FALSE(fs::exists(native / "custom" / "Game.ini"));
+    REQUIRE(ST::RestoreBackup());
+    CHECK(static_cast<bool>(ST::TransferLock{ST::TransferLock::Purpose::Save}));
+    Common::FS::SetEdenPath(EdenPath::ConfigDir, install.Config());
+    fs::remove_all(native);
+}
+#endif
 
 TEST_CASE("An interrupted import leaves the preceding reset available for Undo",
           "[settings_transfer]") {
