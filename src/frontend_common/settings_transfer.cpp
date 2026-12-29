@@ -1639,6 +1639,19 @@ RecoveryResult RecoverInterruptedUndo(const TransferLock& lock) {
     return RecoveryResult::Ready;
 }
 
+bool PrepareReplacement(const TransferLock& lock, Replacement action,
+                        const std::function<bool()>& save) {
+    if (RecoverInterruptedUndo(lock) != RecoveryResult::Ready) {
+        return false;
+    }
+    // Recovery already did this Undo. Saving stale settings now could overwrite
+    // the restored files or report a failure that invites undoing the older copy.
+    if (action == Replacement::Undo && transfer_state == TransferState::ImportRecovered) {
+        return true;
+    }
+    return save();
+}
+
 void SetStepCheck(std::function<bool(std::string_view)> check) {
     step_check = std::move(check);
 }

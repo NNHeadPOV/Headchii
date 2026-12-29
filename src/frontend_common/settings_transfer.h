@@ -144,6 +144,11 @@ enum class RecoveryResult { Ready, Busy, Failed };
 [[nodiscard]] RecoveryResult RecoverInterruptedUndo();
 [[nodiscard]] RecoveryResult RecoverInterruptedUndo(const TransferLock& lock);
 
+enum class Replacement { Import, Undo };
+/// Hold the same lock through the subsequent Apply or RestoreWithDetails call.
+[[nodiscard]] bool PrepareReplacement(const TransferLock& lock, Replacement action,
+                                      const std::function<bool()>& save);
+
 /// Keeps a copy of the current settings (see RestoreBackup), then writes the plan's files. Games
 /// and input profiles the file does not carry keep their settings. On failure, report whether
 /// any successful writes could not be reversed.

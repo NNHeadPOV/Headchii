@@ -1027,6 +1027,82 @@ TEST_CASE("Recovery only reverses the interrupted import's own changes", "[setti
     CHECK_FALSE(ST::HasBackup());
 }
 
+TEST_CASE("Desktop Undo cannot report a recovered import as a failed save", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    bool earlier = true;
+    SECTION("An older reset remains for a separate Undo") {}
+    SECTION("No older copy exists") {
+        earlier = false;
+    }
+    if (earlier) {
+        REQUIRE(ST::KeepCopy());
+    }
+    install.Write("qt-config.ini", Two);
+    ST::ImportPlan plan;
+    plan.files = {{"custom/New.ini", Three}, {"qt-config.ini", Three}};
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "commit-import") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::Apply(plan), Ended);
+    }
+    int saves = 0;
+    const auto fail_save = [&] {
+        ++saves;
+        return false;
+    };
+    {
+        const ST::TransferLock lock;
+        const bool ready = ST::PrepareReplacement(lock, ST::Replacement::Undo, fail_save);
+        CHECK(saves == 0);
+        REQUIRE(ready);
+        REQUIRE(ST::RestoreWithDetails(lock) == ST::RestoreResult::Restored);
+    }
+    CHECK(install.Read("qt-config.ini") == Two);
+    CHECK_FALSE(install.Has("custom/New.ini"));
+    CHECK(ST::HasBackup() == earlier);
+    {
+        const ST::TransferLock lock;
+        CHECK_FALSE(ST::PrepareReplacement(lock, ST::Replacement::Undo, fail_save));
+        CHECK(saves == 1);
+    }
+    CHECK(install.Read("qt-config.ini") == Two);
+    CHECK(ST::HasBackup() == earlier);
+    if (earlier) {
+        REQUIRE(ST::RestoreBackup());
+        CHECK(install.Read("qt-config.ini") == One);
+    }
+}
+
+TEST_CASE("Starting a new import still requires saving after recovery", "[settings_transfer]") {
+    const Install install;
+    install.Write("qt-config.ini", One);
+    ST::ImportPlan plan;
+    plan.files.emplace("qt-config.ini", Two);
+    {
+        const StepCheck check{[](std::string_view step) {
+            if (step == "commit-import") {
+                throw Ended{};
+            }
+            return true;
+        }};
+        REQUIRE_THROWS_AS(ST::Apply(plan), Ended);
+    }
+    const ST::TransferLock lock;
+    bool attempted = false;
+    CHECK_FALSE(ST::PrepareReplacement(lock, ST::Replacement::Import, [&] {
+        attempted = true;
+        return false;
+    }));
+    CHECK(attempted);
+    CHECK(install.Read("qt-config.ini") == One);
+    CHECK_FALSE(ST::HasBackup());
+}
+
 TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings_transfer]") {
     const Install install;
     install.Write("qt-config.ini", One);
@@ -1061,7 +1137,7 @@ TEST_CASE("An incomplete import rollback keeps both recovery copies", "[settings
     }
     SECTION("Desktop preflight and Undo share one lock") {
         const ST::TransferLock lock;
-        REQUIRE(ST::RecoverInterruptedUndo(lock) == ST::RecoveryResult::Ready);
+        REQUIRE(ST::PrepareReplacement(lock, ST::Replacement::Undo, [] { return false; }));
         REQUIRE(ST::RestoreWithDetails(lock) == ST::RestoreResult::Restored);
         CHECK(ST::HasBackup());
     }

@@ -60,6 +60,7 @@
 
 namespace FrontendCommon::SettingsTransfer {
 class TransferLock;
+enum class Replacement;
 }
 class QtConfig;
 class EmuThread;
@@ -755,6 +756,7 @@ private:
     UserDataMigrator user_data_migrator;
     bool SettingsGameActive() const;
     bool ReplaceSettingsFiles(
+        FrontendCommon::SettingsTransfer::Replacement action,
         const std::function<bool(const FrontendCommon::SettingsTransfer::TransferLock&)>& replace);
     bool SaveCurrentConfig();
     void ReportSettingsSaveFailure();

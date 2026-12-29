@@ -7327,7 +7327,7 @@ void MainWindow::OnImportSettings() {
              opened.bundle->manifest.build, opened.bundle->manifest.os, plan.files.size(),
              plan.moved.size(), plan.dropped.size());
     bool rollback_failed = false;
-    if (ReplaceSettingsFiles([&](const ST::TransferLock& lock) {
+    if (ReplaceSettingsFiles(ST::Replacement::Import, [&](const ST::TransferLock& lock) {
             return ST::Apply(lock, plan, &rollback_failed);
         })) {
         SettingsTransferDialog::ShowImported(this, plan);
@@ -7343,7 +7343,7 @@ void MainWindow::OnUndoSettingsImport() {
     }
     namespace ST = FrontendCommon::SettingsTransfer;
     auto outcome = ST::RestoreResult::Failed;
-    ReplaceSettingsFiles([&](const ST::TransferLock& lock) {
+    ReplaceSettingsFiles(ST::Replacement::Undo, [&](const ST::TransferLock& lock) {
         outcome = ST::RestoreWithDetails(lock);
         return outcome == ST::RestoreResult::Restored ||
                outcome == ST::RestoreResult::RetirementFailed;
@@ -7352,14 +7352,14 @@ void MainWindow::OnUndoSettingsImport() {
 }
 
 bool MainWindow::ReplaceSettingsFiles(
+    FrontendCommon::SettingsTransfer::Replacement action,
     const std::function<bool(const FrontendCommon::SettingsTransfer::TransferLock&)>& replace) {
     namespace ST = FrontendCommon::SettingsTransfer;
     std::optional<ST::TransferLock> lock{std::in_place};
-    if (ST::RecoverInterruptedUndo(*lock) != ST::RecoveryResult::Ready) {
-        return false;
-    }
-    QtCommon::system->ApplySettings();
-    if (!config->TrySaveAllValues()) {
+    if (!ST::PrepareReplacement(*lock, action, [this] {
+            QtCommon::system->ApplySettings();
+            return config->TrySaveAllValues();
+        })) {
         return false;
     }
     // The library scan reads the settings cleared below.
